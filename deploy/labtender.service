@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=%h/.local/share/labtender
-ExecStart=%h/.local/share/labtender/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8080 --no-proxy-headers --no-access-log
+ExecStart=%h/.local/share/labtender/venv/bin/python serve.py
 Restart=always
 RestartSec=5
 UMask=0077

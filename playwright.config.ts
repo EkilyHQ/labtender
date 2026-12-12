@@ -8,7 +8,7 @@ export default defineConfig({
   },
   webServer: {
     command:
-      "LABTENDER_DEMO=1 python -m uvicorn app:app --no-proxy-headers --port 18184",
+      "LABTENDER_DEMO=1 LABTENDER_PORT=18184 LABTENDER_ADMIN_PORT=18185 python serve.py",
     url: "http://127.0.0.1:18184/healthz",
   },
 });

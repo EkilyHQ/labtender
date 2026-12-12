@@ -14,12 +14,18 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from printers import Printer, normalize
+from printers import normalize
+from photo import adapter, MODEL, Photo
+from cnc import CNC, CNC_MODEL
 
 home = Path.home() / ".config/labtender"
 demo = os.getenv("LABTENDER_DEMO") == "1"
 config = {} if demo else json.loads((home / "config.json").read_text())
-printers = [Printer(p, home / "printer.cer") for p in config.get("devices", [])]
+printers = [
+    adapter(p, home / "printer.cer")
+    for p in config.get("devices", [])
+    if p.get("enabled", True)
+]
 local = {}
 peers = set()
 sample = {}
@@ -30,16 +36,25 @@ def own_peers(status):
     owner = status["Self"]["UserID"]
     if not owner or status["BackendState"] != "Running" or status["Self"].get("Tags"):
         return set()
-    return {ip for peer in status["Peer"].values()
-            if peer.get("UserID") == owner and not peer.get("Tags")
-            for ip in peer["TailscaleIPs"]}
+    return {
+        ip
+        for peer in status["Peer"].values()
+        if peer.get("UserID") == owner and not peer.get("Tags")
+        for ip in peer["TailscaleIPs"]
+    }
 
 
 def network():
-    addrs = {a.address: name for name, items in psutil.net_if_addrs().items()
-             for a in items if a.family == socket.AF_INET}
+    addrs = {
+        a.address: name
+        for name, items in psutil.net_if_addrs().items()
+        for a in items
+        if a.family == socket.AF_INET
+    }
     try:
-        status = json.loads(subprocess.check_output(["tailscale", "status", "--json"], timeout=3))
+        status = json.loads(
+            subprocess.check_output(["tailscale", "status", "--json"], timeout=3)
+        )
         return addrs, own_peers(status)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return addrs, set()
@@ -64,27 +79,102 @@ def metrics():
         temp = round(int(sensor.read_text()) / 1000, 1)
     except (OSError, ValueError):
         temp = None
-    return dict(cpu=psutil.cpu_percent(), temperature=temp, ram=ram.percent,
-                memoryMB=round(ram.total / 2**20), disk=disk.percent,
-                diskGB=round(disk.total / 2**30, 1), uptime=int(time.time()-psutil.boot_time()))
+    return dict(
+        cpu=psutil.cpu_percent(),
+        temperature=temp,
+        ram=ram.percent,
+        memoryMB=round(ram.total / 2**20),
+        disk=disk.percent,
+        diskGB=round(disk.total / 2**30, 1),
+        uptime=int(time.time() - psutil.boot_time()),
+    )
 
 
 def fixtures():
     result = []
     for index, model in enumerate(("A1", "X2D")):
-        patch = dict(gcode_state="RUNNING" if not index else "IDLE",
-                     nozzle_temper=218 if not index else 26, nozzle_target_temper=220 if not index else 0,
-                     bed_temper=60 if not index else 25, bed_target_temper=60 if not index else 0)
+        patch = dict(
+            gcode_state="RUNNING" if not index else "IDLE",
+            nozzle_temper=218 if not index else 26,
+            nozzle_target_temper=220 if not index else 0,
+            bed_temper=60 if not index else 25,
+            bed_target_temper=60 if not index else 0,
+        )
         if not index:
-            patch.update(mc_percent=68, subtask_name="Gridfinity · 模块收纳盒", layer_num=136,
-                         total_layer_num=200, mc_remaining_time=42)
+            patch.update(
+                mc_percent=68,
+                subtask_name="Gridfinity · 模块收纳盒",
+                layer_num=136,
+                total_layer_num=200,
+                mc_remaining_time=42,
+            )
         else:
             patch.update(chamber_temper=28)
-        colors = ["FEAA43FF", "253848FF", "77C8AEFF", "F3EFE5FF"] if not index else ["ED715CFF", "9E90E7FF", "4682CEFF", None]
-        patch["ams"] = dict(tray_now="0" if not index else "255", ams=[dict(id="0", tray=[
-            dict(id=str(i), tray_color=color, tray_type="PLA" if color else None) for i, color in enumerate(colors)])])
-        result.append(dict(id=model.lower(), name="Bambu Lab "+model, online=True,
-                           connection="live", updated=time.time(), **normalize(patch)))
+        colors = (
+            ["FEAA43FF", "253848FF", "77C8AEFF", "F3EFE5FF"]
+            if not index
+            else ["ED715CFF", "9E90E7FF", "4682CEFF", None]
+        )
+        patch["ams"] = dict(
+            tray_now="0" if not index else "255",
+            ams=[
+                dict(
+                    id="0",
+                    tray=[
+                        dict(
+                            id=str(i),
+                            tray_color=color,
+                            tray_type="PLA" if color else None,
+                        )
+                        for i, color in enumerate(colors)
+                    ],
+                )
+            ],
+        )
+        result.append(
+            dict(
+                id=model.lower(),
+                name="Bambu Lab " + model,
+                model=model,
+                kind="3d",
+                online=True,
+                connection="live",
+                updated=time.time(),
+                **normalize(patch, model)
+            )
+        )
+    result.append(
+        dict(
+            id="photo",
+            model=MODEL,
+            name="Princiao Smart 2 Pro",
+            kind="photo",
+            online=True,
+            updated=time.time(),
+            state="IDLE",
+            message="Ready",
+            errors=[],
+            queue=0,
+            accepting=True,
+            ribbon=80,
+            media="na_index-4x6_4x6in",
+            resolution="300dpi",
+            connection="live",
+        )
+    )
+    result.append(
+        dict(
+            id="cnc",
+            model=CNC_MODEL,
+            name="Makera CNC",
+            kind="cnc",
+            online=True,
+            updated=time.time(),
+            state="Idle",
+            errors=[],
+            connection="live",
+        )
+    )
     return result
 
 
@@ -96,8 +186,19 @@ async def collect():
             local, peers = await asyncio.to_thread(network)
             next_check = time.monotonic() + 10
         devices = fixtures() if demo else [p.snapshot() for p in printers]
-        system = (dict(cpu=12, temperature=46.2, ram=36, memoryMB=905, disk=42,
-                       diskGB=14.6, uptime=1075200) if demo else metrics())
+        system = (
+            dict(
+                cpu=12,
+                temperature=46.2,
+                ram=36,
+                memoryMB=905,
+                disk=42,
+                diskGB=14.6,
+                uptime=1075200,
+            )
+            if demo
+            else metrics()
+        )
         sample = dict(system=system, devices=devices, demo=demo, timestamp=time.time())
         last_tick = time.monotonic()
         await asyncio.sleep(2)
@@ -108,16 +209,18 @@ async def lifespan(app):
     for printer in printers:
         printer.start()
     task = asyncio.create_task(collect())
+
     def supervise(done):
         if not done.cancelled() and done.exception():
             # Fail closed and let systemd restart a failed collection loop.
             os.kill(os.getpid(), signal.SIGTERM)
+
     task.add_done_callback(supervise)
     try:
         while not sample:
             if task.done():
                 task.result()
-            await asyncio.sleep(.05)
+            await asyncio.sleep(0.05)
         yield
     finally:
         task.cancel()
@@ -127,7 +230,9 @@ async def lifespan(app):
             printer.stop()
 
 
-app = FastAPI(title="Labtender", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(
+    title="Labtender", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None
+)
 
 
 def healthy():
@@ -138,13 +243,18 @@ def healthy():
 async def restrict(request: Request, call_next):
     dest = request.scope["server"][0]
     hosts = {"localhost", "127.0.0.1", *local, *config.get("hosts", [])}
-    if request.headers.get("host", "").split(":")[0].lower() not in hosts or not allowed(request.client.host, dest):
+    if request.headers.get("host", "").split(":")[
+        0
+    ].lower() not in hosts or not allowed(request.client.host, dest):
         return Response(status_code=403)
     if not healthy():
         return Response(status_code=503)
     response = await call_next(request)
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Cache-Control"] = "no-store"
-    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+    )
     return response
 
 
@@ -171,6 +281,24 @@ def detail(device_id: str):
     raise HTTPException(404)
 
 
+@app.get("/api/v1/devices/{device_id}/snapshot")
+async def snapshot(device_id: str, manual: bool = False):
+    p = next((p for p in printers if p.info["id"] == device_id), None)
+    if p is None or isinstance(p, (Photo, CNC)):
+        raise HTTPException(404)
+    if not p.snapshot()["online"]:
+        raise HTTPException(503, "设备离线或遥测过期")
+    try:
+        image, stamp = await p.camera.get(manual)
+    except OSError:
+        raise HTTPException(503, "暂时无法获取画面") from None
+    if p not in printers:
+        raise HTTPException(404)
+    return Response(
+        image, media_type="image/jpeg", headers={"X-Captured-At": str(stamp)}
+    )
+
+
 @app.get("/api/v1/system")
 def system():
     return sample["system"]
@@ -180,12 +308,23 @@ def system():
 async def events(request: Request):
     async def stream():
         previous = None
-        while healthy() and allowed(request.client.host, request.scope["server"][0]):
+        stopping = getattr(app.state, "stopping", lambda: False)
+        while (
+            not stopping()
+            and healthy()
+            and allowed(request.client.host, request.scope["server"][0])
+        ):
             if previous != sample["timestamp"]:
                 previous = sample["timestamp"]
                 yield "data: " + json.dumps(sample) + "\n\n"
             await asyncio.sleep(1)
+
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.get("/manage.html")
+async def private_page():
+    raise HTTPException(404)
 
 
 app.mount("/", StaticFiles(directory="dist", html=True, check_dir=False), name="ui")

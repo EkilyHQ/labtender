@@ -1,7 +1,10 @@
 {
   "interface": "eth0",
   "lan": "192.168.1.0/24",
-  "hosts": ["lab.local", "lab"],
+  "hosts": [
+    "lab.local",
+    "lab"
+  ],
   "devices": [
     {
       "model": "A1",
@@ -18,6 +21,18 @@
       "host": "192.168.1.102",
       "serial": "REPLACE_SERIAL_B",
       "code": "REPLACE_CODE_B"
+    },
+    {
+      "id": "photo",
+      "model": "Smart 2 Pro",
+      "name": "Photo",
+      "host": "192.168.1.103"
+    },
+    {
+      "id": "cnc",
+      "model": "Makera CNC",
+      "name": "Mill",
+      "host": "192.168.1.104"
     }
   ]
 }

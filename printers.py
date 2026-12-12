@@ -1,4 +1,5 @@
 """Read-only Bambu LAN adapter. Never return raw MQTT payloads."""
+
 import hashlib
 import json
 import ssl
@@ -6,6 +7,7 @@ import time
 from threading import Lock
 
 import paho.mqtt.client as mqtt
+from camera import Camera
 
 
 def number(value, maximum=1000000):
@@ -16,25 +18,54 @@ def number(value, maximum=1000000):
         return None
 
 
-def trays(ams, external):
+def trays(ams, external, model):
+    def bit(key, index):
+        if key not in ams:
+            return None
+        return bool(int(str(ams[key]), 16) & (1 << index))
+
     result = []
     for unit in ams.get("ams") or []:
         uid = int(unit["id"])
         for tray in unit.get("tray") or []:
             slot = int(tray["id"])
-            result.append(material(tray, f"AMS {uid + 1} · {slot + 1}",
-                                   str(ams.get("tray_now")) == str(uid * 4 + slot)))
+            index = uid * 4 + slot
+            active = str(ams.get("tray_now")) == str(index)
+            present = bit("tray_exist_bits", index)
+            reading = bit("tray_reading_bits", index)
+            kind = "AMS Lite" if model == "A1" else "AMS"
+            item = material(tray, f"{kind} {uid+1} · {slot+1}", active)
+            if reading:
+                item.update(status="reading", type=None, color=None, remaining=None)
+            elif present is False and not active:
+                item.update(status="empty", type=None, color=None, remaining=None)
+            if model == "A1" or not bit("tray_is_bbl_bits", index) or not item["type"]:
+                item["remaining"] = None
+            result.append(item)
     for index, tray in enumerate(external):
         if tray and (tray.get("tray_type") or tray.get("tray_info_idx")):
-            result.append(material(tray, f"外置 {index + 1}",
-                                   str(ams.get("tray_now")) == "254" and str(tray.get("id",254)) == "254"))
+            result.append(
+                material(
+                    tray,
+                    f"外置 {index + 1}",
+                    str(ams.get("tray_now")) == "254"
+                    and str(tray.get("id", 254)) == "254",
+                )
+            )
     return result
 
 
 def material(tray, label, active):
-    return dict(label=label, active=active, type=tray.get("tray_type") or None,
-                color=tray.get("tray_color") if tray.get("tray_color") != "00000000" else None,
-                remaining=number(tray.get("remain"), 100) if not label.startswith("外置") else None)
+    return dict(
+        label=label,
+        status="loaded" if tray.get("tray_type") else "unknown",
+        active=active,
+        type=tray.get("tray_type") or None,
+        color=tray.get("tray_color") if tray.get("tray_color") != "00000000" else None,
+        remaining=(
+            number(tray.get("remain"), 100) if not label.startswith("外置") else None
+        ),
+    )
 
 
 def normalize(data, model=None):
@@ -46,11 +77,27 @@ def normalize(data, model=None):
             temps[key] = [actual, target]
     chamber = data.get("device", {}).get("ctc", {}).get("info", {}).get("temp")
     if "chamber" not in temps and isinstance(chamber, int) and chamber >= 0:
-        actual = number(chamber & 0xffff, 150)
+        actual = number(chamber & 0xFFFF, 150)
         if actual is not None:
-            temps["chamber"] = [actual, number(chamber >> 16, 150) if chamber >> 16 else None]
+            temps["chamber"] = [
+                actual,
+                number(chamber >> 16, 150) if chamber >> 16 else None,
+            ]
     if model == "A1":
         temps.pop("chamber", None)
+    if model == "X2D":
+        for item in data.get("device", {}).get("extruder", {}).get("info", []):
+            value = item.get("temp")
+            if (
+                item.get("id") in (0, 1)
+                and isinstance(value, int)
+                and value >= 0
+                and (value & 65535) <= 500
+            ):
+                temps["tool" + str(item["id"])] = [
+                    value & 65535,
+                    number(value >> 16, 500),
+                ]
     errors = []
     if data.get("print_error") not in (None, 0, "0"):
         errors.append(f"打印错误 0x{int(data['print_error']):08X}")
@@ -59,11 +106,19 @@ def normalize(data, model=None):
     state = data.get("gcode_state", "UNKNOWN")
     if state == "FAILED":
         errors.insert(0, "打印失败，请检查打印机")
-    return dict(state=state, task=data.get("subtask_name") or data.get("gcode_file"),
-                progress=number(data.get("mc_percent"), 100),
-                layer=number(data.get("layer_num")), layers=number(data.get("total_layer_num")),
-                minutes=number(data.get("mc_remaining_time")), temperatures=temps, errors=errors,
-                materials=trays(data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")]))
+    return dict(
+        state=state,
+        task=data.get("subtask_name") or data.get("gcode_file"),
+        progress=number(data.get("mc_percent"), 100),
+        layer=number(data.get("layer_num")),
+        layers=number(data.get("total_layer_num")),
+        minutes=number(data.get("mc_remaining_time")),
+        temperatures=temps,
+        errors=errors,
+        materials=trays(
+            data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")], model
+        ),
+    )
 
 
 class VerifiedClient(mqtt.Client):
@@ -73,6 +128,8 @@ class VerifiedClient(mqtt.Client):
         if self.pin and hashlib.sha256(tls.getpeercert(True)).hexdigest() != self.pin:
             tls.close()
             raise ssl.SSLError("Unexpected printer certificate")
+        self.verified = True
+        self.chain = tls.get_verified_chain()
         return tls
 
 
@@ -80,12 +137,16 @@ class Printer:
     def __init__(self, config, ca):
         self.info = {k: config[k] for k in ("id", "name")}
         self.model = config.get("model", config["name"].split()[-1])
+        self.info.update(model=self.model, kind="3d")
+        self.camera = Camera(self)
         self.host = config["host"]
+        self.ca, self.code = ca, config["code"]
         self.lock = Lock()
         self.data = {}
         self.updated = self.requested = 0
         self.connected = False
         c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2)
+        c.verified = False
         c.serial = config["serial"]
         c.context = ssl.create_default_context(cafile=str(ca))
         c.pin = config.get("certificate_sha256")
@@ -126,26 +187,64 @@ class Printer:
 
     def refresh(self):
         self.requested = time.time()
-        self.client.publish(f"device/{self.client.serial}/request",
-                            json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}))
+        self.client.publish(
+            f"device/{self.client.serial}/request",
+            json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}),
+        )
 
     def receive(self, client, userdata, msg):
         try:
             patch = json.loads(msg.payload).get("print")
             if not isinstance(patch, dict) or not patch.keys() & {
-                "gcode_state", "ams", "mc_percent", "nozzle_temper", "bed_temper",
-                "hms", "print_error", "layer_num", "mc_remaining_time", "vir_slot"
+                "gcode_state",
+                "ams",
+                "mc_percent",
+                "nozzle_temper",
+                "bed_temper",
+                "hms",
+                "print_error",
+                "layer_num",
+                "mc_remaining_time",
+                "vir_slot",
+                "device",
+                "subtask_name",
+                "total_layer_num",
+                "chamber_temper",
+                "nozzle_target_temper",
+                "bed_target_temper",
             }:
                 return
             with self.lock:
                 previous = self.data
-                if patch.get("subtask_name") and patch["subtask_name"] != previous.get("subtask_name"):
-                    previous = {k:v for k,v in previous.items() if k not in
-                                ("mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "gcode_file")}
+                if (
+                    patch.get("subtask_name")
+                    and patch["subtask_name"] != previous.get("subtask_name")
+                ) or (
+                    previous.get("gcode_state") in {"FINISH", "FAILED", "IDLE"}
+                    and patch.get("gcode_state") in {"PREPARE", "RUNNING"}
+                ):
+
+                    previous = {
+                        k: v
+                        for k, v in previous.items()
+                        if k
+                        not in (
+                            "mc_percent",
+                            "mc_remaining_time",
+                            "layer_num",
+                            "total_layer_num",
+                            "gcode_file",
+                            "subtask_name",
+                            "print_error",
+                            "hms",
+                        )
+                    }
                 merged = previous | patch
+                if "device" in patch:
+                    merged["device"] = (self.data.get("device") or {}) | patch["device"]
                 if "ams" in patch:
                     merged["ams"] = (self.data.get("ams") or {}) | patch["ams"]
-                normalize(merged)
+                normalize(merged, self.model)
                 self.data = merged
                 self.updated = time.time()
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -154,9 +253,22 @@ class Printer:
     def snapshot(self):
         with self.lock:
             now = time.time()
-            if self.connected and now - self.requested > 60:
+            if self.connected and now - self.requested > 30:
                 self.refresh()
-            fresh = self.connected and now - self.updated < 45 and "gcode_state" in self.data
-            return self.info | normalize(self.data if fresh else {}, self.model) | dict(
-                online=fresh, updated=self.updated or None,
-                connection="live" if fresh else "stale" if self.connected else "offline")
+            fresh = (
+                self.connected
+                and now - self.updated < 45
+                and "gcode_state" in self.data
+            )
+            return (
+                self.info
+                | normalize(self.data if fresh else {}, self.model)
+                | dict(
+                    camera=getattr(getattr(self, "camera", None), "available", None),
+                    online=fresh,
+                    updated=self.updated or None,
+                    connection=(
+                        "live" if fresh else "stale" if self.connected else "offline"
+                    ),
+                )
+            )

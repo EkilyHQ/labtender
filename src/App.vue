@@ -9,14 +9,18 @@ import {
   Moon,
   Sun,
   Thermometer,
-  X,
-  CircleAlert,
-  Box,
-  Clock3,
+  Factory,
+  Images,
+  Box as Cube,
 } from "lucide-vue-next";
+import CncArt from "./CncArt.vue";
+import PhotoArt from "./PhotoArt.vue";
+import Camera from "./Camera.vue";
+import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
 import "./style.css";
 type Tray = {
+  status: string;
   label: string;
   type: string | null;
   color: string | null;
@@ -24,6 +28,14 @@ type Tray = {
   active: boolean;
 };
 type Device = {
+  kind?: string;
+  accepting?: boolean;
+  queue?: number;
+  ribbon?: number;
+  media?: string;
+  resolution?: string;
+  message?: string;
+  model: string;
   id: string;
   name: string;
   state: string;
@@ -64,12 +76,12 @@ function theme() {
   localStorage.theme = dark.value ? "dark" : "light";
 }
 const failure = ref(false);
-const dialog = ref<HTMLDialogElement>(),
-  selected = ref("");
+const selected = ref("");
 const current = computed(() =>
   data.value?.devices.find((p) => p.id === selected.value),
 );
 const labels: Record<string, string> = {
+  STOPPED: "已停止",
   IDLE: "空闲",
   RUNNING: "打印中",
   PREPARE: "准备中",
@@ -79,20 +91,35 @@ const labels: Record<string, string> = {
   SLICING: "切片中",
 };
 const temp: Record<string, string> = {
+  tool0: "喷嘴 1",
+  tool1: "喷嘴 2",
   bed: "热床",
   nozzle: "喷嘴",
   chamber: "腔体",
 };
 const status = (p: Device) =>
   p.online
-    ? labels[p.state] || p.state
+    ? p.kind === "cnc"
+      ? p.state === "Idle"
+        ? "空闲"
+        : p.state
+      : p.kind === "photo" && p.state === "IDLE"
+        ? p.accepting
+          ? "就绪"
+          : "空闲"
+        : labels[p.state] || p.state
     : p.connection === "stale"
       ? "数据过期"
       : "离线";
 const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
 const issue = (p: Device) =>
-  !p.online || p.errors.length || p.state === "FAILED";
+  !p.online ||
+  p.accepting === false ||
+  p.state === "STOPPED" ||
+  p.state === "PAUSE" ||
+  p.errors.length ||
+  p.state === "FAILED";
 const time = (n: number | null) =>
   n
     ? new Date(n * 1000).toLocaleTimeString("zh-CN", { hour12: false })
@@ -110,10 +137,6 @@ const stats = computed(() => {
     [HardDrive, "磁盘", s.disk + "%", s.diskGB + " GB"],
   ] as const;
 });
-function show(p: Device) {
-  selected.value = p.id;
-  dialog.value?.showModal();
-}
 let received = 0;
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
@@ -136,187 +159,508 @@ stream.onerror = () => {
 setInterval(() => {
   if (Date.now() - received > 12000) {
     failure.value = true;
-    dialog.value?.close();
   }
 }, 2000);
+const trayText: Record<string, string> = {
+  empty: "空槽",
+  unknown: "未识别",
+  reading: "读取中",
+  loaded: "已装料",
+};
+function eta(p: Device) {
+  if (p.minutes == null || p.state !== "RUNNING" || !data.value) return "";
+  const base = new Date(data.value.timestamp * 1000);
+  const end = new Date(base.getTime() + p.minutes * 60000);
+  return (
+    (end.toDateString() === base.toDateString()
+      ? ""
+      : end.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" }) +
+        " ") + time(end.getTime() / 1000).slice(0, 5)
+  );
+}
+function show(id = "") {
+  location.hash = id ? encodeURIComponent(id) : "";
+  selected.value = id;
+  window.scrollTo(0, 0);
+}
+function restore() {
+  try {
+    selected.value = decodeURIComponent(location.hash.slice(1));
+  } catch {
+    selected.value = "";
+  }
+}
+restore();
+window.addEventListener("hashchange", restore);
+window.addEventListener("keydown", (e) => {
+  if (
+    e.key === "Escape" &&
+    !document.querySelector("dialog[open]") &&
+    selected.value
+  )
+    show();
+});
+const media = (p: Device) =>
+  p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
+const ribbon = (p: Device) => (p.ribbon == null ? "未知" : p.ribbon + "%");
+const temps = (d: Device) =>
+  Object.entries(d.temperatures).filter(
+    ([k]) =>
+      k !== "nozzle" ||
+      !("tool0" in d.temperatures && "tool1" in d.temperatures),
+  );
+const groups = computed(() =>
+  [
+    {
+      label: "3D 打印机",
+      icon: Cube,
+      devices: data.value?.devices.filter((p) => p.kind === "3d"),
+    },
+    {
+      label: "照片打印机",
+      icon: Images,
+      devices: data.value?.devices.filter((p) => p.kind === "photo"),
+    },
+    {
+      label: "CNC",
+      icon: Factory,
+      devices: data.value?.devices.filter((p) => p.kind === "cnc"),
+    },
+  ].filter((g) => g.devices?.length),
+);
+function hint(p: Device) {
+  if (failure.value) return "看板已断开";
+  if (!p.online) return "上次上报 " + time(p.updated);
+  if (p.kind === "cnc") return "上报 " + time(p.updated);
+  if (p.kind === "photo")
+    return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
+  if (p.state === "RUNNING")
+    return (p.progress ?? "—") + "%" + (eta(p) ? " · " + eta(p) + " 完成" : "");
+  return p.errors.length ? "有异常" : p.state === "FINISH" ? "任务已结束" : "";
+}
 </script>
 <template>
   <div class="shell" :class="{ dark }">
-    <header>
-      <nav>
-        <img src="/mark.svg" width="34" alt="" />Labtender<small
-          v-if="data?.demo"
-          >模拟数据</small
+    <aside>
+      <div class="brand">
+        <img src="/mark.svg" width="31" alt="" />Labtender
+      </div>
+      <button class="navlink" :class="{ chosen: !current }" @click="show()">
+        <LayoutDashboard />实验室总览
+      </button>
+      <div class="group" v-for="group in groups" :key="group.label">
+        <div class="caption row">
+          <component :is="group.icon" />{{ group.label
+          }}<span class="push">{{ group.devices?.length }}</span>
+        </div>
+        <button
+          v-for="p in group.devices"
+          :key="p.id"
+          class="navlink entry"
+          :class="{ chosen: selected === p.id }"
+          @click="show(p.id)"
+        >
+          <b>{{ p.name }}</b>
+          <div class="row">
+            <i :class="{ attention: issue(p) || failure }" />{{
+              failure ? "未知" : status(p)
+            }}<span class="push">{{ hint(p) }}</span>
+          </div>
+          <div v-if="p.kind === '3d' && active(p) && !failure" class="track">
+            <div :style="{ width: (p.progress ?? 0) + '%' }" />
+          </div>
+        </button>
+      </div>
+      <div class="railhealth" v-if="data && !failure">
+        <div class="row">
+          <Activity />Raspberry Pi
+          <span class="push">{{ data.system.temperature ?? "—" }} °C</span>
+        </div>
+        <div class="row">
+          CPU {{ data.system.cpu }}%
+          <span class="push">内存 {{ data.system.ram }}%</span>
+        </div>
+      </div>
+      <div class="railbottom">EKILY　/　LABTENDER　0.2</div>
+    </aside>
+    <main>
+      <header class="row">
+        <b class="mobile">Labtender</b
+        ><span class="crumb">实验室　 /　 {{ current?.name ?? "总览" }}</span
+        ><small v-if="data?.demo">模拟数据</small>
+        <span v-if="data && !failure" class="live push"
+          ><i />实时更新 · {{ time(data.timestamp) }}</span
         ><button class="icon" aria-label="切换主题" @click="theme">
           <Sun v-if="dark" /><Moon v-else />
         </button>
-      </nav>
-    </header>
-    <main>
-      <div class="heading">
-        <h1>实验室总览</h1>
-        <span v-if="data && !failure" class="live"
-          ><i />实时更新 · {{ time(data.timestamp) }}</span
-        >
-      </div>
-      <section v-if="failure" role="alert">连接中断，正在尝试重新连接…</section>
-      <section v-else-if="!data">正在获取设备状态…</section>
-      <template v-else>
-        <div class="summary">
-          <span
-            ><b
-              >{{ data.devices.filter((p) => p.online).length }} /
-              {{ data.devices.length }}</b
-            >
-            在线</span
-          ><span
-            ><b>{{
-              data.devices.filter((p) => p.state === "RUNNING").length
-            }}</b>
-            打印中</span
-          ><span
-            ><b>{{ data.devices.filter(issue).length }}</b> 需关注</span
-          >
-        </div>
-        <section v-if="!data.devices.length">还没有配置打印机</section>
-        <div class="grid">
-          <button
-            class="device"
-            v-for="p in data.devices"
-            :key="p.id"
-            @click="show(p)"
-          >
-            <div class="top">
-              <div>
+      </header>
+      <div class="content">
+        <section v-if="failure" role="alert">
+          看板连接中断，正在尝试重新连接…
+        </section>
+        <section v-else-if="!data">正在获取设备状态…</section>
+        <template v-else>
+          <template v-if="!current">
+            <div class="row title">
+              <h1>实验室总览</h1>
+              <div class="summary">
                 <span
-                  class="badge"
-                  :class="{ warn: issue(p), busy: active(p) && !issue(p) }"
-                  ><i />{{ status(p) }}</span
+                  ><b
+                    >{{ data.devices.filter((p) => p.online).length }} /
+                    {{ data.devices.length }}</b
+                  >
+                  在线</span
+                ><span
+                  ><b>{{
+                    data.devices.filter(
+                      (p) => p.kind !== "cnc" && p.state === "RUNNING",
+                    ).length
+                  }}</b>
+                  打印中</span
+                ><span :class="{ attention: data.devices.some(issue) }"
+                  ><b>{{ data.devices.filter(issue).length }}</b> 需关注</span
                 >
-                <h2>{{ p.name }}</h2>
-                <div class="sub">
-                  {{
-                    p.online
-                      ? p.task && p.state !== "IDLE"
-                        ? p.task
-                        : active(p)
-                          ? "任务名未知"
+              </div>
+            </div>
+            <section v-if="!data.devices.length">还没有配置设备</section>
+            <div class="grid">
+              <button
+                class="device"
+                v-for="p in data.devices"
+                :key="p.id"
+                @click="show(p.id)"
+              >
+                <div class="row top">
+                  <div>
+                    <span class="badge" :class="{ warn: issue(p) }"
+                      ><i />{{ status(p) }}</span
+                    >
+                    <h2>{{ p.name }}</h2>
+                    <div class="sub" v-if="p.kind === 'cnc'">
+                      Makera CNC · 被动监听
+                    </div>
+                    <div class="sub" v-else-if="p.kind === 'photo'">
+                      {{
+                        p.online
+                          ? "照片打印机 · " + (p.message || status(p))
+                          : "上次上报 " + time(p.updated)
+                      }}
+                    </div>
+                    <div v-else class="sub">
+                      {{
+                        !p.online
+                          ? "上次上报 " + time(p.updated)
                           : p.state === "IDLE"
                             ? "暂无打印任务"
-                            : "暂无任务信息"
-                      : "上次更新 " + time(p.updated)
-                  }}
+                            : p.task || "任务名未知"
+                      }}
+                    </div>
+                  </div>
+                  <CncArt v-if="p.kind === 'cnc'" /><PhotoArt
+                    v-else-if="p.kind === 'photo'"
+                  /><PrinterArt v-else :openFrame="p.model === 'A1'" />
+                </div>
+                <div v-if="p.errors.length" class="error">
+                  {{ p.errors[0] }}
+                </div>
+                <template v-if="p.kind === 'cnc'"
+                  ><div class="placeholder">
+                    {{ p.online ? "正在接收广播" : "未收到近期广播" }}
+                  </div>
+                  <div class="temps">
+                    <div>
+                      设备上报<strong>{{ p.online ? p.state : "—" }}</strong>
+                    </div>
+                    <div>
+                      最近上报<strong>{{ time(p.updated) }}</strong>
+                    </div>
+                  </div>
+                  <div class="row foot">
+                    UDP<span class="push">查看详情</span><ChevronRight /></div
+                ></template>
+                <template v-else-if="p.kind === 'photo'"
+                  ><div class="placeholder">
+                    {{
+                      p.accepting == null
+                        ? "等待上报"
+                        : p.accepting
+                          ? "可接收任务"
+                          : "暂停接收任务"
+                    }}
+                  </div>
+                  <div class="temps">
+                    <div>
+                      队列<strong>{{ p.queue ?? "—" }}</strong>
+                    </div>
+                    <div>
+                      相纸<strong>{{ media(p) }}</strong>
+                    </div>
+                    <div>
+                      色带上报<strong>{{ ribbon(p) }}</strong>
+                    </div>
+                  </div>
+                  <div class="row foot">
+                    {{ p.resolution }}<span class="push">查看详情</span
+                    ><ChevronRight /></div
+                ></template>
+                <template v-else
+                  ><div
+                    class="progress"
+                    v-if="active(p) || p.state === 'FINISH'"
+                  >
+                    <div class="row">
+                      <b>{{ p.progress ?? "—" }}%</b
+                      ><span
+                        >{{ p.layer ?? "—" }} / {{ p.layers ?? "—" }} 层</span
+                      ><span class="push">{{
+                        eta(p) ? "预计 " + eta(p) + " 完成" : status(p)
+                      }}</span>
+                    </div>
+                    <div class="track">
+                      <div :style="{ width: (p.progress ?? 0) + '%' }" />
+                    </div>
+                  </div>
+                  <div v-else class="placeholder">
+                    {{
+                      !p.online
+                        ? "等待重新连接"
+                        : p.state === "IDLE"
+                          ? "等待下一次打印"
+                          : status(p)
+                    }}
+                  </div>
+                  <div class="temps">
+                    <div v-for="[key, pair] in temps(p)" :key="key">
+                      {{ temp[key]
+                      }}<strong
+                        >{{ pair[0] ?? "—" }}°
+                        <em v-if="pair[1] != null">/ {{ pair[1] }}°</em></strong
+                      >
+                    </div>
+                    <span v-if="!temps(p).length">暂无温度数据</span>
+                  </div>
+                  <div class="row foot">
+                    <div class="swatches">
+                      <i
+                        v-for="t in p.materials"
+                        :key="t.label"
+                        :class="{ used: t.active, empty: !t.color }"
+                        :title="t.label + ' ' + (t.type ?? trayText[t.status])"
+                        :style="{
+                          backgroundColor: t.color ? '#' + t.color : undefined,
+                        }"
+                      />
+                    </div>
+                    <span class="push">查看现场</span><ChevronRight />
+                  </div>
+                </template>
+              </button>
+            </div>
+            <section class="pi">
+              <div class="row">
+                <Activity />
+                <h3>Raspberry Pi</h3>
+                <span class="muted push"
+                  >已运行 {{ Math.floor(data.system.uptime / 86400) }} 天
+                  {{ Math.floor(data.system.uptime / 3600) % 24 }} 小时</span
+                >
+              </div>
+              <div class="stats">
+                <div v-for="[icon, label, value, unit] in stats" :key="label">
+                  <span><component :is="icon" />{{ label }}</span
+                  ><strong
+                    >{{ value }} <em>{{ unit }}</em></strong
+                  >
                 </div>
               </div>
-              <PrinterArt
-                :openFrame="p.id === 'a1' || p.name.endsWith(' A1')"
-              />
-            </div>
-            <div v-if="p.errors.length" class="error">
-              <CircleAlert />{{ p.errors[0] }}
-            </div>
-            <div class="progress" v-if="active(p) || p.state === 'FINISH'">
-              <div>
-                <b>{{ p.progress ?? "—" }}%</b
-                ><span>第 {{ p.layer ?? "—" }} / {{ p.layers ?? "—" }} 层</span
-                ><span
-                  ><Clock3 />{{
-                    p.state === "FINISH"
-                      ? "已结束"
-                      : "剩余 " + duration(p.minutes)
-                  }}</span
-                >
-              </div>
-              <div class="track">
-                <div :style="{ width: (p.progress ?? 0) + '%' }" />
-              </div>
-            </div>
-            <div v-else class="placeholder">
-              <Box />{{
-                !p.online
-                  ? "等待设备重新上报"
-                  : p.state === "IDLE"
-                    ? "等待下一次打印"
-                    : status(p)
-              }}
-            </div>
-            <div class="temps">
-              <div v-for="(pair, key) in p.temperatures" :key="key">
-                {{ temp[key]
-                }}<strong
-                  >{{ pair[0] ?? "—" }}°<em v-if="pair[1] != null">
-                    / {{ pair[1] }}°</em
-                  ></strong
-                >
-              </div>
-              <span v-if="!Object.keys(p.temperatures).length"
-                >暂无温度数据</span
+            </section>
+          </template>
+          <template v-else>
+            <div class="row title">
+              <button class="icon" aria-label="返回总览" @click="show()">
+                <ArrowLeft />
+              </button>
+              <h1>{{ current.name }}</h1>
+              <span class="badge" :class="{ warn: issue(current) }"
+                ><i />{{ status(current) }}</span
+              ><span class="push muted"
+                >上次上报 {{ time(current.updated) }}</span
               >
             </div>
-            <div class="foot">
-              <span>耗材</span>
-              <div class="swatches">
-                <i
-                  v-for="t in p.materials"
-                  :key="t.label"
-                  :class="{ used: t.active, empty: !t.color }"
-                  :title="t.label + ' ' + (t.type ?? '未知')"
-                  :style="{
-                    backgroundColor: t.color ? '#' + t.color : undefined,
-                  }"
+            <div v-if="current.kind === 'cnc'" class="workspace photo">
+              <section>
+                <CncArt />
+                <h3>Makera CNC</h3>
+              </section>
+              <section>
+                <h3>设备广播</h3>
+                <div class="tray">
+                  连接<b class="push">{{ current.online ? "在线" : "离线" }}</b>
+                </div>
+                <div class="tray">
+                  设备上报<b class="push">{{
+                    current.online ? current.state : "—"
+                  }}</b>
+                </div>
+                <div class="tray">
+                  最近上报<b class="push">{{ time(current.updated) }}</b>
+                </div>
+                <p class="muted">仅读取局域网状态广播。</p>
+              </section>
+            </div>
+            <div v-else-if="current.kind === 'photo'" class="workspace photo">
+              <section>
+                <PhotoArt />
+                <h3>照片打印机</h3>
+                <p>
+                  {{
+                    current.online
+                      ? current.message || status(current)
+                      : "设备未连接"
+                  }}
+                </p>
+                <p v-for="e in current.errors" :key="e" class="error">
+                  {{ e }}
+                </p>
+              </section>
+              <div class="stack">
+                <section>
+                  <h3>打印队列</h3>
+                  <div class="tray">
+                    接收任务<b class="push">{{
+                      current.accepting == null
+                        ? "未知"
+                        : current.accepting
+                          ? "是"
+                          : "否"
+                    }}</b>
+                  </div>
+                  <div class="tray">
+                    排队数量<b class="push">{{ current.queue ?? "—" }}</b>
+                  </div>
+                </section>
+                <section>
+                  <h3>介质与耗材</h3>
+                  <div class="tray">
+                    相纸规格<b class="push">{{ media(current) }}</b>
+                  </div>
+                  <div class="tray">
+                    默认分辨率<b class="push">{{
+                      current.resolution || "未知"
+                    }}</b>
+                  </div>
+                  <div class="tray">
+                    色带 · 设备上报<b class="push">{{ ribbon(current) }}</b>
+                  </div>
+                </section>
+              </div>
+            </div>
+            <div v-else class="workspace">
+              <div class="stack">
+                <Camera
+                  :key="current.id"
+                  :id="current.id"
+                  :model="current.model"
+                  :online="current.online"
+                  :demo="data.demo"
                 />
+                <section>
+                  <h3>当前 / 目标温度</h3>
+                  <div class="temps">
+                    <div v-for="[key, pair] in temps(current)" :key="key">
+                      {{ temp[key]
+                      }}<strong
+                        >{{ pair[0] ?? "—" }}°
+                        <em>/ {{ pair[1] ?? "—" }}°</em></strong
+                      >
+                    </div>
+                    <span v-if="!temps(current).length">暂无温度信息</span>
+                  </div>
+                </section>
               </div>
-              <ChevronRight />
+              <div class="stack">
+                <section>
+                  <h3>打印任务</h3>
+                  <p>
+                    {{
+                      current.state === "IDLE"
+                        ? "暂无打印任务"
+                        : current.task || "暂无任务信息"
+                    }}
+                  </p>
+                  <template v-if="active(current) || current.state === 'FINISH'"
+                    ><div class="progress">
+                      <div class="row">
+                        <b>{{ current.progress ?? "—" }}%</b
+                        ><span class="push"
+                          >第 {{ current.layer ?? "—" }} /
+                          {{ current.layers ?? "—" }} 层</span
+                        >
+                      </div>
+                      <div class="track">
+                        <div
+                          :style="{ width: (current.progress ?? 0) + '%' }"
+                        />
+                      </div>
+                    </div>
+                    <div v-if="active(current)" class="row timing">
+                      剩余 {{ duration(current.minutes)
+                      }}<b class="push">{{
+                        eta(current)
+                          ? "预计 " + eta(current) + " 完成"
+                          : status(current)
+                      }}</b>
+                    </div></template
+                  >
+                  <p v-for="err in current.errors" :key="err" class="error">
+                    {{ err }}
+                  </p>
+                  <p v-if="!current.online" class="error">
+                    {{
+                      current.connection === "offline"
+                        ? "设备连接已断开"
+                        : "等待新鲜遥测"
+                    }}
+                  </p>
+                </section>
+                <section>
+                  <h3>耗材与槽位</h3>
+                  <p class="muted" v-if="current.model === 'A1'">
+                    此设备不支持余量读取
+                  </p>
+                  <p v-if="!current.materials.length">暂无槽位信息</p>
+                  <div
+                    class="tray"
+                    v-for="t in current.materials"
+                    :key="t.label"
+                  >
+                    <i
+                      :class="{ used: t.active, empty: !t.color }"
+                      :style="{
+                        backgroundColor: t.color ? '#' + t.color : undefined,
+                      }"
+                    />
+                    <div>
+                      <b>{{ t.type || trayText[t.status] }}</b><small
+                        v-if="t.active"
+                        >使用中</small
+                      >
+                      <div class="muted">{{ t.label }}</div>
+                    </div>
+                    <em v-if="current.model !== 'A1'" class="push">{{
+                      t.status === "empty"
+                        ? "—"
+                        : t.remaining == null
+                          ? "余量未知"
+                          : "约 " + t.remaining + "%"
+                    }}</em>
+                  </div>
+                </section>
+              </div>
             </div>
-          </button>
-        </div>
-        <section class="pi">
-          <div class="pi-title">
-            <Activity />
-            <h2>Raspberry Pi</h2>
-            <span
-              >已运行 {{ Math.floor(data.system.uptime / 86400) }} 天
-              {{ Math.floor(data.system.uptime / 3600) % 24 }} 小时</span
-            >
-          </div>
-          <div class="stats">
-            <div v-for="[icon, label, value, unit] in stats" :key="label">
-              <span><component :is="icon" />{{ label }}</span
-              ><strong
-                >{{ value }} <em>{{ unit }}</em></strong
-              >
-            </div>
-          </div>
-        </section>
-        <footer>Labtender · Ekily <span>采集服务正常</span></footer>
-      </template>
+          </template>
+        </template>
+      </div>
     </main>
-    <dialog ref="dialog" @click.self="dialog?.close()">
-      <article v-if="current">
-        <button aria-label="关闭" class="icon" @click="dialog?.close()">
-          <X />
-        </button>
-        <h2>{{ current.name }}</h2>
-        <p>{{ status(current) }} · 上次上报 {{ time(current.updated) }}</p>
-        <p v-if="current.task && current.state !== 'IDLE'">
-          {{ current.task }}
-        </p>
-        <p class="error" v-for="e in current.errors" :key="e">{{ e }}</p>
-        <h3>耗材与槽位</h3>
-        <p v-if="!current.materials.length">暂无槽位信息</p>
-        <div class="tray" v-for="t in current.materials" :key="t.label">
-          <i
-            :style="{ backgroundColor: t.color ? '#' + t.color : undefined }"
-          />{{ t.label }} <b>{{ t.type ?? "未知" }}</b>
-          {{ t.active ? "使用中" : ""
-          }}<em>{{ t.remaining == null ? "余量未知" : t.remaining + "%" }}</em>
-        </div>
-        <h3>当前 / 目标温度</h3>
-        <p v-if="!Object.keys(current.temperatures).length">暂无温度信息</p>
-        <p v-for="(pair, key) in current.temperatures" :key="key">
-          {{ temp[key] }}　{{ pair[0] ?? "—" }} / {{ pair[1] ?? "—" }} °C
-        </p>
-      </article>
-    </dialog>
   </div>
 </template>

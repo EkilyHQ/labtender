@@ -1,6 +1,6 @@
 # Labtender
 
-Ekily 的轻量实验室看板。树莓派在本地收集打印机和主机状态，手机与桌面浏览器可查看实时总览。第一版支持 Bambu Lab A1 和 X2D，界面为简体中文。
+Ekily 的轻量实验室看板。树莓派在本地收集打印机和主机状态，手机与桌面浏览器可查看实时总览。支持 Bambu Lab A1、X2D、Princiao Smart 2 Pro 和 Makera CNC 状态广播，界面为简体中文。
 
 通过 TLS 连接局域网 MQTT，按序列号验证证书，订阅设备报告并定期请求完整状态。仅发送 `pushall`，没有设备控制入口。不依赖云端账号，不保留历史记录或摄像头画面。打印结束仅表示设备报告完成，成品需要人工检查。
 
@@ -14,10 +14,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 npm ci
 npm run build
-LABTENDER_DEMO=1 python -m uvicorn app:app --no-proxy-headers
+LABTENDER_DEMO=1 python serve.py
 ```
 
-打开 http://127.0.0.1:8000 。修改前端后重新构建，或在后端加上 `--port 8080`，另开终端执行 `npm run dev`。测试使用同一虚拟环境。
+打开 http://127.0.0.1:8080 。管理演示在 http://127.0.0.1:8081 ，仅在内存中操作独立的模拟配置，不影响固定的看板示例。修改前端后重新构建。测试使用同一虚拟环境。
 
 ```sh
 python -m unittest discover -s tests
@@ -27,7 +27,7 @@ npm test
 
 ## Raspberry Pi 部署
 
-在开发机构建前端，将 `dist/`、`app.py`、`printers.py`、`requirements.txt`、`deploy/` 复制到 Pi 的 `~/.local/share/labtender/`。在 Pi 上执行以下步骤。确保打印机支持局域网 MQTT，并为设备保留稳定地址。
+在开发机构建前端，将 `dist/`、根目录所有 Python 模块、`requirements.txt`、`deploy/` 复制到 Pi 的 `~/.local/share/labtender/`。在 Pi 上执行以下步骤。确保打印机支持局域网 MQTT，并为设备保留稳定地址。
 
 ```sh
 cd ~/.local/share/labtender
@@ -38,7 +38,7 @@ mkdir -p ~/.config/labtender ~/.config/systemd/user
 cp -n deploy/example.json ~/.config/labtender/config.json
 ```
 
-在 Pi 编辑私有配置。填写实际网卡、受信 IPv4 网段、允许的主机名和设备列表。每台打印机使用唯一的短 ID、局域网地址、序列号和访问码。从自己的 Bambu Studio 资源目录复制 `cert/printer.cer` 到 `~/.config/labtender/printer.cer`。不要将私有配置或证书提交至 Git。更新配置后重启服务。
+在 Pi 编辑私有配置。填写实际网卡、受信 IPv4 网段、允许的主机名和设备列表。每台设备配置唯一 ID、局域网 IPv4、名称和型号。仅 Bambu 设备需要序列号和访问码。从自己的 Bambu Studio 资源目录复制 `cert/printer.cer` 到 `~/.config/labtender/printer.cer`。不要将私有配置或证书提交至 Git。更新配置后重启服务。
 
 ```sh
 chmod 700 ~/.config/labtender
@@ -54,9 +54,19 @@ curl http://127.0.0.1:8080/healthz
 
 ## 访问边界
 
-局域网通过 Pi 的 IPv4 或配置中的主机名访问 8080 端口。网段内免登录，任何获准访问者都能看到任务名和设备状态。HTTP 本身没有加密，仅适合可信网络。请勿配置公网端口转发、Funnel、反向代理或转发请求的本机服务。
+局域网通过 Pi 的 IPv4 或配置中的主机名访问 8080 端口。网段内免登录，任何获准访问者都能看到任务名、设备状态和摄像头画面。HTTP 本身没有加密，仅适合可信网络。请勿配置公网端口转发、Funnel、反向代理或转发请求的本机服务。
 
-使用 Tailscale 时直接访问 Pi 的 Tailscale IPv4。每 10 秒从本机 Tailscale 获取同一账户下未打标签的节点地址，查询失败时拒绝该通道。不要通过子网转发或 NAT 代理访问，否则无法按原始设备身份判断。保持 `--no-proxy-headers`。未开启跨域访问。
+使用 Tailscale 时直接访问 Pi 的 Tailscale IPv4。每 10 秒从本机 Tailscale 获取同一账户下未打标签的节点地址，查询失败时拒绝该通道。不要通过子网转发或 NAT 代理访问，否则无法按原始设备身份判断。服务已禁用代理头。未开启跨域访问。
+
+## 设备管理
+
+新服务入口为 `serve.py`，升级 0.1 时保留私有配置，替换 systemd 单元，重新加载并重启。旧配置的 A1 和 X2D 型号从原始名称推断，首次保存时写回。新增配置请从空的 `devices` 数组开始，或替换示例。Pi 需安装 FFmpeg 和提供 ipptool 及测试文件的 cups-ipp-utils。
+
+在受信电脑上运行 `ssh -N -L 127.0.0.1:8081:127.0.0.1:8081 pi`，保持终端打开，访问 http://127.0.0.1:8081 。管理端仅监听 IPv4 回环地址，信任 Pi 本机用户和隧道客户端。不要把隧道绑定到外网。管理服务在 `/manage/devices` 返回配置摘要，修改使用同源 JSON POST 和版本校验。留空访问码保留原值。测试 3D 打印机会请求一帧画面。保存地址和凭据前需成功读取遥测。停用保留配置，移除删除本机记录，均不改变设备本身。
+
+- A1 使用 AMS Lite，不显示余量。X2D 仅在设备报告有效余量且标记可识别料卷时显示估计值。照片每约 5 秒按需获取。A1 读取 TLS JPEG，X2D 通过 RTSPS 获取 H.264 关键帧，由 FFmpeg 解码。证书与已校验的 MQTT 设备匹配。最近一帧只在内存内短暂共享，无人查看后停止请求，最后一帧在 15 秒后清除。
+- Smart 2 Pro 每 15 秒调用一次 IPP Get-Printer-Attributes。仅报告色带读数和介质规格，不估算剩余张数。
+- Makera CNC 仅监听 UDP 3333，按配置的源 IPv4 和报文中的地址匹配，10 秒无有效广播显示离线。广播未认证，仅作状态参考。不连接控制服务，不推断加工进度。
 
 ## 只读 API
 
@@ -66,11 +76,12 @@ curl http://127.0.0.1:8080/healthz
 | /api/v1/overview | 全部设备、主机状态、采样时间、模拟标志 |
 | /api/v1/devices | 设备列表 |
 | /api/v1/devices/{id} | 单设备，未知 ID 返回 404 |
+| /api/v1/devices/{id}/snapshot | 按需 JPEG，采集时间见 X-Captured-At，仅适用 3D 打印机 |
 | /api/v1/system | CPU、温度、内存、磁盘和运行时间 |
 | /api/v1/events | SSE，每次发送完整总览 JSON |
 | /openapi.json | FastAPI 接口说明 |
 
-时间戳为 Unix 秒，剩余时长为分钟，温度为摄氏度。未报告的数值使用 null。设备断开或超过 45 秒没有新遥测时清除实时读数，保留最近接收时间。没有报告材料的槽位显示未知。不能根据未报告的余量判断耗材已用尽。
+时间戳为 Unix 秒，剩余时长为分钟，温度为摄氏度。未报告的数值使用 null。3D 打印机断开或超过 45 秒没有新遥测时清除实时读数，保留最近接收时间。没有报告材料的槽位显示未知。不能根据未报告的余量判断耗材已用尽。
 
 MIT © Ekily
 
