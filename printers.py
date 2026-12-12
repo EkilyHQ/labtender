@@ -8,6 +8,7 @@ from threading import Lock
 
 import paho.mqtt.client as mqtt
 from camera import Camera
+from jobs import CurrentJob
 
 
 def number(value, maximum=1000000):
@@ -139,6 +140,8 @@ class Printer:
         self.model = config.get("model", config["name"].split()[-1])
         self.info.update(model=self.model, kind="3d")
         self.camera = Camera(self)
+        self.job = CurrentJob()
+        self.job_generation = 0
         self.host = config["host"]
         self.ca, self.code = ca, config["code"]
         self.lock = Lock()
@@ -182,6 +185,7 @@ class Printer:
         if not any(r.is_failure for r in reasons):
             with self.lock:
                 self.data = {}
+                self.job_generation = getattr(self, "job_generation", 0) + 1
                 self.connected = True
                 self.refresh()
 
@@ -224,6 +228,7 @@ class Printer:
                     and patch.get("gcode_state") in {"PREPARE", "RUNNING"}
                 ):
 
+                    self.job_generation += 1
                     previous = {
                         k: v
                         for k, v in previous.items()

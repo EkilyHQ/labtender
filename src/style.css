@@ -343,6 +343,9 @@ i.empty {
   font-size: 13px;
 }
 .camera {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
   padding: 0;
   overflow: hidden;
 }
@@ -351,6 +354,7 @@ i.empty {
   gap: 5px;
 }
 .frame {
+  flex: 1 0 auto;
   display: grid;
   width: 100%;
   aspect-ratio: 16/10;

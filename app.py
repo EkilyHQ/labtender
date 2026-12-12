@@ -15,7 +15,7 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from branding import DEFAULT
-from printers import normalize
+from printers import normalize, Printer
 from photo import adapter, MODEL, Photo
 from cnc import CNC, CNC_MODEL
 
@@ -203,6 +203,12 @@ async def collect():
             local, peers = await asyncio.to_thread(network)
             next_check = time.monotonic() + 10
         devices = fixtures() if demo else [p.snapshot() for p in printers]
+        if demo:
+            devices[0]["jobId"] = "sample"
+        else:
+            for printer, row in zip(printers, devices):
+                if isinstance(printer, Printer):
+                    printer.job.observe(printer, row)
         system = (
             dict(
                 cpu=12,
@@ -254,7 +260,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.4.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.5.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -329,6 +335,68 @@ async def snapshot(device_id: str, manual: bool = False):
         raise HTTPException(404)
     return Response(
         image, media_type="image/jpeg", headers={"X-Captured-At": str(stamp)}
+    )
+
+
+@app.get("/api/v1/devices/{device_id}/job/{job_id}")
+@app.get("/api/v1/devices/{device_id}/job/{job_id}/{part}")
+async def job(device_id: str, job_id: str, part: str = "info"):
+    if part not in {"cover", "top", "paths", "info"}:
+        raise HTTPException(404)
+    if demo and device_id == "a1" and job_id == "sample":
+        if part == "info":
+            return dict(
+                filename="Gridfinity.gcode.3mf",
+                plate=1,
+                size=1500000,
+                top=True,
+                paths=True,
+                grams=42.6,
+                seconds=7200,
+                filaments=[dict(type="PLA", grams=42.6)],
+            )
+        if part == "paths":
+            return Response(
+                "M83\n"
+                + "".join(
+                    f"L\nZ{layer/5}\nG1 X10 Y10\nG1 X90 Y10 E1\nG1 X90 Y80 E1\nG1 X10 Y80 E1\nG1 X10 Y10 E1\n"
+                    for layer in range(1, 201)
+                ),
+                media_type="text/plain",
+            )
+        from fastapi.responses import FileResponse
+
+        return FileResponse("dist/sample-" + part + ".svg")
+    printer = next(
+        (p for p in printers if isinstance(p, Printer) and p.info["id"] == device_id),
+        None,
+    )
+    if printer is None:
+        raise HTTPException(404)
+    cache = printer.job
+    try:
+        obj = await cache.load(printer, job_id, part == "paths")
+    except LookupError:
+        raise HTTPException(404, "当前任务已变更") from None
+    except ValueError:
+        raise HTTPException(
+            503, "暂时无法读取切片", headers={"Retry-After": "30"}
+        ) from None
+    if printer not in printers or not cache.current(printer, job_id):
+        raise HTTPException(404)
+    if part == "info":
+        return obj.info
+    if part == "paths":
+        return Response(
+            cache.path_data,
+            media_type="text/plain",
+            headers={"Content-Encoding": "gzip"},
+        )
+    image = obj.cover if part == "cover" else obj.top
+    if not image:
+        raise HTTPException(404)
+    return Response(
+        image, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"}
     )
 
 

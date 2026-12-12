@@ -13,6 +13,8 @@ import PiStatus from "./PiStatus.vue";
 import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
+import PrintTask from "./PrintTask.vue";
+import JobThumbnail from "./JobThumbnail.vue";
 import Camera from "./Camera.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
@@ -26,6 +28,7 @@ type Tray = {
   active: boolean;
 };
 type Device = {
+  jobId?: string;
   kind?: string;
   accepting?: boolean;
   queue?: number;
@@ -110,6 +113,8 @@ const status = (p: Device) =>
     : p.connection === "stale"
       ? "数据过期"
       : "离线";
+const jobUrl = (p: Device) =>
+  "/api/v1/devices/" + encodeURIComponent(p.id) + "/job/" + p.jobId;
 const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
 const issue = (p: Device) =>
@@ -432,6 +437,11 @@ function hint(p: Device) {
                   </div>
                   <CncArt v-if="p.kind === 'cnc'" /><PhotoArt
                     v-else-if="p.kind === 'photo'"
+                  /><JobThumbnail
+                    v-else-if="p.jobId"
+                    :key="p.jobId"
+                    :base="jobUrl(p)"
+                    :model="p.model"
                   /><PrinterArt v-else :openFrame="p.model === 'A1'" />
                 </div>
                 <div v-if="p.errors.length" class="error">
@@ -620,6 +630,8 @@ function hint(p: Device) {
                   :online="current.online"
                   :demo="data.demo"
                 />
+              </div>
+              <div class="stack">
                 <section>
                   <h3>当前 / 目标温度</h3>
                   <div class="temps">
@@ -632,52 +644,6 @@ function hint(p: Device) {
                     </div>
                     <span v-if="!temps(current).length">暂无温度信息</span>
                   </div>
-                </section>
-              </div>
-              <div class="stack">
-                <section>
-                  <h3>打印任务</h3>
-                  <p>
-                    {{
-                      current.state === "IDLE"
-                        ? "暂无打印任务"
-                        : current.task || "暂无任务信息"
-                    }}
-                  </p>
-                  <template v-if="active(current) || current.state === 'FINISH'"
-                    ><div class="progress">
-                      <div class="row">
-                        <b>{{ current.progress ?? "—" }}%</b
-                        ><span class="push"
-                          >第 {{ current.layer ?? "—" }} /
-                          {{ current.layers ?? "—" }} 层</span
-                        >
-                      </div>
-                      <div class="track">
-                        <div
-                          :style="{ width: (current.progress ?? 0) + '%' }"
-                        />
-                      </div>
-                    </div>
-                    <div v-if="active(current)" class="row timing">
-                      剩余 {{ duration(current.minutes)
-                      }}<b class="push">{{
-                        eta(current)
-                          ? "预计 " + eta(current) + " 完成"
-                          : status(current)
-                      }}</b>
-                    </div></template
-                  >
-                  <p v-for="err in current.errors" :key="err" class="error">
-                    {{ err }}
-                  </p>
-                  <p v-if="!current.online" class="error">
-                    {{
-                      current.connection === "offline"
-                        ? "设备连接已断开"
-                        : "等待新鲜遥测"
-                    }}
-                  </p>
                 </section>
                 <section>
                   <h3>耗材与槽位</h3>
@@ -713,6 +679,53 @@ function hint(p: Device) {
                   </div>
                 </section>
               </div>
+              <PrintTask
+                :key="current.jobId || current.id"
+                :base="current.jobId ? jobUrl(current) : undefined"
+                :layer="current.layer"
+              >
+                <span class="task-name">
+                  {{
+                    current.state === "IDLE"
+                      ? "暂无打印任务"
+                      : current.task || "暂无任务信息"
+                  }}
+                </span>
+                <template v-if="active(current) || current.state === 'FINISH'"
+                  ><div class="task-progress">
+                    <div class="row">
+                      <b>{{ current.progress ?? "—" }}%</b
+                      ><span class="push"
+                        >第 {{ current.layer ?? "—" }} /
+                        {{ current.layers ?? "—" }} 层</span
+                      >
+                    </div>
+                    <div class="track">
+                      <div :style="{ width: (current.progress ?? 0) + '%' }" />
+                    </div>
+                  </div>
+                  <div v-if="active(current)" class="task-time">
+                    剩余 {{ duration(current.minutes)
+                    }}<b>{{
+                      eta(current)
+                        ? "预计 " + eta(current) + " 完成"
+                        : status(current)
+                    }}</b>
+                  </div></template
+                >
+                <template #issues
+                  ><p v-for="err in current.errors" :key="err" class="error">
+                    {{ err }}
+                  </p>
+                  <p v-if="!current.online" class="error">
+                    {{
+                      current.connection === "offline"
+                        ? "设备连接已断开"
+                        : "等待新鲜遥测"
+                    }}
+                  </p>
+                </template></PrintTask
+              >
             </div>
           </template>
         </template>
