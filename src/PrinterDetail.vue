@@ -10,6 +10,7 @@ import {
   Spool,
 } from "lucide-vue-next";
 import DeviceBadge from "./DeviceBadge.vue";
+import LightTile from "./LightTile.vue";
 import Camera from "./Camera.vue";
 import PrinterReadings from "./PrinterReadings.vue";
 import PrintTask from "./PrintTask.vue";
@@ -25,6 +26,7 @@ import {
 const props = defineProps<{
   device: Device;
   demo: boolean;
+  manage: boolean;
   eta: string;
   backLabel: string;
 }>();
@@ -107,6 +109,17 @@ const temperatureRows = computed(() => {
             :demo="demo"
             :lights="device.readings?.lights"
             :resolution="device.readings?.resolution"
+          />
+          <LightTile
+            v-if="
+              manage &&
+              device.panels.includes('camera') &&
+              device.readings?.lights?.chamber_light
+            "
+            :id="device.id"
+            :mode="device.readings.lights.chamber_light"
+            :online="device.online"
+            :demo="demo"
           />
           <section
             v-if="device.panels.includes('temperature')"
@@ -458,6 +471,9 @@ const temperatureRows = computed(() => {
   }
   .printer-workspace:not(.no-camera) > .task-list {
     grid-row: 2;
+  }
+  .printer-workspace:has(.light-tile) > .task-list {
+    grid-row: 3;
   }
   .printer-page {
     --panel-radius: 1rem;

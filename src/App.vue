@@ -189,7 +189,7 @@ const categories = computed(() => {
   const labels = new Map([
     ["3d", "3D 打印机"],
     ["photo", "照片打印机"],
-    ["cnc", "CNC"],
+    ["cnc", "数控机床"],
   ]);
   for (const d of data.value?.devices ?? []) {
     if (d.categoryId && d.categoryLabel && !labels.has(d.categoryId))
@@ -320,7 +320,7 @@ function hint(p: Device) {
           :aria-current="overview ? 'page' : undefined"
           @click="show()"
         >
-          <LayoutDashboard />实验室总览
+          <LayoutDashboard />总揽
         </button>
         <button
           class="navlink"
@@ -445,6 +445,7 @@ function hint(p: Device) {
       v-if="data && !failure && current?.kind === '3d'"
       :device="current"
       :demo="data.demo"
+      :manage="manage === true"
       :eta="eta(current)"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
       @back="back"
@@ -669,7 +670,7 @@ function hint(p: Device) {
                     }}</b>
                   </div>
                   <div class="tray">
-                    色带 · 设备上报<b class="push">{{ ribbon(current) }}</b>
+                    色带<b class="push">{{ ribbon(current) }}</b>
                   </div>
                 </section>
               </div>

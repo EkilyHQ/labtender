@@ -114,7 +114,7 @@ for (const width of [320, 390, 1440]) {
     await page.getByText("移除设备").click();
     await expect(page.getByText("已移除")).toBeVisible();
     await page
-      .getByRole("button", { name: width < 960 ? "返回总览" : "实验室总览" })
+      .getByRole("button", { name: width < 960 ? "返回总览" : "总揽" })
       .click();
     await expect(page.locator(".device")).toHaveCount(4);
   });

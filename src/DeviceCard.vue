@@ -23,7 +23,7 @@ const props = defineProps<{ device: Device; eta: string }>();
 const category = computed(() => {
   const p = props.device;
   if (p.kind === "generic") return p.categoryLabel;
-  if (p.kind === "cnc") return "CNC";
+  if (p.kind === "cnc") return "数控机床";
   return p.kind === "photo" ? "照片打印机" : "3D 打印机";
 });
 const subtitle = computed(() => {
@@ -107,7 +107,7 @@ const subtitle = computed(() => {
         相纸<strong>{{ media(device) }}</strong>
       </div>
       <div>
-        色带上报<strong>{{ ribbon(device) }}</strong>
+        色带<strong>{{ ribbon(device) }}</strong>
       </div>
     </div>
     <div

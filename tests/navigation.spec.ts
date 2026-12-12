@@ -126,7 +126,7 @@ test("type overview scopes devices, summaries and detail navigation", async ({
   await button("照片打印机总览").click();
   await expect(page.locator(".device")).toHaveCount(1);
   await expect(page.locator(".device")).toContainText("色带");
-  await button("CNC总览").click();
+  await button("数控机床总览").click();
   await expect(page.locator(".device")).toHaveCount(1);
   await expect(page.locator(".summary")).not.toContainText("打印中");
   await button("返回总览").click();
@@ -140,7 +140,7 @@ test("mobile type navigation folds independently and dismisses on selection", as
   await page.goto("/");
   const menu = page.getByLabel("设备导航");
   await menu.click();
-  await page.getByLabel("收起CNC").click();
+  await page.getByLabel("收起数控机床").click();
   await expect(page.locator("aside")).toBeVisible();
   await page.getByLabel("3D 打印机总览").click();
   await expect(page.locator("aside")).toBeHidden();
@@ -215,7 +215,7 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await expect(side.locator(".entry.offline")).toBeInViewport();
   await expect(selected).not.toBeInViewport();
-  await expect(side.getByText("实验室总览", { exact: true })).toBeInViewport();
+  await expect(side.getByText("总揽", { exact: true })).toBeInViewport();
   expect(await settings.boundingBox()).toEqual(top);
   expect(await list.evaluate((el) => el.scrollWidth)).toEqual(
     await list.evaluate((el) => el.clientWidth),

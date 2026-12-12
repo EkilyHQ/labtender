@@ -33,6 +33,7 @@ from device_templates import (
 )
 from json_device import check_endpoint, extract
 from protocols import PROTOCOLS
+from printers import Printer
 
 
 def persist(path, config):
@@ -364,6 +365,30 @@ def management(
                 raise HTTPException(400, "模板或示例 JSON 格式有误") from None
             except OSError:
                 raise HTTPException(503, "无法保存，原模板已保留") from None
+
+    @admin.post("/manage/light", status_code=202)
+    async def chamber_light(req: Request):
+        try:
+            data = await req.json()
+        except ValueError:
+            raise HTTPException(400, "请求格式有误") from None
+        if (not isinstance(data, dict) or set(data) != {"id", "on"}
+                or not isinstance(data["id"], str) or type(data["on"]) is not bool):
+            raise HTTPException(400, "仅支持机内灯开关")
+        if lock.locked():
+            raise HTTPException(409, "设备配置正在变更")
+        async with lock:
+            printer = next((p for p in printers if isinstance(p, Printer)
+                            and p.info["id"] == data["id"]), None)
+            if demo or not printer:
+                raise HTTPException(404, "当前设备不支持灯光控制")
+            try:
+                sent = printer.set_chamber_light(data["on"])
+            except (ValueError, OSError, RuntimeError):
+                sent = False
+            if not sent:
+                raise HTTPException(409, "灯光状态已变化或暂不可用")
+            return {"pending": True}
 
     @admin.post("/manage/{action}")
     async def change(action: str, req: Request):

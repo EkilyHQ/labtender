@@ -1,4 +1,4 @@
-"""Read-only Bambu LAN adapter. Never return raw MQTT payloads."""
+"""Bambu LAN monitoring and explicit chamber light control. Never return raw MQTT payloads."""
 
 import hashlib
 import json
@@ -217,6 +217,32 @@ class Printer:
             f"device/{self.client.serial}/request",
             json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}),
         )
+
+    def set_chamber_light(self, on):
+        """Only a verified, live printer reporting a steady light may be switched."""
+        if type(on) is not bool:
+            raise ValueError
+        with self.lock:
+            if not (self.connected and self.client.verified and
+                    time.time() - self.updated < 45 and "gcode_state" in self.data):
+                return False
+            modes = [item.get("mode") for item in (self.data.get("lights_report") or [])
+                     if isinstance(item, dict) and item.get("node") == "chamber_light"]
+            if len(modes) != 1 or modes[0] not in ("on", "off"):
+                return False
+            mode = "on" if on else "off"
+            now = time.monotonic()
+            if modes[0] == mode or now < getattr(self, "light_next", 0):
+                return False
+            command = dict(sequence_id=str(time.time_ns() % 1000000000),
+                           command="ledctrl", led_node="chamber_light", led_mode=mode,
+                           led_on_time=500, led_off_time=500, loop_times=0, interval_time=0)
+            sent = self.client.publish(f"device/{self.client.serial}/request",
+                                       json.dumps({"system": command}), qos=0, retain=False)
+            if sent.rc != mqtt.MQTT_ERR_SUCCESS:
+                return False
+            self.light_next = now + 1
+            return True
 
     def receive(self, client, userdata, msg):
         try:

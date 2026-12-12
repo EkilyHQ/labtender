@@ -499,7 +499,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.17.0",
+    version="0.18.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -638,7 +638,7 @@ async def job(device_id: str, job_id: str, part: str = "info"):
                 paths=True,
                 grams=42.6,
                 seconds=7200,
-                filaments=[dict(type="PLA", grams=42.6)],
+                filaments=[dict(type="PLA", grams=42.6, color="#24AC94")],
             )
         if part == "paths":
             return Response(

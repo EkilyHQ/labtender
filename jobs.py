@@ -235,7 +235,13 @@ def metadata(z, plate):
             seconds=int(fields.get("prediction") or 0) or None,
             grams=float(fields.get("weight") or 0) or None,
             filaments=[
-                dict(type=e.get("type", "")[:32], grams=float(e.get("used_g") or 0))
+                dict(
+                    type=e.get("type", "")[:32],
+                    grams=float(e.get("used_g") or 0),
+                    color=(e.get("color") if re.fullmatch(
+                        r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", e.get("color", "")
+                    ) else None),
+                )
                 for e in element.findall("filament")[:16]
             ],
         )

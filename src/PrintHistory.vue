@@ -78,7 +78,6 @@ const fmt = new Intl.DateTimeFormat("zh-CN", {
   day: "2-digit",
   hour: "2-digit",
   minute: "2-digit",
-  second: "2-digit",
   hour12: false,
 });
 const date = (n: number) => fmt.format(n * 1000);
@@ -137,8 +136,8 @@ onBeforeUnmount(() => {
       >
         <FileImage v-if="photo" class="file" /><FileBox v-else class="file" />
         <b class="name"
-          >{{ r.task || "未命名任务"
-          }}<small v-if="photo && r.format">{{
+          ><span>{{ r.task || "未命名任务" }}</span
+          ><small v-if="photo && r.format">{{
             r.format.split("/").pop()?.toUpperCase()
           }}</small></b
         >
@@ -255,9 +254,19 @@ details[open] summary {
   background: color-mix(in srgb, var(--accent) 6%, var(--card));
   box-shadow: inset 0 -1px var(--hairline, var(--line));
 }
+.photo .name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
 .name small {
   display: inline-block;
-  margin-left: 8px;
+  flex: none;
+  text-align: center;
+  min-width: 44px;
+  max-width: 7em;
+  overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--sub);
   background: var(--bg);
@@ -276,6 +285,10 @@ details[open] summary {
   gap: 0.4rem 0.75rem;
   font-size: 0.775rem;
   color: var(--sub);
+}
+.photo .outcome {
+  min-width: 12rem;
+  justify-content: space-between;
 }
 .result {
   border-radius: 1rem;
@@ -382,6 +395,9 @@ details[open] summary svg {
   summary {
     grid-template-columns: auto minmax(0, 1fr) auto;
     padding-block: 0.8rem;
+  }
+  .photo .outcome {
+    min-width: 0;
   }
   .arrow {
     grid-area: 1/3;

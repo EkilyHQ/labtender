@@ -23,7 +23,7 @@ def sample():
         )
         z.writestr(
             "Metadata/slice_info.config",
-            '<config><plate><metadata key="weight" value="7.5"/><filament type="PLA" used_g="7.5"/></plate></config>',
+            '<config><plate><metadata key="weight" value="7.5"/><filament type="PLA" color="#09A3FF" used_g="7.5"/></plate></config>',
         )
     return b
 
@@ -39,6 +39,7 @@ class FileTests(unittest.TestCase):
         obj = Archive(sample(), "test.3mf", None)
         self.assertFalse(obj.info["top"])
         self.assertEqual(obj.info["grams"], 7.5)
+        self.assertEqual(obj.info["filaments"][0]["color"], "#09A3FF")
         self.assertEqual(gzip.decompress(obj.paths()), b"M83\nL\nZ0.2\nG1 X2 Y8 E1\n")
         with self.assertRaises(ValueError):
             Archive(sample(), "test-deadbeef.gcode.3mf", 1)

@@ -169,10 +169,13 @@ const groups = computed(() => {
       </button>
     </div>
     <div class="pickers">
-      <select aria-label="耗材类型" v-model="category">
-        <option value="">全部材料</option>
-        <option v-for="type in types" :key="type">{{ type }}</option></select
-      ><label
+      <div class="material-select">
+        <select aria-label="耗材类型" v-model="category">
+          <option value="">全部材料</option>
+          <option v-for="type in types" :key="type">{{ type }}</option></select
+        ><ChevronDown aria-hidden="true" />
+      </div>
+      <label
         ><Search /><input
           type="search"
           placeholder="搜索材料、色号或设备"
@@ -573,8 +576,30 @@ input {
   gap: 10px;
   min-width: 0;
 }
+.material-select {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: none;
+  width: clamp(120px, 11vw, 155px);
+}
+.material-select svg {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+  color: var(--sub);
+}
 select {
-  padding: 8px 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  text-overflow: ellipsis;
+  font: inherit;
+  padding: 8px 33px 8px 12px;
   background: var(--card);
   border: 1px solid var(--field-line);
   border-radius: 10px;
@@ -591,9 +616,14 @@ select {
     flex: 1;
     padding: 0 8px;
   }
+  .material-select {
+    width: clamp(98px, 35%, 145px);
+  }
+  .material-select svg {
+    right: 7px;
+  }
   select {
-    max-width: 35%;
-    padding: 6px;
+    padding: 6px 24px 6px 8px;
   }
   .toggle-group {
     padding-inline: 13px;

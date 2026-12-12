@@ -15,7 +15,7 @@ type Info = {
   paths: boolean;
   grams?: number;
   seconds?: number;
-  filaments?: { type: string; grams: number }[];
+  filaments?: { type: string; grams: number; color?: string | null }[];
 };
 const info = ref<Info>();
 const mode = ref("cover"),
@@ -67,6 +67,9 @@ function reset() {
   tilt = 0.96;
   schedule();
 }
+const used = computed(
+  () => info.value?.filaments?.filter((f) => f.grams > 0) ?? [],
+);
 async function select(next: string) {
   mode.value = next;
   error.value = "";
@@ -297,6 +300,24 @@ onBeforeUnmount(() => {
       <span v-if="info.seconds"
         >预计总时长 {{ Math.ceil(info.seconds / 60) }} 分钟</span
       >
+      <span
+        class="used"
+        v-if="used.length"
+        role="list"
+        aria-label="切片所用耗材"
+      >
+        <span
+          v-for="(f, i) in used"
+          :key="i"
+          role="listitem"
+          :title="[f.type, f.color, f.grams + ' g'].filter(Boolean).join(' · ')"
+          :aria-label="
+            [f.type, f.color, f.grams + ' g'].filter(Boolean).join(' · ')
+          "
+          :style="{ backgroundColor: f.color || undefined }"
+          >{{ f.color ? "" : "?" }}</span
+        >
+      </span>
     </div>
   </div>
 </template>
@@ -530,5 +551,23 @@ canvas:active {
 }
 .large .meta {
   display: none;
+}
+.used {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.used span {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 0 1px #16243b33,
+    0 0 0 1px var(--line);
+  text-align: center;
+  font: 10px/14px system-ui;
+  cursor: help;
 }
 </style>
