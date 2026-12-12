@@ -1,13 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import {
-  Printer,
-  Fan,
-  Spool,
-  Camera,
-  Wifi,
-  ChevronDown,
-} from "lucide-vue-next";
+import { computed } from "vue";
+import { Fan } from "lucide-vue-next";
 export type Readings = {
   speed?: { mode: string | null; percent: number | null };
   phase?: string;
@@ -35,201 +28,118 @@ export type Readings = {
   firmwareUpdate?: string;
   healthAlerts?: number;
 };
-const props = defineProps<{ info: Readings; camera?: boolean | null }>();
-const expanded = ref<Record<string, boolean>>({});
-const join = (...items: (string | undefined | null)[]) =>
-  items.filter(Boolean).join(" · ");
-const toggle = (v?: boolean) => (v == null ? undefined : v ? "开启" : "关闭");
-const groups = computed(() => {
-  const d = props.info;
-  const list: {
-    icon: typeof Printer;
-    name: string;
-    items: [string, string][];
-  }[] = [];
-  function group(name: string, icon: typeof Printer) {
-    const items: [string, string][] = [];
-    list.push({ name, icon, items });
-    return (key: string, v?: string) => {
-      if (v) items.push([key, v]);
-    };
-  }
-  const tool = group("打印与喷嘴", Printer);
-  tool("打印阶段", d.phase);
-  if (d.filePreparation != null) tool("文件准备", d.filePreparation + "%");
-  for (const n of d.nozzles)
-    tool(
-      n.index == null ? "喷嘴" : "喷嘴 " + (n.index + 1),
-      join(
-        n.material,
-        n.diameter ? n.diameter + " mm" : null,
-        n.heatingEnabled == null
-          ? null
-          : n.heatingEnabled
-            ? "温控开启"
-            : "温控关闭",
-      ),
-    );
-  const air = group("风扇档位", Fan);
-  for (const key of ["part", "hotend", "aux", "chamber"] as const) {
-    const level = d.fanLevels[key];
-    if (level != null)
-      air(
-        {
-          part: "模型冷却",
-          hotend: "热端散热",
-          aux: "辅助冷却",
-          chamber: "腔体排风",
-        }[key],
-        level + " / 15",
-      );
-  }
-  const ams = group("供料系统", Spool);
-  ams("送料状态", d.feeding);
-  if (d.changeStep) ams("换料子阶段", "步骤 " + d.changeStep);
-  ams("RFID", d.rfid);
-  for (const unit of d.amsEnvironment)
-    ams(
-      "AMS " + (unit.index + 1),
-      join(
-        unit.temperature != null ? unit.temperature + " °C" : null,
-        unit.humidity != null ? unit.humidity + "% RH" : null,
-      ),
-    );
-  const camera = group("相机与录像", Camera);
-  camera(
-    "相机检测",
-    props.camera == null ? undefined : props.camera ? "可用" : "暂不可用",
-  );
-  camera("机内录像", toggle(d.printerRecording));
-  camera("延时摄影", toggle(d.timelapse));
-  const system = group("网络与维护", Wifi);
-  if (d.wifiDbm != null) system("Wi-Fi", d.wifiDbm + " dBm");
-  system("固件升级", d.firmwareUpdate);
-  if (d.healthAlerts != null) system("设备健康提示", d.healthAlerts + " 条");
-  return list.filter((x) => x.items.length);
+const props = defineProps<{
+  info: Readings;
+  camera?: boolean | null;
+  status: string;
+}>();
+const fans = computed(() => {
+  const labels = {
+    part: "模型冷却",
+    hotend: "热端散热",
+    aux: "辅助冷却",
+    chamber: "腔体排风",
+  };
+  return (Object.keys(labels) as (keyof typeof labels)[]).flatMap((key) => {
+    const value = props.info.fanLevels[key];
+    return value == null ? [] : [{ label: labels[key], value }];
+  });
+});
+const details = computed(() => {
+  const d = props.info,
+    items = new Set<string>();
+  if (
+    d.phase &&
+    d.phase !== props.status &&
+    !(d.phase === "换料" && d.feeding === "换料中")
+  )
+    items.add(d.phase);
+  if (d.filePreparation != null && d.filePreparation < 100)
+    items.add("文件准备 " + d.filePreparation + "%");
+  if (d.feeding && d.feeding !== "空闲" && d.feeding !== "识别 RFID")
+    items.add("供料 · " + d.feeding);
+  if (d.changeStep) items.add("换料步骤 " + d.changeStep);
+  if (d.rfid === "读取中" || d.feeding === "识别 RFID")
+    items.add("RFID 读取中");
+  if (props.camera === false) items.add("相机暂不可用");
+  if (d.printerRecording) items.add("机内录像开启");
+  if (d.timelapse) items.add("延时摄影开启");
+  if (d.firmwareUpdate && d.firmwareUpdate !== "空闲")
+    items.add("固件" + d.firmwareUpdate);
+  if (d.healthAlerts) items.add("设备健康提示 " + d.healthAlerts + " 条");
+  return [...items];
 });
 </script>
 <template>
-  <section class="readings" v-if="groups.length">
-    <h3 class="row">
-      设备参数<span class="push">{{ info.phase }}</span>
-    </h3>
-    <div v-for="group in groups" :key="group.name" class="reading-group">
-      <button
-        type="button"
-        :aria-expanded="!!expanded[group.name]"
-        :aria-controls="'reading-' + group.name"
-        @click="expanded[group.name] = !expanded[group.name]"
-      >
-        <component :is="group.icon" />{{ group.name
-        }}<ChevronDown class="push chev" />
-      </button>
-      <div
-        class="reading-body"
-        :id="'reading-' + group.name"
-        :inert="!expanded[group.name]"
-      >
-        <div>
-          <dl>
-            <template v-for="[k, v] in group.items" :key="k"
-              ><dt>{{ k }}</dt>
-              <dd>{{ v }}</dd></template
-            >
-          </dl>
-        </div>
+  <div
+    v-if="fans.length || info.amsEnvironment.length || details.length"
+    class="readings"
+  >
+    <div v-if="fans.length" class="fans">
+      <div v-for="fan in fans" :key="fan.label">
+        <Fan aria-hidden="true" />{{ fan.label
+        }}<b>{{ fan.value }}<span> / 15</span></b>
       </div>
     </div>
-  </section>
+    <div
+      class="environment"
+      v-for="unit in info.amsEnvironment"
+      :key="unit.index"
+    >
+      AMS {{ unit.index + 1 }}
+      <b v-if="unit.temperature != null">{{ unit.temperature }} °C</b>
+      <b v-if="unit.humidity != null">{{ unit.humidity }}% RH</b>
+    </div>
+    <div v-if="details.length" class="states">
+      <span v-for="item in details" :key="item">{{ item }}</span>
+    </div>
+  </div>
 </template>
 <style scoped>
 .readings {
-  padding: 0;
-  overflow: hidden;
-  --inset: 20px;
-}
-h3 span {
-  font-size: 12px;
-  font-weight: 400;
-  text-align: right;
-  color: var(--sub);
-  max-width: 66%;
-  overflow-wrap: anywhere;
-}
-h3 {
-  padding: 16px var(--inset) 12px;
-}
-.reading-group {
   border-top: 1px solid var(--line);
+  padding-top: 13px;
+  margin-top: 14px;
+  display: grid;
+  gap: 12px;
+  color: var(--sub);
+  font-size: 12px;
 }
-button {
+.fans {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 14px;
+}
+.fans div,
+.environment,
+.states {
   display: flex;
   align-items: center;
-  width: 100%;
-  gap: 10px;
-  padding: 13px var(--inset);
+  gap: 5px;
+}
+.fans svg {
+  width: 14px;
+  height: 14px;
+}
+b {
+  color: var(--ink);
   font-weight: 550;
-  font-size: 14px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-button svg {
+.fans b {
+  margin-left: auto;
+}
+.fans span {
+  font-weight: 400;
+  color: var(--sub);
+}
+.environment {
+  gap: 14px;
+}
+.states {
+  flex-wrap: wrap;
+  gap: 6px 12px;
   color: var(--green);
-  width: 16px;
-  height: 16px;
-}
-.chev {
-  color: var(--sub);
-}
-button:hover,
-button[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--pale) 40%, var(--card));
-}
-button[aria-expanded="true"] .chev {
-  transform: rotate(180deg);
-}
-.reading-body {
-  display: grid;
-  grid-template-rows: 1fr;
-}
-.reading-body > div {
-  min-height: 0;
-  overflow: hidden;
-}
-.reading-body[inert] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-}
-dl {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 10px 14px;
-  margin: 0;
-  padding: 14px var(--inset);
-  font-size: 13px;
-}
-dt {
-  color: var(--sub);
-}
-dd {
-  margin: 0;
-  text-align: right;
-  overflow-wrap: anywhere;
-  font-weight: 500;
-}
-@media (max-width: 1150px) {
-  .readings {
-    --inset: 15px;
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .reading-body {
-    transition:
-      grid-template-rows 0.23s ease,
-      opacity 0.2s,
-      visibility 0.23s;
-  }
-  .chev {
-    transition: transform 0.23s ease;
-  }
 }
 </style>

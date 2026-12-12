@@ -1,12 +1,15 @@
 """Private print log. Store observations, never camera frames or executable files."""
 
 import hashlib
+import io
 import json
 import logging
 import sqlite3
 import time
 from collections import deque
 from threading import Lock
+
+from jobs import Archive, filename
 
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE", "SLICING"}
 ENDED = {"FINISH", "FAILED", "CANCELLED", "CANCELED"}
@@ -80,6 +83,11 @@ class History:
               seen REAL NOT NULL,ended REAL,progress REAL,layer INTEGER,layers INTEGER,
               errors TEXT,slice TEXT,open INTEGER NOT NULL DEFAULT 1);
 
+             CREATE TABLE IF NOT EXISTS slice_files (
+                sha TEXT PRIMARY KEY, content BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS print_files (
+                print_id INTEGER PRIMARY KEY REFERENCES prints(id),
+                sha TEXT NOT NULL REFERENCES slice_files(sha));
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
             """)
             # The one-open-task constraint applies only to 3D printers.
@@ -209,11 +217,55 @@ class History:
             ),
         )
 
+    def target(self, device, task):
+        with self.lock:
+            row = self.connection().execute(
+                """SELECT id, EXISTS(SELECT 1 FROM print_files WHERE print_id=prints.id)
+                   FROM prints WHERE device=? AND task=? AND open=1 AND format IS NULL""",
+                (device, task),
+            ).fetchone()
+            return tuple(row) if row else None
+
+    def attach(self, record, device, obj):
+        # Never re-resolve a job by name after a transfer: reprints can have identical names.
+        meta = {k: obj.info[k] for k in ("filename", "plate", "grams", "seconds", "size")
+                if k in obj.info}
+        digest = obj.info["sha256"]
+        with self.lock, self.connection() as db:
+            row = db.execute(
+                """SELECT task,slice FROM prints WHERE id=? AND device=? AND format IS NULL""",
+                (record, device),
+            ).fetchone()
+            if not row or filename(row["task"]) != meta["filename"]:
+                raise ValueError("Wrong print")
+            previous = json.loads(row["slice"] or "{}")
+            if any(meta.get(k) != v for k, v in previous.items() if v is not None):
+                raise ValueError("Slice metadata mismatch")
+            db.execute("INSERT OR IGNORE INTO slice_files VALUES(?,?)",
+                       (digest, obj.buf.getbuffer()))
+            db.execute("INSERT INTO print_files VALUES(?,?)", (record, digest))
+            db.execute("UPDATE prints SET slice=? WHERE id=?", (json.dumps(meta), record))
+
+    def archived(self, record):
+        with self.lock:
+            row = self.connection().execute(
+                """SELECT p.slice,f.sha,f.content FROM prints p
+                   JOIN print_files a ON p.id=a.print_id JOIN slice_files f ON f.sha=a.sha
+                   WHERE p.id=? AND p.format IS NULL""", (record,),
+            ).fetchone()
+        if not row:
+            raise LookupError
+        meta = json.loads(row["slice"])
+        obj = Archive(io.BytesIO(row["content"]), meta["filename"], meta["plate"])
+        if obj.info["sha256"] != row["sha"]:
+            raise ValueError("Corrupt archive")
+        return obj
+
     def page(self, online, device="", query="", before=0, limit=20):
         with self.lock:
             db = self.connection()
             result = db.execute(
-                """SELECT * FROM prints WHERE (?='' OR device=?) AND
+                """SELECT *,EXISTS(SELECT 1 FROM print_files WHERE print_id=prints.id) AS archived FROM prints WHERE (?='' OR device=?) AND
                 (?=0 OR id<?) AND instr(lower(task || ' ' || printer),lower(?))>0
                 ORDER BY id DESC LIMIT ?""",
                 (device, device, before, before, query, limit + 1),
@@ -222,6 +274,7 @@ class History:
             for row in result[:limit]:
                 item = dict(row)
                 item.pop("identity")
+                item["archived"] = bool(item["archived"])
                 if item["format"] is None:
                     item.pop("format")
                 item["open"] = bool(item["open"])

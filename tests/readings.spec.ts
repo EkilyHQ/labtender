@@ -8,7 +8,7 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
     await expect(page.locator(".task-progress .speed-mode")).toHaveText(
       "标准 100%",
     );
-    const panel = page.locator(".readings");
+    const panel = page.locator(".temperature-card .readings");
     const camera = page.locator(".camera");
     const task = page.locator(".task-list");
     const layout = () =>
@@ -47,21 +47,16 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
     if (width > 740)
       expect(readings.left).toBeGreaterThan(frame.left + frame.width);
     else expect(temps.top).toBeGreaterThan(jobs.bottom);
-    const fans = panel.getByRole("button", { name: "风扇档位" });
-    await fans.click();
-    await panel.getByRole("button", { name: "网络与维护" }).click();
-    await expect(fans).toHaveAttribute("aria-expanded", "true");
-    await expect(panel.getByText("Wi-Fi", { exact: true })).toBeVisible();
-    expect((await layout()).slice(0, 2)).toEqual([frame, jobs]);
-    await expect(panel.getByText("打印阶段")).toBeHidden();
+    await expect(page.getByText("设备参数")).toHaveCount(0);
+    await expect(panel).not.toContainText("Wi-Fi");
+    await expect(panel).not.toContainText("硬化钢");
+    await expect(panel).not.toContainText("打印中");
     await expect(panel.getByText("模型冷却")).toBeVisible();
     await expect(panel).not.toContainText("% RH");
     await expect(panel).not.toContainText("辅助冷却");
     await page.goto("/#x2d");
-    await expect(fans).toHaveAttribute("aria-expanded", "false");
-    await panel.getByRole("button", { name: "供料系统" }).click();
     await expect(panel.getByText(/37% RH/)).toBeVisible();
-    await expect(panel).toContainText("喷嘴 2");
+    await expect(panel).not.toContainText("喷嘴");
     await expect(panel).toContainText("辅助冷却");
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
   });

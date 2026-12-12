@@ -889,6 +889,13 @@ function hint(p: Device) {
                     </div>
                     <span v-if="!temperatureRows.length">暂无温度信息</span>
                   </div>
+                  <PrinterReadings
+                    v-if="current.online && current.readings"
+                    :key="'readings-' + current.id"
+                    :info="current.readings"
+                    :camera="current.camera"
+                    :status="status(current)"
+                  />
                 </section>
                 <section>
                   <h3>耗材与槽位</h3>
@@ -930,12 +937,6 @@ function hint(p: Device) {
                     }}</em>
                   </div>
                 </section>
-                <PrinterReadings
-                  v-if="current.online && current.readings"
-                  :key="'readings-' + current.id"
-                  :info="current.readings"
-                  :camera="current.camera"
-                />
               </div>
             </div>
           </template>

@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onBeforeUnmount, computed } from "vue";
 import { ZoomIn, ZoomOut, RotateCcw, Expand, Minimize } from "lucide-vue-next";
-const props = defineProps<{ base: string; layer: number | null }>();
+const props = defineProps<{
+  base: string;
+  layer: number | null;
+  archived?: boolean;
+}>();
 type Info = {
   filename: string;
   plate: number;
   size: number;
+  cover?: boolean;
   top: boolean;
   paths: boolean;
   grams?: number;
@@ -48,9 +53,12 @@ async function load() {
   try {
     const r = await fetch(props.base, { signal });
     if (!r.ok) throw Error();
-    info.value = await r.json();
+    const data: Info = await r.json();
+    info.value = data;
+    if (data.cover === false && data.top) mode.value = "top";
   } catch {
-    if (!signal.aborted) error.value = "当前切片暂不可用";
+    if (!signal.aborted)
+      error.value = props.archived ? "归档切片暂不可用" : "当前切片暂不可用";
   }
 }
 function reset() {
@@ -200,6 +208,7 @@ onBeforeUnmount(() => {
           :aria-pressed="mode === key"
           :disabled="
             !info ||
+            (key === 'cover' && info.cover === false) ||
             (key === 'top' && !info.top) ||
             (key === 'paths' && !info.paths)
           "
@@ -229,7 +238,9 @@ onBeforeUnmount(() => {
           {{ error }}
           <button @click="info ? select(mode) : load()">重试</button>
         </div>
-        <div v-else-if="!info" role="status">正在从打印机读取切片…</div>
+        <div v-else-if="!info" role="status">
+          {{ archived ? "正在读取归档…" : "正在从打印机读取切片…" }}
+        </div>
         <template v-else-if="mode === 'paths'">
           <canvas
             ref="canvas"
@@ -244,12 +255,15 @@ onBeforeUnmount(() => {
           <span v-if="!total" role="status">正在整理逐层路径…</span>
           <span v-else class="hint">拖动旋转 · 挤出路径示意</span>
         </template>
+        <div v-else-if="mode === 'cover' && info.cover === false" role="status">
+          切片未包含模型图
+        </div>
         <div class="picture" v-else>
           <img
             :key="mode"
             :src="base + '/' + mode"
             :style="{ width: zoom * 100 + '%', height: zoom * 100 + '%' }"
-            alt="当前切片预览"
+            :alt="archived ? '归档切片预览' : '当前切片预览'"
             @error="error = '无法读取预览图'"
           />
         </div>
@@ -264,7 +278,7 @@ onBeforeUnmount(() => {
           aria-label="预览层"
         />
         <button v-if="layer && layer <= total" @click="current = layer">
-          当前层
+          {{ archived ? "最后层" : "当前层" }}
         </button>
         <label><input type="checkbox" v-model="single" />单层</label>
       </div>

@@ -9,6 +9,7 @@ import subprocess
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from urllib.parse import quote
 
 import psutil
 from fastapi import Query, FastAPI, HTTPException, Request
@@ -307,6 +308,10 @@ async def collect():
             events = print_history.collect(printers)
             if events or history.error:
                 await asyncio.to_thread(history.record, events)
+            if not history.error:
+                for printer in printers:
+                    if isinstance(printer, Printer):
+                        printer.job.preserve(printer, history)
         read_materials(devices)
         if inventory.due():
             await asyncio.to_thread(inventory.flush)
@@ -600,6 +605,34 @@ async def job(device_id: str, job_id: str, part: str = "info"):
     return Response(
         image, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"}
     )
+
+
+@app.get("/api/v1/print-history/{record}/archive")
+@app.get("/api/v1/print-history/{record}/archive/{part}")
+def archived_job(record: int, part: str = "info"):
+    if not 0 < record < 2**63 or part not in {"info", "cover", "top", "paths", "download"}:
+        raise HTTPException(404)
+    try:
+        obj = history.archived(record)
+        if part == "info":
+            return obj.info
+        if part == "download":
+            name = quote(obj.info["filename"], safe="")
+            return Response(obj.buf.getvalue(), media_type="application/octet-stream",
+                            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+                                     "X-Content-Type-Options": "nosniff"})
+        if part == "paths":
+            return Response(obj.paths(), media_type="text/plain",
+                            headers={"Content-Encoding": "gzip"})
+        image = obj.cover if part == "cover" else obj.top
+        if not image:
+            raise LookupError
+        return Response(image, media_type="image/png",
+                        headers={"X-Content-Type-Options": "nosniff"})
+    except LookupError:
+        raise HTTPException(404, "没有对应的切片归档") from None
+    except Exception:
+        raise HTTPException(503, "暂时无法读取切片归档") from None
 
 
 @app.get("/api/v1/print-history")

@@ -32,3 +32,46 @@ test("history outage preserves live task and retries", async ({ page }) => {
   await page.locator(".task-list [role=alert] button").click();
   await expect(page.locator(".past")).toHaveCount(3);
 });
+
+test("saved slices load only for an expanded print and offer the original", async ({
+  page,
+}) => {
+  let reads = 0;
+  await page.route("**/print-history?*", async (route) => {
+    const data = await (await route.fetch()).json();
+    data.items.find((r: { open: boolean }) => !r.open).archived = true;
+    await route.fulfill({ json: data });
+  });
+  await page.route("**/print-history/*/archive**", async (route) => {
+    const part = route.request().url().split("/archive")[1];
+    if (!part) reads++;
+    if (part === "/download")
+      return route.fulfill({
+        headers: {
+          "Content-Disposition":
+            "attachment; filename*=UTF-8''" +
+            encodeURIComponent("收纳盒底座.gcode.3mf"),
+        },
+        body: "test",
+      });
+    await route.fulfill({
+      response: await route.fetch({
+        url: new URL("/api/v1/devices/a1/job/sample" + part, page.url()).href,
+      }),
+    });
+  });
+  await page.goto("/#a1");
+  const first = page.locator(".past").first();
+  await expect(first).toBeVisible();
+  expect(reads).toBe(0);
+  await first.locator("summary").click();
+  await expect(first.getByAltText("归档切片预览")).toBeVisible();
+  await first.getByRole("button", { name: "逐层路径" }).click();
+  await expect(first.getByLabel("预览层")).toHaveValue("200");
+  const download = page.waitForEvent("download");
+  await first.getByRole("link", { name: "下载原文件" }).click();
+  expect((await download).suggestedFilename()).toBe("收纳盒底座.gcode.3mf");
+  await first.locator("summary").click();
+  await expect(first.locator(".job")).toHaveCount(0);
+  expect(reads).toBe(1);
+});

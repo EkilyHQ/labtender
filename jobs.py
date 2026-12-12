@@ -261,8 +261,7 @@ class Archive:
                 z, f"Metadata/plate_no_light_{plate}.png"
             )
             self.top = png(z, f"Metadata/top_{plate}.png")
-            if not self.cover:
-                raise ValueError("Missing cover")
+            # A missing thumbnail must not discard a usable slice.
             try:
                 details = metadata(z, plate)
                 json.dumps(details, allow_nan=False)
@@ -279,6 +278,7 @@ class Archive:
                 plate=plate,
                 sha256=digest,
                 size=buf.getbuffer().nbytes,
+                cover=bool(self.cover),
                 top=bool(self.top),
                 paths=z.getinfo(self.path).file_size <= 32 * 1024**2,
                 **details,
@@ -318,6 +318,9 @@ class CurrentJob:
     """One in-memory job per printer. A stale worker never replaces a newer job."""
 
     def __init__(self):
+        self.saved_token = None
+        self.saving = None
+        self.save_retry = 0
         self.identity = None
         self.token = None
         self.inflight = None
@@ -345,12 +348,42 @@ class CurrentJob:
             if isinstance(row["task"], str):
                 key = (row["task"], int(match[1]) if match else None, generation)
         if key != self.identity:
+            self.save_retry = 0
             self.identity = key
             self.token = secrets.token_hex(12) if key else None
             self.archive = self.path_data = None
             self.retry_at = 0
         if self.token:
             row["jobId"] = self.token
+
+    def preserve(self, printer, history):
+        if (not self.token or self.saved_token == self.token
+                or time.monotonic() < max(self.retry_at, self.save_retry)
+                or (self.saving and not self.saving.done())):
+            return
+        self.saving = asyncio.create_task(self._save(printer, history, self.token))
+
+    async def _save(self, printer, history, token):
+        try:
+            if not self.current(printer, token):
+                return
+            device = printer.info["id"]
+            target = await asyncio.to_thread(history.target, device, self.identity[0])
+            if not target or not self.current(printer, token):
+                return
+            record, saved = target
+            if not saved:
+                obj = await self.load(printer, token)
+                await asyncio.to_thread(history.attach, record, device, obj)
+            self.saved_token = token
+        except LookupError:
+            return
+        except Exception as exc:
+            if self.token == token:
+                self.save_retry = time.monotonic() + 30
+                logging.getLogger("uvicorn.error").warning(
+                    "Slice archive %s: %s", printer.model, type(exc).__name__
+                )
 
     def current(self, printer, key):
         if not key or key != self.token:

@@ -9,7 +9,7 @@ from threading import Lock
 import paho.mqtt.client as mqtt
 from camera import Camera
 from jobs import CurrentJob
-from print_history import Events
+from print_history import Events, identifier
 from materials import Reports
 from telemetry import FIELDS, readings
 
@@ -266,6 +266,10 @@ class Printer:
                         )
                     }
                 merged = previous | patch
+                # Consecutive same-name runs can have different files.
+                old_id, new_id = identifier(previous), identifier(merged)
+                if old_id and new_id and old_id != new_id:
+                    self.job_generation += 1
                 for key in ("ipcam", "upgrade_state"):
                     if isinstance(patch.get(key), dict):
                         merged[key] = (previous.get(key) or {}) | patch[key]

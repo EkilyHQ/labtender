@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { ChevronDown, FileBox, FileImage } from "lucide-vue-next";
+import JobPreview from "./JobPreview.vue";
+import { ChevronDown, FileBox, FileImage, Download } from "lucide-vue-next";
 const props = defineProps<{
   device: string;
   active: boolean;
@@ -13,6 +14,7 @@ type Entry = {
   format?: string;
   state: string;
   open: boolean;
+  archived?: boolean;
   first: number;
   seen: number;
   ended: number | null;
@@ -22,6 +24,12 @@ type Entry = {
   errors: string[];
   slice?: { filename: string; plate: number; grams?: number; seconds?: number };
 };
+const expanded = ref(new Set<number>());
+const archiveUrl = (id: number) => "/api/v1/print-history/" + id + "/archive";
+function toggle(event: Event, id: number) {
+  if ((event.target as HTMLDetailsElement).open) expanded.value.add(id);
+  else expanded.value.delete(id);
+}
 const titles: Record<string, string> = {
   SLICING: "切片中",
   PREPARE: "准备中",
@@ -91,7 +99,7 @@ onBeforeUnmount(() => {
     :key="r.id"
     class="past"
   >
-    <details>
+    <details @toggle="toggle($event, r.id)">
       <summary>
         <FileImage v-if="photo" class="file" /><FileBox v-else class="file" />
         <b class="name"
@@ -121,7 +129,7 @@ onBeforeUnmount(() => {
         <div v-else>
           最后层数<b>{{ r.layer ?? "—" }} / {{ r.layers ?? "—" }} 层</b>
         </div>
-        <template v-if="r.slice">
+        <template v-if="r.slice && !r.archived">
           <div>
             切片文件<b>{{ r.slice.filename }} · 第 {{ r.slice.plate }} 盘</b>
           </div>
@@ -131,6 +139,22 @@ onBeforeUnmount(() => {
         </template>
         <p v-for="msg in r.errors" :key="msg" class="error">{{ msg }}</p>
       </div>
+      <template v-if="r.archived">
+        <div class="archive-bar">
+          <span>切片已归档</span
+          ><a
+            :href="archiveUrl(r.id) + '/download'"
+            :download="r.slice?.filename"
+            ><Download />下载原文件</a
+          >
+        </div>
+        <JobPreview
+          v-if="expanded.has(r.id)"
+          archived
+          :base="archiveUrl(r.id)"
+          :layer="r.layer"
+        />
+      </template>
     </details>
   </li>
   <li v-if="error" class="empty error" role="alert">
@@ -146,6 +170,33 @@ onBeforeUnmount(() => {
   </li>
 </template>
 <style scoped>
+.archive-bar,
+.archive-bar a {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.archive-bar {
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--sub);
+  background: var(--card);
+}
+.archive-bar a {
+  margin-left: auto;
+  color: var(--green);
+  font-weight: 550;
+  text-decoration: none;
+  min-height: 30px;
+}
+.archive-bar a:hover {
+  text-decoration: underline;
+}
+.archive-bar svg {
+  width: 16px;
+}
+
 li {
   border-top: 1px solid var(--line);
 }
