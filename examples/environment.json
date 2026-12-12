@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "环境温湿度",
+  "profile": "http-json",
+  "category": "环境监测",
+  "interval": 15,
+  "metrics": [
+    { "label": "温度", "path": "data.temperature", "unit": "°C" },
+    { "label": "湿度", "path": "data.humidity", "unit": "%" }
+  ]
+}

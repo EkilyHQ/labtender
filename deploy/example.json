@@ -8,7 +8,7 @@
   ],
   "devices": [
     {
-      "model": "A1",
+      "templateId": "bambu-a1",
       "id": "a1",
       "name": "Bambu Lab A1",
       "host": "192.168.1.101",
@@ -16,7 +16,7 @@
       "code": "REPLACE_CODE_A"
     },
     {
-      "model": "X2D",
+      "templateId": "bambu-x2d",
       "id": "x2d",
       "name": "Bambu Lab X2D",
       "host": "192.168.1.102",
@@ -25,13 +25,13 @@
     },
     {
       "id": "photo",
-      "model": "Smart 2 Pro",
+      "templateId": "princiao-smart-2-pro",
       "name": "Photo",
       "host": "192.168.1.103"
     },
     {
       "id": "cnc",
-      "model": "Makera CNC",
+      "templateId": "makera-cnc",
       "name": "Mill",
       "host": "192.168.1.104"
     }

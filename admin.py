@@ -10,13 +10,24 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import nodes
 from branding import DEFAULT, changed
-from cnc import CNC, CNC_MODEL
-from photo import adapter, Photo, MODEL
+from device_adapters import DRIVERS, adapter, bind
+from device_templates import (
+    BUILTINS,
+    LEGACY,
+    MAX_TEMPLATES,
+    PROFILES,
+    TemplateError,
+    prepare,
+)
+from device_templates import (
+    normalize as normalize_template,
+)
+from json_device import check_endpoint, extract
 
 
 def persist(path, config):
@@ -31,14 +42,32 @@ def persist(path, config):
             name.unlink(missing_ok=True)
 
 
-def validate(data, existing, network):
+def validate(data, existing, network, templates):
     row = dict(existing or {})
-    for key in ("name", "host", "serial", "code", "model", "certificate_sha256"):
-        value = data.get(key)
-        if value is not None and not isinstance(value, str):
-            raise ValueError
-        if value and value.strip():
-            row[key] = value.strip()
+    key = data.get("templateId", row.get("templateId") or LEGACY.get(data.get("model")))
+    spec = templates.get(key)
+    if not spec:
+        raise HTTPException(400, "设备模板不存在，请重新选择")
+    if existing and templates[existing["templateId"]]["profile"] != spec["profile"]:
+        raise HTTPException(400, "请使用相同连接配置的模板。更换实体设备请新增记录")
+    profile = PROFILES[spec["profile"]]
+    if data.get("model", profile.model) != profile.model:
+        raise HTTPException(400, "设备型号与模板不匹配")
+    row.update(templateId=key, model=profile.model)
+    inputs = DRIVERS[profile.driver].inputs
+    for field in ("name", *inputs):
+        value = data.get(field)
+        if field == "port":
+            if value is not None:
+                row[field] = value
+        elif value is not None:
+            if not isinstance(value, str):
+                raise ValueError
+            if value.strip() or field not in {"code", "certificate_sha256"}:
+                row[field] = value.strip()
+    for field in ("serial", "code", "certificate_sha256", "port", "path"):
+        if field not in inputs:
+            row.pop(field, None)
     ip = ipaddress.IPv4Address(row["host"])
     lan = ipaddress.IPv4Network(network)
     if (
@@ -47,55 +76,49 @@ def validate(data, existing, network):
         or ip.is_loopback
     ):
         raise HTTPException(400, "请输入实验室网段内的设备地址")
-    if existing and existing["model"] != row.get("model"):
-        raise ValueError
-    if row.get("model") in (MODEL, CNC_MODEL):
-        if not 1 <= len(row["name"]) <= 64:
-            raise ValueError
-        for k in ("serial", "code", "certificate_sha256"):
-            row.pop(k, None)
-        row.setdefault("id", uuid.uuid4().hex)
-        row.setdefault("enabled", True)
-        return row
-    if not (
-        1 <= len(row["name"]) <= 64
-        and row["model"] in {"A1", "X2D"}
-        and re.fullmatch("[A-Za-z0-9]{8,32}", row["serial"])
-        and re.fullmatch("[!-~]{8}", row["code"])
-    ):
-        raise HTTPException(400, "请检查名称、型号、序列号和 8 位访问码")
-    if row.get("certificate_sha256") and not re.fullmatch(
-        "[a-f0-9]{64}", row["certificate_sha256"]
-    ):
-        raise HTTPException(400, "证书指纹应为 64 位小写十六进制")
-    if existing and any(row[k] != existing.get(k) for k in ("serial", "model")):
-        raise HTTPException(400, "更换实体设备请新增记录")
+    if not 1 <= len(row["name"]) <= 64 or not row["name"].isprintable():
+        raise HTTPException(400, "请输入 1 至 64 个字符的设备名称")
+    if profile.driver == "bambu":
+        if not (
+            re.fullmatch("[A-Za-z0-9]{8,32}", row["serial"])
+            and re.fullmatch("[!-~]{8}", row["code"])
+        ):
+            raise HTTPException(400, "请检查序列号和 8 位访问码")
+        if row.get("certificate_sha256") and not re.fullmatch(
+            "[a-f0-9]{64}", row["certificate_sha256"]
+        ):
+            raise HTTPException(400, "证书指纹应为 64 位小写十六进制")
+        if existing and row["serial"] != existing["serial"]:
+            raise HTTPException(400, "更换实体设备请新增记录")
+    elif profile.driver == "http-json":
+        try:
+            check_endpoint(row, network)
+        except ValueError:
+            raise HTTPException(
+                400,
+                "请检查局域网设备地址、端口和只读路径。不可使用节点自身地址、查询参数或完整 URL",
+            ) from None
     row.setdefault("id", uuid.uuid4().hex)
     row.setdefault("enabled", True)
     return row
 
 
-async def inspect_device(p, camera):
-    for _ in range(60):
-        if p.snapshot()["online"]:
-            break
-        await asyncio.sleep(0.2)
-    telemetry = p.snapshot()["online"]
-    if isinstance(p, CNC):
-        return dict(broadcast=telemetry)
-    if isinstance(p, Photo):
-        return dict(identity=telemetry, ipp=telemetry)
-    if camera and telemetry:
-        try:
-            await p.camera.get()
-        except OSError:
-            pass
-    return dict(
-        identity=p.client.verified,
-        mqtt=p.connected,
-        telemetry=telemetry,
-        camera=p.camera.available if camera and telemetry else None,
-    )
+async def read_template_body(req):
+    body = bytearray()
+    async for chunk in req.stream():
+        if len(body) + len(chunk) > 128 * 1024:
+            raise HTTPException(413, "模板或示例数据过大")
+        body.extend(chunk)
+    data = json.loads(body)
+    if not isinstance(data, dict) or data.keys() - {
+        "version",
+        "nodeId",
+        "id",
+        "definition",
+        "sample",
+    }:
+        raise TemplateError("模板请求格式有误")
+    return data
 
 
 def management(
@@ -112,9 +135,7 @@ def management(
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = asyncio.Lock()
     version = uuid.uuid4().hex
-    for row in config["devices"]:
-        row.setdefault("model", row["name"].split()[-1])
-        row.setdefault("enabled", True)
+    templates = prepare(config)
 
     @admin.middleware("http")
     async def authorized(req: Request, call_next):
@@ -220,7 +241,17 @@ def management(
             state = live.get(d["id"], {})
             item = {
                 k: d[k]
-                for k in ("id", "name", "model", "host", "serial", "enabled")
+                for k in (
+                    "id",
+                    "name",
+                    "model",
+                    "templateId",
+                    "host",
+                    "serial",
+                    "enabled",
+                    "port",
+                    "path",
+                )
                 if k in d
             }
             item.update(
@@ -229,7 +260,104 @@ def management(
                 pinned=bool(d.get("certificate_sha256")),
             )
             rows.append(item)
-        return dict(devices=rows, version=version, demo=demo)
+        return dict(
+            devices=rows,
+            version=version,
+            demo=demo,
+            profiles=[
+                p.describe(key, DRIVERS[p.driver].inputs) for key, p in PROFILES.items()
+            ],
+            templates=[
+                dict(id=key, builtin=key in BUILTINS, definition=spec)
+                for key, spec in templates.items()
+            ],
+        )
+
+    @admin.post("/manage/templates/{action}")
+    async def template_action(action: str, req: Request):
+        nonlocal version
+        if action not in {"preview", "save", "remove"}:
+            raise HTTPException(404)
+        if lock.locked():
+            raise HTTPException(409, "正在处理另一项操作，请稍后重试")
+        async with lock:
+            try:
+                data = await read_template_body(req)
+                if data.get("version") != version:
+                    raise HTTPException(409, "配置已变更，请重新加载")
+                if "nodeId" in data and data["nodeId"] != (identity or {}).get(
+                    "nodeId"
+                ):
+                    raise HTTPException(403, "仅可修改本地节点")
+                key = data.get("id")
+                spec = (
+                    None
+                    if action == "remove"
+                    else normalize_template(data.get("definition"))
+                )
+                if action == "preview":
+                    response = {"definition": spec}
+                    if "sample" in data:
+                        if spec["profile"] != "http-json" or not isinstance(
+                            data["sample"], str
+                        ):
+                            raise TemplateError("请提供 JSON 示例")
+                        response["metrics"] = extract(
+                            json.loads(data["sample"]), spec["metrics"]
+                        )
+                    return response
+                if key in BUILTINS:
+                    raise HTTPException(403, "内置模板只读，可复制为新模板")
+                if key is not None and key not in templates:
+                    raise HTTPException(404, "模板不存在")
+                if not isinstance(config.get("templates", {}), dict):
+                    raise HTTPException(409, "本地模板库格式有误，原文件已保留")
+                custom = dict(config.get("templates", {}))
+                bound = (
+                    any(d["templateId"] == key for d in config["devices"])
+                    if key
+                    else False
+                )
+                if action == "remove":
+                    if not key:
+                        raise TemplateError("请选择模板")
+                    if bound:
+                        raise HTTPException(409, "该模板仍有关联设备，包含已停用的设备")
+                    del custom[key]
+                else:
+                    if key is None:
+                        if len(custom) >= MAX_TEMPLATES:
+                            raise HTTPException(409, "已达到自定义模板数量上限")
+                        key = "custom-" + uuid.uuid4().hex
+                    if bound and spec["profile"] != templates[key]["profile"]:
+                        raise HTTPException(
+                            409, "已关联设备的模板不能更换连接方式，请先复制"
+                        )
+                    if any(
+                        value["name"].casefold() == spec["name"].casefold()
+                        for other, value in templates.items()
+                        if key != other
+                    ):
+                        raise HTTPException(409, "模板名称已存在，请换一个名称")
+                    custom[key] = spec
+                if not demo:
+                    persist(home / "config.json", config | {"templates": custom})
+                config["templates"] = custom
+                if spec is None:
+                    del templates[key]
+                else:
+                    templates[key] = spec
+                    for device in printers:
+                        if device.info.get("templateId") == key:
+                            bind(device, key, spec)
+                version = uuid.uuid4().hex
+                return {"ok": True, "id": key}
+            except TemplateError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
+                raise HTTPException(400, "模板或示例 JSON 格式有误") from None
+            except OSError:
+                raise HTTPException(503, "无法保存，原模板已保留") from None
 
     @admin.post("/manage/{action}")
     async def change(action: str, req: Request):
@@ -254,12 +382,20 @@ def management(
                 if not old and (data.get("id") or action not in ("save", "test")):
                     raise HTTPException(404, "设备不存在")
                 if action in ("save", "test"):
-                    row = validate(data, old, config["lan"])
+                    row = validate(data, old, config["lan"], templates)
                     if any(
                         d is not old
                         and (
                             ("serial" in row and d.get("serial") == row["serial"])
-                            or d["host"] == row["host"]
+                            or (
+                                d["host"] == row["host"]
+                                and (
+                                    "path" not in d
+                                    or "path" not in row
+                                    or (d["port"], d["path"])
+                                    == (row["port"], row["path"])
+                                )
+                            )
                         )
                         for d in rows
                     ):
@@ -269,29 +405,27 @@ def management(
             except (ValueError, KeyError, TypeError):
                 raise HTTPException(400, "设备信息不完整或格式有误") from None
             previous = next((p for p in printers if p.info["id"] == row["id"]), None)
-            changed = not old or any(
-                old.get(k) != row.get(k) for k in ("host", "code", "certificate_sha256")
+            changed = (
+                not old
+                or any(
+                    old.get(k) != row.get(k)
+                    for k in ("host", "code", "certificate_sha256", "path", "port")
+                )
+                or ("path" in row and row["templateId"] != old["templateId"])
             )
             candidate = None
             try:
                 if action in ("test", "enable") or (action == "save" and changed):
+                    spec = templates.get(row.get("templateId"))
+                    if not spec:
+                        raise HTTPException(400, "设备模板不可用")
+                    driver = DRIVERS[PROFILES[spec["profile"]].driver]
                     if demo:
-                        ok = row.get("code") != "00000000"
-                        report = (
-                            dict(broadcast=True)
-                            if row["model"] == CNC_MODEL
-                            else (
-                                dict(identity=True, ipp=True)
-                                if row["model"] == MODEL
-                                else dict(
-                                    identity=True, mqtt=ok, telemetry=ok, camera=ok
-                                )
-                            )
-                        )
+                        report = driver.simulate(row, spec)
                     else:
-                        candidate = adapter(row, home / "printer.cer")
+                        candidate = adapter(row, spec, home, config["lan"])
                         candidate.start()
-                        report = await inspect_device(candidate, action == "test")
+                        report = await driver.inspect(candidate, action == "test")
                     if action == "test":
                         if (
                             previous
@@ -300,9 +434,7 @@ def management(
                         ):
                             previous.camera.available = report["camera"]
                         return report
-                    if not report.get(
-                        "telemetry", report.get("ipp", report.get("broadcast"))
-                    ):
+                    if report.get(driver.required) is not True:
                         return JSONResponse(
                             {
                                 "detail": "未收到有效遥测，原配置已保留",
@@ -326,6 +458,7 @@ def management(
                     asyncio.create_task(asyncio.to_thread(previous.stop))
                 elif previous:
                     previous.info["name"] = row["name"]
+                    bind(previous, row["templateId"], templates[row["templateId"]])
                 if candidate and row["enabled"]:
                     printers.append(candidate)
                     candidate = None
@@ -334,8 +467,8 @@ def management(
                         i for i, d in enumerate(updated) if d["id"] == p.info["id"]
                     )
                 )
-                return {"ok": True}
-            except OSError:
+                return {"ok": True, "id": row["id"]}
+            except (OSError, ValueError):
                 raise HTTPException(503, "配置或连接不可用，未能完成操作") from None
             finally:
                 if candidate:

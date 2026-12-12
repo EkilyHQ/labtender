@@ -23,6 +23,7 @@ type Supply = {
   lastSeen: number;
   firstSeen: number;
   remaining: number | null;
+  remainingSupported: boolean;
   remainingAt: number | null;
   remainingSource?: string;
 };
@@ -281,11 +282,7 @@ const groups = computed(() => {
                 <template v-else
                   ><span class="muted">余量未知</span>
                   <div class="note">
-                    {{
-                      r.model === "A1" || r.slot.startsWith("外置")
-                        ? "不支持读取"
-                        : "没有可靠估算"
-                    }}
+                    {{ !r.remainingSupported ? "不支持读取" : "没有可靠估算" }}
                   </div></template
                 >
               </div>

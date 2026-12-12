@@ -17,6 +17,8 @@ import time
 import zipfile
 from xml.etree import ElementTree as ET
 
+from device_templates import profile_for_model
+
 LIMIT = 24 * 1024**2
 
 
@@ -188,9 +190,10 @@ class Internal:
 def fetch(printer, task, plate):
     name = filename(task)
     conn = Connection(printer)
-    if printer.model == "A1":
+    protocol = profile_for_model(printer.model).files
+    if protocol == "ftps":
         buf = external(conn, printer.code, name)
-    elif printer.model == "X2D":
+    elif protocol == "internal":
         with conn.open(6000) as sock:
             client = Internal(conn, sock)
             client.login(printer.code)

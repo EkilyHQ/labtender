@@ -717,3 +717,25 @@ p {
   border-radius: 5px;
   margin-inline: 7px;
 }
+
+.workspace.tasks-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+.generic-card .top {
+  align-items: flex-start;
+  min-height: 0;
+}
+.generic-card .top > svg {
+  color: var(--green);
+  width: 38px;
+  height: 38px;
+  margin: 0;
+}
+.generic-detail h3 {
+  color: var(--green);
+}
+.generic-detail .readings {
+  margin-top: 20px;
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+}

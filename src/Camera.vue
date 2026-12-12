@@ -14,7 +14,8 @@ const props = defineProps<{
   id: string;
   online: boolean;
   demo: boolean;
-  model: string;
+  stream?: "mjpeg" | "fmp4";
+  openFrame?: boolean;
   resolution?: string;
   lights?: { chamber_light?: string; work_light?: string };
 }>();
@@ -61,12 +62,12 @@ async function connect() {
         cache: "no-store",
         headers: {
           Accept:
-            props.model === "X2D" ? "video/mp4" : "application/octet-stream",
+            props.stream === "fmp4" ? "video/mp4" : "application/octet-stream",
         },
       },
     );
     if (!response.ok || !response.body || c.signal.aborted) throw Error();
-    if (props.model === "X2D") {
+    if (props.stream === "fmp4") {
       await videoStream(video.value!, response.body, c.signal);
     } else {
       await pictures(response.body, async (blob) => {
@@ -159,14 +160,14 @@ function enlarge() {
     <button
       ref="frame"
       class="frame"
-      :class="{ demo, wide: model === 'X2D' }"
+      :class="{ demo, wide: stream === 'fmp4' }"
       :aria-label="ready || demo ? '放大现场画面' : undefined"
       @click="enlarge"
       :disabled="!ready && !demo"
     >
-      <PrinterArt v-if="demo" :openFrame="model === 'A1'" />
+      <PrinterArt v-if="demo" :openFrame="openFrame" />
       <video
-        v-else-if="model === 'X2D'"
+        v-else-if="stream === 'fmp4'"
         ref="video"
         v-show="ready"
         muted
@@ -197,9 +198,9 @@ function enlarge() {
               : error || '正在连接摄像头…'
       "
     >
-      <PrinterArt v-if="demo" :openFrame="model === 'A1'" />
+      <PrinterArt v-if="demo" :openFrame="openFrame" />
       <canvas
-        v-else-if="model === 'X2D'"
+        v-else-if="stream === 'fmp4'"
         v-show="ready"
         ref="canvas"
         aria-label="放大现场画面"

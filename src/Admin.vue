@@ -10,9 +10,7 @@ import {
   Palette,
   MonitorCog,
   ArrowLeft,
-  Box,
-  Images,
-  Factory,
+  Layers,
   Camera,
   Trash2,
   Power,
@@ -22,12 +20,21 @@ import {
 import "./style.css";
 import NodePanel from "./NodePanel.vue";
 import BrandEditor from "./BrandEditor.vue";
+import TemplateLibrary from "./TemplateLibrary.vue";
+import {
+  kindIcon,
+  type DeviceTemplate,
+  type Profile,
+  type TemplateRequest,
+} from "./templates";
 type Device = {
   id?: string;
   name: string;
   host: string;
   serial: string;
-  model: string;
+  templateId: string;
+  port?: number;
+  path?: string;
   enabled: boolean;
   code?: string;
   online?: boolean;
@@ -35,11 +42,18 @@ type Device = {
   pinned?: boolean;
   certificate_sha256?: string;
 };
-const blank = (): Device => ({
+const templates = ref<DeviceTemplate[]>([]);
+const profiles = ref<Profile[]>([]);
+const template = (key: string) => templates.value.find((t) => t.id === key);
+const profile = (key: string) =>
+  profiles.value.find((p) => p.id === template(key)?.definition.profile);
+const blank = (templateId = templates.value[0]?.id ?? ""): Device => ({
   name: "",
   host: "",
   serial: "",
-  model: "A1",
+  templateId,
+  port: 80,
+  path: "/status",
   enabled: true,
 });
 const list = ref<Device[]>([]),
@@ -48,8 +62,9 @@ const list = ref<Device[]>([]),
   message = ref(""),
   error = ref(""),
   demo = ref(false);
+const library = ref<InstanceType<typeof TemplateLibrary>>();
 const tab = ref(0);
-const tabs = ["设备管理", "节点管理", "看板外观"];
+const tabs = ["设备管理", "设备模板", "节点管理", "看板外观"];
 function changeTab(index: number) {
   tab.value = index;
   document.getElementById("tab-" + index)?.focus();
@@ -61,7 +76,34 @@ const back = ref<HTMLButtonElement>();
 const activeDevice = computed(() =>
   list.value.find((d) => d.id === form.value.id),
 );
-const isPrinter = computed(() => ["A1", "X2D"].includes(form.value.model));
+const selectedProfile = computed(() => profile(form.value.templateId));
+const availableTemplates = computed(() => {
+  const current = activeDevice.value;
+  return current
+    ? templates.value.filter(
+        (t) =>
+          t.definition.profile ===
+          template(current.templateId)?.definition.profile,
+      )
+    : templates.value;
+});
+const hasInput = (key: string) => selectedProfile.value?.inputs.includes(key);
+function chooseTemplate(key: string) {
+  const old = form.value;
+  if (!old.id && profile(key)?.id !== profile(old.templateId)?.id) {
+    form.value = { ...blank(key), name: old.name, host: old.host };
+  } else form.value.templateId = key;
+}
+function useTemplate(key: string) {
+  if (busy.value) return;
+  changeTab(0);
+  if (form.value.id) openEditor();
+  else {
+    editing.value = true;
+    nextTick(() => firstField.value?.focus());
+  }
+  chooseTemplate(key);
+}
 function openEditor(d?: Device) {
   if (busy.value) return;
   if (d?.id !== form.value.id || !d) select(d);
@@ -83,6 +125,8 @@ function closeEditor() {
 }
 const checks = ref<Record<string, boolean | null>>({});
 const labels: Record<string, string> = {
+  json: "JSON 响应",
+  fields: "字段匹配",
   broadcast: "状态广播",
   ipp: "IPP 状态",
   identity: "设备身份",
@@ -114,9 +158,42 @@ async function load(initial = false) {
     error.value = "配置已在其他窗口修改，请刷新页面";
     return;
   }
+  profiles.value = v.profiles;
+  templates.value = v.templates;
   list.value = v.devices;
+  if (!form.value.id && !template(form.value.templateId)) form.value = blank();
   demo.value = v.demo;
   version = v.version;
+}
+const editTemplate: TemplateRequest = async (action, data) => {
+  if (busy.value) throw Error("正在处理另一项操作");
+  busy.value = true;
+  try {
+    const response = await fetch("/manage/templates/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+      body: JSON.stringify({ ...data, version }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.detail);
+    if (action !== "preview") await load(true);
+    return result;
+  } finally {
+    busy.value = false;
+  }
+};
+function devicePayload() {
+  const d = form.value;
+  const values = Object.fromEntries(
+    (selectedProfile.value?.inputs ?? []).map((k) => [k, d[k as keyof Device]]),
+  );
+  return {
+    id: d.id,
+    name: d.name,
+    templateId: d.templateId,
+    version,
+    ...values,
+  };
 }
 async function action(a: string) {
   if (busy.value) return;
@@ -137,7 +214,7 @@ async function action(a: string) {
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
       body: JSON.stringify(
         a === "test" || a === "save"
-          ? { ...form.value, version }
+          ? devicePayload()
           : { id: form.value.id, version },
       ),
     });
@@ -150,9 +227,8 @@ async function action(a: string) {
       checks.value = v;
       return;
     }
-    const host = form.value.host;
     await load(true);
-    select(list.value.find((d) => d.host === host) ?? list.value[0]);
+    select(list.value.find((d) => d.id === v.id) ?? list.value[0]);
     if (a === "remove") closeEditor();
     message.value = (
       {
@@ -209,7 +285,9 @@ onUnmounted(() => clearInterval(timer));
           :tabindex="tab === index ? 0 : -1"
           @click="tab = index"
         >
-          <component :is="[MonitorCog, Server, Palette][index]" />{{ title }}
+          <component :is="[MonitorCog, Layers, Server, Palette][index]" />{{
+            title
+          }}
         </button>
       </div>
       <div
@@ -236,18 +314,15 @@ onUnmounted(() => clearInterval(timer));
                 :disabled="busy"
                 @click="openEditor(d)"
               >
-                <component
-                  :is="
-                    d.model === 'Makera CNC'
-                      ? Factory
-                      : d.model === 'Smart 2 Pro'
-                        ? Images
-                        : Box
-                  "
-                />
+                <component :is="kindIcon(profile(d.templateId)?.kind)" />
                 <span class="identity"
                   ><b>{{ d.name }}</b
-                  ><span>{{ d.host }}</span></span
+                  ><span
+                    >{{
+                      template(d.templateId)?.definition.name ?? "模板不可用"
+                    }}
+                    · {{ d.host }}</span
+                  ></span
                 >
                 <span
                   class="connection"
@@ -276,7 +351,7 @@ onUnmounted(() => clearInterval(timer));
               <div class="row heading">
                 <h2>{{ form.id ? "编辑设备" : "添加设备" }}</h2>
                 <span
-                  v-if="isPrinter && activeDevice?.enabled"
+                  v-if="hasInput('code') && activeDevice?.enabled"
                   class="push camera-label"
                   ><Camera />摄像头{{
                     activeDevice.camera == null
@@ -297,21 +372,50 @@ onUnmounted(() => clearInterval(timer));
                       required
                   /></label>
                   <label
-                    >设备类型<select v-model="form.model" :disabled="!!form.id">
-                      <option>A1</option>
-                      <option>X2D</option>
-                      <option>Smart 2 Pro</option>
-                      <option>Makera CNC</option>
+                    >设备模板<select
+                      :value="form.templateId"
+                      :disabled="!!form.id && availableTemplates.length < 2"
+                      @change="
+                        chooseTemplate(
+                          ($event.target as HTMLSelectElement).value,
+                        )
+                      "
+                      required
+                    >
+                      <option
+                        v-for="item in availableTemplates"
+                        :key="item.id"
+                        :value="item.id"
+                      >
+                        {{ item.definition.name }}
+                      </option>
                     </select></label
                   >
+                  <div v-if="selectedProfile" class="wide profile-hint">
+                    <span>{{ selectedProfile.protocol }}</span>
+                    <button
+                      type="button"
+                      @click="
+                        changeTab(1);
+                        library?.inspect(form.templateId);
+                      "
+                    >
+                      管理模板<ChevronRight />
+                    </button>
+                    <p>{{ selectedProfile.help }}</p>
+                  </div>
+                  <p v-else-if="profiles.length" class="wide error">
+                    设备模板不可用，请检查本地模板配置。
+                  </p>
                   <h3 class="wide connection-heading">连接信息</h3>
-                  <label :class="{ wide: !isPrinter }"
+                  <label
+                    :class="{ wide: !hasInput('serial') && !hasInput('port') }"
                     >IP 地址<input
                       v-model.trim="form.host"
                       required
                       placeholder="192.168.1.100"
                   /></label>
-                  <template v-if="isPrinter"
+                  <template v-if="hasInput('serial')"
                     ><label
                       >序列号<input
                         v-model.trim="form.serial"
@@ -339,12 +443,26 @@ onUnmounted(() => clearInterval(timer));
                           placeholder="可选，留空保留原设置"
                       /></label></details
                   ></template>
-                  <p v-else-if="form.model === 'Makera CNC'" class="wide muted">
-                    仅监听 UDP 状态广播，不连接控制端口。
-                  </p>
-                  <p v-else class="wide muted">
-                    通过 IPP 读取设备状态，不提交打印任务。
-                  </p>
+                  <template v-else-if="hasInput('path')">
+                    <label
+                      >端口<input
+                        type="number"
+                        v-model.number="form.port"
+                        required
+                        min="1"
+                        max="65535"
+                    /></label>
+                    <label class="wide"
+                      >只读路径<input
+                        v-model.trim="form.path"
+                        required
+                        maxlength="160"
+                        placeholder="/status"
+                    /></label>
+                    <p class="wide muted">
+                      仅填写设备文档标明的只读状态接口。不支持认证信息、查询参数或重定向。
+                    </p>
+                  </template>
                 </div>
                 <div
                   v-if="Object.keys(checks).length"
@@ -359,13 +477,18 @@ onUnmounted(() => clearInterval(timer));
                   >
                 </div>
                 <div class="row actions">
-                  <button type="button" class="test" @click="action('test')">
+                  <button
+                    type="button"
+                    :disabled="!selectedProfile"
+                    class="test"
+                    @click="action('test')"
+                  >
                     <LoaderCircle
                       class="spin"
                       v-if="pending === 'test'"
                     />测试连接
                   </button>
-                  <button class="primary">
+                  <button class="primary" :disabled="!selectedProfile">
                     <LoaderCircle
                       class="spin"
                       v-if="pending === 'save'"
@@ -400,13 +523,29 @@ onUnmounted(() => clearInterval(timer));
         id="panel-1"
         aria-labelledby="tab-1"
       >
-        <NodePanel :active="tab === 1" manage />
+        <TemplateLibrary
+          ref="library"
+          :templates="templates"
+          :profiles="profiles"
+          :devices="list"
+          :busy="busy"
+          :request="editTemplate"
+          @use="useTemplate"
+        />
       </div>
       <div
         v-show="tab === 2"
         role="tabpanel"
         id="panel-2"
         aria-labelledby="tab-2"
+      >
+        <NodePanel :active="tab === 2" manage />
+      </div>
+      <div
+        v-show="tab === 3"
+        role="tabpanel"
+        id="panel-3"
+        aria-labelledby="tab-3"
       >
         <ThemePicker />
         <BrandEditor />
@@ -439,7 +578,7 @@ button {
   min-height: 36px;
 }
 .tabs {
-  --tab-width: min(104px, 33.333%);
+  --tab-width: min(104px, 25%);
   --tab-gap: 0px;
   display: flex;
   gap: var(--tab-gap);
@@ -530,6 +669,9 @@ h2 {
   overflow-wrap: anywhere;
   font-weight: 600;
 }
+.identity span {
+  overflow-wrap: anywhere;
+}
 .identity span,
 .connection,
 .camera-label {
@@ -575,6 +717,31 @@ details {
 }
 .wide {
   grid-column: 1/-1;
+}
+.profile-hint {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 4px 12px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.profile-hint span {
+  color: var(--ink);
+  font-weight: 550;
+}
+.profile-hint button {
+  min-height: 28px;
+  gap: 2px;
+}
+.profile-hint svg {
+  width: 15px;
+}
+.profile-hint p,
+.fields p {
+  margin: 0;
+  grid-column: 1/-1;
+  line-height: 1.6;
 }
 summary {
   cursor: pointer;
@@ -663,12 +830,12 @@ select:disabled {
     gap: 8px;
   }
 }
-@media (min-width: 500px) {
+@media (min-width: 560px) {
   .tabs {
     --tab-gap: 24px;
   }
 }
-@media (max-width: 380px) {
+@media (max-width: 430px) {
   .tabs button {
     font-size: 13px;
     gap: 3px;

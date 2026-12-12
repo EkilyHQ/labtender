@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   Wifi,
   WifiHigh,
@@ -9,11 +9,11 @@ import {
   X,
   Settings,
   ChevronRight,
-  Factory,
-  Images,
-  Box as Cube,
+  Activity,
 } from "lucide-vue-next";
 import { Spool } from "lucide-vue-next";
+import MetricList from "./MetricList.vue";
+import { formatReading, kindIcon } from "./templates";
 import Materials from "./Materials.vue";
 import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
@@ -182,21 +182,41 @@ function wifiIcon(dbm: number) {
         ? WifiLow
         : WifiZero;
 }
-const categories = [
-  { kind: "3d", label: "3D 打印机", icon: Cube },
-  { kind: "photo", label: "照片打印机", icon: Images },
-  { kind: "cnc", label: "CNC", icon: Factory },
-].map((g) => ({ ...g, path: "type/" + g.kind }));
-const category = computed(() =>
-  categories.find(
+const deviceGroup = (device: Device) => device.categoryId ?? device.kind;
+const categories = computed(() => {
+  const labels = new Map([
+    ["3d", "3D 打印机"],
+    ["photo", "照片打印机"],
+    ["cnc", "CNC"],
+  ]);
+  for (const d of data.value?.devices ?? []) {
+    if (d.categoryId && d.categoryLabel && !labels.has(d.categoryId))
+      labels.set(d.categoryId, d.categoryLabel);
+  }
+  return Array.from(labels, ([kind, label]) => ({
+    kind,
+    label,
+    icon: kindIcon(kind),
+    path: "type/" + kind,
+  }));
+});
+const category = computed(() => {
+  const group = categories.value.find(
     (g) => selected.value === g.path || selected.value.startsWith(g.path + "/"),
-  ),
-);
+  );
+  if (group) return group;
+  // Never show unrelated devices for a saved link to a removed custom category.
+  const prior = selected.value.match(/^type\/(group-[a-f0-9]{16})(?:\/|$)/);
+  return prior
+    ? { kind: prior[1], label: "设备", path: "type/" + prior[1] }
+    : undefined;
+});
 const groups = computed(() =>
-  categories
+  categories.value
     .map((g) => ({
       ...g,
-      devices: data.value?.devices.filter((p) => p.kind === g.kind) ?? [],
+      devices:
+        data.value?.devices.filter((p) => deviceGroup(p) === g.kind) ?? [],
     }))
     .filter((g) => g.devices.length),
 );
@@ -214,17 +234,27 @@ const current = computed(() =>
 );
 function openDevice(p: Device) {
   show(
-    category.value && category.value.kind === p.kind
+    category.value && category.value.kind === deviceGroup(p)
       ? category.value.path + "/" + p.id
       : p.id,
   );
 }
 const folded = ref<Record<string, boolean>>({});
-for (const { kind } of categories) {
-  try {
-    folded.value[kind] = localStorage.getItem("labtender.fold." + kind) === "1";
-  } catch {}
-}
+watch(
+  categories,
+  (entries) => {
+    for (const { kind } of entries) {
+      if (kind in folded.value) continue;
+      try {
+        folded.value[kind] =
+          localStorage.getItem("labtender.fold." + kind) === "1";
+      } catch {
+        folded.value[kind] = false;
+      }
+    }
+  },
+  { immediate: true },
+);
 function toggleGroup(kind: string) {
   folded.value[kind] = !folded.value[kind];
   try {
@@ -247,6 +277,10 @@ function entryStatus(p: Device) {
 function hint(p: Device) {
   if (failure.value) return "";
   if (!p.online) return p.updated ? "上次上报 " + time(p.updated) : "暂无上报";
+  if (p.kind === "generic") {
+    const metric = p.metrics?.find((m) => m.value != null);
+    return metric ? metric.label + " " + formatReading(metric) : "";
+  }
   if (p.kind === "cnc") return "上报 " + time(p.updated);
   if (p.kind === "photo")
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
@@ -304,13 +338,15 @@ function hint(p: Device) {
         >
       </div>
       <nav class="device-nav" aria-label="按类型浏览设备">
-        <div class="group" v-for="group in groups" :key="group.label">
+        <div class="group" v-for="group in groups" :key="group.kind">
           <div
             class="type-row"
             :class="{
               chosen: category?.kind === group.kind && !current,
               'contains-current':
-                folded[group.kind] && current?.kind === group.kind,
+                folded[group.kind] &&
+                current &&
+                deviceGroup(current) === group.kind,
             }"
           >
             <button
@@ -321,8 +357,10 @@ function hint(p: Device) {
               "
               @click="show(group.path)"
             >
-              <component :is="group.icon" />{{ group.label
-              }}<span class="type-count">{{ group.devices.length }}</span>
+              <component :is="group.icon" /><span class="group-name">{{
+                group.label
+              }}</span
+              ><span class="type-count">{{ group.devices.length }}</span>
             </button>
             <button
               class="type-toggle"
@@ -470,11 +508,19 @@ function hint(p: Device) {
                     {{ visibleDevices.length }}</b
                   >
                   在线</span
-                ><span v-if="category?.kind !== 'cnc'">
+                ><span
+                  v-if="
+                    visibleDevices.some(
+                      (p) => p.kind === '3d' || p.kind === 'photo',
+                    )
+                  "
+                >
                   <b>{{
                     visibleDevices.filter(
                       (p) =>
-                        p.online && p.kind !== "cnc" && p.state === "RUNNING",
+                        p.online &&
+                        (p.kind === "3d" || p.kind === "photo") &&
+                        p.state === "RUNNING",
                     ).length
                   }}</b>
                   打印中</span
@@ -489,7 +535,10 @@ function hint(p: Device) {
             <div class="grid">
               <button
                 class="device"
-                :class="{ 'printer-card': p.kind === '3d' }"
+                :class="{
+                  'printer-card': p.kind === '3d',
+                  'generic-card': p.kind === 'generic',
+                }"
                 v-for="p in visibleDevices"
                 :key="p.id"
                 @click="openDevice(p)"
@@ -503,8 +552,16 @@ function hint(p: Device) {
                       ><i />{{ status(p) }}</span
                     >
                     <h2>{{ p.name }}</h2>
-                    <div class="sub" v-if="p.kind === 'cnc'">
-                      Makera CNC · 被动监听
+                    <div class="sub" v-if="p.kind === 'generic'">
+                      {{ p.templateName }} ·
+                      {{
+                        p.online
+                          ? "上报 " + time(p.updated)
+                          : "上次上报 " + time(p.updated)
+                      }}
+                    </div>
+                    <div class="sub" v-else-if="p.kind === 'cnc'">
+                      {{ p.templateName }} · 被动监听
                     </div>
                     <div class="sub" v-else-if="p.kind === 'photo'">
                       {{
@@ -523,19 +580,27 @@ function hint(p: Device) {
                       }}
                     </div>
                   </div>
-                  <CncArt v-if="p.kind === 'cnc'" /><PhotoArt
+                  <Activity
+                    v-if="p.kind === 'generic'"
+                    aria-hidden="true"
+                  /><CncArt v-else-if="p.kind === 'cnc'" /><PhotoArt
                     v-else-if="p.kind === 'photo'"
                   /><JobThumbnail
                     v-else-if="p.jobId"
                     :key="p.jobId"
                     :base="jobUrl(p)"
-                    :model="p.model"
-                  /><PrinterArt v-else :openFrame="p.model === 'A1'" />
+                    :open-frame="p.openFrame"
+                  /><PrinterArt v-else :open-frame="p.openFrame" />
                 </div>
                 <div v-if="deviceMessages(p).length" class="error">
                   {{ deviceMessages(p)[0] }}
                 </div>
-                <template v-if="p.kind === 'cnc'"
+                <MetricList
+                  v-if="p.kind === 'generic'"
+                  :items="p.metrics?.slice(0, 3) ?? []"
+                  compact
+                />
+                <template v-else-if="p.kind === 'cnc'"
                   ><div class="placeholder">
                     {{ p.online ? "正在接收广播" : "未收到近期广播" }}
                   </div>
@@ -634,10 +699,21 @@ function hint(p: Device) {
                 >上次上报 {{ time(current.updated) }}</span
               >
             </div>
-            <div v-if="current.kind === 'cnc'" class="workspace photo">
+            <section v-if="current.kind === 'generic'" class="generic-detail">
+              <h3 class="row"><Activity />{{ current.templateName }}</h3>
+              <p class="muted">
+                {{ current.categoryLabel }} · 每
+                {{ current.interval }} 秒读取一次
+              </p>
+              <p v-if="!current.online" class="error" role="alert">
+                {{ current.errors[0] ?? "未收到有效读数，正在等待下次上报" }}
+              </p>
+              <MetricList :items="current.metrics ?? []" />
+            </section>
+            <div v-else-if="current.kind === 'cnc'" class="workspace photo">
               <section>
                 <CncArt />
-                <h3>Makera CNC</h3>
+                <h3>{{ current.templateName }}</h3>
               </section>
               <section>
                 <h3>设备广播</h3>
@@ -658,6 +734,7 @@ function hint(p: Device) {
             <div
               v-else-if="current.kind === 'photo'"
               class="workspace printer-workspace"
+              :class="{ 'tasks-only': !current.panels.length }"
             >
               <PhotoTasks
                 :key="current.id"
@@ -667,8 +744,8 @@ function hint(p: Device) {
                 :error="current.jobsError"
                 :printing="current.state === 'RUNNING'"
               />
-              <div class="stack">
-                <section>
+              <div v-if="current.panels.length" class="stack">
+                <section v-if="current.panels.includes('queue')">
                   <h3>打印队列</h3>
                   <p v-if="!current.online" class="error">设备未连接</p>
                   <p
@@ -696,7 +773,7 @@ function hint(p: Device) {
                     排队数量<b class="push">{{ current.queue ?? "—" }}</b>
                   </div>
                 </section>
-                <section>
+                <section v-if="current.panels.includes('media')">
                   <h3>介质与耗材</h3>
                   <div class="tray">
                     相纸规格<b class="push">{{ media(current) }}</b>

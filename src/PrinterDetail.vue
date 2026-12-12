@@ -94,17 +94,29 @@ const temperatureRows = computed(() => {
           device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测"
         }}
       </p>
-      <div class="workspace printer-workspace">
-        <div class="stack">
+      <div
+        class="workspace printer-workspace"
+        :class="{
+          'tasks-only': !device.panels.length,
+          'no-camera': !device.panels.includes('camera'),
+        }"
+      >
+        <div class="stack" v-if="device.panels.length">
           <Camera
+            v-if="device.panels.includes('camera')"
             :id="device.id"
-            :model="device.model"
+            :stream="device.cameraStream"
+            :open-frame="device.openFrame"
             :online="device.online"
             :demo="demo"
             :lights="device.readings?.lights"
             :resolution="device.readings?.resolution"
           />
-          <section class="temperature-card" aria-label="当前 / 目标温度">
+          <section
+            v-if="device.panels.includes('temperature')"
+            class="temperature-card"
+            aria-label="当前 / 目标温度"
+          >
             <div class="temps">
               <div v-for="{ key, pair, spec } in temperatureRows" :key="key">
                 <div class="temp-label">
@@ -137,7 +149,7 @@ const temperatureRows = computed(() => {
               :status="status(device)"
             />
           </section>
-          <section class="filament">
+          <section v-if="device.panels.includes('materials')" class="filament">
             <h3><Spool />耗材与槽位</h3>
             <p v-if="!device.materials.length" class="muted">暂无槽位信息</p>
             <div class="tray" v-for="t in device.materials" :key="t.label">
@@ -151,14 +163,14 @@ const temperatureRows = computed(() => {
                 <div>
                   {{ t.label
                   }}{{
-                    device.model === "X2D" && t.label.startsWith("外置")
+                    device.manualExternal && t.label.startsWith("外置")
                       ? " · 手动配置"
                       : ""
                   }}
                 </div>
               </div>
               <small v-if="t.active">使用中</small>
-              <em v-if="device.model !== 'A1'" class="push">{{
+              <em v-if="device.remainingSupported" class="push">{{
                 t.status === "empty"
                   ? "—"
                   : t.remaining == null
@@ -166,7 +178,7 @@ const temperatureRows = computed(() => {
                     : "约 " + t.remaining + "%"
               }}</em>
             </div>
-            <p class="support" v-if="device.model === 'A1'">
+            <p class="support" v-if="!device.remainingSupported">
               <Info />此设备不支持余量读取
             </p>
           </section>
@@ -471,7 +483,7 @@ const temperatureRows = computed(() => {
   .printer-workspace .stack {
     display: contents;
   }
-  .printer-workspace > .task-list {
+  .printer-workspace:not(.no-camera) > .task-list {
     grid-row: 2;
   }
   .printer-page {

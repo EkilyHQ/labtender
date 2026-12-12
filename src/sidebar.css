@@ -113,12 +113,18 @@ aside {
   margin-top: 12px;
 }
 .type-link {
+  min-width: 0;
   flex: 1;
   min-height: 38px;
   padding-left: var(--inset);
   font-weight: 600;
   font-size: 14px;
   gap: 10px;
+}
+.group-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .type-count {
   min-width: 20px;
@@ -233,6 +239,11 @@ aside {
   background: #bbced3;
 }
 .entry-hint {
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
   margin-left: auto;
   text-align: right;
 }

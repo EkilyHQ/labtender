@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{ openFrame: boolean }>();
+defineProps<{ openFrame?: boolean }>();
 </script>
 <template>
   <svg viewBox="0 0 180 154" aria-hidden="true">

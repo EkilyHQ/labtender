@@ -8,6 +8,8 @@ import re
 import tempfile
 import time
 
+from device_templates import supports
+
 
 def digest(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
@@ -116,7 +118,7 @@ class Reports:
         for item, t in zip(items, raw):
             label = item["label"]
             if label.startswith("外置"):
-                if model == "X2D":
+                if supports(model, "manualExternal"):
                     self.slots.pop(label, None)
                     continue
                 if not external:
@@ -165,7 +167,7 @@ class Inventory:
         for device, observations, slots in batches:
             for observation in observations:
                 r = observation.copy()
-                if device["model"] != "X2D" and r.get("kind") != "ribbon":
+                if not supports(device["model"], "remaining") and r.get("kind") != "ribbon":
                     r.update(remaining=None, remainingAt=None)
                 key = r["id"]
                 old = self.rows.get(key, {})
@@ -201,14 +203,22 @@ class Inventory:
             # Old untagged X2D external presets were never physical sightings.
             # Leave the private file intact and preserve previously identified spools.
             if (
-                r.get("model") == "X2D"
+                supports(r.get("model"), "manualExternal")
                 and r.get("slot", "").startswith("外置")
                 and not r.get("identified")
                 and r.get("remainingAt") is None
             ):
                 continue
             target = ribbons if r.get("kind") == "ribbon" else items
-            target.append(r | dict(loaded=k in self.loaded))
+            target.append(
+                r | dict(
+                    loaded=k in self.loaded,
+                    remainingSupported=(
+                        r.get("kind") == "ribbon"
+                        or (supports(r.get("model"), "remaining") and not r.get("slot", "").startswith("外置"))
+                    ),
+                )
+            )
         return dict(error=self.error, items=items, ribbons=ribbons)
 
     def due(self):

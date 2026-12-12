@@ -7,6 +7,7 @@ import time
 from threading import Lock
 
 import paho.mqtt.client as mqtt
+from device_templates import supports
 from camera import Camera
 from diagnostics import diagnose, merge_diagnostics
 from jobs import CurrentJob
@@ -38,13 +39,13 @@ def trays(ams, external, model):
             active = str(ams.get("tray_now")) == str(index)
             present = bit("tray_exist_bits", index)
             reading = bit("tray_reading_bits", index)
-            kind = "AMS Lite" if model == "A1" else "AMS"
+            kind = "AMS Lite" if supports(model, "amsLite") else "AMS"
             item = material(tray, f"{kind} {uid+1} · {slot+1}", active)
             if reading:
                 item.update(status="reading", type=None, color=None, remaining=None)
             elif present is False and not active:
                 item.update(status="empty", type=None, color=None, remaining=None)
-            if model != "X2D" or not bit("tray_is_bbl_bits", index) or not item["type"]:
+            if not supports(model, "remaining") or not bit("tray_is_bbl_bits", index) or not item["type"]:
                 item["remaining"] = None
             result.append(item)
     for index, tray in enumerate(external):
@@ -88,9 +89,9 @@ def normalize(data, model=None):
                 actual,
                 number(chamber >> 16, 150) if chamber >> 16 else None,
             ]
-    if model == "A1":
+    if model and not supports(model, "chamber"):
         temps.pop("chamber", None)
-    if model == "X2D":
+    if supports(model, "dual"):
         for item in data.get("device", {}).get("extruder", {}).get("info", []):
             value = item.get("temp")
             if (

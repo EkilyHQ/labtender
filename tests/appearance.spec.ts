@@ -14,7 +14,9 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(mobile.locator(".pi-status:visible")).toHaveCount(0);
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("tab", { name: "看板外观" }).click();
-  const file = page.locator("input[type=file]");
+  const file = page
+    .getByRole("tabpanel", { name: "看板外观" })
+    .locator("input[type=file]");
   await file.setInputFiles({
     name: "bad.png",
     mimeType: "image/png",
@@ -125,7 +127,7 @@ test("mobile settings and appearance tab fit at the start of both transitions", 
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("tab", { name: "看板外观" }).click();
   await expect(page.getByRole("radiogroup")).toBeVisible();
-  for (const panel of ["main > .content", "#panel-2"]) {
+  for (const panel of ["main > .content", "#panel-3"]) {
     await expect(page.locator(panel)).toHaveCSS(
       "animation-play-state",
       "paused",

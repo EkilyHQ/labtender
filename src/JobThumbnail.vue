@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
 import PrinterArt from "./PrinterArt.vue";
-defineProps<{ base: string; model: string }>();
+defineProps<{ base: string; openFrame?: boolean }>();
 const state = ref("loading");
 let timer: number;
 function failed() {
@@ -12,7 +12,7 @@ onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
   <div class="thumbnail">
-    <PrinterArt v-if="state !== 'ready'" :openFrame="model === 'A1'" />
+    <PrinterArt v-if="state !== 'ready'" :openFrame="openFrame" />
     <img
       v-if="state !== 'unavailable'"
       v-show="state === 'ready'"

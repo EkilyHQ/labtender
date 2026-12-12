@@ -3,6 +3,8 @@
 import re
 import math
 
+from device_templates import supports
+
 FIELDS = {
     "spd_lvl",
     "spd_mag",
@@ -109,7 +111,7 @@ def readings(data, model, temps):
     if signal and -120 <= int(signal[1]) < 0:
         result["wifiDbm"] = int(signal[1])
     fans = {"part": "cooling_fan_speed", "hotend": "heatbreak_fan_speed"}
-    if model == "X2D":
+    if supports(model, "auxFans"):
         fans.update(aux="big_fan1_speed", chamber="big_fan2_speed")
     result["fanLevels"] = {
         key: n
@@ -118,7 +120,7 @@ def readings(data, model, temps):
     }
     tools = (
         objects(obj(obj(data.get("device")).get("nozzle")).get("info"))
-        if model == "X2D"
+        if supports(model, "dual")
         else []
     )
     if not tools:
@@ -165,7 +167,7 @@ def readings(data, model, temps):
     elif reading == 0 and present and done is not None and done & present == present:
         result["rfid"] = "读取完成"
     environment = []
-    if model == "X2D":
+    if supports(model, "amsEnvironment"):
         for unit in objects(ams.get("ams")):
             index = integer(unit.get("id"), 255)
             t = numeric(unit.get("temp"), 0.1, 100)

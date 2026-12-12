@@ -1,3 +1,4 @@
+import type { Reading } from "./templates";
 import type { Readings } from "./PrinterReadings.vue";
 type Tray = {
   status: string;
@@ -21,6 +22,17 @@ export type Device = {
   camera?: boolean | null;
   jobId?: string;
   kind?: string;
+  templateId: string;
+  templateName: string;
+  panels: string[];
+  cameraStream?: "mjpeg" | "fmp4";
+  openFrame?: boolean;
+  remainingSupported?: boolean;
+  manualExternal?: boolean;
+  categoryId?: string;
+  categoryLabel?: string;
+  interval?: number;
+  metrics?: Reading[];
   accepting?: boolean;
   queue?: number;
   jobsError?: boolean;
@@ -46,6 +58,7 @@ export type Device = {
   temperatures: Record<string, (number | null)[]>;
 };
 const labels: Record<string, string> = {
+  ONLINE: "在线",
   STOPPED: "已停止",
   IDLE: "空闲",
   RUNNING: "打印中",

@@ -10,6 +10,9 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await page.getByLabel("设备名称").fill("未保存的设备");
   await devices.focus();
   await page.keyboard.press("ArrowRight");
+  const templates = page.getByRole("tab", { name: "设备模板" });
+  await expect(templates).toBeFocused();
+  await templates.press("ArrowRight");
   const nodes = page.getByRole("tab", { name: "节点管理" });
   await expect(nodes).toBeFocused();
   await nodes.press("ArrowRight");
@@ -22,7 +25,7 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await expect(page.getByLabel("设备名称")).toHaveValue("未保存的设备");
   await devices.press("End");
   await expect(title).toHaveValue("未保存的外观");
-  await expect(page.locator("#panel-2")).toHaveCSS(
+  await expect(page.locator("#panel-3")).toHaveCSS(
     "animation-name",
     "reveal-panel",
   );
@@ -46,14 +49,16 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
 test("mobile device selection and reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 320, height: 760 });
-  await page.route("**/manage/devices", (route) =>
+  await page.route("**/manage/devices", async (route) =>
     route.fulfill({
       json: {
+        ...(await (await route.fetch()).json()),
         version: "demo",
         devices: [
           {
             id: "a",
             model: "A1",
+            templateId: "bambu-a1",
             name: "A1",
             host: "192.168.1.1",
             online: true,
@@ -62,6 +67,7 @@ test("mobile device selection and reduced motion", async ({ page }) => {
           {
             id: "mill",
             model: "Makera CNC",
+            templateId: "makera-cnc",
             name: "Mill",
             host: "192.168.1.2",
             enabled: true,
@@ -74,7 +80,9 @@ test("mobile device selection and reduced motion", async ({ page }) => {
   const mill = page.getByRole("button", { name: /Mill/ });
   await mill.click();
   await expect(page.getByLabel("设备名称")).toHaveValue("Mill");
-  await expect(page.getByText("访问码")).toHaveCount(0);
+  const editor = page.getByRole("tabpanel", { name: "设备管理" });
+  await expect(editor.getByText("访问码")).toHaveCount(0);
+  await expect(editor.locator('input[type="password"]')).toHaveCount(0);
   await expect(page.locator("main .content")).toHaveCSS(
     "animation-name",
     "none",
@@ -86,7 +94,7 @@ test("mobile device selection and reduced motion", async ({ page }) => {
   await page.getByRole("button", { name: "设备列表" }).click();
   await expect(mill).toBeFocused();
   await page.getByRole("tab", { name: "看板外观" }).click();
-  await expect(page.locator("#panel-2")).toHaveCSS("animation-name", "none");
+  await expect(page.locator("#panel-3")).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
 });
 

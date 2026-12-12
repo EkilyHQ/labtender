@@ -199,12 +199,3 @@ class Photo:
             )
             | (values if fresh else {})
         )
-
-
-def adapter(row, ca):
-    from printers import Printer
-    from cnc import CNC, CNC_MODEL
-
-    if row.get("model") == CNC_MODEL:
-        return CNC(row)
-    return Photo(row) if row.get("model") == MODEL else Printer(row, ca)
