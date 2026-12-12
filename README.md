@@ -70,11 +70,18 @@ curl http://127.0.0.1:8080/healthz
 - Smart 2 Pro 每 15 秒调用一次 IPP Get-Printer-Attributes。仅报告色带读数和介质规格，不估算剩余张数。
 - Makera CNC 仅监听 UDP 3333，按配置的源 IPv4 和报文中的地址匹配，10 秒无有效广播显示离线。广播未认证，仅作状态参考。不连接控制服务，不推断加工进度。
 
+## 看板外观与主机状态
+
+在有管理权限的「设置 → 看板外观」中可修改左上角名称、上传 Logo、预览和恢复默认。保存后所有看板同步更新。浏览器将图片转换为 128 × 128 像素，Pi 只保存转换后的 PNG 和名称。桌面侧栏左下角显示 Pi 状态，手机可在局域网设置页底部查看。
+
 ## 只读 API
+
+能访问看板的 Codex 环境可以直接用 HTTP 查询数据，例如 `curl -fsS http://lab.local:8080/api/v1/overview`。请将 lab.local 替换为已配置的主机名或 Pi 地址。目前没有内置 MCP 服务。
 
 | GET | 响应 |
 | --- | --- |
 | /healthz | 采集循环健康状态与在线设备数 |
+| /api/v1/branding | 看板名称、Logo 和版本标识 |
 | /api/v1/access | 当前连接是否可在看板内管理设备 |
 | /api/v1/overview | 全部设备、主机状态、采样时间、模拟标志 |
 | /api/v1/devices | 设备列表 |

@@ -2,18 +2,14 @@
 import { computed, ref } from "vue";
 import {
   Settings,
-  Activity,
   ChevronRight,
-  Cpu,
-  HardDrive,
-  MemoryStick,
   Moon,
   Sun,
-  Thermometer,
   Factory,
   Images,
   Box as Cube,
 } from "lucide-vue-next";
+import PiStatus from "./PiStatus.vue";
 import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
@@ -54,6 +50,7 @@ type Device = {
   temperatures: Record<string, (number | null)[]>;
 };
 type Snapshot = {
+  brandingRevision: string;
   system: {
     cpu: number;
     temperature: number | null;
@@ -130,19 +127,35 @@ const duration = (m: number | null) =>
   m == null
     ? "—"
     : (m >= 60 ? Math.floor(m / 60) + " 小时 " : "") + (m % 60) + " 分钟";
-const stats = computed(() => {
-  const s = data.value!.system;
-  return [
-    [Cpu, "CPU", s.cpu + "%"],
-    [Thermometer, "核心温度", (s.temperature ?? "—") + " °C"],
-    [MemoryStick, "内存", s.ram + "%", s.memoryMB + " MB"],
-    [HardDrive, "磁盘", s.disk + "%", s.diskGB + " GB"],
-  ] as const;
+const brand = ref({
+  name: "Labtender",
+  logo: null as string | null,
+  revision: "",
 });
+let loadingBrand = false;
+window.addEventListener("brand-saved", (e) => {
+  brand.value = (e as CustomEvent).detail;
+});
+async function syncBrand(revision: string) {
+  if (loadingBrand || brand.value.revision === revision) return;
+  loadingBrand = true;
+  const old = brand.value.revision;
+  try {
+    const r = await fetch("/api/v1/branding");
+    if (!r.ok) return;
+    const b = await r.json();
+    if (brand.value.revision === old) brand.value = b;
+  } catch {
+    /* Retry with the next snapshot. */
+  } finally {
+    loadingBrand = false;
+  }
+}
 let received = 0;
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
     data.value = v;
+    syncBrand(v.brandingRevision);
     received = Date.now();
     failure.value = false;
   }
@@ -259,7 +272,12 @@ function hint(p: Device) {
   <div class="shell" :class="{ dark }">
     <aside>
       <div class="brand">
-        <img src="/mark.svg" width="31" alt="" />Labtender
+        <img
+          :src="brand.logo || '/mark.svg'"
+          width="32"
+          height="32"
+          alt=""
+        /><span :title="brand.name">{{ brand.name }}</span>
       </div>
       <button
         class="navlink"
@@ -276,44 +294,46 @@ function hint(p: Device) {
       >
         <Settings />设置
       </button>
-      <div class="group" v-for="group in groups" :key="group.label">
-        <div class="caption row">
-          <component :is="group.icon" />{{ group.label
-          }}<span class="push">{{ group.devices?.length }}</span>
-        </div>
-        <button
-          v-for="p in group.devices"
-          :key="p.id"
-          class="navlink entry"
-          :class="{ chosen: selected === p.id }"
-          @click="show(p.id)"
-        >
-          <b>{{ p.name }}</b>
-          <div class="row">
-            <i :class="{ attention: issue(p) || failure }" />{{
-              failure ? "未知" : status(p)
-            }}<span class="push">{{ hint(p) }}</span>
+      <div class="device-nav">
+        <div class="group" v-for="group in groups" :key="group.label">
+          <div class="caption row">
+            <component :is="group.icon" />{{ group.label
+            }}<span class="push">{{ group.devices?.length }}</span>
           </div>
-          <div v-if="p.kind === '3d' && active(p) && !failure" class="track">
-            <div :style="{ width: (p.progress ?? 0) + '%' }" />
-          </div>
-        </button>
-      </div>
-      <div class="railhealth" v-if="data && !failure">
-        <div class="row">
-          <Activity />Raspberry Pi
-          <span class="push">{{ data.system.temperature ?? "—" }} °C</span>
-        </div>
-        <div class="row">
-          CPU {{ data.system.cpu }}%
-          <span class="push">内存 {{ data.system.ram }}%</span>
+          <button
+            v-for="p in group.devices"
+            :key="p.id"
+            class="navlink entry"
+            :class="{ chosen: selected === p.id }"
+            @click="show(p.id)"
+          >
+            <b>{{ p.name }}</b>
+            <div class="row">
+              <i :class="{ attention: issue(p) || failure }" />{{
+                failure ? "未知" : status(p)
+              }}<span class="push">{{ hint(p) }}</span>
+            </div>
+            <div v-if="p.kind === '3d' && active(p) && !failure" class="track">
+              <div :style="{ width: (p.progress ?? 0) + '%' }" />
+            </div>
+          </button>
         </div>
       </div>
-      <div class="railbottom">EKILY　/　LABTENDER　0.3</div>
+      <PiStatus
+        v-if="data && !failure"
+        class="sidebar-status"
+        :system="data.system"
+      />
     </aside>
     <main>
       <header class="row">
-        <b class="mobile">Labtender</b
+        <b class="mobile"
+          ><img
+            :src="brand.logo || '/mark.svg'"
+            width="24"
+            height="24"
+            alt=""
+          /><span>{{ brand.name }}</span></b
         ><span class="crumb"
           >实验室　 /　
           {{ settings ? "设置" : (current?.name ?? "总览") }}</span
@@ -334,7 +354,12 @@ function hint(p: Device) {
       </header>
       <div class="content">
         <template v-if="settings">
-          <Admin v-if="manage" embedded />
+          <template v-if="manage"
+            ><Admin embedded /><PiStatus
+              class="mobile-status"
+              v-if="data && !failure"
+              :system="data.system"
+          /></template>
           <section v-else-if="manage === null">正在检查管理权限…</section>
           <section v-else>
             此连接无法管理设备。请从实验室局域网打开看板。<button
@@ -505,24 +530,6 @@ function hint(p: Device) {
                 </template>
               </button>
             </div>
-            <section class="pi">
-              <div class="row">
-                <Activity />
-                <h3>Raspberry Pi</h3>
-                <span class="muted push"
-                  >已运行 {{ Math.floor(data.system.uptime / 86400) }} 天
-                  {{ Math.floor(data.system.uptime / 3600) % 24 }} 小时</span
-                >
-              </div>
-              <div class="stats">
-                <div v-for="[icon, label, value, unit] in stats" :key="label">
-                  <span><component :is="icon" />{{ label }}</span
-                  ><strong
-                    >{{ value }} <em>{{ unit }}</em></strong
-                  >
-                </div>
-              </div>
-            </section>
           </template>
           <template v-else>
             <div class="row title">

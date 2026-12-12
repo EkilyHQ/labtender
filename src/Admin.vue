@@ -4,6 +4,7 @@ defineProps<{ embedded?: boolean }>();
 const darkMode = () => window.matchMedia("(prefers-color-scheme:dark)").matches;
 import { Plus, Server, ShieldCheck } from "lucide-vue-next";
 import "./style.css";
+import BrandEditor from "./BrandEditor.vue";
 type Device = {
   id?: string;
   name: string;
@@ -126,6 +127,7 @@ onUnmounted(() => clearInterval(timer));
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
     <div :class="{ content: !embedded }">
+      <BrandEditor />
       <div class="row title">
         <h1>设备管理</h1>
         <button class="primary push" :disabled="busy" @click="select()">

@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from branding import DEFAULT, changed
 from cnc import CNC, CNC_MODEL
 from photo import adapter, Photo, MODEL
 
@@ -125,9 +126,41 @@ def management(config, printers, home, port, demo=False, *, dashboard_access=Non
         res.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         res.headers["Cache-Control"] = "no-store"
         res.headers["Content-Security-Policy"] = (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"
         )
         return res
+
+    @admin.get("/mark.svg")
+    def mark():
+        return FileResponse("dist/mark.svg")
+
+    @admin.get("/manage/branding")
+    def branding():
+        return config.get("branding", DEFAULT)
+
+    @admin.post("/manage/branding")
+    async def save_branding(req: Request):
+        if lock.locked():
+            raise HTTPException(409, "正在处理另一项操作，请稍后重试")
+        async with lock:
+            try:
+                if int(req.headers.get("content-length", "0")) > 96000:
+                    raise HTTPException(413, "图片数据过大")
+                data = await req.json()
+                old = branding()
+                if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+                    raise ValueError
+                if data.get("revision") != old["revision"]:
+                    raise HTTPException(409, "外观已在其他页面更改，请重新加载")
+                new = changed(old, data)
+                if not demo:
+                    persist(home / "config.json", config | {"branding": new})
+                config["branding"] = new
+                return new
+            except (KeyError, ValueError, TypeError):
+                raise HTTPException(400, "请检查图片和看板名称") from None
+            except OSError:
+                raise HTTPException(503, "保存失败，原外观已保留") from None
 
     @admin.get("/manage/devices")
     async def records():

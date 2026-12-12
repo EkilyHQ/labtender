@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from branding import DEFAULT
 from printers import normalize
 from photo import adapter, MODEL, Photo
 from cnc import CNC, CNC_MODEL
@@ -215,7 +216,13 @@ async def collect():
             if demo
             else metrics()
         )
-        sample = dict(system=system, devices=devices, demo=demo, timestamp=time.time())
+        sample = dict(
+            brandingRevision=config.get("branding", DEFAULT)["revision"],
+            system=system,
+            devices=devices,
+            demo=demo,
+            timestamp=time.time(),
+        )
         last_tick = time.monotonic()
         await asyncio.sleep(2)
 
@@ -247,7 +254,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.4.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -269,9 +276,14 @@ async def restrict(request: Request, call_next):
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+        "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
     )
     return response
+
+
+@app.get("/api/v1/branding")
+def branding():
+    return config.get("branding", DEFAULT)
 
 
 @app.get("/api/v1/access")

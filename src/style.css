@@ -57,7 +57,6 @@ aside {
 .badge,
 .temps,
 .swatches,
-.stats span,
 .tray,
 .summary,
 .icon {
@@ -108,17 +107,10 @@ svg {
 .navlink.chosen svg {
   color: #c3f994;
 }
-.caption,
-.railbottom {
+.caption {
   font-size: 12px;
   color: #91b0ab;
   padding: 24px 12px 7px;
-}
-.railbottom {
-  margin-top: auto;
-  font-size: 10px;
-  letter-spacing: 1px;
-  padding-bottom: 20px;
 }
 i {
   display: inline-block;
@@ -350,28 +342,6 @@ i.empty {
   font-weight: 550;
   font-size: 13px;
 }
-.pi {
-  margin-top: var(--gap);
-}
-.pi svg {
-  color: var(--green);
-}
-.stats {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 18px;
-  margin-top: 20px;
-}
-.stats span {
-  color: var(--sub);
-}
-.stats strong {
-  font-size: 22px;
-}
-.stats div + div {
-  border-left: 1px solid var(--line);
-  padding-left: 24px;
-}
 .camera {
   padding: 0;
   overflow: hidden;
@@ -502,18 +472,12 @@ p {
     gap: 8px;
     font-size: 13px;
   }
-  .railbottom {
-    letter-spacing: 0;
-  }
   section,
   .device {
     padding: 16px;
   }
   .temps strong {
     font-size: 16px;
-  }
-  .stats div + div {
-    padding-left: 12px;
   }
 }
 @media (max-width: 960px) {
@@ -547,9 +511,6 @@ p {
   .summary span + span {
     padding-left: 10px;
   }
-  .stats {
-    gap: 12px;
-  }
 }
 @media (max-width: 740px) {
   .grid,
@@ -568,13 +529,6 @@ p {
   .summary {
     width: 100%;
   }
-  .stats {
-    grid-template-columns: 1fr 1fr;
-  }
-  .stats div:nth-child(3) {
-    padding: 0;
-    border: none;
-  }
   .top {
     min-height: 94px;
   }
@@ -591,17 +545,13 @@ p {
   .stack .temps {
     padding-top: 10px;
   }
-  .stats strong {
-    font-size: 19px;
-  }
   .muted,
   .live,
   em,
   .progress span {
     font-size: 12px;
   }
-  .camera h3,
-  .pi h3 {
+  .camera h3 {
     font-size: 15px;
   }
   .camera .icon {
@@ -633,17 +583,11 @@ p {
   .temps {
     gap: 5px;
   }
-  .stats strong em {
-    display: block;
-  }
   .top h2 {
     font-size: 17px;
   }
   .summary b {
     font-size: 14px;
-  }
-  .pi .row svg {
-    display: none;
   }
 }
 .photo section > svg {
@@ -692,28 +636,6 @@ p {
   .device .progress b {
     font-size: 20px;
   }
-  .pi {
-    display: flex;
-    align-items: center;
-    gap: 22px;
-    padding: 15px 20px;
-    margin-top: 16px;
-  }
-  .pi .row {
-    flex-wrap: wrap;
-    max-width: 160px;
-    gap: 4px 9px;
-  }
-  .pi .push {
-    margin-left: 0;
-  }
-  .stats {
-    margin: 0;
-    flex: 1;
-  }
-  .stats strong {
-    font-size: 18px;
-  }
 }
 @media (min-width: 961px) {
   .shell:not(.management) {
@@ -747,8 +669,7 @@ p {
     font-weight: 550;
     color: #f4fcfa;
   }
-  .entry .row,
-  .railhealth .row {
+  .entry .row {
     font-size: 12px;
     margin-top: 6px;
     flex-wrap: wrap;
@@ -761,19 +682,6 @@ p {
   }
   .entry .track div {
     background: #9bdca9;
-  }
-  .railhealth {
-    margin-top: auto;
-    color: #c2d6d2;
-    padding: 16px 12px 2px;
-    border-top: 1px solid #ffffff24;
-  }
-  .railbottom {
-    margin-top: 0;
-    padding: 14px 12px 20px;
-  }
-  .railhealth .row:first-child {
-    font-size: 14px;
   }
   .grid:has(.device:nth-child(4)) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -788,9 +696,6 @@ p {
   }
   .device .top h2 {
     font-size: 17px;
-  }
-  .stats strong em {
-    display: block;
   }
   .workspace {
     grid-template-columns: minmax(0, 1fr) 285px;
@@ -835,5 +740,82 @@ aside > button.navlink + button.navlink {
   header small + .live {
     font-size: 0;
     gap: 0;
+  }
+}
+
+.brand img,
+.mobile img {
+  object-fit: contain;
+  flex: none;
+}
+.brand span,
+.mobile span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.mobile-status {
+  display: none;
+}
+@media (min-width: 961px) {
+  aside {
+    overflow: hidden;
+  }
+  aside > .navlink,
+  .brand {
+    flex: none;
+  }
+  .device-nav {
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #42635f transparent;
+    flex: 1;
+    min-height: 90px;
+    padding-bottom: 12px;
+  }
+  .sidebar-status {
+    flex: none;
+    margin: 10px 0 16px;
+  }
+}
+@media (min-width: 961px) and (max-height: 820px) {
+  .brand {
+    padding-block: 15px;
+  }
+  .caption {
+    padding-top: 13px;
+  }
+  .entry {
+    padding-block: 9px;
+  }
+}
+@media (min-width: 961px) and (max-height: 500px) {
+  aside {
+    overflow: auto;
+  }
+  .device-nav {
+    flex: none;
+  }
+}
+@media (max-width: 960px) {
+  header .mobile {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  header .live,
+  header small {
+    flex: none;
+  }
+  .mobile-status {
+    display: block;
+    margin: var(--gap) 0;
+  }
+}
+@media (max-width: 380px) {
+  header small {
+    padding-inline: 4px;
+    font-size: 10px;
   }
 }
