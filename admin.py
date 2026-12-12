@@ -1,4 +1,4 @@
-"""Loopback-only management for one collector process."""
+"""Shared device management for one collector process."""
 
 import asyncio
 import ipaddress
@@ -96,7 +96,7 @@ async def inspect_device(p, camera):
     )
 
 
-def management(config, printers, home, port, demo=False):
+def management(config, printers, home, port, demo=False, *, dashboard_access=None):
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = asyncio.Lock()
     version = uuid.uuid4().hex
@@ -105,12 +105,15 @@ def management(config, printers, home, port, demo=False):
         row.setdefault("enabled", True)
 
     @admin.middleware("http")
-    async def local_only(req: Request, call_next):
+    async def authorized(req: Request, call_next):
         host = req.headers.get("host")
-        if req.client.host != "127.0.0.1" or host not in (
-            f"localhost:{port}",
-            f"127.0.0.1:{port}",
-        ):
+        if tuple(req.scope["server"]) == ("127.0.0.1", port):
+            if req.client.host != "127.0.0.1" or host not in (
+                f"localhost:{port}",
+                f"127.0.0.1:{port}",
+            ):
+                return Response(status_code=403)
+        elif not dashboard_access or not dashboard_access(req):
             return Response(status_code=403)
         if req.method != "GET" and (
             req.headers.get("origin") != "http://" + host
@@ -119,6 +122,7 @@ def management(config, printers, home, port, demo=False):
         ):
             return Response(status_code=403)
         res = await call_next(req)
+        res.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         res.headers["Cache-Control"] = "no-store"
         res.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"

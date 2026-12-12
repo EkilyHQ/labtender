@@ -131,3 +131,78 @@ class Tests(unittest.TestCase):
             )
             self.assertEqual(action("remove", id=d["id"]).status_code, 200)
             self.assertEqual(get()["devices"], [])
+
+    def test_lan_management(self):
+        os.environ["LABTENDER_DEMO"] = "1"
+        import app
+
+        cfg = {
+            "lan": "192.168.1.0/24",
+            "interface": "eth0",
+            "hosts": ["lab.local"],
+            "devices": [],
+        }
+        lan = "http://192.168.1.10:8080"
+        tail = "http://100.64.0.1:8080"
+        service = management(cfg, [], None, 8081, True, dashboard_access=app.can_manage)
+        with patch.object(app, "config", cfg), patch.object(
+            app, "local", {"192.168.1.10": "eth0", "100.64.0.1": "tailscale0"}
+        ), patch.object(app, "peers", {"100.64.0.2"}):
+            with TestClient(
+                service, base_url=lan, client=("192.168.1.11", 4000)
+            ) as client:
+                self.assertEqual(client.get("/manage/devices").status_code, 403)
+                cfg["lan_management"] = True
+                r = client.get("/manage/devices")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(
+                    client.get(
+                        "/manage/devices", headers={"Host": "outside.invalid:8080"}
+                    ).status_code,
+                    403,
+                )
+                payload = dict(
+                    version=r.json()["version"],
+                    name="Test",
+                    model="Makera CNC",
+                    host="192.168.1.20",
+                )
+                for headers in [
+                    {"origin": "https://outside.invalid", "x-labtender": "manage"},
+                    {"origin": lan},
+                ]:
+                    self.assertEqual(
+                        client.post(
+                            "/manage/save", json=payload, headers=headers
+                        ).status_code,
+                        403,
+                    )
+                self.assertEqual(
+                    client.post(
+                        "/manage/save",
+                        json=payload,
+                        headers={"origin": lan, "x-labtender": "manage"},
+                    ).status_code,
+                    200,
+                )
+            for url, ip in [
+                (tail, "100.64.0.2"),
+                (lan, "100.64.0.2"),
+                (lan, "192.168.2.1"),
+            ]:
+                with TestClient(service, base_url=url, client=(ip, 4000)) as c:
+                    self.assertEqual(
+                        c.get(
+                            "/manage/devices",
+                            headers={"X-Forwarded-For": "192.168.1.11"},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        c.post(
+                            "/manage/save",
+                            json=payload,
+                            headers={"origin": url, "x-labtender": "manage"},
+                        ).status_code,
+                        403,
+                    )

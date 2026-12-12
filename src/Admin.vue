@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onUnmounted } from "vue";
+defineProps<{ embedded?: boolean }>();
 const darkMode = () => window.matchMedia("(prefers-color-scheme:dark)").matches;
 import { Plus, Server, ShieldCheck } from "lucide-vue-next";
 import "./style.css";
@@ -113,12 +114,18 @@ const timer = setInterval(() => {
 onUnmounted(() => clearInterval(timer));
 </script>
 <template>
-  <div class="shell management" :class="{ dark: darkMode() }">
-    <header class="row">
+  <div
+    :class="
+      embedded
+        ? 'inline-management'
+        : ['shell', 'management', { dark: darkMode() }]
+    "
+  >
+    <header v-if="!embedded" class="row">
       <Server />Labtender <small v-if="demo">模拟数据</small
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
-    <main class="content">
+    <div :class="{ content: !embedded }">
       <div class="row title">
         <h1>设备管理</h1>
         <button class="primary push" :disabled="busy" @click="select()">
@@ -260,7 +267,7 @@ onUnmounted(() => clearInterval(timer));
           </div>
         </section>
       </div>
-    </main>
+    </div>
   </div>
 </template>
 <style scoped>
@@ -387,6 +394,24 @@ select:disabled {
 }
 </style>
 <style scoped>
+.inline-management .workspace {
+  grid-template-columns: minmax(0, 1fr) clamp(305px, 27vw, 395px);
+}
+.inline-management td,
+.inline-management th {
+  padding: 14px 10px;
+}
+@media (max-width: 1170px) {
+  .inline-management .workspace {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 470px) {
+  .inline-management td,
+  .inline-management th {
+    padding: 10px 4px;
+  }
+}
 .model {
   display: block;
   margin-top: 3px;

@@ -72,6 +72,22 @@ def allowed(source, destination):
     return ip in ipaddress.ip_network(config["lan"])
 
 
+def can_manage(request: Request):
+    """Dashboard editing is opt-in and never inherited from tailnet read access."""
+    source = request.client.host
+    dest, port = request.scope["server"]
+    if config.get("lan_management") is not True or not allowed(source, dest):
+        return False
+    if ipaddress.ip_address(source).is_loopback:
+        names = {"localhost", "127.0.0.1"}
+    elif local.get(dest) == config.get("interface") and local.get(dest) != "tailscale0":
+        names = {dest, *config.get("hosts", [])}
+    else:
+        return False
+    host = request.headers.get("host", "").lower()
+    return host in {f"{name.lower()}:{port}" for name in names}
+
+
 def metrics():
     ram, disk = psutil.virtual_memory(), psutil.disk_usage("/")
     sensor = Path("/sys/class/thermal/thermal_zone0/temp")
@@ -140,7 +156,7 @@ def fixtures():
                 online=True,
                 connection="live",
                 updated=time.time(),
-                **normalize(patch, model)
+                **normalize(patch, model),
             )
         )
     result.append(
@@ -231,7 +247,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -256,6 +272,11 @@ async def restrict(request: Request, call_next):
         "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
     )
     return response
+
+
+@app.get("/api/v1/access")
+async def access(request: Request):
+    return {"manage": can_manage(request)}
 
 
 @app.get("/healthz")

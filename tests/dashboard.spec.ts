@@ -63,3 +63,41 @@ test("loopback device editor", async ({ page }) => {
   await page.getByText("移除设备").click();
   await expect(page.getByText("已移除")).toBeVisible();
 });
+
+for (const width of [320, 390, 1440]) {
+  test("dashboard settings " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "设备管理" })).toBeVisible();
+    await page.getByRole("button", { name: "添加设备" }).click();
+    await page.locator("select").selectOption("Makera CNC");
+    await page.getByLabel("设备名称").fill("Lab mill");
+    await page.getByLabel("IP 地址").fill("192.168.1.119");
+    await page.getByText("保存配置").click();
+    await expect(page.getByText("已保存")).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Lab mill" })).toBeVisible();
+    expect(
+      await page.evaluate(() => document.body.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+    page.once("dialog", (d) => d.accept());
+    await page.getByText("移除设备").click();
+    await expect(page.getByText("已移除")).toBeVisible();
+    await page
+      .getByRole("button", { name: width < 960 ? "返回总览" : "实验室总览" })
+      .click();
+    await expect(page.locator(".device")).toHaveCount(4);
+  });
+}
+test("read-only access hides settings and blocks deep links", async ({
+  page,
+}) => {
+  await page.route("**/api/v1/access", (r) =>
+    r.fulfill({ json: { manage: false } }),
+  );
+  await page.goto("/#settings");
+  await expect(page.getByText(/此连接无法管理设备/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "设置" })).toHaveCount(0);
+  await expect(page.locator("form")).toHaveCount(0);
+});

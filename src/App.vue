@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  Settings,
   Activity,
   ChevronRight,
   Cpu,
@@ -13,6 +14,7 @@ import {
   Images,
   Box as Cube,
 } from "lucide-vue-next";
+import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
 import Camera from "./Camera.vue";
@@ -178,6 +180,20 @@ function eta(p: Device) {
         " ") + time(end.getTime() / 1000).slice(0, 5)
   );
 }
+const manage = ref<boolean | null>(null);
+const settings = computed(() => selected.value === "settings");
+async function permissions() {
+  try {
+    const r = await fetch("/api/v1/access", { cache: "no-store" });
+    manage.value = r.ok && (await r.json()).manage === true;
+  } catch {
+    manage.value = false;
+  }
+}
+permissions();
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) permissions();
+});
 function show(id = "") {
   location.hash = id ? encodeURIComponent(id) : "";
   selected.value = id;
@@ -245,8 +261,20 @@ function hint(p: Device) {
       <div class="brand">
         <img src="/mark.svg" width="31" alt="" />Labtender
       </div>
-      <button class="navlink" :class="{ chosen: !current }" @click="show()">
+      <button
+        class="navlink"
+        :class="{ chosen: !current && !settings }"
+        @click="show()"
+      >
         <LayoutDashboard />实验室总览
+      </button>
+      <button
+        v-if="manage"
+        class="navlink"
+        :class="{ chosen: settings }"
+        @click="show('settings')"
+      >
+        <Settings />设置
       </button>
       <div class="group" v-for="group in groups" :key="group.label">
         <div class="caption row">
@@ -281,21 +309,42 @@ function hint(p: Device) {
           <span class="push">内存 {{ data.system.ram }}%</span>
         </div>
       </div>
-      <div class="railbottom">EKILY　/　LABTENDER　0.2</div>
+      <div class="railbottom">EKILY　/　LABTENDER　0.3</div>
     </aside>
     <main>
       <header class="row">
         <b class="mobile">Labtender</b
-        ><span class="crumb">实验室　 /　 {{ current?.name ?? "总览" }}</span
+        ><span class="crumb"
+          >实验室　 /　
+          {{ settings ? "设置" : (current?.name ?? "总览") }}</span
         ><small v-if="data?.demo">模拟数据</small>
         <span v-if="data && !failure" class="live push"
           ><i />实时更新 · {{ time(data.timestamp) }}</span
-        ><button class="icon" aria-label="切换主题" @click="theme">
+        ><button
+          v-if="manage"
+          class="icon mobile-settings"
+          :aria-label="settings ? '返回总览' : '设置'"
+          @click="show(settings ? '' : 'settings')"
+        >
+          <ArrowLeft v-if="settings" /><Settings v-else />
+        </button>
+        <button class="icon" aria-label="切换主题" @click="theme">
           <Sun v-if="dark" /><Moon v-else />
         </button>
       </header>
       <div class="content">
-        <section v-if="failure" role="alert">
+        <template v-if="settings">
+          <Admin v-if="manage" embedded />
+          <section v-else-if="manage === null">正在检查管理权限…</section>
+          <section v-else>
+            此连接无法管理设备。请从实验室局域网打开看板。<button
+              @click="show()"
+            >
+              返回总览
+            </button>
+          </section>
+        </template>
+        <section v-else-if="failure" role="alert">
           看板连接中断，正在尝试重新连接…
         </section>
         <section v-else-if="!data">正在获取设备状态…</section>

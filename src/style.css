@@ -808,3 +808,32 @@ p {
     display: block;
   }
 }
+aside > button.navlink + button.navlink {
+  margin-top: 4px;
+}
+.mobile-settings {
+  display: none;
+}
+@media (max-width: 960px) {
+  .mobile-settings {
+    display: flex;
+  }
+}
+@media (max-width: 385px) {
+  header .live {
+    font-size: 0;
+    gap: 0;
+  }
+  header .live i {
+    display: block;
+  }
+}
+@media (max-width: 440px) {
+  header small {
+    white-space: nowrap;
+  }
+  header small + .live {
+    font-size: 0;
+    gap: 0;
+  }
+}
