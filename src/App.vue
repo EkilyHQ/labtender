@@ -6,6 +6,7 @@ import {
   WifiLow,
   WifiZero,
   Menu,
+  X,
   Settings,
   ChevronRight,
   Moon,
@@ -40,6 +41,7 @@ import JobThumbnail from "./JobThumbnail.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
 import "./style.css";
+import "./sidebar.css";
 type Snapshot = {
   brandingRevision: string;
   system: {
@@ -244,18 +246,25 @@ function toggleGroup(kind: string) {
     );
   } catch {}
 }
+const overview = computed(
+  () => !category.value && !current.value && !settings.value && !library.value,
+);
+function entryStatus(p: Device) {
+  if (failure.value) return "未知";
+  const label = status(p);
+  return p.online && p.kind === "3d" && active(p) && p.progress != null
+    ? label + " " + p.progress + "%"
+    : label;
+}
 function hint(p: Device) {
-  if (failure.value) return "看板已断开";
-  if (!p.online) return "上次上报 " + time(p.updated);
+  if (failure.value) return "";
+  if (!p.online) return p.updated ? "上次上报 " + time(p.updated) : "暂无上报";
   if (p.kind === "cnc") return "上报 " + time(p.updated);
   if (p.kind === "photo")
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
-  if (p.state === "PAUSE" && !p.errors.length && p.progress != null)
-    return p.progress + "%";
-  if (p.state === "RUNNING")
-    return (p.progress ?? "—") + "%" + (eta(p) ? " · " + eta(p) + " 完成" : "");
-  if (p.state === "FAILED") return "";
-  return p.errors.length ? "有异常" : p.state === "FINISH" ? "任务已结束" : "";
+  const finish = eta(p);
+  if (finish) return finish + " 完成";
+  return p.state !== "FAILED" && p.errors.length ? "有异常" : "";
 }
 </script>
 <template>
@@ -268,33 +277,50 @@ function hint(p: Device) {
           height="32"
           alt=""
         /><span :title="brand.name">{{ brand.name }}</span>
+        <button
+          v-if="mobile"
+          class="close-nav push"
+          aria-label="关闭菜单"
+          @click="closeNav"
+        >
+          <X />
+        </button>
       </div>
-      <button
-        class="navlink"
-        :class="{ chosen: !category && !current && !settings && !library }"
-        @click="show()"
-      >
-        <LayoutDashboard />实验室总览
-      </button>
-      <button
-        class="navlink"
-        :class="{ chosen: library }"
-        @click="show('materials')"
-      >
-        <Spool />耗材库
-      </button>
-      <button
-        class="navlink"
-        :class="{ chosen: settings }"
-        @click="show('settings')"
-      >
-        <Settings />设置
-      </button>
-      <div class="device-nav">
+      <nav class="primary-nav" aria-label="主导航">
+        <button
+          class="navlink"
+          :class="{ chosen: overview }"
+          :aria-current="overview ? 'page' : undefined"
+          @click="show()"
+        >
+          <LayoutDashboard />实验室总览
+        </button>
+        <button
+          class="navlink"
+          :class="{ chosen: library }"
+          :aria-current="library ? 'page' : undefined"
+          @click="show('materials')"
+        >
+          <Spool />耗材库
+        </button>
+      </nav>
+      <div v-if="data && groups.length" class="device-heading">
+        <span>设备</span>
+        <span v-if="failure">看板已断开</span>
+        <span v-else
+          >{{ data.devices.filter((p) => p.online).length }} /
+          {{ data.devices.length }} 在线</span
+        >
+      </div>
+      <nav class="device-nav" aria-label="按类型浏览设备">
         <div class="group" v-for="group in groups" :key="group.label">
           <div
             class="type-row"
-            :class="{ chosen: category?.kind === group.kind && !current }"
+            :class="{
+              chosen: category?.kind === group.kind && !current,
+              'contains-current':
+                folded[group.kind] && current?.kind === group.kind,
+            }"
           >
             <button
               class="row type-link"
@@ -305,7 +331,7 @@ function hint(p: Device) {
               @click="show(group.path)"
             >
               <component :is="group.icon" />{{ group.label
-              }}<span class="push">{{ group.devices.length }}</span>
+              }}<span class="type-count">{{ group.devices.length }}</span>
             </button>
             <button
               class="type-toggle"
@@ -327,11 +353,15 @@ function hint(p: Device) {
                 v-for="p in group.devices"
                 :key="p.id"
                 class="navlink entry"
-                :class="{ chosen: current?.id === p.id }"
+                :class="{
+                  chosen: current?.id === p.id,
+                  offline: !p.online || failure,
+                }"
+                :aria-current="current?.id === p.id ? 'page' : undefined"
                 @click="openDevice(p)"
               >
                 <b class="entry-name"
-                  ><span>{{ p.name }}</span>
+                  ><span :title="p.name">{{ p.name }}</span>
                   <span
                     v-if="p.online && !failure && p.readings?.wifiDbm != null"
                     class="signal push"
@@ -345,17 +375,20 @@ function hint(p: Device) {
                       aria-hidden="true"
                     /> </span
                 ></b>
-                <div class="row">
-                  <i
-                    :class="{
-                      attention: issue(p) || failure,
-                      neutral: !failure && neutral(p),
-                    }"
-                  />{{ failure ? "未知" : status(p)
-                  }}<span class="push">{{ hint(p) }}</span>
-                </div>
+                <span class="entry-meta">
+                  <span class="entry-state">
+                    <i
+                      :class="{
+                        attention: issue(p) || failure,
+                        neutral: !failure && neutral(p),
+                      }"
+                    />
+                    {{ entryStatus(p) }}
+                  </span>
+                  <span class="entry-hint">{{ hint(p) }}</span>
+                </span>
                 <div
-                  v-if="p.kind === '3d' && active(p) && !failure"
+                  v-if="p.kind === '3d' && p.online && active(p) && !failure"
                   class="track"
                 >
                   <div :style="{ width: (p.progress ?? 0) + '%' }" />
@@ -364,6 +397,16 @@ function hint(p: Device) {
             </div>
           </div>
         </div>
+      </nav>
+      <div class="nav-footer">
+        <button
+          class="navlink"
+          :class="{ chosen: settings }"
+          :aria-current="settings ? 'page' : undefined"
+          @click="show('settings')"
+        >
+          <Settings />设置
+        </button>
       </div>
     </aside>
     <PrinterDetail

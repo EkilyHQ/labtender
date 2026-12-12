@@ -157,3 +157,82 @@ test("empty type and disconnected overview stay scoped", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("alert")).toBeVisible();
 });
+
+test("sidebar separates navigation and scrolls devices independently", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1040, height: 604 });
+  const start = await page.evaluate(
+    () => new Date(2026, 11, 12, 23, 30).getTime() / 1000,
+  );
+  await page.route("**/api/v1/events", (route) => route.abort());
+  await page.route("**/api/v1/overview", async (route) => {
+    const data = await (await route.fetch()).json();
+    const first = data.devices[0];
+    data.timestamp = start;
+    Object.assign(first, {
+      minutes: 75,
+      name: "Bambu Lab A1 · 工作室三号机 · 窗边",
+    });
+    for (let i = 0; i < 8; i++)
+      data.devices.push({ ...first, id: "demo-" + i });
+    Object.assign(data.devices[3], {
+      online: false,
+      connection: "offline",
+      updated: null,
+    });
+    await route.fulfill({ json: data });
+  });
+  await page.goto("/#a1");
+  const side = page.locator("aside");
+  const list = side.locator(".device-nav");
+  const selected = side.locator('[aria-current="page"]');
+  const settings = side.getByRole("button", { name: "设置", exact: true });
+  await expect(selected).toHaveCount(1);
+  await expect(side.locator(".device-heading")).toContainText("11 / 12 在线");
+  await expect(selected.locator(".entry-state")).toContainText("打印中 68%");
+  await expect(selected.locator(".entry-hint")).toHaveText("12/13 00:45 完成");
+  await expect(side.locator(".entry.offline")).toContainText("暂无上报");
+  await expect(
+    side.locator(".entry.offline .signal, .entry.offline .track"),
+  ).toHaveCount(0);
+  const title = selected.locator(".entry-name span").first();
+  expect(await title.evaluate((el) => el.clientWidth >= el.scrollWidth)).toBe(
+    true,
+  );
+  const top = await settings.boundingBox();
+  await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await expect(side.locator(".entry.offline")).toBeInViewport();
+  await expect(selected).not.toBeInViewport();
+  await expect(side.getByText("实验室总览", { exact: true })).toBeInViewport();
+  expect(await settings.boundingBox()).toEqual(top);
+  expect(await list.evaluate((el) => el.scrollWidth)).toEqual(
+    await list.evaluate((el) => el.clientWidth),
+  );
+  await settings.click();
+  await expect(settings).toHaveAttribute("aria-current", "page");
+  await expect(selected).toHaveCount(1);
+});
+
+test("mobile sidebar can close in place and keeps its selected group discoverable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 660 });
+  await page.goto("/#x2d");
+  const side = page.locator("aside");
+  const menu = page.getByLabel("设备导航", { exact: true });
+  await menu.click();
+  const current = side.locator('.entry[aria-current="page"]');
+  await expect(current).toContainText("Bambu Lab X2D");
+  await side.getByLabel("收起3D 打印机").click();
+  await expect(side.locator(".contains-current")).toContainText("3D 打印机");
+  await side.getByRole("button", { name: "关闭菜单" }).click();
+  await expect(side).toBeHidden();
+  await expect(page).toHaveURL(/#x2d$/);
+  await menu.click();
+  await side.getByLabel("展开3D 打印机").press("Enter");
+  await expect(current).toBeInViewport();
+  await side.getByRole("button", { name: "设置", exact: true }).click();
+  await expect(side).toBeHidden();
+  await expect(page).toHaveURL(/#settings$/);
+});

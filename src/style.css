@@ -38,21 +38,7 @@
   grid-template-columns: 224px minmax(0, 1fr);
   --gap: 20px;
 }
-aside {
-  background: #112f2d;
-  color: white;
-  position: sticky;
-  top: 0;
-  height: 100dvh;
-  overflow: auto;
-  padding: 0 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.brand,
 .row,
-.navlink,
 .live,
 .badge,
 .temps,
@@ -63,12 +49,6 @@ aside {
   display: flex;
   align-items: center;
   gap: 9px;
-}
-.brand {
-  font-size: 21px;
-  font-weight: 650;
-  letter-spacing: -0.7px;
-  padding: 22px 12px 35px;
 }
 button,
 input,
@@ -91,21 +71,6 @@ svg {
   width: 18px;
   height: 18px;
   flex: none;
-}
-.navlink {
-  padding: 12px;
-  color: #c2d6d2;
-  border-radius: 7px;
-  gap: 12px;
-  overflow-wrap: anywhere;
-}
-.navlink.chosen,
-.navlink:hover {
-  color: #fff;
-  background: #27514b;
-}
-.navlink.chosen svg {
-  color: #c3f994;
 }
 i {
   display: inline-block;
@@ -266,9 +231,6 @@ small {
   color: var(--sub);
   background: color-mix(in srgb, var(--sub) 11%, transparent);
 }
-.entry i.neutral {
-  background: #bbced3;
-}
 .warn,
 .error {
   background: var(--amber);
@@ -332,28 +294,6 @@ small {
   font-size: 11px;
   white-space: nowrap;
 }
-.entry-name {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.entry-name .signal {
-  display: grid;
-  flex: none;
-}
-.entry-name .signal svg {
-  grid-area: 1/1;
-  width: 18px;
-  height: 18px;
-}
-.entry-name .signal-track {
-  opacity: 0.28;
-}
-
-.entry:not(.chosen) .signal {
-  color: #adccc4;
-}
-
 .temps div {
   flex: 1 0 auto;
 }
@@ -437,13 +377,6 @@ p {
     grid-template-columns: 185px minmax(0, 1fr);
     --gap: 14px;
   }
-  aside {
-    padding: 0 7px;
-  }
-  .navlink {
-    gap: 8px;
-    font-size: 13px;
-  }
   section,
   .device {
     padding: 16px;
@@ -455,9 +388,6 @@ p {
 @media (max-width: 960px) {
   .shell {
     display: block;
-  }
-  aside {
-    display: none;
   }
   .crumb {
     display: none;
@@ -599,28 +529,6 @@ p {
   }
 }
 @media (max-width: 960px) {
-  aside:popover-open {
-    display: block;
-    position: fixed;
-    inset: 0 auto 0 0;
-    margin: 0;
-    width: min(310px, 86vw);
-    height: 100dvh;
-    max-height: none;
-    padding: 0 12px 24px;
-    border: 0;
-    overscroll-behavior: contain;
-  }
-  aside::backdrop {
-    background: #081e1d66;
-  }
-  aside .navlink {
-    width: 100%;
-    font-size: 15px;
-  }
-  aside .brand {
-    padding-bottom: 16px;
-  }
   header .mobile {
     font-weight: 650;
     min-height: 40px;
@@ -629,131 +537,15 @@ p {
     display: none;
   }
 }
-.type-row {
-  display: flex;
-  align-items: center;
-  margin-top: 12px;
-  color: #a3c1bb;
-  font-size: 13px;
-  font-weight: 550;
-  border-radius: 7px;
-}
-.type-link {
-  padding: 0 10px 0 12px;
-  flex: 1;
-  min-height: 36px;
-  border-radius: 7px;
-}
-.type-row svg {
-  width: 16px;
-  height: 16px;
-}
-.type-row.chosen {
-  background: #27514b;
-  color: white;
-}
-.type-row.chosen .type-link svg {
-  color: #c3f994;
-}
-.type-row > .type-toggle {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 7px;
-}
-.type-link:hover,
-.type-row > .type-toggle:hover {
-  color: white;
-  background: #ffffff12;
-}
-.type-row > .type-toggle[aria-expanded="true"] svg {
-  transform: rotate(90deg);
-}
-.type-items {
-  display: grid;
-  grid-template-rows: 1fr;
-}
-.type-items > div {
-  min-height: 0;
-  overflow: hidden;
-}
-.type-items[inert] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-}
-.type-items .navlink:focus-visible {
-  outline-offset: -2px;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .type-items {
-    transition:
-      grid-template-rows 0.23s ease,
-      opacity 0.18s ease;
-  }
-  .type-row > .type-toggle svg {
-    transition: transform 0.2s ease;
-  }
-}
-@media (max-width: 960px) {
-  .type-link,
-  .type-row > .type-toggle {
-    min-height: 44px;
-  }
-  .type-row > .type-toggle {
-    width: 44px;
-  }
-}
 @media (min-width: 961px) {
   .shell:not(.management) {
     grid-template-columns: clamp(246px, 22vw, 340px) minmax(0, 1fr);
   }
-  aside {
-    padding: 0 16px;
-    gap: 0;
-  }
-  .navlink {
-    font-size: 15px;
-  }
-  .brand {
-    padding: 22px 12px 26px;
-  }
-}
-
-.entry {
-  display: block;
-  width: 100%;
-  padding: 12px;
-  margin: 3px 0;
-}
-.entry b {
-  font-size: 15px;
-  font-weight: 550;
-  color: #f4fcfa;
-}
-.entry .row {
-  font-size: 12px;
-  margin-top: 6px;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.entry .track {
-  height: 4px;
-  background: #ffffff24;
-  margin-top: 10px;
-}
-.entry .track div {
-  background: #9bdca9;
-}
-@media (min-width: 961px) {
   .grid:has(.device:nth-child(4)) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (min-width: 961px) and (max-width: 1140px) {
-  aside {
-    padding: 0 10px;
-  }
   .device {
     padding: 13px;
   }
@@ -769,9 +561,6 @@ p {
   .temps strong em {
     display: block;
   }
-}
-aside > button.navlink + button.navlink {
-  margin-top: 4px;
 }
 .mobile-settings {
   display: none;
@@ -800,49 +589,14 @@ aside > button.navlink + button.navlink {
   }
 }
 
-.brand img,
 .mobile img {
   object-fit: contain;
   flex: none;
 }
-.brand span,
 .mobile span {
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
-}
-@media (min-width: 961px) {
-  aside {
-    overflow: hidden;
-  }
-  aside > .navlink,
-  .brand {
-    flex: none;
-  }
-  .device-nav {
-    overflow-y: auto;
-    scrollbar-width: thin;
-    scrollbar-color: #42635f transparent;
-    flex: 1;
-    min-height: 90px;
-    padding-bottom: 12px;
-  }
-}
-@media (min-width: 961px) and (max-height: 820px) {
-  .brand {
-    padding-block: 15px;
-  }
-  .entry {
-    padding-block: 9px;
-  }
-}
-@media (min-width: 961px) and (max-height: 500px) {
-  aside {
-    overflow: auto;
-  }
-  .device-nav {
-    flex: none;
-  }
 }
 @media (max-width: 960px) {
   header .mobile {
@@ -867,9 +621,6 @@ aside > button.navlink + button.navlink {
 .shell :focus-visible {
   outline: 2px solid var(--green);
   outline-offset: 2px;
-}
-.shell aside :focus-visible {
-  outline-color: #b9efc9;
 }
 @keyframes reveal-panel {
   from {
@@ -910,16 +661,11 @@ aside > button.navlink + button.navlink {
       box-shadow 0.18s,
       transform 0.18s;
   }
-  .navlink svg,
   .icon svg {
     transition: transform 0.25s ease;
   }
-  .navlink.chosen:not(.entry) svg,
   header .icon:hover svg {
     transform: rotate(15deg);
-  }
-  .navlink:first-of-type.chosen svg {
-    transform: none;
   }
   .shell button:not(.device, .navlink, .icon) {
     transition:
