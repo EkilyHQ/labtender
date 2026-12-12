@@ -32,7 +32,7 @@ test("direct preview, top view, layers and camera", async ({ page }) => {
   ).toBeLessThanOrEqual(320);
   await page.locator("button.task-line").click();
   await expect(page.locator(".job")).toHaveCount(0);
-  await expect(page.getByRole("switch")).toBeVisible();
+  await expect(page.getByTitle("全屏查看")).toBeVisible();
 });
 test("file failures leave printer art and telemetry intact", async ({
   page,

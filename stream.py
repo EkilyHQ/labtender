@@ -1,4 +1,4 @@
-"""One H.264 key frame from Bambu RTSPS, interleaved TCP only."""
+"""H.264 access units from Bambu RTSPS, interleaved TCP only."""
 
 import base64
 import hashlib
@@ -11,7 +11,7 @@ def digest(text):
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
 
 
-def still(sock, printer):
+def video_frames(sock, printer):
     url = f"rtsps://{printer.host}:322/streaming/live/1"
     seq = 0
     session = ""
@@ -81,65 +81,105 @@ def still(sock, printer):
         if params:
             for param in params[1].split(","):
                 data.extend(prefix + base64.b64decode(param))
+        parameters = bytes(data)
+        data.clear()
+        started = False
+        keepalive = time.monotonic() + 20
+        timestamp = None
         key = False
         while len(data) < 4000000:
+            if time.monotonic() >= keepalive:
+                seq += 1
+                sock.sendall(
+                    f"OPTIONS {base}/ RTSP/1.0\r\nCSeq: {seq}\r\nSession: {session}\r\n\r\n".encode()
+                )
+                keepalive = time.monotonic() + 20
             header = read(4)
+            if header == b"RTSP":
+                stream.readline(4096)
+                length = 0
+                for _ in range(64):
+                    line = stream.readline(4096)
+                    if line == b"\r\n":
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                if not 0 <= length <= 65536:
+                    raise ValueError
+                read(length)
+                continue
             if header[0] != 36:
                 raise OSError("Unexpected RTSP data")
             packet = read(int.from_bytes(header[2:], "big"))
             if header[1] or len(packet) < 14:
                 continue
+            stamp = packet[4:8]
+            if timestamp != stamp:
+                timestamp = stamp
+                data.clear()
+                key = False
             pos = 12 + 4 * (packet[0] & 15)
             if packet[0] & 16:
                 pos += 4 + 4 * int.from_bytes(packet[pos + 2 : pos + 4], "big")
             nal = packet[pos:]
-            if len(nal) < 2:
+            if not nal:
                 continue
             kind = nal[0] & 31
-            if kind == 28:
+            if kind == 28 and len(nal) > 2:
                 kind = nal[1] & 31
-                if kind not in (5, 7, 8):
-                    continue
                 if nal[1] & 128:
                     data.extend(prefix + bytes([(nal[0] & 224) | kind]))
                 data.extend(nal[2:])
-            elif kind in (5, 7, 8):
-                data.extend(prefix + nal)
             elif kind == 24:
                 rest = nal[1:]
-                while len(rest) >= 3:
+                while rest:
                     size = int.from_bytes(rest[:2], "big")
+                    if not 0 < size <= len(rest) - 2:
+                        raise ValueError
                     key |= (rest[2] & 31) == 5
                     data.extend(prefix + rest[2 : 2 + size])
                     rest = rest[2 + size :]
+            elif 0 < kind < 24:
+                data.extend(prefix + nal)
+            else:
+                raise ValueError("Unexpected H264 payload")
             key |= kind == 5
-            if key and packet[1] & 128:
-                break
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-loglevel",
-                "error",
-                "-threads",
-                "2",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-frames:v",
-                "1",
-                "-threads",
-                "2",
-                "-q:v",
-                "4",
-                "-f",
-                "mjpeg",
-                "pipe:1",
-            ],
-            input=data,
-            capture_output=True,
-            timeout=7,
-        )
-        if not result.stdout.startswith(b"\xff\xd8"):
-            raise OSError("Frame decode failed")
-        return result.stdout
+            if packet[1] & 128:
+                started |= key
+                if started:
+                    yield (parameters if key else b"") + bytes(data), key
+                    deadline = time.monotonic() + 10
+                data.clear()
+                key = False
+        raise OSError("Oversize access unit")
+
+
+def decode(data):
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-threads",
+            "2",
+            "-q:v",
+            "4",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ],
+        input=data,
+        capture_output=True,
+        timeout=7,
+    )
+    if not result.stdout.startswith(b"\xff\xd8"):
+        raise OSError("Frame decode failed")
+    return result.stdout

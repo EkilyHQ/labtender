@@ -1,41 +1,65 @@
 import { expect, test } from "@playwright/test";
-
-test("camera can pause without pausing telemetry or disabling manual refresh", async ({
+test("single continuous JPEG feed, zoom, retry and teardown", async ({
   page,
 }) => {
-  const requests: string[] = [];
   await page.route("**/api/v1/events", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const response = await r.fetch();
     await r.fulfill({ json: { ...(await response.json()), demo: false } });
   });
-  await page.route("**/snapshot?*", (r) => {
-    requests.push(new URL(r.request().url()).search);
-    return r.fulfill({
-      path: "public/mark.svg",
-      contentType: "image/svg+xml",
-      headers: { "x-captured-at": String(Date.now() / 1000) },
-    });
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    let starts = 0;
+    window.fetch = async (input, opts) => {
+      if (!String(input).endsWith("/live")) return original(input, opts);
+      document.body.dataset.starts = String(++starts);
+      if (starts === 1) return new Response(null, { status: 503 });
+      const canvas = document.createElement("canvas");
+      const jpeg = await (
+        await new Promise<Blob>((resolve) =>
+          canvas.toBlob((b) => resolve(b!), "image/jpeg"),
+        )
+      ).arrayBuffer();
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            const emit = () => {
+              c.enqueue(
+                new TextEncoder().encode(
+                  "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                    jpeg.byteLength +
+                    "\r\n\r\n",
+                ),
+              );
+              c.enqueue(new Uint8Array(jpeg));
+              c.enqueue(new Uint8Array([13, 10]));
+            };
+            emit();
+            const interval = setInterval(emit, 300);
+            opts?.signal?.addEventListener("abort", () => {
+              clearInterval(interval);
+              c.close();
+              document.body.dataset.stopped = "yes";
+            });
+          },
+        }),
+      );
+    };
   });
   await page.goto("/#a1");
-  const toggle = page.getByRole("switch", { name: "自动刷新" });
-  await expect(toggle).toBeChecked();
-  const frame = page.locator(".frame img");
-  await expect(frame).toBeVisible();
-  const original = await frame.getAttribute("src");
-  await toggle.click();
-  await expect(toggle).not.toBeChecked();
-  await page.waitForTimeout(5300);
-  expect(requests).toEqual(["?manual=false"]);
-  await expect(frame).toHaveAttribute("src", original!);
-  await page.getByTitle("刷新画面").click();
-  await expect(frame).not.toHaveAttribute("src", original!);
-  expect(requests).toEqual(["?manual=false", "?manual=true"]);
-  await page.reload();
-  await expect(toggle).not.toBeChecked();
-  await expect(page.getByText("点击刷新按钮获取画面")).toBeVisible();
-  expect(requests).toHaveLength(2);
-  await toggle.click();
-  await expect(frame).toBeVisible();
-  expect(requests.at(-1)).toBe("?manual=false");
+  const camera = page.locator(".camera");
+  await expect(camera.locator(".frame").getByText(/重连/)).toBeVisible();
+  await expect(camera.getByRole("switch")).toHaveCount(0);
+  await expect(camera.getByTitle("刷新画面")).toHaveCount(0);
+  const image = camera.locator(".frame img");
+  await expect(image).toBeVisible({ timeout: 8000 });
+  const first = await image.getAttribute("src");
+  await expect(image).not.toHaveAttribute("src", first!);
+  await camera.getByTitle("全屏查看").click();
+  await expect(page.getByRole("dialog").locator("img")).toBeVisible();
+  await page.getByLabel("放大", { exact: true }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("body")).toHaveAttribute("data-starts", "2");
+  await page.goto("/#materials");
+  await expect(page.locator("body")).toHaveAttribute("data-stopped", "yes");
 });

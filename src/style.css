@@ -366,6 +366,7 @@ i.empty {
 .frame:disabled {
   opacity: 1;
 }
+.frame video,
 .frame img,
 .frame > svg {
   width: 100%;
@@ -412,6 +413,7 @@ i.empty {
   height: calc(100% - 56px);
   touch-action: pan-x pan-y pinch-zoom;
 }
+.viewport canvas,
 .viewport img,
 .viewport svg {
   object-fit: contain;

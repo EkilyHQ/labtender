@@ -366,7 +366,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.8.1", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.9.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -388,7 +388,7 @@ async def restrict(request: Request, call_next):
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+        "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
     )
     return response
 
@@ -424,6 +424,34 @@ def detail(device_id: str):
         if device["id"] == device_id:
             return device
     raise HTTPException(404)
+
+
+@app.get("/api/v1/devices/{device_id}/live")
+async def live(device_id: str, request: Request):
+    p = next(
+        (p for p in printers if p.info["id"] == device_id and isinstance(p, Printer)),
+        None,
+    )
+    if not p:
+        raise HTTPException(404)
+    stopping = getattr(app.state, "stopping", lambda: False)
+
+    def valid():
+        return (
+            not stopping()
+            and healthy()
+            and p in printers
+            and allowed(request.client.host, request.scope["server"][0])
+            and p.connected
+            and time.time() - p.updated < 45
+        )
+
+    if not valid():
+        raise HTTPException(503)
+    mime = (
+        "video/mp4" if p.model == "X2D" else "multipart/x-mixed-replace; boundary=frame"
+    )
+    return StreamingResponse(p.camera.live(valid), media_type=mime)
 
 
 @app.get("/api/v1/devices/{device_id}/snapshot")
