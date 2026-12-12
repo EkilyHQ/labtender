@@ -16,6 +16,7 @@ import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
+import PhotoTasks from "./PhotoTasks.vue";
 import PrintTask from "./PrintTask.vue";
 import JobThumbnail from "./JobThumbnail.vue";
 import PrinterReadings, { type Readings } from "./PrinterReadings.vue";
@@ -38,6 +39,8 @@ type Device = {
   kind?: string;
   accepting?: boolean;
   queue?: number;
+  jobsError?: boolean;
+  photoJobs?: { task: string; state: string; format: string }[];
   ribbon?: number;
   media?: string;
   resolution?: string;
@@ -696,24 +699,34 @@ function hint(p: Device) {
                 <p class="muted">仅读取局域网状态广播。</p>
               </section>
             </div>
-            <div v-else-if="current.kind === 'photo'" class="workspace photo">
-              <section>
-                <PhotoArt />
-                <h3>照片打印机</h3>
-                <p>
-                  {{
-                    current.online
-                      ? current.message || status(current)
-                      : "设备未连接"
-                  }}
-                </p>
-                <p v-for="e in current.errors" :key="e" class="error">
-                  {{ e }}
-                </p>
-              </section>
+            <div
+              v-else-if="current.kind === 'photo'"
+              class="workspace printer-workspace"
+            >
+              <PhotoTasks
+                :key="current.id"
+                :device="current.id"
+                :jobs="current.photoJobs"
+                :online="current.online"
+                :error="current.jobsError"
+                :printing="current.state === 'RUNNING'"
+              />
               <div class="stack">
                 <section>
                   <h3>打印队列</h3>
+                  <p v-if="!current.online" class="error">设备未连接</p>
+                  <p
+                    v-else-if="
+                      current.message &&
+                      !['Ready', 'Printing'].includes(current.message)
+                    "
+                    class="muted"
+                  >
+                    {{ current.message }}
+                  </p>
+                  <p v-for="e in current.errors" :key="e" class="error">
+                    {{ e }}
+                  </p>
                   <div class="tray">
                     接收任务<b class="push">{{
                       current.accepting == null

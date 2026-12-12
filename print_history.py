@@ -79,9 +79,19 @@ class History:
               task TEXT NOT NULL,identity TEXT,state TEXT NOT NULL,first REAL NOT NULL,
               seen REAL NOT NULL,ended REAL,progress REAL,layer INTEGER,layers INTEGER,
               errors TEXT,slice TEXT,open INTEGER NOT NULL DEFAULT 1);
-             CREATE UNIQUE INDEX IF NOT EXISTS current_print ON prints(device) WHERE open=1;
+
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
             """)
+            # The one-open-task constraint applies only to 3D printers.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if "format" not in {r[1] for r in db.execute("PRAGMA table_info(prints)")}:
+                    db.execute("ALTER TABLE prints ADD COLUMN format TEXT")
+                    db.execute("DROP INDEX IF EXISTS current_print")
+                db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS current_print
+                    ON prints(device) WHERE open=1 AND format IS NULL""")
+                db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS photo_identity
+                    ON prints(device,identity) WHERE format IS NOT NULL""")
             self.db = db
         return self.db
 
@@ -102,13 +112,52 @@ class History:
                 self.retry = time.monotonic() + 30
 
     @staticmethod
+    def apply_photo(db, event):
+        stamp = event["first"]
+        device = event["device"]
+        missing = {row[0] for row in db.execute(
+            "SELECT identity FROM prints WHERE device=? AND open=1 AND format IS NOT NULL",
+            (device,),
+        )}
+        for job in sorted(event["photoJobs"], key=lambda j: j["first"] or j["ended"] or stamp):
+            missing.discard(job["identity"])
+            old = db.execute(
+                "SELECT * FROM prints WHERE device=? AND identity=? AND format IS NOT NULL",
+                (device, job["identity"]),
+            ).fetchone()
+            values = job | dict(
+                printer=event["printer"], device=device, seen=stamp,
+                first=job["first"] or job["ended"] or stamp,
+            )
+            if old is None:
+                db.execute("""INSERT INTO prints
+                    (device,printer,task,identity,state,first,seen,ended,open,format,errors)
+                    VALUES(:device,:printer,:task,:identity,:state,:first,:seen,:ended,:open,:format,'[]')""",
+                    values)
+            elif old["state"] not in ENDED or not old["task"] or not old["format"]:
+                if old["state"] in ENDED and job["open"]:
+                    continue
+                if (old["state"] == job["state"]
+                        and not any(job[k] and not old[k] for k in ("task", "format", "ended"))):
+                    continue
+                db.execute("""UPDATE prints SET state=:state,open=:open,seen=:seen,
+                    ended=coalesce(:ended,ended),task=coalesce(nullif(:task,''),task),
+                    format=coalesce(nullif(:format,''),format) WHERE id=:id""",
+                    values | dict(id=old["id"]))
+        for uid in missing:
+            db.execute("""UPDATE prints SET open=0,state='UNKNOWN'
+                WHERE device=? AND identity=? AND format IS NOT NULL""", (device, uid))
+
+    @staticmethod
     def apply(db, event):
+        if "photoJobs" in event:
+            return History.apply_photo(db, event)
         state = event["state"]
         active = state in ACTIVE
         if active and not event["task"]:
             return
         old = db.execute(
-            "SELECT * FROM prints WHERE device=? AND open=1", (event["device"],)
+            "SELECT * FROM prints WHERE device=? AND open=1 AND format IS NULL", (event["device"],)
         ).fetchone()
         if old:
             changed = (event["task"] and old["task"] != event["task"]) or (
@@ -173,6 +222,8 @@ class History:
             for row in result[:limit]:
                 item = dict(row)
                 item.pop("identity")
+                if item["format"] is None:
+                    item.pop("format")
                 item["open"] = bool(item["open"])
                 if item["open"] and item["device"] not in online:
                     item["state"] = "OFFLINE"
@@ -185,6 +236,11 @@ class History:
 def collect(printers):
     batch = []
     for p in printers:
+        if hasattr(p, "drain_jobs"):
+            batch_event = p.drain_jobs()
+            if batch_event is not None:
+                batch.append(batch_event)
+            continue
         if not hasattr(p, "events"):
             continue
         with p.lock:

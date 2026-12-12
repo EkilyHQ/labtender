@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { ChevronDown, FileBox } from "lucide-vue-next";
-const props = defineProps<{ device: string; active: boolean }>();
+import { ChevronDown, FileBox, FileImage } from "lucide-vue-next";
+const props = defineProps<{
+  device: string;
+  active: boolean;
+  photo?: boolean;
+  revision?: string;
+}>();
 type Entry = {
   id: number;
   task: string;
+  format?: string;
   state: string;
   open: boolean;
   first: number;
@@ -67,10 +73,7 @@ async function load(append = false) {
     if (!c.signal.aborted) busy.value = false;
   }
 }
-watch(
-  () => props.active,
-  () => load(),
-);
+watch([() => props.active, () => props.revision], () => load());
 onMounted(() => {
   load();
   interval = window.setInterval(() => {
@@ -90,8 +93,13 @@ onBeforeUnmount(() => {
   >
     <details>
       <summary>
-        <FileBox class="file" />
-        <b class="name">{{ r.task }}</b>
+        <FileImage v-if="photo" class="file" /><FileBox v-else class="file" />
+        <b class="name"
+          >{{ r.task || "未命名任务"
+          }}<small v-if="photo && r.format">{{
+            r.format.split("/").pop()?.toUpperCase()
+          }}</small></b
+        >
         <span class="result" :class="r.state"
           >{{ titles[r.state] || "未知"
           }}<span v-if="r.progress != null"> · {{ r.progress }}%</span></span
@@ -101,13 +109,16 @@ onBeforeUnmount(() => {
       </summary>
       <div class="more">
         <div>
-          首次记录<b>{{ date(r.first) }}</b>
+          {{ photo ? "创建或首次记录" : "首次记录" }}<b>{{ date(r.first) }}</b>
         </div>
         <div>
           {{ r.ended ? "结束上报" : "最近记录"
           }}<b>{{ date(r.ended ?? r.seen) }}</b>
         </div>
-        <div>
+        <div v-if="photo">
+          文件格式<b>{{ r.format || "未上报" }}</b>
+        </div>
+        <div v-else>
           最后层数<b>{{ r.layer ?? "—" }} / {{ r.layers ?? "—" }} 层</b>
         </div>
         <template v-if="r.slice">
@@ -153,6 +164,15 @@ summary::-webkit-details-marker {
 summary:hover,
 details[open] {
   background: var(--bg);
+}
+.name small {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--sub);
+  background: var(--bg);
+  padding: 2px 5px;
+  border-radius: 4px;
 }
 .name,
 .more b {

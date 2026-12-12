@@ -212,6 +212,7 @@ def fixtures():
             updated=time.time(),
             state="IDLE",
             message="Ready",
+            photoJobs=[],
             errors=[],
             queue=0,
             accepting=True,
@@ -381,6 +382,18 @@ async def lifespan(app):
                     ),
                 ]
             )
+        history.record([dict(
+            device="photo", printer="Princiao Smart 2 Pro", first=demo_since,
+            photoJobs=[
+                dict(identity=f"sample-{i}", task=task, format=fmt, state=state,
+                     first=demo_since-3600*i, ended=demo_since-3600*i+68, open=False)
+                for i, (task, fmt, state) in enumerate([
+                    ("海岸日落.jpg", "image/jpeg", "FINISH"),
+                    ("工作室合影", "image/urf", "CANCELLED"),
+                    ("春日花园.jpg", "image/jpeg", "FINISH"),
+                ], 1)
+            ],
+        )])
     for printer in printers:
         printer.start()
     task = asyncio.create_task(collect())
@@ -596,7 +609,7 @@ async def print_records(
     before: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(20, ge=1, le=100),
 ):
-    online = {d["id"] for d in sample["devices"] if d["online"]}
+    online = {d["id"] for d in sample["devices"] if d["online"] and not d.get("jobsError")}
     try:
         result = await asyncio.to_thread(
             history.page, online, device, q.strip(), before, limit
