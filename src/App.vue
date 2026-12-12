@@ -699,7 +699,9 @@ function hint(p: Device) {
                 </section>
               </div>
               <PrintTask
-                :key="current.jobId || current.id"
+                :key="current.id"
+                :device="current.id"
+                :active="active(current)"
                 :base="current.jobId ? jobUrl(current) : undefined"
                 :layer="current.layer"
               >

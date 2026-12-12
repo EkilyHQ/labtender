@@ -9,3 +9,4 @@ artifacts/
 *.key
 config.json
 .DS_Store
+print-history.sqlite3*

@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { ref, nextTick } from "vue";
+import { ref, nextTick, watch } from "vue";
 import { ChevronDown, FileBox } from "lucide-vue-next";
+import PrintHistory from "./PrintHistory.vue";
 import JobPreview from "./JobPreview.vue";
-defineProps<{ base?: string; layer: number | null }>();
+const props = defineProps<{
+  device: string;
+  active: boolean;
+  base?: string;
+  layer: number | null;
+}>();
 const expanded = ref(false);
+watch(
+  () => props.base,
+  () => (expanded.value = false),
+);
 const list = ref<HTMLElement>();
 async function toggle() {
   expanded.value = !expanded.value;
   if (!expanded.value) return;
   await nextTick();
-  const el = list.value;
+  const el = list.value?.querySelector("li");
   if (el && el.getBoundingClientRect().bottom > innerHeight) {
     el.scrollIntoView({
       block: "start",
@@ -24,7 +34,7 @@ async function toggle() {
   <section ref="list" class="task-list">
     <h3>打印任务</h3>
     <ul>
-      <li>
+      <li v-if="active">
         <component
           :is="base ? 'button' : 'div'"
           class="task-line"
@@ -40,6 +50,7 @@ async function toggle() {
           <JobPreview v-if="expanded" :base="base" :layer="layer" />
         </div>
       </li>
+      <PrintHistory :device="device" :active="active" />
     </ul>
     <slot name="issues" />
   </section>

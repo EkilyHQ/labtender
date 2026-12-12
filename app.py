@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import signal
+import sqlite3
 import socket
 import subprocess
 import time
@@ -10,10 +11,11 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import psutil
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Query, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+import print_history
 from branding import DEFAULT
 from materials import Inventory, record
 from printers import normalize, Printer
@@ -23,6 +25,7 @@ from cnc import CNC, CNC_MODEL
 home = Path.home() / ".config/labtender"
 demo = os.getenv("LABTENDER_DEMO") == "1"
 demo_since = time.time()
+history = print_history.History(":memory:" if demo else home / "print-history.sqlite3")
 inventory = Inventory(None if demo else home / "materials.json")
 config = {} if demo else json.loads((home / "config.json").read_text())
 printers = [
@@ -262,6 +265,9 @@ async def collect():
             for printer, row in zip(printers, devices):
                 if isinstance(printer, Printer):
                     printer.job.observe(printer, row)
+            events = print_history.collect(printers)
+            if events or history.error:
+                await asyncio.to_thread(history.record, events)
         read_materials(devices)
         if inventory.due():
             await asyncio.to_thread(inventory.flush)
@@ -291,6 +297,45 @@ async def collect():
 
 @asynccontextmanager
 async def lifespan(app):
+    if demo and history.db is None:
+        for i, (device, task, state) in enumerate(
+            [
+                ("a1", "抽屉分隔板", "FINISH"),
+                ("x2d", "线材架", "FINISH"),
+                ("a1", "插槽测试件", "FAILED"),
+                ("a1", "收纳盒底座", "FINISH"),
+                ("a1", "Gridfinity · 模块收纳盒", "RUNNING"),
+            ]
+        ):
+            first = demo_since - 3600 * (16 - 3 * i)
+            event = dict(
+                device=device,
+                printer="Bambu Lab " + device.upper(),
+                task=task,
+                state="RUNNING",
+                identity=None,
+                first=first,
+                seen=first,
+                progress=0,
+                layer=0,
+                layers=200,
+                errors=[],
+            )
+            history.record(
+                [
+                    event,
+                    event
+                    | dict(
+                        first=first + 3600,
+                        seen=first + 3600,
+                        state=state,
+                        progress=100 if state == "FINISH" else 68,
+                        layer=200 if state == "FINISH" else 136,
+                        errors=["打印失败，请检查打印机"] if state == "FAILED" else [],
+                        slice=dict(plate=1, grams=38.2, filename=task + ".gcode.3mf"),
+                    ),
+                ]
+            )
     for printer in printers:
         printer.start()
     task = asyncio.create_task(collect())
@@ -314,10 +359,12 @@ async def lifespan(app):
         for printer in printers:
             printer.stop()
         inventory.flush()
+        if not demo:
+            await asyncio.to_thread(history.record, print_history.collect(printers))
 
 
 app = FastAPI(
-    title="Labtender", version="0.6.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.7.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -455,6 +502,22 @@ async def job(device_id: str, job_id: str, part: str = "info"):
     return Response(
         image, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"}
     )
+
+
+@app.get("/api/v1/print-history")
+async def print_records(
+    device: str = "",
+    q: str = Query("", max_length=128),
+    before: int = Query(0, ge=0, le=2**63 - 1),
+    limit: int = Query(20, ge=1, le=100),
+):
+    online = {d["id"] for d in sample["devices"] if d["online"]}
+    try:
+        return await asyncio.to_thread(
+            history.page, online, device, q.strip(), before, limit
+        )
+    except sqlite3.Error:
+        raise HTTPException(503, "暂时无法读取打印历史") from None
 
 
 @app.get("/api/v1/materials")

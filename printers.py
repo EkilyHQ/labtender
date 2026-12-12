@@ -9,6 +9,7 @@ from threading import Lock
 import paho.mqtt.client as mqtt
 from camera import Camera
 from jobs import CurrentJob
+from print_history import Events
 from materials import Reports
 
 
@@ -143,6 +144,7 @@ class Printer:
         self.camera = Camera(self)
         self.job = CurrentJob()
         self.reports = Reports()
+        self.events = Events()
         self.job_generation = 0
         self.host = config["host"]
         self.ca, self.code = ca, config["code"]
@@ -190,6 +192,8 @@ class Printer:
                 self.job_generation = getattr(self, "job_generation", 0) + 1
                 if not hasattr(self, "reports"):
                     self.reports = Reports()
+                if not hasattr(self, "events"):
+                    self.events = Events()
                 self.reports.slots.clear()
                 self.connected = True
                 self.refresh()
@@ -246,6 +250,9 @@ class Printer:
                             "total_layer_num",
                             "gcode_file",
                             "subtask_name",
+                            "task_id",
+                            "subtask_id",
+                            "lan_task_id",
                             "print_error",
                             "hms",
                         )
@@ -258,6 +265,7 @@ class Printer:
                 normalized = normalize(merged, self.model)
                 self.data = merged
                 self.updated = time.time()
+                self.events.put(self.info, normalized, merged, self.updated)
                 self.reports.update(
                     self.info["id"],
                     patch,
