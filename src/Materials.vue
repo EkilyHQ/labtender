@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onBeforeUnmount } from "vue";
+import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import {
   Search,
   Spool,
@@ -82,21 +82,24 @@ const format = new Intl.DateTimeFormat("zh-CN", {
 });
 const time = (t: number) => format.format(t * 1000);
 const category = ref("");
-const types = computed(() =>
-  Array.from(new Set(rows.value.map((r) => r.type))).sort(),
+const filters = ["全部", "3D 打印机", "照片打印机"];
+const selectedRows = computed(() =>
+  filter.value === "3D 打印机"
+    ? rolls.value
+    : filter.value === "照片打印机"
+      ? ribbons.value
+      : rows.value,
 );
-const filters = ["全部", "当前", "历史", "有估算"];
+const types = computed(() =>
+  Array.from(new Set(selectedRows.value.map((r) => r.type))).sort(),
+);
+watch(types, (options) => {
+  if (category.value && !options.includes(category.value)) category.value = "";
+});
 const visible = computed(() =>
-  rows.value
+  selectedRows.value
     .filter((r) => {
-      if (
-        (category.value && r.type !== category.value) ||
-        (filter.value === "当前" && !r.loaded) ||
-        (filter.value === "历史" && r.loaded) ||
-        (filter.value === "有估算" &&
-          (r.kind === "ribbon" || r.remaining === null))
-      )
-        return false;
+      if (category.value && r.type !== category.value) return false;
       return [
         r.name,
         r.type,
@@ -154,7 +157,7 @@ const groups = computed(() => {
     </button>
   </div>
   <div class="toolbar">
-    <div class="filters" role="group" aria-label="筛选耗材">
+    <div class="filters" role="group" aria-label="按打印机类型筛选耗材">
       <button
         v-for="name in filters"
         :key="name"
@@ -495,8 +498,9 @@ input {
     width: 100%;
   }
   .filters button {
-    flex: 1;
-    padding: 8px;
+    flex: 1 0 auto;
+    padding: 8px 5px;
+    text-align: center;
   }
 }
 .toggle-group {
