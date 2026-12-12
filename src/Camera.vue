@@ -47,7 +47,14 @@ async function connect() {
   try {
     const response = await fetch(
       "/api/v1/devices/" + encodeURIComponent(props.id) + "/live",
-      { signal: c.signal, cache: "no-store" },
+      {
+        signal: c.signal,
+        cache: "no-store",
+        headers: {
+          Accept:
+            props.model === "X2D" ? "video/mp4" : "application/octet-stream",
+        },
+      },
     );
     if (!response.ok || !response.body || c.signal.aborted) throw Error();
     if (props.model === "X2D") {

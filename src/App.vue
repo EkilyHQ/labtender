@@ -17,6 +17,7 @@ import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
 import PrintTask from "./PrintTask.vue";
 import JobThumbnail from "./JobThumbnail.vue";
+import PrinterReadings, { type Readings } from "./PrinterReadings.vue";
 import Camera from "./Camera.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
@@ -30,6 +31,8 @@ type Tray = {
   active: boolean;
 };
 type Device = {
+  readings?: Readings;
+  camera?: boolean | null;
   jobId?: string;
   kind?: string;
   accepting?: boolean;
@@ -119,6 +122,13 @@ const jobUrl = (p: Device) =>
   "/api/v1/devices/" + encodeURIComponent(p.id) + "/job/" + p.jobId;
 const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
+function speed(p: Device) {
+  const value = p.readings?.speed;
+  if (!value || !active(p)) return "";
+  return [value.mode, value.percent != null ? value.percent + "%" : null]
+    .filter(Boolean)
+    .join(" ");
+}
 const issue = (p: Device) =>
   !p.online ||
   p.accepting === false ||
@@ -502,6 +512,11 @@ function hint(p: Device) {
                     <div class="row">
                       <b>{{ p.progress ?? "—" }}%</b
                       ><span
+                        class="speed-mode"
+                        v-if="speed(p)"
+                        title="打印速度模式与倍率"
+                        >{{ speed(p) }}</span
+                      ><span
                         >{{ p.layer ?? "—" }} / {{ p.layers ?? "—" }} 层</span
                       ><span class="push">{{
                         eta(p) ? "预计 " + eta(p) + " 完成" : status(p)
@@ -674,7 +689,14 @@ function hint(p: Device) {
                         v-if="t.active"
                         >使用中</small
                       >
-                      <div class="muted">{{ t.label }}</div>
+                      <div class="muted">
+                        {{ t.label
+                        }}{{
+                          current.model === "X2D" && t.label.startsWith("外置")
+                            ? " · 手动配置"
+                            : ""
+                        }}
+                      </div>
                     </div>
                     <em v-if="current.model !== 'A1'" class="push">{{
                       t.status === "empty"
@@ -686,6 +708,12 @@ function hint(p: Device) {
                   </div>
                 </section>
               </div>
+              <PrinterReadings
+                v-if="current.online && current.readings"
+                :key="'readings-' + current.id"
+                :info="current.readings"
+                :camera="current.camera"
+              />
               <PrintTask
                 :key="current.id"
                 :device="current.id"
@@ -704,6 +732,11 @@ function hint(p: Device) {
                   ><div class="task-progress">
                     <div class="row">
                       <b>{{ current.progress ?? "—" }}%</b
+                      ><span
+                        class="speed-mode"
+                        v-if="speed(current)"
+                        title="打印速度模式与倍率"
+                        >{{ speed(current) }}</span
                       ><span class="push"
                         >第 {{ current.layer ?? "—" }} /
                         {{ current.layers ?? "—" }} 层</span

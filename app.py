@@ -127,6 +127,19 @@ def fixtures():
     for index, model in enumerate(("A1", "X2D")):
         patch = dict(
             gcode_state="RUNNING" if not index else "IDLE",
+            spd_lvl=2,
+            spd_mag=100,
+            wifi_signal="-58dBm",
+            stg_cur=0,
+            nozzle_type="hardened_steel",
+            nozzle_diameter="0.4",
+            cooling_fan_speed=8,
+            heatbreak_fan_speed=12,
+            ams_status=768,
+            lights_report=[dict(node="chamber_light", mode="on")],
+            ipcam=dict(ipcam_record="disable", timelapse="disable", resolution="1080p"),
+            upgrade_state=dict(status="IDLE"),
+            hms=[],
             nozzle_temper=218 if not index else 26,
             nozzle_target_temper=220 if not index else 0,
             bed_temper=60 if not index else 25,
@@ -141,7 +154,16 @@ def fixtures():
                 mc_remaining_time=42,
             )
         else:
-            patch.update(chamber_temper=28)
+            patch.update(
+                chamber_temper=28,
+                big_fan1_speed="0",
+                big_fan2_speed="0",
+                device=dict(
+                    nozzle=dict(
+                        info=[dict(id=i, diameter=0.4, type="HS01") for i in (0, 1)]
+                    )
+                ),
+            )
         colors = (
             ["FEAA43FF", "253848FF", "77C8AEFF", "F3EFE5FF"]
             if not index
@@ -149,9 +171,14 @@ def fixtures():
         )
         patch["ams"] = dict(
             tray_now="0" if not index else "255",
+            tray_reading_bits="0",
+            tray_read_done_bits="f",
+            tray_exist_bits="f" if not index else "7",
             ams=[
                 dict(
                     id="0",
+                    temp="29.2" if index else "0.0",
+                    humidity_raw="37" if index else None,
                     tray=[
                         dict(
                             id=str(i),
@@ -383,7 +410,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.10.0",
+    version="0.11.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -468,10 +495,18 @@ async def live(device_id: str, request: Request):
 
     if not valid():
         raise HTTPException(503)
-    mime = (
-        "video/mp4" if p.model == "X2D" else "multipart/x-mixed-replace; boundary=frame"
+    # WebKit handles multipart/x-mixed-replace internally, hiding the frame
+    # bytes from fetch(). Keep the native MJPEG representation for other clients.
+    mime = "multipart/x-mixed-replace; boundary=frame"
+    if p.model == "X2D":
+        mime = "video/mp4"
+    elif request.headers.get("accept") == "application/octet-stream":
+        mime = "application/octet-stream"
+    return StreamingResponse(
+        p.camera.live(valid),
+        media_type=mime,
+        headers={"Vary": "Accept", "X-Content-Type-Options": "nosniff"},
     )
-    return StreamingResponse(p.camera.live(valid), media_type=mime)
 
 
 @app.get("/api/v1/devices/{device_id}/snapshot")

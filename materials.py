@@ -100,7 +100,7 @@ class Reports:
         self.pending = {}
         self.slots = {}
 
-    def update(self, device, patch, data, items, stamp):
+    def update(self, device, patch, data, items, stamp, model=None):
         ams = patch.get("ams") or {}
         external = "vir_slot" in patch or "vt_tray" in patch
         if "ams" not in ams and not external and "tray_exist_bits" not in ams:
@@ -116,6 +116,9 @@ class Reports:
         for item, t in zip(items, raw):
             label = item["label"]
             if label.startswith("外置"):
+                if model == "X2D":
+                    self.slots.pop(label, None)
+                    continue
                 if not external:
                     continue
             elif "ams" not in ams:
@@ -195,6 +198,15 @@ class Inventory:
     def response(self):
         items, ribbons = [], []
         for k, r in self.rows.items():
+            # Old untagged X2D external presets were never physical sightings.
+            # Leave the private file intact and preserve previously identified spools.
+            if (
+                r.get("model") == "X2D"
+                and r.get("slot", "").startswith("外置")
+                and not r.get("identified")
+                and r.get("remainingAt") is None
+            ):
+                continue
             target = ribbons if r.get("kind") == "ribbon" else items
             target.append(r | dict(loaded=k in self.loaded))
         return dict(error=self.error, items=items, ribbons=ribbons)

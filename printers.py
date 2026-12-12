@@ -11,6 +11,7 @@ from camera import Camera
 from jobs import CurrentJob
 from print_history import Events
 from materials import Reports
+from telemetry import FIELDS, readings
 
 
 def number(value, maximum=1000000):
@@ -111,6 +112,7 @@ def normalize(data, model=None):
         errors.insert(0, "打印失败，请检查打印机")
     return dict(
         state=state,
+        readings=readings(data, model, temps),
         task=data.get("subtask_name") or data.get("gcode_file"),
         progress=number(data.get("mc_percent"), 100),
         layer=number(data.get("layer_num")),
@@ -208,25 +210,28 @@ class Printer:
     def receive(self, client, userdata, msg):
         try:
             patch = json.loads(msg.payload).get("print")
-            if not isinstance(patch, dict) or not patch.keys() & {
-                "gcode_state",
-                "ams",
-                "mc_percent",
-                "nozzle_temper",
-                "bed_temper",
-                "hms",
-                "print_error",
-                "layer_num",
-                "mc_remaining_time",
-                "vir_slot",
-                "vt_tray",
-                "device",
-                "subtask_name",
-                "total_layer_num",
-                "chamber_temper",
-                "nozzle_target_temper",
-                "bed_target_temper",
-            }:
+            if not isinstance(patch, dict) or not patch.keys() & (
+                FIELDS
+                | {
+                    "gcode_state",
+                    "ams",
+                    "mc_percent",
+                    "nozzle_temper",
+                    "bed_temper",
+                    "hms",
+                    "print_error",
+                    "layer_num",
+                    "mc_remaining_time",
+                    "vir_slot",
+                    "vt_tray",
+                    "device",
+                    "subtask_name",
+                    "total_layer_num",
+                    "chamber_temper",
+                    "nozzle_target_temper",
+                    "bed_target_temper",
+                }
+            ):
                 return
             with self.lock:
                 previous = self.data
@@ -244,6 +249,9 @@ class Printer:
                         for k, v in previous.items()
                         if k
                         not in (
+                            "stg_cur",
+                            "mc_print_sub_stage",
+                            "gcode_file_prepare_percent",
                             "mc_percent",
                             "mc_remaining_time",
                             "layer_num",
@@ -258,6 +266,9 @@ class Printer:
                         )
                     }
                 merged = previous | patch
+                for key in ("ipcam", "upgrade_state"):
+                    if isinstance(patch.get(key), dict):
+                        merged[key] = (previous.get(key) or {}) | patch[key]
                 if "device" in patch:
                     merged["device"] = (self.data.get("device") or {}) | patch["device"]
                 if "ams" in patch:
@@ -272,6 +283,7 @@ class Printer:
                     merged,
                     normalized["materials"],
                     self.updated,
+                    model=self.model,
                 )
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return

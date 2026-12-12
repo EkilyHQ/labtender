@@ -12,6 +12,8 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
     let starts = 0;
     window.fetch = async (input, opts) => {
       if (!String(input).endsWith("/live")) return original(input, opts);
+      document.body.dataset.accept =
+        new Headers(opts?.headers).get("accept") ?? "";
       document.body.dataset.starts = String(++starts);
       if (starts === 1) return new Response(null, { status: 503 });
       const canvas = document.createElement("canvas");
@@ -53,6 +55,10 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
   await expect(camera.getByTitle("刷新画面")).toHaveCount(0);
   const image = camera.locator(".frame img");
   await expect(image).toBeVisible({ timeout: 8000 });
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-accept",
+    "application/octet-stream",
+  );
   const first = await image.getAttribute("src");
   await expect(image).not.toHaveAttribute("src", first!);
   await camera.getByTitle("全屏查看").click();

@@ -88,11 +88,17 @@ curl http://127.0.0.1:8080/healthz
 
 ## 耗材库
 
-打开 `/#materials` 查看线材和照片打印机色带，可按「全部」「3D 打印机」「照片打印机」切换，再按材料类型筛选、按系列展开。自启用起，Pi 自动记录已识别的线材，不回填此前未保存的读数。色带单独分组，按有有效上报的设备计数，同一台换带后更新原记录。设备离线或读数无效时保留最后一次上报和时间。线材优先使用耗材 UUID，其次使用标签 UID，通过摘要识别同一卷，不在 API 或记录文件保留原始标签。没有可用标签时按设备、槽位、规格及颜色归类，外置配置不代表已装入实物。历史表示当前未识别到，不能据此判断是否用完。
+打开 `/#materials` 查看线材和照片打印机色带，可按「全部」「3D 打印机」「照片打印机」切换，再按材料类型筛选、按系列展开。自启用起，Pi 自动记录已识别的线材，不回填此前未保存的读数。色带单独分组，按有有效上报的设备计数，同一台换带后更新原记录。设备离线或读数无效时保留最后一次上报和时间。线材优先使用耗材 UUID，其次使用标签 UID，通过摘要识别同一卷，不在 API 或记录文件保留原始标签。没有可用标签时按设备、槽位、规格及颜色归类，X2D 外置槽仅在设备详情展示手动配置，不新增耗材记录。此前无标签且无余量估算的 X2D 外置配置从列表和计数中排除，保留私有文件中的原记录。历史表示当前未识别到，不能据此判断是否用完。
 
 `firstSeen` 和 `lastSeen` 表示首次和最近识别。仅受支持的 X2D AMS 有效上报会更新 `remaining`、`remainingAt` 和 `remainingSource`。同一卷转到 A1 时保留最后一次可靠估算、时间和来源，无可靠估算时为 null。估算不根据任务用量推算。
 
 运行账户私有文件 `~/.config/labtender/materials.json` 独立于设备配置。新增、位置或余量变化会及时保存，仅时间变动时最多每五分钟落盘一次，正常退出时保存。断电可能丢失最近尚未落盘的时间变化。前端每 10 秒刷新，也可以手动刷新。
+
+## 设备参数
+
+3D 打印机的进度旁显示设备上报的速度档位和倍率，不推算喷头瞬时速度。展开「设备参数」可查看阶段、换料步骤、喷嘴、风扇档位、供料、信号、灯光、打印机录像设置及升级状态。机内录像开关来自打印机，Labtender 不录制画面。风扇按设备档位展示，AMS Lite 不显示温湿度。仅在可核实的换料阶段显示子步骤，维护信息以设备健康提示为准，不计算保养日期。
+
+公开设备数据的 `readings` 仅含筛选和规范化后的读数。未上报或无法确定的参数省略。字段映射参考 [Bambu Studio](https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/DeviceManager.cpp)、[Bambu Printer Manager 协议参考](https://synman.github.io/bambu-printer-manager/mqtt-protocol-reference/)、[AMS 字段资料](https://github.com/ClusterM/open-bamboo-networking/blob/master/research/12.01.03-fields-ams.md) 与 [Bambuddy](https://github.com/maziggy/bambuddy/blob/main/backend/app/services/bambu_mqtt.py)。
 
 ## 打印任务
 
@@ -124,7 +130,7 @@ Pi 使用已验证的打印机身份和现有访问码。A1 从隐式 FTPS 读�
 | /api/v1/overview | 全部设备、主机状态、采样时间、模拟标志 |
 | /api/v1/devices | 设备列表 |
 | /api/v1/devices/{id} | 单设备，未知 ID 返回 404 |
-| /api/v1/devices/{id}/live | 仅适用在线 3D 打印机，A1 返回 multipart MJPEG，X2D 返回分段 video/mp4 |
+| /api/v1/devices/{id}/live | 仅适用在线 3D 打印机，A1 默认返回 multipart MJPEG，网页以 `Accept: application/octet-stream` 获取同样的分帧字节以兼容 WebKit，X2D 返回分段 video/mp4 |
 | /api/v1/devices/{id}/snapshot | 按需 JPEG，采集时间见 X-Captured-At，仅适用 3D 打印机 |
 | /api/v1/devices/{id}/job/{jobId} | 用总览中当前设备的 jobId 获取文件名、盘号、大小、摘要与可用的切片估算 |
 | /api/v1/devices/{id}/job/{jobId}/cover | 模型图 |
