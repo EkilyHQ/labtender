@@ -57,7 +57,6 @@ async function toggle() {
 </template>
 <style scoped>
 .task-list {
-  grid-column: 1/-1;
   scroll-margin-top: 12px;
   padding: 0;
   container-type: inline-size;
@@ -76,7 +75,7 @@ li,
 }
 .task-line {
   display: grid;
-  grid-template-columns: auto minmax(0, 1.3fr) minmax(170px, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1.3fr) minmax(225px, 1fr) auto auto;
   gap: 22px;
   align-items: center;
   padding: 15px 21px;
@@ -124,7 +123,7 @@ button[aria-expanded="true"] {
 :slotted(.error) {
   margin: 8px 20px 16px;
 }
-@container (max-width:670px) {
+@container (max-width:740px) {
   .task-line {
     padding: 13px 15px;
     grid-template-columns: auto 1fr auto;

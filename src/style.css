@@ -207,6 +207,9 @@ em,
 .workspace {
   grid-template-columns: minmax(0, 1fr) clamp(310px, 27vw, 410px);
 }
+.printer-workspace {
+  align-items: start;
+}
 .stack,
 .device {
   display: flex;
