@@ -9,8 +9,6 @@ import {
   X,
   Settings,
   ChevronRight,
-  Moon,
-  Sun,
   Factory,
   Images,
   Box as Cube,
@@ -19,13 +17,14 @@ import { Spool } from "lucide-vue-next";
 import Materials from "./Materials.vue";
 import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
+import { dark } from "./theme";
+import ThemePicker from "./ThemePicker.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
 import PhotoTasks from "./PhotoTasks.vue";
 import PrinterDetail from "./PrinterDetail.vue";
 import {
   type Device,
-  temp,
   status,
   jobUrl,
   active,
@@ -34,8 +33,6 @@ import {
   neutral,
   deviceMessages,
   time,
-  trayText,
-  temps,
 } from "./devices";
 import JobThumbnail from "./JobThumbnail.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
@@ -58,15 +55,6 @@ type Snapshot = {
   timestamp: number;
 };
 const data = ref<Snapshot>();
-const dark = ref(
-  localStorage.theme
-    ? localStorage.theme === "dark"
-    : matchMedia("(prefers-color-scheme:dark)").matches,
-);
-function theme() {
-  dark.value = !dark.value;
-  localStorage.theme = dark.value ? "dark" : "light";
-}
 const failure = ref(false);
 const selected = ref("");
 const brand = ref({
@@ -277,6 +265,9 @@ function hint(p: Device) {
           height="32"
           alt=""
         /><span :title="brand.name">{{ brand.name }}</span>
+        <small v-if="data?.demo && !mobile && current?.kind !== '3d'"
+          >模拟数据</small
+        >
         <button
           v-if="mobile"
           class="close-nav push"
@@ -413,35 +404,22 @@ function hint(p: Device) {
       v-if="data && !failure && current?.kind === '3d'"
       :device="current"
       :demo="data.demo"
-      :dark="dark"
-      :timestamp="data.timestamp"
       :eta="eta(current)"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
-      @theme="theme"
       @back="back"
     />
     <main v-else>
-      <header class="row">
+      <header v-if="mobile" class="row">
         <button class="mobile" aria-label="设备导航" popovertarget="navigation">
           <Menu /><img
             :src="brand.logo || '/mark.svg'"
             width="24"
             height="24"
             alt=""
-          /><span>{{ brand.name }}</span></button
-        ><span class="crumb"
-          >实验室　 /　
-          {{
-            library
-              ? "耗材库"
-              : settings
-                ? "设置"
-                : (current?.name ?? category?.label ?? "总览")
-          }}</span
-        ><small v-if="data?.demo">模拟数据</small>
-        <span v-if="data && !failure" class="live push"
-          ><i />实时更新 · {{ time(data.timestamp) }}</span
-        ><button
+          /><span>{{ brand.name }}</span>
+        </button>
+        <small v-if="data?.demo">模拟数据</small>
+        <button
           class="icon mobile-settings"
           :aria-label="library ? '返回总览' : '耗材库'"
           @click="show(library ? '' : 'materials')"
@@ -454,9 +432,6 @@ function hint(p: Device) {
         >
           <ArrowLeft v-if="settings" /><Settings v-else />
         </button>
-        <button class="icon" aria-label="切换主题" @click="theme">
-          <Sun v-if="dark" /><Moon v-else />
-        </button>
       </header>
       <div class="content" :key="selected" :class="{ overview: !selected }">
         <Materials v-if="library" :offline="failure" />
@@ -465,9 +440,10 @@ function hint(p: Device) {
           <section v-else-if="manage === null">正在检查管理权限…</section>
           <template v-else
             ><div class="row title">
-              <h1>节点管理</h1>
-              <span class="muted">只读</span>
+              <h1>设置</h1>
+              <span class="muted">节点只读</span>
             </div>
+            <ThemePicker />
             <NodePanel active
           /></template>
         </template>
@@ -513,6 +489,7 @@ function hint(p: Device) {
             <div class="grid">
               <button
                 class="device"
+                :class="{ 'printer-card': p.kind === '3d' }"
                 v-for="p in visibleDevices"
                 :key="p.id"
                 @click="openDevice(p)"
@@ -634,30 +611,6 @@ function hint(p: Device) {
                           ? "等待下一次打印"
                           : status(p)
                     }}
-                  </div>
-                  <div class="temps">
-                    <div v-for="[key, pair] in temps(p)" :key="key">
-                      {{ temp[key]
-                      }}<strong
-                        >{{ pair[0] ?? "—" }}°
-                        <em v-if="pair[1] != null">/ {{ pair[1] }}°</em></strong
-                      >
-                    </div>
-                    <span v-if="!temps(p).length">暂无温度数据</span>
-                  </div>
-                  <div class="row foot">
-                    <div class="swatches">
-                      <i
-                        v-for="t in p.materials"
-                        :key="t.label"
-                        :class="{ used: t.active, empty: !t.color }"
-                        :title="t.label + ' ' + (t.type ?? trayText[t.status])"
-                        :style="{
-                          backgroundColor: t.color ? '#' + t.color : undefined,
-                        }"
-                      />
-                    </div>
-                    <span class="push">查看现场</span><ChevronRight />
                   </div>
                 </template>
               </button>

@@ -5,20 +5,44 @@ for (const width of [320, 390, 1360]) {
     await page.goto("/");
     await expect(page.locator(".device")).toHaveCount(4);
     await expect(page.getByText("68%", { exact: true })).toBeVisible();
-    await page.locator(".device").first().click();
+    await expect(
+      page.locator(
+        ".crumb, .live, .printer-card .temps, .printer-card .foot, .swatches",
+      ),
+    ).toHaveCount(0);
+    await expect(page.getByText("查看现场")).toHaveCount(0);
+    if (width > 960) await expect(page.locator("main > header")).toHaveCount(0);
+    const card = page.locator(".printer-card").first();
+    await expect(card.locator(".badge")).toBeVisible();
+    const layout = await card.evaluate((el) => {
+      const badge = el.querySelector(".badge")!;
+      return {
+        radius:
+          getComputedStyle(el).borderTopLeftRadius ===
+          getComputedStyle(badge).borderTopLeftRadius,
+        gap:
+          badge.getBoundingClientRect().top -
+          el.querySelector(".top")!.getBoundingClientRect().top,
+      };
+    });
+    expect(layout.radius).toBe(true);
+    expect(Math.abs(layout.gap)).toBeLessThan(1);
+    await card.click();
+    await expect(page.locator(".temperature-card .temps")).toContainText(
+      "218°",
+    );
     await expect(page.getByText("此设备不支持余量读取")).toBeVisible();
     await expect(page.locator(".tray")).toHaveCount(4);
     await expect(page.locator(".tray em")).toHaveCount(0);
     await page.getByTitle("全屏查看").click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "切换主题" }).click();
-    await expect(page.locator(".shell")).toHaveClass(/dark/);
+    await expect(page.getByRole("button", { name: "切换主题" })).toHaveCount(0);
+    await expect(page.locator(".printer-head")).not.toContainText("实时更新");
     expect(
       await page.evaluate(() => document.body.scrollWidth),
     ).toBeLessThanOrEqual(width);
-    const ts = await page.locator(".live").textContent();
-    await expect(page.locator(".live")).not.toHaveText(ts!, { timeout: 7000 });
+    await expect(page.locator(".task-progress")).toContainText("68%");
   });
 }
 test("empty and failed connection", async ({ page }) => {
@@ -103,4 +127,7 @@ test("read-only settings expose health without admin controls", async ({
   await expect(page.getByText("局域网地址")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "设置" })).toHaveCount(1);
   await expect(page.locator("form")).toHaveCount(0);
+  await page.getByRole("radio", { name: "深色" }).check();
+  await expect(page.locator(".shell")).toHaveClass(/dark/);
+  await expect(page.getByRole("button", { name: "添加设备" })).toHaveCount(0);
 });

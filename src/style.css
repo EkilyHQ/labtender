@@ -39,10 +39,8 @@
   --gap: 20px;
 }
 .row,
-.live,
 .badge,
 .temps,
-.swatches,
 .tray,
 .summary,
 .icon {
@@ -123,15 +121,13 @@ h3 {
   font-size: 16px;
 }
 .muted,
-.live,
 .sub,
 em,
 .summary,
 .progress span,
 .temps,
 .timing,
-.placeholder,
-.crumb {
+.placeholder {
   color: var(--sub);
   font-size: 13px;
   font-style: normal;
@@ -218,6 +214,18 @@ section,
 .device:hover {
   border-color: var(--green);
 }
+.device .top .badge {
+  border-radius: 13px;
+}
+.printer-card .top {
+  align-items: flex-start;
+  min-height: 0;
+}
+.printer-card .top > svg {
+  max-height: 100px;
+  margin: 0;
+  align-self: center;
+}
 .top {
   min-height: 120px;
   justify-content: space-between;
@@ -230,8 +238,7 @@ section,
 .top > div {
   min-width: 0;
 }
-.sub,
-.crumb {
+.sub {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -295,9 +302,6 @@ small {
   flex-wrap: wrap;
   gap: 12px;
 }
-.device :is(.top, .error) + .temps {
-  margin-top: auto;
-}
 .device .temps {
   border-block: 1px solid var(--line);
   min-height: 84px;
@@ -329,13 +333,7 @@ strong {
   margin-top: 4px;
   white-space: nowrap;
 }
-.swatches {
-  flex-wrap: wrap;
-}
-.swatches i,
 .tray i {
-  width: 19px;
-  height: 19px;
   border: 1px solid #8885;
 }
 i.used {
@@ -414,9 +412,6 @@ p {
   .shell {
     display: block;
   }
-  .crumb {
-    display: none;
-  }
   .mobile {
     display: block;
   }
@@ -468,13 +463,9 @@ p {
   }
 
   .muted,
-  .live,
   em,
   .progress span {
     font-size: 12px;
-  }
-  .live {
-    white-space: nowrap;
   }
   h2 {
     font-size: 19px;
@@ -489,9 +480,6 @@ p {
 @media (max-width: 385px) {
   .title .push {
     width: 100%;
-  }
-  .live i {
-    display: none;
   }
   header.row {
     gap: 5px;
@@ -595,25 +583,6 @@ p {
     display: flex;
   }
 }
-@media (max-width: 385px) {
-  header .live {
-    font-size: 0;
-    gap: 0;
-  }
-  header .live i {
-    display: block;
-  }
-}
-@media (max-width: 440px) {
-  header small {
-    white-space: nowrap;
-  }
-  header small + .live {
-    font-size: 0;
-    gap: 0;
-  }
-}
-
 .mobile img {
   object-fit: contain;
   flex: none;
@@ -626,12 +595,13 @@ p {
 @media (max-width: 960px) {
   header .mobile {
     display: flex;
+    margin-right: auto;
     align-items: center;
     gap: 7px;
     min-width: 0;
   }
-  header .live,
   header small {
+    white-space: nowrap;
     flex: none;
   }
 }

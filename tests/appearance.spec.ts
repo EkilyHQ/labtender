@@ -49,3 +49,66 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(page.locator(".brand img")).toHaveAttribute("src", "/mark.svg");
   await mobile.close();
 });
+
+for (const width of [320, 1268]) {
+  test(
+    "browser theme follows system or stays fixed at " + width,
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 850 });
+      await page.emulateMedia({ colorScheme: "light" });
+      await page.goto("/#settings");
+      const appearance = page.getByRole("tab", { name: "看板外观" });
+      await appearance.click();
+      const radio = (name: string) => page.getByRole("radio", { name });
+      const shell = page.locator(".shell");
+      await expect(radio("跟随系统")).toBeChecked();
+      await expect(shell).not.toHaveClass(/dark/);
+      await page.emulateMedia({ colorScheme: "dark" });
+      await expect(shell).toHaveClass(/dark/);
+      await radio("浅色").check();
+      await expect(shell).not.toHaveClass(/dark/);
+      await page.reload();
+      await appearance.click();
+      await expect(radio("浅色")).toBeChecked();
+      await expect(shell).not.toHaveClass(/dark/);
+      await radio("深色").check();
+      await page.emulateMedia({ colorScheme: "light" });
+      await expect(shell).toHaveClass(/dark/);
+      await page.goto("/#a1");
+      await expect(page.locator(".camera")).toBeVisible();
+      await expect(shell).toHaveClass(/dark/);
+      await page.goto("/#settings");
+      await appearance.click();
+      await radio("深色").press("ArrowLeft");
+      await expect(radio("跟随系统")).toBeChecked();
+      await expect(shell).not.toHaveClass(/dark/);
+      expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
+    },
+  );
+}
+test("theme applies across tabs and tolerates blocked browser storage", async ({
+  page,
+  context,
+}) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("/");
+  const other = await context.newPage();
+  await other.goto("http://127.0.0.1:18184/#settings");
+  await other.getByRole("tab", { name: "看板外观" }).click();
+  await other.getByRole("radio", { name: "深色" }).check();
+  await expect(page.locator(".shell")).toHaveClass(/dark/);
+  await other.close();
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new Error("storage is blocked");
+      },
+    }),
+  );
+  await page.goto("/#settings");
+  await page.reload();
+  await page.getByRole("tab", { name: "看板外观" }).click();
+  await expect(page.getByRole("radio", { name: "跟随系统" })).toBeChecked();
+  await page.getByRole("radio", { name: "深色" }).check();
+  await expect(page.locator(".shell")).toHaveClass(/dark/);
+});

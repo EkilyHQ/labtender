@@ -28,7 +28,8 @@ onBeforeUnmount(() => clearTimeout(timer));
   flex: none;
   width: 33%;
   aspect-ratio: 1;
-  max-height: 170px;
+  max-height: 100px;
+  align-self: center;
   position: relative;
 }
 .thumbnail img,

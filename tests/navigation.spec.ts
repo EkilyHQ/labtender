@@ -31,8 +31,11 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
       .querySelector("main .content")!
       .setAttribute("data-test-stable", "true");
   });
-  const stamp = await page.locator(".live").innerText();
-  await expect(page.locator(".live")).not.toHaveText(stamp, { timeout: 7000 });
+  // The CNC heartbeat still changes while the settings draft is open.
+  const hint = page.locator("#list-cnc .entry-hint");
+  await expect(hint).toContainText("上报");
+  const stamp = await hint.innerText();
+  await expect(hint).not.toHaveText(stamp, { timeout: 7000 });
   await expect(page.locator("main .content")).toHaveAttribute(
     "data-test-stable",
     "true",

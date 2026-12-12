@@ -147,7 +147,9 @@ onBeforeUnmount(() => {
             >{{ titles[r.state] || "未知"
             }}<span v-if="r.progress != null"> · {{ r.progress }}%</span></span
           >
-          <time>{{ date(r.ended ?? r.seen) }}</time></span
+          <time :title="r.ended ? '结束上报' : '最近记录'">{{
+            date(r.ended ?? r.seen)
+          }}</time></span
         >
         <ChevronDown class="arrow" />
       </summary>
@@ -156,10 +158,6 @@ onBeforeUnmount(() => {
           <div>
             {{ photo ? "创建或首次记录" : "首次记录"
             }}<b>{{ date(r.first) }}</b>
-          </div>
-          <div>
-            {{ r.ended ? "结束上报" : "最近记录"
-            }}<b>{{ date(r.ended ?? r.seen) }}</b>
           </div>
           <div v-if="photo">
             文件格式<b>{{ r.format || "未上报" }}</b>
@@ -230,11 +228,8 @@ onBeforeUnmount(() => {
   </li>
 </template>
 <style scoped>
-details,
 summary {
-  border-radius: inherit;
-}
-summary {
+  border-radius: var(--panel-radius, 13px);
   display: grid;
   align-items: center;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
@@ -258,14 +253,7 @@ summary:hover {
 details[open] summary {
   border-radius: var(--panel-radius, 13px) var(--panel-radius, 13px) 0 0;
   background: color-mix(in srgb, var(--green) 6%, var(--card));
-  border-bottom: 1px solid var(--hairline, var(--line));
-}
-details[open] .name {
-  font-weight: 630;
-  font-size: 0.95rem;
-}
-details[open] time {
-  display: none;
+  box-shadow: inset 0 -1px var(--hairline, var(--line));
 }
 .name small {
   display: inline-block;

@@ -118,7 +118,7 @@ for (const width of [1340, 390]) {
       0,
     );
     await expect(card).not.toContainText("失败");
-    await expect(card.locator(".temps")).toContainText("208°");
+    await expect(card.locator(".temps")).toHaveCount(0);
     await expect(page.locator(".summary")).toContainText("0 需关注");
     errors = ["挤出阻力异常 · HMS 03000900-00020002"];
     await page.reload();

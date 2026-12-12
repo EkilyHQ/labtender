@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, onUnmounted, nextTick, computed, watch } from "vue";
 defineProps<{ embedded?: boolean }>();
-const darkMode = () => window.matchMedia("(prefers-color-scheme:dark)").matches;
+import { dark } from "./theme";
+import ThemePicker from "./ThemePicker.vue";
 import {
   Plus,
   Server,
@@ -180,11 +181,7 @@ onUnmounted(() => clearInterval(timer));
 </script>
 <template>
   <div
-    :class="
-      embedded
-        ? 'inline-management'
-        : ['shell', 'management', { dark: darkMode() }]
-    "
+    :class="embedded ? 'inline-management' : ['shell', 'management', { dark }]"
   >
     <header v-if="!embedded" class="row">
       <Server />Labtender <small v-if="demo">模拟数据</small
@@ -411,6 +408,7 @@ onUnmounted(() => clearInterval(timer));
         id="panel-2"
         aria-labelledby="tab-2"
       >
+        <ThemePicker />
         <BrandEditor />
       </div>
     </div>

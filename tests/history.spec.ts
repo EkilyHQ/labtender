@@ -15,10 +15,31 @@ for (const width of [320, 1440])
       await expect(rows.nth(1)).toContainText("收纳盒底座");
       const failed = rows.nth(2);
       await expect(failed.locator(".more")).toBeHidden();
-      await failed.locator("summary").click();
+      const summary = failed.locator("summary");
+      await summary.hover();
+      const geometry = () =>
+        summary.evaluate((el) => {
+          const row = el.getBoundingClientRect();
+          return [
+            row.height,
+            ...[".name", ".result", "time", ".arrow"].flatMap((sel) => {
+              const r = el.querySelector(sel)!.getBoundingClientRect();
+              return [r.left - row.left, r.top - row.top, r.width, r.height];
+            }),
+          ];
+        });
+      const initial = await geometry();
+      const corner = await failed.evaluate(
+        (el) => getComputedStyle(el).borderTopLeftRadius,
+      );
+      expect(corner).not.toBe("0px");
+      await expect(summary).toHaveCSS("border-bottom-left-radius", corner);
+      await summary.click();
       await expect(failed.locator(".more")).toContainText("打印失败");
       await expect(failed.locator(".more")).toContainText("首次记录");
       await expect(failed.locator(".moving")).toHaveCount(0);
+      expect(await geometry()).toEqual(initial);
+      await expect(summary).toHaveCSS("border-top-left-radius", corner);
       const boxes = await rows.evaluateAll((nodes) =>
         nodes.map((node) => {
           const { top, bottom } = node.getBoundingClientRect();
@@ -30,6 +51,9 @@ for (const width of [320, 1440])
       expect(
         await page.evaluate(() => document.body.scrollWidth),
       ).toBeLessThanOrEqual(width);
+      await summary.click();
+      await expect(failed.locator("details[open]")).toHaveCount(0);
+      expect(await geometry()).toEqual(initial);
       await page.goto("/#x2d");
       await expect(rows).toHaveCount(1);
       await expect(rows.first()).toContainText("线材架");

@@ -3,9 +3,6 @@ import { computed } from "vue";
 import {
   ChevronLeft,
   Menu,
-  Moon,
-  Sun,
-  Clock3,
   Info,
   Box,
   Heater,
@@ -21,7 +18,6 @@ import {
   status,
   issue,
   neutral,
-  time,
   temps,
   temp,
   trayText,
@@ -29,12 +25,10 @@ import {
 const props = defineProps<{
   device: Device;
   demo: boolean;
-  dark: boolean;
-  timestamp: number;
   eta: string;
   backLabel: string;
 }>();
-defineEmits<{ theme: []; back: [] }>();
+defineEmits<{ back: [] }>();
 function nozzleSpec(device: Device, key: string) {
   if (!device.online || !["nozzle", "tool0", "tool1"].includes(key)) return "";
   const nozzle = device.readings?.nozzles.find((n) =>
@@ -83,18 +77,7 @@ const temperatureRows = computed(() => {
             ><i />{{ status(device) }}</span
           >
           <small v-if="demo">模拟数据</small>
-          <span class="live push" :title="'上次上报 ' + time(device.updated)">
-            <Clock3 /><span>{{ device.online ? "实时更新" : "上次上报" }}</span>
-            {{ time(device.online ? timestamp : device.updated) }}
-          </span>
         </div>
-        <button
-          class="icon theme"
-          aria-label="切换主题"
-          @click="$emit('theme')"
-        >
-          <Sun v-if="dark" /><Moon v-else />
-        </button>
       </div>
     </header>
     <div class="content" :key="device.id">
@@ -311,16 +294,6 @@ const temperatureRows = computed(() => {
   background: none;
   font-weight: 450;
 }
-.live {
-  font-size: 0.8rem;
-  font-weight: 450;
-  gap: 0.4rem;
-  white-space: nowrap;
-}
-.live svg {
-  width: 0.92rem;
-  height: 0.92rem;
-}
 .device-alert {
   margin: 0 0 var(--gap);
   overflow-wrap: anywhere;
@@ -535,24 +508,11 @@ const temperatureRows = computed(() => {
     box-shadow: none;
     width: 2.25rem;
   }
-  .identity .live {
-    font-size: 0.72rem;
-    margin: 0;
-    gap: 0;
-  }
   .identity small {
     font-size: 0.69rem;
   }
   .identity .badge {
     gap: 0.34rem;
-  }
-  .live svg,
-  .live span {
-    position: absolute;
-    clip-path: inset(50%);
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
