@@ -118,6 +118,7 @@ async function save() {
         <RotateCcw />恢复默认
       </button>
     </div>
+    <p>名称和 Logo 将同步显示在所有设备的看板左上角。</p>
     <form @submit.prevent="save">
       <div class="preview">
         <img :src="logo || '/mark.svg'" alt="Logo 预览" /><b>{{
@@ -131,14 +132,17 @@ async function save() {
         hidden
         @change="upload"
       />
-      <button
-        type="button"
-        :disabled="busy || !saved"
-        class="pick"
-        @click="file?.click()"
-      >
-        <ImagePlus />更换 Logo
-      </button>
+      <div class="logo-controls">
+        <button
+          type="button"
+          :disabled="busy || !saved"
+          class="pick"
+          @click="file?.click()"
+        >
+          <ImagePlus />更换 Logo
+        </button>
+        <span>PNG、JPG、WebP 或 SVG，最大 5 MB</span>
+      </div>
       <label
         >看板名称<input
           v-model="name"
@@ -159,7 +163,10 @@ async function save() {
 </template>
 <style scoped>
 .appearance {
-  margin-bottom: var(--gap);
+  padding: clamp(16px, 2.2vw, 32px);
+}
+h3 {
+  font-size: 17px;
 }
 button {
   display: flex;
@@ -168,10 +175,7 @@ button {
   justify-content: center;
   font-weight: 550;
   color: var(--green);
-  white-space: nowrap;
-}
-button:disabled {
-  opacity: 0.55;
+  min-height: 38px;
 }
 .reset {
   font-size: 13px;
@@ -182,21 +186,23 @@ button:disabled {
 }
 form {
   display: grid;
-  grid-template-columns: minmax(170px, 25%) auto minmax(210px, 1fr) auto;
-  gap: 16px;
-  align-items: center;
-  margin-top: 15px;
+  grid-template-columns: minmax(0, 37%) minmax(0, 1fr);
+  gap: 16px 38px;
+  margin-top: 20px;
 }
 .preview {
-  display: flex;
-  align-items: center;
-  padding: 12px 14px;
-  gap: 10px;
-  border-radius: 10px;
+  grid-row: 1/4;
   background: #112f2d;
   color: white;
-  font-size: 18px;
-  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 140px;
+  padding: 22px;
+  border-radius: 10px;
+  font-size: 21px;
+  letter-spacing: -0.6px;
 }
 .preview b {
   overflow: hidden;
@@ -209,28 +215,26 @@ img {
   object-fit: contain;
 }
 label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  white-space: nowrap;
+  grid-row: 1;
+  grid-column: 2;
+  display: grid;
+  gap: 7px;
   font-size: 13px;
-  color: var(--sub);
 }
-input[type="text"],
-input:not([type]) {
-  background: var(--bg);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 9px 11px;
+input {
+  width: 100%;
   min-width: 0;
-  flex: 1;
-  font-size: 15px;
-}
-.save,
-.pick {
-  padding: 9px 14px;
+  background: var(--card);
+  border: 1px solid var(--line);
   border-radius: 7px;
+  padding: 9px 11px;
+  font-size: 16px;
+}
+.pick,
+.save {
+  padding: 8px 14px;
+  border-radius: 7px;
+  justify-self: start;
 }
 .pick {
   border: 1px solid var(--line);
@@ -238,41 +242,37 @@ input:not([type]) {
 .save {
   background: #17614f;
   color: white;
+  justify-self: end;
+}
+.logo-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.logo-controls button {
+  font-size: 14px;
 }
 p {
-  margin-bottom: 0;
+  margin: 4px 0 0;
+  color: var(--sub);
+  font-size: 13px;
+}
+[role="status"] {
   color: var(--green);
 }
 .error {
   color: var(--alert);
 }
-@media (max-width: 1140px) {
+@media (max-width: 740px) {
   form {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 12px;
+    display: flex;
+    flex-direction: column;
   }
-  label {
-    display: grid;
-    grid-template-columns: 1fr;
-  }
-  input:not([type]) {
-    width: 100%;
-    font-size: 16px;
-  }
-  .save {
-    align-self: end;
-  }
-}
-@media (max-width: 450px) {
   .preview {
-    font-size: 15px;
-    padding: 9px;
-    gap: 6px;
-  }
-  .pick,
-  .save {
-    padding: 8px 10px;
-    font-size: 13px;
+    min-height: 100px;
   }
 }
 </style>

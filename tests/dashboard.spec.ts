@@ -69,7 +69,7 @@ for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
     await page.getByRole("button", { name: "设置", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "设备管理" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "设备列表" })).toBeVisible();
     await page.getByRole("button", { name: "添加设备" }).click();
     await page.locator("select").selectOption("Makera CNC");
     await page.getByLabel("设备名称").fill("Lab mill");
@@ -78,6 +78,8 @@ for (const width of [320, 390, 1440]) {
     await expect(page.getByText("已保存")).toBeVisible();
     await page.reload();
     await expect(page.getByRole("button", { name: "Lab mill" })).toBeVisible();
+    if (width <= 740)
+      await page.getByRole("button", { name: "Lab mill" }).click();
     expect(
       await page.evaluate(() => document.body.scrollWidth),
     ).toBeLessThanOrEqual(width);

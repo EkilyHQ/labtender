@@ -13,6 +13,7 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(page.locator("main .pi-status")).toHaveCount(0);
   await expect(mobile.locator(".pi-status:visible")).toHaveCount(0);
   await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tab", { name: "看板外观" }).click();
   const file = page.locator("input[type=file]");
   await file.setInputFiles({
     name: "bad.png",
@@ -28,6 +29,7 @@ test("local logo and text sync across views and can be restored", async ({
     timeout: 7000,
   });
   await page.reload();
+  await page.getByRole("tab", { name: "看板外观" }).click();
   await expect(page.locator(".brand img")).toHaveAttribute(
     "src",
     /^data:image\/png/,

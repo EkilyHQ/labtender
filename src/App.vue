@@ -352,7 +352,7 @@ function hint(p: Device) {
           <Sun v-if="dark" /><Moon v-else />
         </button>
       </header>
-      <div class="content">
+      <div class="content" :key="selected" :class="{ overview: !selected }">
         <template v-if="settings">
           <template v-if="manage"
             ><Admin embedded /><PiStatus

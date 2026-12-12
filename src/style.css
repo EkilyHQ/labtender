@@ -819,3 +819,112 @@ aside > button.navlink + button.navlink {
     font-size: 10px;
   }
 }
+
+/* Navigation follows user actions. Live samples only move the progress fill. */
+.shell :focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+.shell aside :focus-visible {
+  outline-color: #b9efc9;
+}
+@keyframes reveal-panel {
+  from {
+    opacity: 0.25;
+    transform: translateX(10px);
+  }
+}
+@keyframes return-overview {
+  from {
+    opacity: 0.35;
+    transform: translateX(-10px);
+  }
+}
+@keyframes expand-camera {
+  from {
+    opacity: 0;
+    transform: scale(0.955);
+  }
+}
+@keyframes confirm-action {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  main > .content {
+    animation: reveal-panel 0.26s cubic-bezier(0.2, 0.78, 0.2, 1);
+  }
+  main > .content.overview {
+    animation-name: return-overview;
+  }
+  .shell,
+  header,
+  section,
+  .device,
+  .icon,
+  .navlink,
+  .directory {
+    transition:
+      background-color 0.2s,
+      color 0.16s,
+      border-color 0.18s,
+      box-shadow 0.18s,
+      transform 0.18s;
+  }
+  .navlink svg,
+  .icon svg {
+    transition: transform 0.25s ease;
+  }
+  .navlink.chosen svg,
+  header .icon:hover svg {
+    transform: rotate(15deg);
+  }
+  .navlink:first-of-type.chosen svg {
+    transform: none;
+  }
+  .shell button:not(.device, .navlink, .icon) {
+    transition:
+      background-color 0.16s,
+      box-shadow 0.16s,
+      opacity 0.16s,
+      transform 0.14s;
+  }
+  .shell button:enabled:active {
+    transform: scale(0.985);
+  }
+  .track > div {
+    transition: width 0.48s ease;
+  }
+  dialog[open] {
+    animation: expand-camera 0.24s ease-out;
+  }
+  .viewport > div {
+    transition:
+      width 0.18s ease-out,
+      height 0.18s ease-out;
+  }
+  [role="status"],
+  [role="alert"],
+  details[open] > label {
+    animation: confirm-action 0.2s ease-out;
+  }
+  @media (hover: hover) {
+    .device:hover {
+      transform: translateY(-3px);
+      box-shadow: 0 7px 18px #0b302c12;
+    }
+    .device .top > svg {
+      transition: transform 0.3s;
+    }
+    .device:hover .top > svg {
+      transform: scale(1.04);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}

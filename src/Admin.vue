@@ -1,8 +1,23 @@
 <script setup lang="ts">
-import { ref, onUnmounted } from "vue";
+import { ref, onUnmounted, nextTick, computed, watch } from "vue";
 defineProps<{ embedded?: boolean }>();
 const darkMode = () => window.matchMedia("(prefers-color-scheme:dark)").matches;
-import { Plus, Server, ShieldCheck } from "lucide-vue-next";
+import {
+  Plus,
+  Server,
+  ShieldCheck,
+  Palette,
+  MonitorCog,
+  ArrowLeft,
+  Box,
+  Images,
+  Factory,
+  Camera,
+  Trash2,
+  Power,
+  LoaderCircle,
+  ChevronRight,
+} from "lucide-vue-next";
 import "./style.css";
 import BrandEditor from "./BrandEditor.vue";
 type Device = {
@@ -31,6 +46,39 @@ const list = ref<Device[]>([]),
   message = ref(""),
   error = ref(""),
   demo = ref(false);
+const tab = ref(0);
+const tabs = ["设备管理", "看板外观"];
+function changeTab(index: number) {
+  tab.value = index;
+  document.getElementById("tab-" + index)?.focus();
+}
+const editing = ref(false);
+const pending = ref("");
+const firstField = ref<HTMLInputElement>();
+const back = ref<HTMLButtonElement>();
+const activeDevice = computed(() =>
+  list.value.find((d) => d.id === form.value.id),
+);
+const isPrinter = computed(() => ["A1", "X2D"].includes(form.value.model));
+function openEditor(d?: Device) {
+  if (busy.value) return;
+  if (d?.id !== form.value.id || !d) select(d);
+  editing.value = true;
+  nextTick(() => {
+    if (!d) firstField.value?.focus();
+    else if (back.value?.offsetWidth) back.value.focus();
+  });
+}
+function closeEditor() {
+  editing.value = false;
+  nextTick(() =>
+    (
+      document.querySelector<HTMLButtonElement>(
+        ".records [aria-pressed=true]",
+      ) || document.querySelector<HTMLButtonElement>(".records .add")
+    )?.focus(),
+  );
+}
 const checks = ref<Record<string, boolean | null>>({});
 const labels: Record<string, string> = {
   broadcast: "状态广播",
@@ -40,6 +88,16 @@ const labels: Record<string, string> = {
   telemetry: "遥测",
   camera: "摄像头",
 };
+watch(
+  form,
+  () => {
+    if (!busy.value) {
+      message.value = "";
+      checks.value = {};
+    }
+  },
+  { deep: true, flush: "sync" },
+);
 let version = "";
 function select(d?: Device) {
   form.value = d ? { ...d } : blank();
@@ -68,6 +126,7 @@ async function action(a: string) {
   )
     return;
   busy.value = true;
+  pending.value = a;
   error.value = message.value = "";
   checks.value = {};
   try {
@@ -91,7 +150,8 @@ async function action(a: string) {
     }
     const host = form.value.host;
     await load(true);
-    select(list.value.find((d) => d.host === host));
+    select(list.value.find((d) => d.host === host) ?? list.value[0]);
+    if (a === "remove") closeEditor();
     message.value = (
       {
         remove: "已移除",
@@ -104,10 +164,13 @@ async function action(a: string) {
     error.value = (e as Error).message;
   } finally {
     busy.value = false;
+    pending.value = "";
   }
 }
 load(true)
-  .then(() => select(list.value[0]))
+  .then(() => {
+    if (!editing.value) select(list.value[0]);
+  })
   .catch(() => (error.value = "无法连接管理服务"));
 const timer = setInterval(() => {
   if (!busy.value) load().catch(() => (error.value = "管理连接中断"));
@@ -127,147 +190,219 @@ onUnmounted(() => clearInterval(timer));
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
     <div :class="{ content: !embedded }">
-      <BrandEditor />
-      <div class="row title">
-        <h1>设备管理</h1>
-        <button class="primary push" :disabled="busy" @click="select()">
-          <Plus />添加设备
+      <h1>设置</h1>
+      <div
+        class="tabs"
+        role="tablist"
+        aria-label="设置分类"
+        :class="{ second: tab === 1 }"
+        @keydown.right.prevent="changeTab(1 - tab)"
+        @keydown.left.prevent="changeTab(1 - tab)"
+        @keydown.home.prevent="changeTab(0)"
+        @keydown.end.prevent="changeTab(1)"
+      >
+        <button
+          v-for="(title, index) in tabs"
+          :key="title"
+          role="tab"
+          :id="'tab-' + index"
+          :aria-selected="tab === index"
+          :aria-controls="'panel-' + index"
+          :tabindex="tab === index ? 0 : -1"
+          @click="tab = index"
+        >
+          <component :is="index ? Palette : MonitorCog" />{{ title }}
         </button>
       </div>
-      <div class="workspace">
-        <section class="records">
-          <table>
-            <thead>
-              <tr>
-                <th>设备</th>
-                <th>局域网地址</th>
-                <th>遥测</th>
-                <th>摄像头</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
+      <div
+        v-show="tab === 0"
+        role="tabpanel"
+        id="panel-0"
+        aria-labelledby="tab-0"
+      >
+        <div class="directory" :class="{ editing }">
+          <div class="records">
+            <div class="row heading">
+              <h2>设备列表</h2>
+              <span class="count">{{ list.length }} 台</span>
+              <button class="add push" :disabled="busy" @click="openEditor()">
+                <Plus />添加设备
+              </button>
+            </div>
+            <div class="choices">
+              <button
                 v-for="d in list"
                 :key="d.id"
-                :class="{ selected: d.id === form.id }"
-                @click="!busy && select(d)"
+                class="choice"
+                :aria-pressed="d.id === form.id"
+                :disabled="busy"
+                @click="openEditor(d)"
               >
-                <td>
-                  <button :disabled="busy">{{ d.name }}</button>
-                  <div class="muted model">
-                    {{
-                      ["A1", "X2D"].includes(d.model)
-                        ? "3D 打印机"
-                        : d.model === "Smart 2 Pro"
-                          ? "照片打印机"
-                          : "CNC"
-                    }}
-                  </div>
-                </td>
-                <td>{{ d.host }}</td>
-                <td>{{ !d.enabled ? "停用" : d.online ? "在线" : "离线" }}</td>
-                <td>
-                  {{
-                    !d.enabled ||
-                    ["Smart 2 Pro", "Makera CNC"].includes(d.model)
-                      ? "—"
-                      : d.camera == null
-                        ? "未测试"
-                        : d.camera
-                          ? "可用"
-                          : "不可用"
-                  }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <p v-if="!list.length">暂无设备，请在编辑区填写连接信息。</p>
-        </section>
-        <section>
-          <form @submit.prevent="action('save')">
-            <h3>{{ form.id ? "编辑设备" : "添加设备" }}</h3>
-            <fieldset :disabled="busy">
-              <label
-                >设备名称<input
-                  v-model.trim="form.name"
-                  maxlength="64"
-                  required
-              /></label>
-              <label
-                >设备类型<select v-model="form.model" :disabled="!!form.id">
-                  <option>A1</option>
-                  <option>X2D</option>
-                  <option>Smart 2 Pro</option>
-                  <option>Makera CNC</option>
-                </select></label
-              >
-              <label
-                >IP 地址<input
-                  v-model.trim="form.host"
-                  required
-                  placeholder="192.168.1.100"
-              /></label>
-              <template v-if="['A1', 'X2D'].includes(form.model)"
-                ><label
-                  >序列号<input
-                    v-model.trim="form.serial"
-                    required
-                    :disabled="!!form.id"
-                /></label>
-                <label
-                  >访问码<input
-                    type="password"
-                    autocomplete="new-password"
-                    v-model="form.code"
-                    :required="!form.id"
-                    maxlength="8"
-                    :placeholder="form.id ? '留空保留原访问码' : '8 位访问码'"
-                /></label>
-                <details>
-                  <summary>
-                    证书指纹{{ form.pinned ? " · 已配置" : "" }}
-                  </summary>
-                  <label
-                    >已独立验证的 SHA-256<input
-                      v-model.trim="form.certificate_sha256"
-                      placeholder="可选，留空保留原设置"
-                  /></label></details
-              ></template>
-              <p v-else-if="form.model === 'Makera CNC'" class="muted">
-                仅监听 UDP 状态广播，不连接控制端口。
-              </p>
-              <p v-else class="muted">
-                通过 IPP 读取设备状态，不提交打印任务。
-              </p>
-              <div class="row">
-                <button type="button" @click="action('test')">测试连接</button
-                ><button class="primary push">保存配置</button>
-              </div>
-              <div v-if="form.id" class="row bottom">
-                <button
-                  type="button"
-                  @click="action(form.enabled ? 'disable' : 'enable')"
+                <component
+                  :is="
+                    d.model === 'Makera CNC'
+                      ? Factory
+                      : d.model === 'Smart 2 Pro'
+                        ? Images
+                        : Box
+                  "
+                />
+                <span class="identity"
+                  ><b>{{ d.name }}</b
+                  ><span>{{ d.host }}</span></span
                 >
-                  {{ form.enabled ? "停用" : "启用" }}</button><button
-                  type="button"
-                  class="remove push"
-                  @click="action('remove')"
+                <span
+                  class="connection"
+                  :class="{ offline: !d.online || !d.enabled }"
+                  ><i />{{
+                    !d.enabled ? "停用" : d.online ? "在线" : "离线"
+                  }}</span
                 >
-                  移除设备
-                </button>
-              </div>
-            </fieldset>
-          </form>
-          <p v-if="busy">正在处理，请稍候…</p>
-          <p v-if="error" role="alert" class="error">{{ error }}</p>
-          <p role="status">{{ message }}</p>
-          <div class="row" v-for="(v, k) in checks" :key="k">
-            {{ labels[k]
-            }}<b class="push">{{
-              v == null ? "未测试" : v ? "通过" : "未通过"
-            }}</b>
+                <ChevronRight class="arrow" />
+              </button>
+              <p v-if="!list.length" class="muted">
+                暂无设备，点击「添加设备」开始配置。
+              </p>
+            </div>
           </div>
-        </section>
+          <div class="editor">
+            <button
+              class="back"
+              ref="back"
+              @click="closeEditor"
+              :disabled="busy"
+            >
+              <ArrowLeft />设备列表
+            </button>
+            <form :key="form.id || 'new'" @submit.prevent="action('save')">
+              <div class="row heading">
+                <h2>{{ form.id ? "编辑设备" : "添加设备" }}</h2>
+                <span
+                  v-if="isPrinter && activeDevice?.enabled"
+                  class="push camera-label"
+                  ><Camera />摄像头{{
+                    activeDevice.camera == null
+                      ? "未测试"
+                      : activeDevice.camera
+                        ? "可用"
+                        : "不可用"
+                  }}</span
+                >
+              </div>
+              <fieldset :disabled="busy">
+                <div class="fields">
+                  <label
+                    >设备名称<input
+                      ref="firstField"
+                      v-model.trim="form.name"
+                      maxlength="64"
+                      required
+                  /></label>
+                  <label
+                    >设备类型<select v-model="form.model" :disabled="!!form.id">
+                      <option>A1</option>
+                      <option>X2D</option>
+                      <option>Smart 2 Pro</option>
+                      <option>Makera CNC</option>
+                    </select></label
+                  >
+                  <h3 class="wide connection-heading">连接信息</h3>
+                  <label :class="{ wide: !isPrinter }"
+                    >IP 地址<input
+                      v-model.trim="form.host"
+                      required
+                      placeholder="192.168.1.100"
+                  /></label>
+                  <template v-if="isPrinter"
+                    ><label
+                      >序列号<input
+                        v-model.trim="form.serial"
+                        required
+                        :disabled="!!form.id"
+                    /></label>
+                    <label class="wide"
+                      >访问码<input
+                        type="password"
+                        autocomplete="new-password"
+                        v-model="form.code"
+                        :required="!form.id"
+                        maxlength="8"
+                        :placeholder="
+                          form.id ? '留空保留原访问码' : '8 位访问码'
+                        "
+                    /></label>
+                    <details class="wide">
+                      <summary>
+                        证书指纹{{ form.pinned ? " · 已配置" : "" }}
+                      </summary>
+                      <label
+                        >已独立验证的 SHA-256<input
+                          v-model.trim="form.certificate_sha256"
+                          placeholder="可选，留空保留原设置"
+                      /></label></details
+                  ></template>
+                  <p v-else-if="form.model === 'Makera CNC'" class="wide muted">
+                    仅监听 UDP 状态广播，不连接控制端口。
+                  </p>
+                  <p v-else class="wide muted">
+                    通过 IPP 读取设备状态，不提交打印任务。
+                  </p>
+                </div>
+                <div
+                  v-if="Object.keys(checks).length"
+                  role="status"
+                  class="checks"
+                >
+                  <span v-for="(v, k) in checks" :key="k"
+                    >{{ labels[k] }}
+                    <b :class="{ error: v === false }">{{
+                      v == null ? "未测试" : v ? "通过" : "未通过"
+                    }}</b></span
+                  >
+                </div>
+                <div class="row actions">
+                  <button type="button" class="test" @click="action('test')">
+                    <LoaderCircle
+                      class="spin"
+                      v-if="pending === 'test'"
+                    />测试连接
+                  </button>
+                  <button class="primary">
+                    <LoaderCircle
+                      class="spin"
+                      v-if="pending === 'save'"
+                    />保存配置
+                  </button>
+                </div>
+                <div v-if="form.id" class="row bottom">
+                  <button
+                    type="button"
+                    @click="action(form.enabled ? 'disable' : 'enable')"
+                  >
+                    <Power />{{ form.enabled ? "停用" : "启用" }}
+                  </button>
+                  <button
+                    type="button"
+                    class="remove push"
+                    @click="action('remove')"
+                  >
+                    <Trash2 />移除设备
+                  </button>
+                </div>
+              </fieldset>
+            </form>
+          </div>
+        </div>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <p role="status" class="feedback" v-if="message">{{ message }}</p>
+      </div>
+      <div
+        v-show="tab === 1"
+        role="tabpanel"
+        id="panel-1"
+        aria-labelledby="tab-1"
+      >
+        <BrandEditor />
       </div>
     </div>
   </div>
@@ -281,61 +416,131 @@ onUnmounted(() => clearInterval(timer));
   font-weight: 650;
 }
 .content {
-  max-width: 1440px;
-}
-.records {
-  padding: 0;
-  overflow: auto;
-}
-.workspace {
-  align-items: start;
-}
-.records p {
-  padding: 16px;
-}
-table {
-  border-collapse: collapse;
-  width: 100%;
-  text-align: left;
-}
-th,
-td {
-  padding: 16px;
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-}
-th {
-  color: var(--sub);
-  font-size: 13px;
-}
-td:first-child {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-tr.selected {
-  background: var(--pale);
-}
-tbody tr {
-  cursor: pointer;
-}
-tbody tr:hover {
-  background: var(--bg);
+  max-width: 1240px;
 }
 button,
-.muted {
+.camera-label,
+.connection,
+.management header span {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 button {
-  font-weight: 600;
+  color: var(--green);
+  font-weight: 550;
+  min-height: 36px;
+}
+.tabs {
+  display: flex;
+  gap: 24px;
+  border-bottom: 1px solid var(--line);
+  margin: 12px 0 22px;
+  position: relative;
+}
+.tabs button {
+  width: 104px;
+  justify-content: center;
+  height: 46px;
+  color: var(--sub);
+}
+.tabs [aria-selected="true"] {
   color: var(--green);
 }
-.primary {
-  background: #17614f;
-  color: white;
-  padding: 9px 15px;
-  border-radius: 7px;
+.tabs::after {
+  position: absolute;
+  content: "";
+  bottom: -1px;
+  left: 0;
+  width: 104px;
+  height: 3px;
+  background: var(--green);
+  border-radius: 4px;
+}
+.tabs.second::after {
+  transform: translateX(128px);
+}
+.directory {
+  display: grid;
+  grid-template-columns: minmax(255px, 37%) minmax(0, 1fr);
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 13px;
+  overflow: hidden;
+}
+.records {
+  border-right: 1px solid var(--line);
+  min-width: 0;
+  background: color-mix(in srgb, var(--bg) 45%, var(--card));
+}
+.heading {
+  min-height: 40px;
+  flex-wrap: wrap;
+}
+h2 {
+  font-size: 17px;
+  margin: 0;
+}
+.count {
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 600;
+}
+.records .heading {
+  padding: 18px 18px 14px;
+}
+.choices {
+  padding: 0 10px 12px;
+}
+.choice {
+  width: 100%;
+  padding: 14px 12px;
+  gap: 12px;
+  color: var(--ink);
+  border-radius: 8px;
+  margin: 1px 0;
+}
+.choice:hover {
+  background: var(--bg);
+}
+.choice[aria-pressed="true"] {
+  background: var(--pale);
+  box-shadow: inset 3px 0 var(--green);
+}
+.choice svg {
+  color: var(--sub);
+}
+.choice[aria-pressed="true"] svg {
+  color: var(--green);
+}
+.identity {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.identity b {
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.identity span,
+.connection,
+.camera-label {
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 400;
+}
+.connection {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.connection.offline i {
+  background: var(--sub);
+}
+.editor {
+  padding: 18px clamp(18px, 2.3vw, 38px) 12px;
+  min-width: 0;
+  container-type: inline-size;
 }
 fieldset {
   border: 0;
@@ -343,79 +548,166 @@ fieldset {
   margin: 0;
   min-width: 0;
 }
+.fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 17px 18px;
+  margin: 18px 0 22px;
+}
 label,
 details {
   display: block;
-  margin: 15px 0;
   font-size: 13px;
+  font-weight: 500;
+}
+.connection-heading {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+  font-size: 15px;
+  letter-spacing: 0;
+}
+.wide {
+  grid-column: 1/-1;
+}
+summary {
+  cursor: pointer;
+  color: var(--sub);
+  padding: 4px 0;
+}
+details label {
+  margin-top: 10px;
 }
 input,
 select {
   display: block;
+  min-width: 0;
   width: 100%;
   margin-top: 6px;
-  padding: 9px;
-  border-radius: 6px;
-  background: var(--bg);
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: var(--card);
   border: 1px solid var(--line);
-  font-size: 16px;
+  height: 41px;
+  font-size: 14px;
 }
 input:disabled,
 select:disabled {
   color: var(--sub);
+  background: var(--bg);
+}
+.actions {
+  justify-content: flex-end;
+}
+.test,
+.primary {
+  border-radius: 7px;
+  padding: 9px 15px;
+  border: 1px solid var(--line);
+  justify-content: center;
+}
+.primary {
+  background: #17614f;
+  color: white;
+  border-color: transparent;
 }
 .bottom {
-  margin-top: 20px;
+  margin-top: 24px;
   border-top: 1px solid var(--line);
-  padding-top: 15px;
+  padding-top: 10px;
+  font-size: 13px;
 }
-.remove {
+.bottom svg,
+.camera-label svg {
+  width: 15px;
+}
+.remove,
+.error {
   color: var(--alert);
 }
-@media (max-width: 1040px) {
-  th,
-  td {
+.checks,
+.feedback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  background: var(--pale);
+  padding: 12px;
+  border-radius: 8px;
+  margin-bottom: 16px;
+  font-size: 13px;
+  color: var(--green);
+}
+.back,
+.arrow {
+  display: none;
+}
+@container (max-width:390px) {
+  .fields {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  input,
+  select {
+    font-size: 16px;
+  }
+}
+@media (max-width: 1080px) {
+  .choice {
+    padding: 12px 8px;
+    gap: 8px;
+  }
+}
+@media (max-width: 740px) {
+  .directory {
+    display: block;
+  }
+  .records {
+    border: 0;
+  }
+  .directory:not(.editing) .editor,
+  .editing .records {
+    display: none;
+  }
+  .back,
+  .arrow {
+    display: inline-flex;
+  }
+  .back {
+    margin-bottom: 6px;
+  }
+  .editor {
+    padding: 10px 16px;
+  }
+  .choice[aria-pressed="true"] {
+    background: transparent;
+    box-shadow: none;
+  }
+  .tabs {
+    margin: 6px 0 14px;
+  }
+  .test,
+  .primary {
     padding: 10px;
-    font-size: 12px;
   }
 }
-@media (max-width: 840px) {
-  .workspace {
-    grid-template-columns: 1fr;
+@media (prefers-reduced-motion: no-preference) {
+  .tabs::after {
+    transition: transform 0.24s cubic-bezier(0.2, 0.75, 0.2, 1);
   }
-}
-@media (max-width: 470px) {
-  th,
-  td {
-    padding: 8px 4px;
-    font-size: 11px;
+  .tabs button:hover,
+  .add:hover,
+  .back:hover,
+  .test:hover,
+  .bottom button:hover {
+    background: var(--bg);
   }
-  .records td:first-child {
-    max-width: 85px;
+  .choice {
+    transition:
+      background-color 0.16s,
+      box-shadow 0.16s;
   }
-}
-</style>
-<style scoped>
-.inline-management .workspace {
-  grid-template-columns: minmax(0, 1fr) clamp(305px, 27vw, 395px);
-}
-.inline-management td,
-.inline-management th {
-  padding: 14px 10px;
-}
-@media (max-width: 1170px) {
-  .inline-management .workspace {
-    grid-template-columns: 1fr;
+  [role="tabpanel"],
+  .editor form {
+    animation: reveal-panel 0.23s ease-out;
   }
-}
-@media (max-width: 470px) {
-  .inline-management td,
-  .inline-management th {
-    padding: 10px 4px;
-  }
-}
-.model {
-  display: block;
-  margin-top: 3px;
 }
 </style>
