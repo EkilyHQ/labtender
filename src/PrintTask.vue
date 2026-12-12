@@ -1,158 +1,228 @@
 <script setup lang="ts">
-import { ref, nextTick, watch } from "vue";
-import { ChevronDown, FileBox } from "lucide-vue-next";
+import { ref, watch } from "vue";
+import { ChevronDown, FileBox, Layers, ListChecks } from "lucide-vue-next";
 import PrintHistory from "./PrintHistory.vue";
 import JobPreview from "./JobPreview.vue";
-const props = defineProps<{
-  device: string;
-  active: boolean;
-  base?: string;
-  layer: number | null;
-}>();
+import TaskDisclosure from "./TaskDisclosure.vue";
+import { type Device, active, duration, speed, jobUrl } from "./devices";
+const props = defineProps<{ device: Device; eta: string }>();
 const expanded = ref(false);
 watch(
-  () => props.base,
+  () => props.device.jobId,
   () => (expanded.value = false),
 );
-const list = ref<HTMLElement>();
-async function toggle() {
-  expanded.value = !expanded.value;
-  if (!expanded.value) return;
-  await nextTick();
-  const el = list.value?.querySelector("li");
-  if (el && el.getBoundingClientRect().bottom > innerHeight) {
-    el.scrollIntoView({
-      block: "start",
-      behavior: matchMedia("(prefers-reduced-motion:reduce)").matches
-        ? "instant"
-        : "smooth",
-    });
-  }
-}
 </script>
 <template>
-  <section ref="list" class="task-list">
-    <h3>打印任务</h3>
+  <section class="task-list">
+    <h3><ListChecks />打印任务</h3>
+    <p v-for="err in device.errors" :key="err" class="error">{{ err }}</p>
+    <p v-if="!device.online" class="error">
+      {{ device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测" }}
+    </p>
     <ul>
-      <li v-if="active">
+      <li v-if="active(device)">
         <component
-          :is="base ? 'button' : 'div'"
+          :is="device.jobId ? 'button' : 'div'"
           class="task-line"
-          :aria-expanded="base ? expanded : undefined"
-          :aria-controls="base ? 'job-detail' : undefined"
-          @click="base && toggle()"
+          :aria-expanded="device.jobId ? expanded : undefined"
+          :aria-controls="device.jobId ? 'job-detail' : undefined"
+          @click="device.jobId && (expanded = !expanded)"
         >
-          <FileBox class="file" />
-          <slot />
-          <ChevronDown v-if="base" class="chevron" />
+          <div class="name">
+            <FileBox /><span class="task-name">{{
+              device.task || "暂无任务信息"
+            }}</span
+            ><ChevronDown class="chevron push" v-if="device.jobId" />
+          </div>
+          <div class="task-progress">
+            <div class="row">
+              <b>{{ device.progress ?? "—" }}%</b>
+              <span
+                class="speed-mode"
+                v-if="speed(device)"
+                title="打印速度模式与倍率"
+                >{{ speed(device) }}</span
+              >
+              <span class="push layers"
+                ><Layers />第 {{ device.layer ?? "—" }} /
+                {{ device.layers ?? "—" }} 层</span
+              >
+            </div>
+            <div class="track">
+              <div :style="{ width: (device.progress ?? 0) + '%' }" />
+            </div>
+          </div>
+          <div class="task-time">
+            <span>剩余 {{ duration(device.minutes) }}</span>
+            <b v-if="eta">预计 {{ eta }} 完成</b>
+          </div>
         </component>
-        <div id="job-detail" v-if="base" v-show="expanded">
-          <JobPreview v-if="expanded" :base="base" :layer="layer" />
-        </div>
+        <TaskDisclosure
+          v-if="device.jobId"
+          :key="device.jobId"
+          id="job-detail"
+          :open="expanded"
+        >
+          <JobPreview :base="jobUrl(device)" :layer="device.layer" />
+        </TaskDisclosure>
       </li>
-      <PrintHistory :device="device" :active="active" />
+      <PrintHistory :device="device.id" :active="active(device)" />
     </ul>
-    <slot name="issues" />
   </section>
 </template>
 <style scoped>
 .task-list {
-  scroll-margin-top: 12px;
   padding: 0;
   container-type: inline-size;
+  scroll-margin-top: 6rem;
+}
+h3,
+.name,
+.task-time,
+.layers {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 h3 {
-  padding: 16px 21px 12px;
+  padding: 1rem var(--inset);
+  font-size: 1rem;
+  letter-spacing: -0.012em;
+}
+h3 svg,
+.name svg {
+  color: var(--green);
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.error {
+  margin: 0 var(--inset) 0.85rem;
 }
 ul {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-li,
-#job-detail {
-  border-top: 1px solid var(--line);
+li {
+  border-top: 1px solid var(--hairline);
 }
 .task-line {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1.3fr) minmax(225px, 1fr) auto auto;
-  gap: 22px;
-  align-items: center;
-  padding: 15px 21px;
+  display: block;
   width: 100%;
-  border-radius: 0 0 12px 12px;
+  text-align: left;
+  padding: 1rem var(--inset);
+}
+.task-line:focus-visible {
+  outline-offset: -3px;
 }
 button.task-line:hover,
 button[aria-expanded="true"] {
-  background: var(--bg);
+  background: color-mix(in srgb, var(--green) 4%, transparent);
 }
-button[aria-expanded="true"] {
-  border-radius: 0;
+.task-name {
+  overflow-wrap: anywhere;
+  font-size: 0.96rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
-.file {
-  color: var(--green);
-  width: 21px;
-  height: 21px;
-}
-.chevron {
+.name .chevron {
   color: var(--sub);
 }
 [aria-expanded="true"] .chevron {
   transform: rotate(180deg);
 }
-:slotted(.task-name) {
-  overflow-wrap: anywhere;
-  font-weight: 600;
+.task-progress {
+  margin: 0.72rem 0 0.6rem;
 }
-:slotted(.task-time) {
-  text-align: right;
-  font-size: 13px;
-  display: grid;
-  gap: 3px;
+.task-progress b {
+  font-size: 1.52rem;
+  line-height: 1.25;
+  letter-spacing: -0.035em;
+  font-weight: 630;
 }
-:slotted(.task-time b) {
-  font-weight: 500;
+.task-progress .speed-mode {
+  border-radius: 2rem;
+  padding: 0.14rem 0.5rem;
+  margin: 0;
+}
+.layers,
+.task-time {
+  color: var(--sub);
+  font-size: 0.82rem;
+}
+.layers svg {
+  width: 1rem;
+  height: 1rem;
+}
+.track {
+  margin-top: 0.6rem;
+  height: 0.42rem;
+  border-radius: 1rem;
+  background: var(--hairline);
+}
+.track div {
+  border-radius: inherit;
+}
+.task-time {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.task-time b {
   color: var(--green);
+  font-weight: 580;
 }
-:slotted(.task-progress) {
-  min-width: 0;
+:deep(.past) {
+  border-color: var(--hairline);
 }
-:slotted(.task-progress .track) {
-  margin-top: 6px;
+:deep(.past:last-child details),
+:deep(.past:last-child summary),
+li:last-child .task-line {
+  border-radius: 0 0 var(--panel-radius) var(--panel-radius);
 }
-:slotted(.error) {
-  margin: 8px 20px 16px;
+:deep(.past summary) {
+  padding: 0.9rem var(--inset);
+  gap: 0.45rem 0.65rem;
+  font-size: 0.875rem;
+  scroll-margin-top: 6rem;
 }
-@container (max-width:740px) {
-  .task-line {
-    padding: 13px 15px;
-    grid-template-columns: auto 1fr auto;
-    gap: 10px;
+:deep(.past summary svg) {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+:deep(.past time),
+:deep(.past .result) {
+  font-size: 0.775rem;
+}
+@container (min-width:520px) {
+  :deep(.past summary) {
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   }
-  h3 {
-    padding: 13px 15px;
+  :deep(.past summary :is(.result, time, .arrow)) {
+    grid-area: auto;
   }
-  .chevron {
-    grid-area: 1/3;
+}
+@container (max-width:360px) {
+  .layers svg {
+    display: none;
   }
-  :slotted(.task-progress),
-  :slotted(.task-time) {
-    grid-column: 1/-1;
+  .task-progress .row {
+    column-gap: 0.4rem;
   }
-  :slotted(.task-time) {
-    display: flex;
-    justify-content: space-between;
-    gap: 6px;
-    flex-wrap: wrap;
+  .layers,
+  .task-time {
+    font-size: 0.76rem;
+  }
+  .task-progress b {
+    font-size: 1.32rem;
+  }
+  :deep(.past time) {
+    grid-area: 3/1/4/4;
     text-align: left;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
   .chevron {
-    transition: transform 0.2s ease;
-  }
-  #job-detail {
-    animation: confirm-action 0.2s ease-out;
+    transition: transform 0.24s ease;
   }
 }
 </style>

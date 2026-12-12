@@ -198,24 +198,26 @@ onBeforeUnmount(() => {
   <div class="job" ref="box" :class="{ large }">
     <div class="visual">
       <div class="tools">
-        <button
-          v-for="[key, label] in [
-            ['cover', '模型图'],
-            ['top', '俯视图'],
-            ['paths', '逐层路径'],
-          ]"
-          :key="key"
-          :aria-pressed="mode === key"
-          :disabled="
-            !info ||
-            (key === 'cover' && info.cover === false) ||
-            (key === 'top' && !info.top) ||
-            (key === 'paths' && !info.paths)
-          "
-          @click="select(key)"
-        >
-          {{ label }}
-        </button>
+        <div class="modes" role="group" aria-label="预览视图" :data-mode="mode">
+          <button
+            v-for="[key, label] in [
+              ['cover', '模型图'],
+              ['top', '俯视图'],
+              ['paths', '逐层路径'],
+            ]"
+            :key="key"
+            :aria-pressed="mode === key"
+            :disabled="
+              !info ||
+              (key === 'cover' && info.cover === false) ||
+              (key === 'top' && !info.top) ||
+              (key === 'paths' && !info.paths)
+            "
+            @click="select(key)"
+          >
+            {{ label }}
+          </button>
+        </div>
         <button class="icon push" aria-label="缩小预览" @click="resize(0.8)">
           <ZoomOut />
         </button>
@@ -321,7 +323,51 @@ onBeforeUnmount(() => {
   padding: 7px 9px;
   border-radius: 7px;
 }
-[aria-pressed="true"],
+.modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  position: relative;
+  isolation: isolate;
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 3px;
+}
+.modes::before {
+  content: "";
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc((100% - 6px) / 3);
+  background: var(--card);
+  box-shadow:
+    0 1px 3px #06191620,
+    0 0 0 1px var(--hairline);
+  border-radius: 7px;
+  z-index: -1;
+}
+.modes[data-mode="top"]::before {
+  transform: translateX(100%);
+}
+.modes[data-mode="paths"]::before {
+  transform: translateX(200%);
+}
+.modes button {
+  text-align: center;
+  white-space: nowrap;
+}
+.modes [aria-pressed="true"] {
+  color: var(--green);
+  font-weight: 620;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .modes::before {
+    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+@media (prefers-contrast: more) {
+  .modes [aria-pressed="true"] {
+    outline: 1px solid currentColor;
+  }
+}
 .layers button {
   background: var(--pale);
   color: var(--green);
@@ -400,7 +446,7 @@ canvas:active {
   aspect-ratio: auto;
   min-height: 200px;
 }
-@container (max-width:420px) {
+@container (max-width:435px) {
   .tools,
   .layers {
     gap: 2px;
@@ -418,6 +464,21 @@ canvas:active {
   }
 }
 
+@container (max-width:345px) {
+  .modes {
+    width: 100%;
+  }
+  .tools .icon {
+    height: 40px;
+    width: 42px;
+  }
+  .tools {
+    justify-content: space-evenly;
+  }
+  .tools .push {
+    margin-left: 0;
+  }
+}
 .meta h3 {
   width: 100%;
   margin: 0 0 6px;

@@ -5,10 +5,9 @@ import {
   LightbulbOff,
   Expand,
   CameraOff,
-  X,
-  ZoomIn,
-  ZoomOut,
+  Video,
 } from "lucide-vue-next";
+import CameraViewer from "./CameraViewer.vue";
 import PrinterArt from "./PrinterArt.vue";
 import { pictures, videoStream } from "./live";
 const props = defineProps<{
@@ -22,8 +21,8 @@ const props = defineProps<{
 const src = ref(""),
   ready = ref(false),
   error = ref(""),
-  zoom = ref(1);
-const dialog = ref<HTMLDialogElement>(),
+  frame = ref<HTMLElement>();
+const dialog = ref<InstanceType<typeof CameraViewer>>(),
   video = ref<HTMLVideoElement>(),
   canvas = ref<HTMLCanvasElement>();
 let controller: AbortController | undefined,
@@ -110,7 +109,7 @@ onBeforeUnmount(() => {
 function mirror() {
   const el = video.value,
     screen = canvas.value;
-  if (!el || !screen || !dialog.value?.open) return;
+  if (!el || !screen || !dialog.value?.isOpen()) return;
   if (ready.value && el.readyState >= 2) {
     if (screen.width !== el.videoWidth || screen.height !== el.videoHeight) {
       screen.width = el.videoWidth;
@@ -121,17 +120,17 @@ function mirror() {
   animation = requestAnimationFrame(mirror);
 }
 function enlarge() {
-  zoom.value = 1;
-  dialog.value?.showModal();
+  if (!frame.value) return;
+  dialog.value?.show(frame.value);
   cancelAnimationFrame(animation);
   mirror();
 }
 </script>
 <template>
   <section class="camera">
-    <div class="row camera-toolbar">
-      <h3>现场画面</h3>
-      <span class="muted" v-if="demo">示意图</span>
+    <div class="camera-toolbar">
+      <h3><Video />现场画面</h3>
+      <span v-if="demo">示意图</span>
       <div class="camera-meta push" v-if="online">
         <template
           v-for="(label, key) in {
@@ -157,7 +156,14 @@ function enlarge() {
         <Expand />
       </button>
     </div>
-    <button class="frame" @click="enlarge" :disabled="!ready && !demo">
+    <button
+      ref="frame"
+      class="frame"
+      :class="{ demo, wide: model === 'X2D' }"
+      :aria-label="ready || demo ? '放大现场画面' : undefined"
+      @click="enlarge"
+      :disabled="!ready && !demo"
+    >
       <PrinterArt v-if="demo" :openFrame="model === 'A1'" />
       <video
         v-else-if="model === 'X2D'"
@@ -179,88 +185,177 @@ function enlarge() {
         }}</span
       >
     </button>
-    <dialog ref="dialog" class="viewer">
-      <div class="row">
-        <span>{{
-          demo
-            ? "模拟画面"
-            : !online
-              ? "设备未连接"
-              : ready
-                ? "现场画面"
-                : error || "正在连接摄像头…"
-        }}</span>
-        <button
-          class="icon push"
-          aria-label="缩小"
-          @click="zoom = Math.max(1, zoom - 0.5)"
-        >
-          <ZoomOut />
-        </button>
-        <button
-          class="icon"
-          aria-label="放大"
-          @click="zoom = Math.min(4, zoom + 0.5)"
-        >
-          <ZoomIn />
-        </button>
-        <button class="icon" aria-label="关闭" @click="dialog?.close()">
-          <X />
-        </button>
-      </div>
-      <div class="viewport">
-        <div :style="{ width: zoom * 100 + '%', height: zoom * 100 + '%' }">
-          <PrinterArt v-if="demo" :openFrame="model === 'A1'" />
-          <canvas
-            v-else-if="model === 'X2D'"
-            v-show="ready"
-            ref="canvas"
-            aria-label="放大现场画面"
-          />
-          <img v-else-if="src" :src="src" alt="放大现场画面" />
-        </div>
-      </div>
-    </dialog>
+    <CameraViewer
+      ref="dialog"
+      :message="
+        demo
+          ? '模拟画面'
+          : !online
+            ? '设备未连接'
+            : ready
+              ? ''
+              : error || '正在连接摄像头…'
+      "
+    >
+      <PrinterArt v-if="demo" :openFrame="model === 'A1'" />
+      <canvas
+        v-else-if="model === 'X2D'"
+        v-show="ready"
+        ref="canvas"
+        aria-label="放大现场画面"
+      />
+      <img v-else-if="src" :src="src" alt="放大现场画面" />
+    </CameraViewer>
   </section>
 </template>
-
 <style scoped>
-.camera-toolbar {
-  flex-wrap: wrap;
+.camera {
+  position: relative;
+  overflow: hidden;
+  padding: 0;
+  container-type: inline-size;
+  background: #0d1819;
 }
-.camera-meta {
+.camera-toolbar,
+.camera-meta,
+.camera-meta span,
+h3,
+.frame span {
   display: flex;
   align-items: center;
-  gap: 12px;
-  font-size: 12px;
-  color: var(--sub);
+  gap: 0.45rem;
+}
+.camera-toolbar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  flex-wrap: wrap;
+  padding: 0.92rem 1rem 1.9rem var(--inset);
+  color: #fff;
+  font-size: 0.76rem;
+  background: linear-gradient(#050b10bd, #050b1070 55%, transparent);
+  text-shadow: 0 1px 3px #0008;
+  pointer-events: none;
+}
+h3 {
+  font-size: 0.96rem;
+  font-weight: 590;
+  letter-spacing: 0;
+}
+.camera-meta {
+  gap: 0.88rem;
   flex-wrap: wrap;
 }
 .camera-meta span {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
+  gap: 0.28rem;
   white-space: nowrap;
 }
 .camera-meta svg {
-  width: 15px;
-  height: 15px;
+  width: 0.92rem;
+  height: 0.92rem;
 }
 .lit svg {
-  color: var(--green);
+  color: #ffda7c;
+  fill: #ffda7c55;
 }
-.camera-toolbar {
-  container-type: inline-size;
+.camera-toolbar .icon {
+  color: white;
+  pointer-events: auto;
+  border-radius: 50%;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-inline-start: 0.28rem;
+  background: #ffffff20;
+  box-shadow: inset 0 0 0 1px #ffffff30;
+  backdrop-filter: blur(16px);
 }
-@container (max-width:380px) {
-  .camera-meta:not(:empty) {
-    order: 1;
-    width: 100%;
-    padding: 1px 4px 4px;
-    gap: 6px 12px;
+.camera-toolbar .icon.push {
+  margin-left: auto;
+}
+.camera-toolbar .icon:hover {
+  background: #ffffff40;
+}
+.frame {
+  display: grid;
+  width: 100%;
+  aspect-ratio: 64/45;
+  place-items: center;
+  color: #d5e1de;
+  position: relative;
+  cursor: zoom-in;
+}
+.frame.wide {
+  aspect-ratio: 16/9;
+}
+.frame:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.frame:focus-visible {
+  outline-offset: -4px;
+}
+.frame video,
+.frame img,
+.frame > svg {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  object-fit: contain;
+}
+.demo {
+  background: radial-gradient(
+    ellipse at 50% 46%,
+    #344d50,
+    #142628 68%,
+    #0d1b1d
+  );
+}
+.frame > svg {
+  width: 50%;
+  height: 74%;
+  margin: auto;
+  top: 7%;
+  filter: drop-shadow(0 18px 18px #06161780);
+}
+@container (max-width:470px) {
+  .camera-toolbar {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    padding: 0.7rem 0.92rem;
+    gap: 0.22rem 0.45rem;
+    position: static;
+    background: #122123;
   }
-  .camera-toolbar button {
+  .camera-toolbar .icon {
+    grid-area: 1/3/3/4;
+  }
+  .camera-toolbar .icon {
     margin-left: auto;
+    width: 2.35rem;
+    height: 2.35rem;
+  }
+  .camera-meta:not(:empty) {
+    grid-area: 2/1/3/3;
+    width: 100%;
+    gap: 0.4rem 0.8rem;
+    font-size: 0.72rem;
+  }
+  .frame > svg {
+    width: 50%;
+    top: 0;
+    height: 78%;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .camera-toolbar {
+    position: static;
+    background: #0d1819;
+    padding-block: 0.5rem;
+  }
+  .camera-toolbar .icon {
+    backdrop-filter: none;
+    background: #2e4142;
   }
 }
 </style>

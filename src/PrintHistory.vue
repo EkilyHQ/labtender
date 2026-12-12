@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
+import TaskDisclosure from "./TaskDisclosure.vue";
 import JobPreview from "./JobPreview.vue";
 import { ChevronDown, FileBox, FileImage, Download } from "lucide-vue-next";
 const props = defineProps<{
@@ -26,9 +27,13 @@ type Entry = {
 };
 const expanded = ref(new Set<number>());
 const archiveUrl = (id: number) => "/api/v1/print-history/" + id + "/archive";
-function toggle(event: Event, id: number) {
-  if ((event.target as HTMLDetailsElement).open) expanded.value.add(id);
-  else expanded.value.delete(id);
+const visible = ref(new Set<number>());
+function toggle(id: number) {
+  if (expanded.value.has(id)) expanded.value.delete(id);
+  else {
+    visible.value.add(id);
+    expanded.value.add(id);
+  }
 }
 const titles: Record<string, string> = {
   SLICING: "切片中",
@@ -99,8 +104,11 @@ onBeforeUnmount(() => {
     :key="r.id"
     class="past"
   >
-    <details @toggle="toggle($event, r.id)">
-      <summary>
+    <details :open="visible.has(r.id)">
+      <summary
+        :aria-expanded="expanded.has(r.id)"
+        @click.prevent="toggle(r.id)"
+      >
         <FileImage v-if="photo" class="file" /><FileBox v-else class="file" />
         <b class="name"
           >{{ r.task || "未命名任务"
@@ -115,46 +123,44 @@ onBeforeUnmount(() => {
         <time>{{ date(r.ended ?? r.seen) }}</time>
         <ChevronDown class="arrow" />
       </summary>
-      <div class="more">
-        <div>
-          {{ photo ? "创建或首次记录" : "首次记录" }}<b>{{ date(r.first) }}</b>
-        </div>
-        <div>
-          {{ r.ended ? "结束上报" : "最近记录"
-          }}<b>{{ date(r.ended ?? r.seen) }}</b>
-        </div>
-        <div v-if="photo">
-          文件格式<b>{{ r.format || "未上报" }}</b>
-        </div>
-        <div v-else>
-          最后层数<b>{{ r.layer ?? "—" }} / {{ r.layers ?? "—" }} 层</b>
-        </div>
-        <template v-if="r.slice && !r.archived">
+      <TaskDisclosure :open="expanded.has(r.id)" @closed="visible.delete(r.id)">
+        <div class="more">
           <div>
-            切片文件<b>{{ r.slice.filename }} · 第 {{ r.slice.plate }} 盘</b>
+            {{ photo ? "创建或首次记录" : "首次记录"
+            }}<b>{{ date(r.first) }}</b>
           </div>
-          <div v-if="r.slice.grams != null">
-            切片预计用量<b>{{ r.slice.grams }} g</b>
+          <div>
+            {{ r.ended ? "结束上报" : "最近记录"
+            }}<b>{{ date(r.ended ?? r.seen) }}</b>
           </div>
-        </template>
-        <p v-for="msg in r.errors" :key="msg" class="error">{{ msg }}</p>
-      </div>
-      <template v-if="r.archived">
-        <div class="archive-bar">
-          <span>切片已归档</span
-          ><a
-            :href="archiveUrl(r.id) + '/download'"
-            :download="r.slice?.filename"
-            ><Download />下载原文件</a
-          >
+          <div v-if="photo">
+            文件格式<b>{{ r.format || "未上报" }}</b>
+          </div>
+          <div v-else>
+            最后层数<b>{{ r.layer ?? "—" }} / {{ r.layers ?? "—" }} 层</b>
+          </div>
+          <template v-if="r.slice && !r.archived">
+            <div>
+              切片文件<b>{{ r.slice.filename }} · 第 {{ r.slice.plate }} 盘</b>
+            </div>
+            <div v-if="r.slice.grams != null">
+              切片预计用量<b>{{ r.slice.grams }} g</b>
+            </div>
+          </template>
+          <p v-for="msg in r.errors" :key="msg" class="error">{{ msg }}</p>
         </div>
-        <JobPreview
-          v-if="expanded.has(r.id)"
-          archived
-          :base="archiveUrl(r.id)"
-          :layer="r.layer"
-        />
-      </template>
+        <template v-if="r.archived">
+          <div class="archive-bar">
+            <span>切片已归档</span
+            ><a
+              :href="archiveUrl(r.id) + '/download'"
+              :download="r.slice?.filename"
+              ><Download />下载原文件</a
+            >
+          </div>
+          <JobPreview archived :base="archiveUrl(r.id)" :layer="r.layer" />
+        </template>
+      </TaskDisclosure>
     </details>
   </li>
   <li v-if="error" class="empty error" role="alert">
@@ -258,7 +264,7 @@ summary svg {
   width: 21px;
   height: 21px;
 }
-details[open] .arrow {
+[aria-expanded="true"] .arrow {
   transform: rotate(180deg);
 }
 .more {
@@ -316,9 +322,6 @@ details[open] .arrow {
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .more {
-    animation: confirm-action 0.18s ease-out;
-  }
   .arrow {
     transition: transform 0.18s;
   }

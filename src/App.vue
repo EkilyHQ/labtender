@@ -21,50 +21,23 @@ import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
 import PhotoTasks from "./PhotoTasks.vue";
-import PrintTask from "./PrintTask.vue";
+import PrinterDetail from "./PrinterDetail.vue";
+import {
+  type Device,
+  temp,
+  status,
+  jobUrl,
+  active,
+  speed,
+  issue,
+  time,
+  trayText,
+  temps,
+} from "./devices";
 import JobThumbnail from "./JobThumbnail.vue";
-import PrinterReadings, { type Readings } from "./PrinterReadings.vue";
-import Camera from "./Camera.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
 import "./style.css";
-type Tray = {
-  status: string;
-  label: string;
-  type: string | null;
-  color: string | null;
-  remaining: number | null;
-  active: boolean;
-};
-type Device = {
-  readings?: Readings;
-  camera?: boolean | null;
-  jobId?: string;
-  kind?: string;
-  accepting?: boolean;
-  queue?: number;
-  jobsError?: boolean;
-  photoJobs?: { task: string; state: string; format: string }[];
-  ribbon?: number;
-  media?: string;
-  resolution?: string;
-  message?: string;
-  model: string;
-  id: string;
-  name: string;
-  state: string;
-  online: boolean;
-  connection: string;
-  updated: number | null;
-  task: string | null;
-  progress: number | null;
-  minutes: number | null;
-  layer: number | null;
-  layers: number | null;
-  errors: string[];
-  materials: Tray[];
-  temperatures: Record<string, (number | null)[]>;
-};
 type Snapshot = {
   brandingRevision: string;
   system: {
@@ -92,63 +65,6 @@ function theme() {
 }
 const failure = ref(false);
 const selected = ref("");
-const labels: Record<string, string> = {
-  STOPPED: "已停止",
-  IDLE: "空闲",
-  RUNNING: "打印中",
-  PREPARE: "准备中",
-  PAUSE: "已暂停",
-  FINISH: "已完成",
-  FAILED: "失败",
-  SLICING: "切片中",
-};
-const temp: Record<string, string> = {
-  tool0: "喷嘴 1",
-  tool1: "喷嘴 2",
-  bed: "热床",
-  nozzle: "喷嘴",
-  chamber: "腔体",
-};
-const status = (p: Device) =>
-  p.online
-    ? p.kind === "cnc"
-      ? p.state === "Idle"
-        ? "空闲"
-        : p.state
-      : p.kind === "photo" && p.state === "IDLE"
-        ? p.accepting
-          ? "就绪"
-          : "空闲"
-        : labels[p.state] || p.state
-    : p.connection === "stale"
-      ? "数据过期"
-      : "离线";
-const jobUrl = (p: Device) =>
-  "/api/v1/devices/" + encodeURIComponent(p.id) + "/job/" + p.jobId;
-const active = (p: Device) =>
-  ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
-function speed(p: Device) {
-  const value = p.readings?.speed;
-  if (!value || !active(p)) return "";
-  return [value.mode, value.percent != null ? value.percent + "%" : null]
-    .filter(Boolean)
-    .join(" ");
-}
-const issue = (p: Device) =>
-  !p.online ||
-  p.accepting === false ||
-  p.state === "STOPPED" ||
-  p.state === "PAUSE" ||
-  p.errors.length ||
-  p.state === "FAILED";
-const time = (n: number | null) =>
-  n
-    ? new Date(n * 1000).toLocaleTimeString("zh-CN", { hour12: false })
-    : "暂无";
-const duration = (m: number | null) =>
-  m == null
-    ? "—"
-    : (m >= 60 ? Math.floor(m / 60) + " 小时 " : "") + (m % 60) + " 分钟";
 const brand = ref({
   name: "Labtender",
   logo: null as string | null,
@@ -198,12 +114,6 @@ setInterval(() => {
     failure.value = true;
   }
 }, 2000);
-const trayText: Record<string, string> = {
-  empty: "空槽",
-  unknown: "未识别",
-  reading: "读取中",
-  loaded: "已装料",
-};
 function eta(p: Device) {
   if (p.minutes == null || p.state !== "RUNNING" || !data.value) return "";
   const base = new Date(data.value.timestamp * 1000);
@@ -271,12 +181,6 @@ window.addEventListener("keydown", (e) => {
 const media = (p: Device) =>
   p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
 const ribbon = (p: Device) => (p.ribbon == null ? "未知" : p.ribbon + "%");
-const temps = (d: Device) =>
-  Object.entries(d.temperatures).filter(
-    ([k]) =>
-      k !== "nozzle" ||
-      !("tool0" in d.temperatures && "tool1" in d.temperatures),
-  );
 function wifiIcon(dbm: number) {
   return dbm >= -55
     ? Wifi
@@ -286,27 +190,6 @@ function wifiIcon(dbm: number) {
         ? WifiLow
         : WifiZero;
 }
-function nozzleSpec(device: Device, key: string) {
-  if (!device.online || !["nozzle", "tool0", "tool1"].includes(key)) return "";
-  const nozzle = device.readings?.nozzles.find((n) =>
-    n.index === null ? key === "nozzle" : key === "tool" + n.index,
-  );
-  if (!nozzle) return "";
-  return [
-    nozzle.material,
-    nozzle.diameter != null ? nozzle.diameter + " mm" : null,
-  ]
-    .filter(Boolean)
-    .join(" ");
-}
-const temperatureRows = computed(() => {
-  const device = current.value;
-  if (device?.kind !== "3d") return [];
-  const order = ["tool0", "tool1", "nozzle", "bed", "chamber"];
-  return temps(device)
-    .map(([key, pair]) => ({ key, pair, spec: nozzleSpec(device, key) }))
-    .sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
-});
 const categories = [
   { kind: "3d", label: "3D 打印机", icon: Cube },
   { kind: "photo", label: "照片打印机", icon: Images },
@@ -474,7 +357,18 @@ function hint(p: Device) {
         </div>
       </div>
     </aside>
-    <main>
+    <PrinterDetail
+      v-if="data && !failure && current?.kind === '3d'"
+      :device="current"
+      :demo="data.demo"
+      :dark="dark"
+      :timestamp="data.timestamp"
+      :eta="eta(current)"
+      :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
+      @theme="theme"
+      @back="back"
+    />
+    <main v-else>
       <header class="row">
         <button class="mobile" aria-label="设备导航" popovertarget="navigation">
           <Menu /><img
@@ -800,141 +694,6 @@ function hint(p: Device) {
                   </div>
                   <div class="tray">
                     色带 · 设备上报<b class="push">{{ ribbon(current) }}</b>
-                  </div>
-                </section>
-              </div>
-            </div>
-            <div v-else class="workspace printer-workspace">
-              <div class="stack">
-                <Camera
-                  :key="current.id"
-                  :id="current.id"
-                  :model="current.model"
-                  :online="current.online"
-                  :demo="data.demo"
-                  :lights="current.readings?.lights"
-                  :resolution="current.readings?.resolution"
-                />
-                <PrintTask
-                  :key="current.id"
-                  :device="current.id"
-                  :active="active(current)"
-                  :base="current.jobId ? jobUrl(current) : undefined"
-                  :layer="current.layer"
-                >
-                  <span class="task-name">
-                    {{
-                      current.state === "IDLE"
-                        ? "暂无打印任务"
-                        : current.task || "暂无任务信息"
-                    }}
-                  </span>
-                  <template v-if="active(current) || current.state === 'FINISH'"
-                    ><div class="task-progress">
-                      <div class="row">
-                        <b>{{ current.progress ?? "—" }}%</b
-                        ><span
-                          class="speed-mode"
-                          v-if="speed(current)"
-                          title="打印速度模式与倍率"
-                          >{{ speed(current) }}</span
-                        ><span class="push"
-                          >第 {{ current.layer ?? "—" }} /
-                          {{ current.layers ?? "—" }} 层</span
-                        >
-                      </div>
-                      <div class="track">
-                        <div
-                          :style="{ width: (current.progress ?? 0) + '%' }"
-                        />
-                      </div>
-                    </div>
-                    <div v-if="active(current)" class="task-time">
-                      剩余 {{ duration(current.minutes)
-                      }}<b>{{
-                        eta(current)
-                          ? "预计 " + eta(current) + " 完成"
-                          : status(current)
-                      }}</b>
-                    </div></template
-                  >
-                  <template #issues
-                    ><p v-for="err in current.errors" :key="err" class="error">
-                      {{ err }}
-                    </p>
-                    <p v-if="!current.online" class="error">
-                      {{
-                        current.connection === "offline"
-                          ? "设备连接已断开"
-                          : "等待新鲜遥测"
-                      }}
-                    </p>
-                  </template></PrintTask
-                >
-              </div>
-              <div class="stack">
-                <section class="temperature-card" aria-label="当前 / 目标温度">
-                  <div class="temps">
-                    <div
-                      v-for="{ key, pair, spec } in temperatureRows"
-                      :key="key"
-                    >
-                      <div class="temp-label">
-                        {{ temp[key] }}<span v-if="spec">{{ spec }}</span>
-                      </div>
-                      <strong title="当前 / 目标温度"
-                        >{{ pair[0] ?? "—" }}°
-                        <em>/ {{ pair[1] ?? "—" }}°</em></strong
-                      >
-                    </div>
-                    <span v-if="!temperatureRows.length">暂无温度信息</span>
-                  </div>
-                  <PrinterReadings
-                    v-if="current.online && current.readings"
-                    :key="'readings-' + current.id"
-                    :info="current.readings"
-                    :camera="current.camera"
-                    :status="status(current)"
-                  />
-                </section>
-                <section>
-                  <h3>耗材与槽位</h3>
-                  <p class="muted" v-if="current.model === 'A1'">
-                    此设备不支持余量读取
-                  </p>
-                  <p v-if="!current.materials.length">暂无槽位信息</p>
-                  <div
-                    class="tray"
-                    v-for="t in current.materials"
-                    :key="t.label"
-                  >
-                    <i
-                      :class="{ used: t.active, empty: !t.color }"
-                      :style="{
-                        backgroundColor: t.color ? '#' + t.color : undefined,
-                      }"
-                    />
-                    <div>
-                      <b>{{ t.type || trayText[t.status] }}</b><small
-                        v-if="t.active"
-                        >使用中</small
-                      >
-                      <div class="muted">
-                        {{ t.label
-                        }}{{
-                          current.model === "X2D" && t.label.startsWith("外置")
-                            ? " · 手动配置"
-                            : ""
-                        }}
-                      </div>
-                    </div>
-                    <em v-if="current.model !== 'A1'" class="push">{{
-                      t.status === "empty"
-                        ? "—"
-                        : t.remaining == null
-                          ? "余量未知"
-                          : "约 " + t.remaining + "%"
-                    }}</em>
                   </div>
                 </section>
               </div>

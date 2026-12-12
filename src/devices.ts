@@ -1,0 +1,107 @@
+import type { Readings } from "./PrinterReadings.vue";
+type Tray = {
+  status: string;
+  label: string;
+  type: string | null;
+  color: string | null;
+  remaining: number | null;
+  active: boolean;
+};
+export type Device = {
+  readings?: Readings;
+  camera?: boolean | null;
+  jobId?: string;
+  kind?: string;
+  accepting?: boolean;
+  queue?: number;
+  jobsError?: boolean;
+  photoJobs?: { task: string; state: string; format: string }[];
+  ribbon?: number;
+  media?: string;
+  resolution?: string;
+  message?: string;
+  model: string;
+  id: string;
+  name: string;
+  state: string;
+  online: boolean;
+  connection: string;
+  updated: number | null;
+  task: string | null;
+  progress: number | null;
+  minutes: number | null;
+  layer: number | null;
+  layers: number | null;
+  errors: string[];
+  materials: Tray[];
+  temperatures: Record<string, (number | null)[]>;
+};
+const labels: Record<string, string> = {
+  STOPPED: "已停止",
+  IDLE: "空闲",
+  RUNNING: "打印中",
+  PREPARE: "准备中",
+  PAUSE: "已暂停",
+  FINISH: "已完成",
+  FAILED: "失败",
+  SLICING: "切片中",
+};
+export const temp: Record<string, string> = {
+  tool0: "喷嘴 1",
+  tool1: "喷嘴 2",
+  bed: "热床",
+  nozzle: "喷嘴",
+  chamber: "腔体",
+};
+export const status = (p: Device) =>
+  p.online
+    ? p.kind === "cnc"
+      ? p.state === "Idle"
+        ? "空闲"
+        : p.state
+      : p.kind === "photo" && p.state === "IDLE"
+        ? p.accepting
+          ? "就绪"
+          : "空闲"
+        : labels[p.state] || p.state
+    : p.connection === "stale"
+      ? "数据过期"
+      : "离线";
+export const jobUrl = (p: Device) =>
+  "/api/v1/devices/" + encodeURIComponent(p.id) + "/job/" + p.jobId;
+export const active = (p: Device) =>
+  ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
+export function speed(p: Device) {
+  const value = p.readings?.speed;
+  if (!value || !active(p)) return "";
+  return [value.mode, value.percent != null ? value.percent + "%" : null]
+    .filter(Boolean)
+    .join(" ");
+}
+export const issue = (p: Device) =>
+  !p.online ||
+  p.accepting === false ||
+  p.state === "STOPPED" ||
+  p.state === "PAUSE" ||
+  p.errors.length ||
+  p.state === "FAILED";
+export const time = (n: number | null) =>
+  n
+    ? new Date(n * 1000).toLocaleTimeString("zh-CN", { hour12: false })
+    : "暂无";
+export const duration = (m: number | null) =>
+  m == null
+    ? "—"
+    : (m >= 60 ? Math.floor(m / 60) + " 小时 " : "") + (m % 60) + " 分钟";
+export const trayText: Record<string, string> = {
+  empty: "空槽",
+  unknown: "未识别",
+  reading: "读取中",
+  loaded: "已装料",
+};
+export const temps = (d: Device) =>
+  Object.entries(d.temperatures).filter(
+    ([k]) =>
+      k !== "nozzle" ||
+      !("tool0" in d.temperatures && "tool1" in d.temperatures),
+  );

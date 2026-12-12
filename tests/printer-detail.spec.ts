@@ -1,0 +1,131 @@
+import { expect, test } from "@playwright/test";
+
+test("reversing task disclosure preserves the panel and scroll position", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1268, height: 850 });
+  let reads = 0;
+  page.on("request", (req) => {
+    if (req.url().endsWith("/job/sample")) reads++;
+  });
+  await page.goto("/#a1");
+  const task = page.locator(".task-line");
+  await expect(page.locator(".printer-head h1")).toHaveText("Bambu Lab A1");
+  await expect(page.locator(".past")).toHaveCount(3);
+  // Use the pointer directly. Playwright may center a locator before clicking
+  // while the parent page is still sliding in.
+  const rect = (await task.boundingBox())!;
+  const initial = await page.evaluate(() => scrollY);
+  await page.mouse.click(rect.x + 60, rect.y + 24);
+  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await task.evaluate(async (el) => {
+    const click = () => (el as HTMLButtonElement).click();
+    click();
+    await new Promise(requestAnimationFrame);
+    click();
+  });
+  await expect(task).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("#job-detail .moving")).toHaveCount(0);
+  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  expect(reads).toBe(1);
+  expect(await page.evaluate(() => scrollY)).toBe(initial);
+  const past = page.locator(".past summary").first();
+  await past.focus();
+  await page.keyboard.press("Enter");
+  await expect(past).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Space");
+  await expect(page.locator(".past details[open]")).toHaveCount(0);
+});
+
+test("viewer zoom, grab, reset and dismissal stay in the printer", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.goto("/#a1");
+  const open = page.getByTitle("全屏查看");
+  await open.click();
+  const dialog = page.getByRole("dialog");
+  const reset = dialog.getByLabel("还原画面");
+  await dialog.getByLabel("放大", { exact: true }).click();
+  await expect(reset).toHaveText("150%");
+  await page.mouse.move(460, 350);
+  await page.mouse.down();
+  await page.mouse.move(540, 370, { steps: 4 });
+  await page.mouse.up();
+  const x = () =>
+    dialog
+      .locator(".picture")
+      .evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).m41);
+  expect(await x()).toBeGreaterThan(40);
+  await reset.click();
+  await expect(reset).toHaveText("100%");
+  await expect.poll(x).toBeCloseTo(0, 1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/#a1$/);
+  await expect(open).toBeFocused();
+  await open.click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});
+
+test("narrow camera toolbar and reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto("/#x2d");
+  await expect(page.locator(".camera-meta")).toBeVisible();
+  const frame = await page.locator(".frame").boundingBox();
+  const toolbar = await page.locator(".camera-toolbar").boundingBox();
+  expect(toolbar!.y + toolbar!.height).toBeLessThanOrEqual(frame!.y + 0.5);
+  await page.getByTitle("全屏查看").click();
+  const dialog = page.getByRole("dialog");
+  expect(await dialog.evaluate((el) => el.getAnimations().length)).toBe(0);
+  await page.keyboard.press("=");
+  await expect(dialog.getByLabel("还原画面")).toHaveText("150%");
+  await page.keyboard.press("0");
+  await expect(dialog.getByLabel("还原画面")).toHaveText("100%");
+  await dialog.getByLabel("关闭").click();
+  await expect(dialog).toBeHidden();
+  await page.getByLabel("设备导航").click();
+  await page.locator(".entry").first().click();
+  await page.locator(".task-line").click();
+  await expect(page.locator("#job-detail .moving")).toHaveCount(0);
+  await expect(page.locator(".job")).toBeVisible();
+  await page.getByLabel("全屏预览").click();
+  expect(
+    await page.evaluate(
+      () => document.elementFromPoint(20, 20)?.closest(".job.large") != null,
+    ),
+  ).toBe(true);
+});
+
+test("two touch points zoom the same live viewer without scrolling the page", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#a1");
+  await page.getByTitle("全屏查看").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.evaluate((el) =>
+    Promise.all(el.getAnimations().map((a) => a.finished)),
+  );
+  const session = await page.context().newCDPSession(page);
+  const pinch = (
+    type: "touchStart" | "touchMove" | "touchEnd",
+    delta: number,
+  ) =>
+    session.send("Input.dispatchTouchEvent", {
+      type,
+      touchPoints: delta
+        ? [
+            { x: 195 - delta, y: 400, id: 1 },
+            { x: 195 + delta, y: 400, id: 2 },
+          ]
+        : [],
+    });
+  await pinch("touchStart", 50);
+  await pinch("touchMove", 100);
+  await pinch("touchEnd", 0);
+  await expect(dialog.getByLabel("还原画面")).toHaveText("200%");
+  expect(await page.evaluate(() => scrollY)).toBe(0);
+});
