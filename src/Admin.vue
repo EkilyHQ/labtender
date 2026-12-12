@@ -19,6 +19,7 @@ import {
   ChevronRight,
 } from "lucide-vue-next";
 import "./style.css";
+import NodePanel from "./NodePanel.vue";
 import BrandEditor from "./BrandEditor.vue";
 type Device = {
   id?: string;
@@ -47,7 +48,7 @@ const list = ref<Device[]>([]),
   error = ref(""),
   demo = ref(false);
 const tab = ref(0);
-const tabs = ["设备管理", "看板外观"];
+const tabs = ["设备管理", "节点管理", "看板外观"];
 function changeTab(index: number) {
   tab.value = index;
   document.getElementById("tab-" + index)?.focus();
@@ -195,11 +196,11 @@ onUnmounted(() => clearInterval(timer));
         class="tabs"
         role="tablist"
         aria-label="设置分类"
-        :class="{ second: tab === 1 }"
-        @keydown.right.prevent="changeTab(1 - tab)"
-        @keydown.left.prevent="changeTab(1 - tab)"
+        :style="{ '--active': tab }"
+        @keydown.right.prevent="changeTab((tab + 1) % tabs.length)"
+        @keydown.left.prevent="changeTab((tab + tabs.length - 1) % tabs.length)"
         @keydown.home.prevent="changeTab(0)"
-        @keydown.end.prevent="changeTab(1)"
+        @keydown.end.prevent="changeTab(tabs.length - 1)"
       >
         <button
           v-for="(title, index) in tabs"
@@ -211,7 +212,7 @@ onUnmounted(() => clearInterval(timer));
           :tabindex="tab === index ? 0 : -1"
           @click="tab = index"
         >
-          <component :is="index ? Palette : MonitorCog" />{{ title }}
+          <component :is="[MonitorCog, Server, Palette][index]" />{{ title }}
         </button>
       </div>
       <div
@@ -402,6 +403,14 @@ onUnmounted(() => clearInterval(timer));
         id="panel-1"
         aria-labelledby="tab-1"
       >
+        <NodePanel :active="tab === 1" manage />
+      </div>
+      <div
+        v-show="tab === 2"
+        role="tabpanel"
+        id="panel-2"
+        aria-labelledby="tab-2"
+      >
         <BrandEditor />
       </div>
     </div>
@@ -432,14 +441,16 @@ button {
   min-height: 36px;
 }
 .tabs {
+  --tab-width: min(104px, 33.333%);
+  --tab-gap: 0px;
   display: flex;
-  gap: 24px;
+  gap: var(--tab-gap);
   border-bottom: 1px solid var(--line);
   margin: 12px 0 22px;
   position: relative;
 }
 .tabs button {
-  width: 104px;
+  width: var(--tab-width);
   justify-content: center;
   height: 46px;
   color: var(--sub);
@@ -452,13 +463,11 @@ button {
   content: "";
   bottom: -1px;
   left: 0;
-  width: 104px;
+  width: var(--tab-width);
   height: 3px;
   background: var(--green);
   border-radius: 4px;
-}
-.tabs.second::after {
-  transform: translateX(128px);
+  transform: translateX(calc(var(--active) * (100% + var(--tab-gap))));
 }
 .directory {
   display: grid;
@@ -654,6 +663,20 @@ select:disabled {
   .choice {
     padding: 12px 8px;
     gap: 8px;
+  }
+}
+@media (min-width: 500px) {
+  .tabs {
+    --tab-gap: 24px;
+  }
+}
+@media (max-width: 380px) {
+  .tabs button {
+    font-size: 13px;
+    gap: 3px;
+  }
+  .tabs svg {
+    display: none;
   }
 }
 @media (max-width: 740px) {

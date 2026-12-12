@@ -92,14 +92,15 @@ for (const width of [320, 390, 1440]) {
     await expect(page.locator(".device")).toHaveCount(4);
   });
 }
-test("read-only access hides settings and blocks deep links", async ({
+test("read-only settings expose health without admin controls", async ({
   page,
 }) => {
   await page.route("**/api/v1/access", (r) =>
     r.fulfill({ json: { manage: false } }),
   );
   await page.goto("/#settings");
-  await expect(page.getByText(/此连接无法管理设备/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "设置" })).toHaveCount(0);
+  await expect(page.locator(".resources")).toBeVisible();
+  await expect(page.getByText("局域网地址")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "设置" })).toHaveCount(1);
   await expect(page.locator("form")).toHaveCount(0);
 });

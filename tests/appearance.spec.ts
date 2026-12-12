@@ -9,7 +9,7 @@ test("local logo and text sync across views and can be restored", async ({
   await mobile.goto("http://127.0.0.1:18184/");
   await page.setViewportSize({ width: 1360, height: 768 });
   await page.goto("/");
-  await expect(page.locator(".sidebar-status")).toBeInViewport();
+  await expect(page.locator(".sidebar-status")).toHaveCount(0);
   await expect(page.locator("main .pi-status")).toHaveCount(0);
   await expect(mobile.locator(".pi-status:visible")).toHaveCount(0);
   await page.getByRole("button", { name: "设置", exact: true }).click();

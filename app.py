@@ -15,6 +15,8 @@ from fastapi import Query, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+import nodes
+from admin import persist
 import print_history
 from branding import DEFAULT
 from materials import Inventory, record, ribbon_batch
@@ -33,6 +35,9 @@ printers = [
     for p in config.get("devices", [])
     if p.get("enabled", True)
 ]
+identity = {}
+hardware = nodes.hardware(demo)
+tail_state = "Running" if demo else None
 local = {}
 peers = set()
 sample = {}
@@ -62,9 +67,9 @@ def network():
         status = json.loads(
             subprocess.check_output(["tailscale", "status", "--json"], timeout=3)
         )
-        return addrs, own_peers(status)
+        return addrs, own_peers(status), status.get("BackendState")
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return addrs, set()
+        return addrs, set(), None
 
 
 def allowed(source, destination):
@@ -106,8 +111,12 @@ def metrics():
         cpu=psutil.cpu_percent(),
         temperature=temp,
         ram=ram.percent,
+        memoryAvailableMB=round(ram.available / 2**20),
+        memoryUsedMB=round((ram.total - ram.available) / 2**20),
         memoryMB=round(ram.total / 2**20),
         disk=disk.percent,
+        diskFreeGB=round(disk.free / 2**30, 1),
+        diskUsedGB=round(disk.used / 2**30, 1),
         diskGB=round(disk.total / 2**30, 1),
         uptime=int(time.time() - psutil.boot_time()),
     )
@@ -254,11 +263,11 @@ def read_materials(devices):
 
 
 async def collect():
-    global local, peers, sample, last_tick
+    global local, peers, sample, last_tick, tail_state
     next_check = 0
     while True:
         if not demo and time.monotonic() >= next_check:
-            local, peers = await asyncio.to_thread(network)
+            local, peers, tail_state = await asyncio.to_thread(network)
             next_check = time.monotonic() + 10
         devices = fixtures() if demo else [p.snapshot() for p in printers]
         if demo:
@@ -279,13 +288,19 @@ async def collect():
                 temperature=46.2,
                 ram=36,
                 memoryMB=905,
+                memoryAvailableMB=579,
+                memoryUsedMB=326,
                 disk=42,
                 diskGB=14.6,
+                diskFreeGB=8.5,
+                diskUsedGB=6.1,
                 uptime=1075200,
             )
             if demo
             else metrics()
         )
+        for device in devices:
+            device.update(nodes.source(identity))
         sample = dict(
             brandingRevision=config.get("branding", DEFAULT)["revision"],
             system=system,
@@ -299,6 +314,7 @@ async def collect():
 
 @asynccontextmanager
 async def lifespan(app):
+    identity.update(nodes.initialize(None if demo else home / "node.json", persist))
     if demo and history.db is None:
         for i, (device, task, state) in enumerate(
             [
@@ -366,7 +382,11 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.9.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender",
+    version="0.10.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
 )
 
 
@@ -543,16 +563,70 @@ async def print_records(
 ):
     online = {d["id"] for d in sample["devices"] if d["online"]}
     try:
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             history.page, online, device, q.strip(), before, limit
         )
+        for row in result["items"]:
+            row.update(nodes.source(identity))
+        return result
     except sqlite3.Error:
         raise HTTPException(503, "暂时无法读取打印历史") from None
 
 
 @app.get("/api/v1/materials")
 async def materials():
-    return inventory.response()
+    result = inventory.response()
+    for row in result["items"] + result["ribbons"]:
+        row.update(nodes.source(identity))
+    return result
+
+
+@app.get("/api/v1/studio")
+def studio():
+    return dict(id=identity["studioId"], **config.get("branding", DEFAULT))
+
+
+@app.get("/api/v1/locations")
+def locations():
+    return [
+        dict(
+            id=identity["locationId"],
+            studioId=identity["studioId"],
+            name=identity["locationName"],
+        )
+    ]
+
+
+def directory(private=False):
+    if not sample:
+        raise HTTPException(503)
+    return [
+        nodes.describe(
+            identity,
+            config,
+            sample,
+            hardware,
+            app.version,
+            local,
+            tail_state,
+            demo=demo,
+            private=private,
+            online=healthy(),
+        )
+    ]
+
+
+@app.get("/api/v1/nodes")
+def list_nodes():
+    return directory()
+
+
+@app.get("/api/v1/nodes/{node_id}")
+def node_detail(node_id: str):
+    for item in directory():
+        if item["nodeId"] == node_id:
+            return item
+    raise HTTPException(404)
 
 
 @app.get("/api/v1/system")

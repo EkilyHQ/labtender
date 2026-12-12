@@ -1,0 +1,129 @@
+"""Local studio identity and read-only node projections."""
+
+import json
+import os
+import platform
+import socket
+import uuid
+from pathlib import Path
+
+
+def initialize(path, persist):
+    if path and path.exists():
+        row = json.loads(path.read_text())
+        for k in ("studioId", "locationId", "nodeId", "revision"):
+            uuid.UUID(row[k])
+        return row
+    row = {
+        k: uuid.uuid4().hex for k in ("studioId", "locationId", "nodeId", "revision")
+    }
+    row.update(locationName="本地工作室", name="节点 01")
+    if path:
+        persist(path, row)
+    return row
+
+
+def rename(row, data):
+    values = {}
+    for field in ("locationName", "name"):
+        value = data.get(field)
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value.strip()) > 40
+            or not value.strip().isprintable()
+        ):
+            raise ValueError
+        values[field] = value.strip()
+    return row | values | dict(revision=uuid.uuid4().hex)
+
+
+def hardware(demo):
+    if demo:
+        return dict(
+            model="Raspberry Pi 3 Model B",
+            os="Raspberry Pi OS",
+            arch="aarch64",
+            cores=4,
+        )
+    try:
+        model = Path("/proc/device-tree/model").read_text().rstrip("\0\n")
+    except OSError:
+        model = None
+    try:
+        system = platform.freedesktop_os_release()["PRETTY_NAME"]
+    except (OSError, KeyError):
+        system = platform.system() or None
+    return dict(
+        model=model, os=system, arch=platform.machine() or None, cores=os.cpu_count()
+    )
+
+
+def source(row):
+    return {key: row[key] for key in ("nodeId", "locationId", "studioId")}
+
+
+def describe(
+    row,
+    config,
+    sample,
+    hardware,
+    version,
+    addresses,
+    tail_state,
+    *,
+    demo,
+    private,
+    online
+):
+    devices = sample["devices"]
+    enabled = len(devices)
+    total = enabled if demo else len(config["devices"])
+    connected = sum(bool(d["online"]) for d in devices)
+    counts = dict(
+        configured=total,
+        online=connected,
+        offline=enabled - connected,
+        disabled=max(0, total - enabled),
+        issues=sum(
+            bool(d["errors"])
+            or d["state"] in ("FAILED", "STOPPED")
+            or d.get("accepting") is False
+            for d in devices
+            if d["online"]
+        ),
+    )
+    node = source(row) | dict(
+        name=row["name"],
+        locationName=row["locationName"],
+        studioName=config.get("branding", {}).get("name", "Labtender"),
+        local=True,
+        role="standalone",
+        online=online,
+        updated=sample["timestamp"],
+        version=version,
+        hardware=hardware,
+        system=sample["system"],
+        devices=counts,
+        tailscale=tail_state,
+    )
+    if private:
+        node["revision"] = row["revision"]
+        node["network"] = dict(
+            hostname="lab-node" if demo else socket.gethostname(),
+            lan=(
+                ["192.0.2.10"]
+                if demo
+                else [
+                    ip
+                    for ip, iface in addresses.items()
+                    if iface == config.get("interface") and iface != "tailscale0"
+                ]
+            ),
+            tailscale=(
+                ["100.64.0.10"]
+                if demo
+                else [ip for ip, iface in addresses.items() if iface == "tailscale0"]
+            ),
+        )
+    return node

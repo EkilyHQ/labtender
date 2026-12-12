@@ -11,7 +11,7 @@ import {
 } from "lucide-vue-next";
 import { Spool } from "lucide-vue-next";
 import Materials from "./Materials.vue";
-import PiStatus from "./PiStatus.vue";
+import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
@@ -302,7 +302,6 @@ function hint(p: Device) {
         <Spool />耗材库
       </button>
       <button
-        v-if="manage"
         class="navlink"
         :class="{ chosen: settings }"
         @click="show('settings')"
@@ -334,11 +333,6 @@ function hint(p: Device) {
           </button>
         </div>
       </div>
-      <PiStatus
-        v-if="data && !failure"
-        class="sidebar-status"
-        :system="data.system"
-      />
     </aside>
     <main>
       <header class="row">
@@ -364,7 +358,6 @@ function hint(p: Device) {
         >
           <ArrowLeft v-if="library" /><Spool v-else /></button
         ><button
-          v-if="manage"
           class="icon mobile-settings"
           :aria-label="settings ? '返回总览' : '设置'"
           @click="show(settings ? '' : 'settings')"
@@ -378,20 +371,15 @@ function hint(p: Device) {
       <div class="content" :key="selected" :class="{ overview: !selected }">
         <Materials v-if="library" :offline="failure" />
         <template v-else-if="settings">
-          <template v-if="manage"
-            ><Admin embedded /><PiStatus
-              class="mobile-status"
-              v-if="data && !failure"
-              :system="data.system"
-          /></template>
+          <Admin v-if="manage" embedded />
           <section v-else-if="manage === null">正在检查管理权限…</section>
-          <section v-else>
-            此连接无法管理设备。请从实验室局域网打开看板。<button
-              @click="show()"
-            >
-              返回总览
-            </button>
-          </section>
+          <template v-else
+            ><div class="row title">
+              <h1>节点管理</h1>
+              <span class="muted">只读</span>
+            </div>
+            <NodePanel active
+          /></template>
         </template>
         <section v-else-if="failure" role="alert">
           看板连接中断，正在尝试重新连接…

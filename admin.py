@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 
+import nodes
 from branding import DEFAULT, changed
 from cnc import CNC, CNC_MODEL
 from photo import adapter, Photo, MODEL
@@ -97,7 +98,17 @@ async def inspect_device(p, camera):
     )
 
 
-def management(config, printers, home, port, demo=False, *, dashboard_access=None):
+def management(
+    config,
+    printers,
+    home,
+    port,
+    demo=False,
+    *,
+    dashboard_access=None,
+    identity=None,
+    directory=None,
+):
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = asyncio.Lock()
     version = uuid.uuid4().hex
@@ -134,6 +145,39 @@ def management(config, printers, home, port, demo=False, *, dashboard_access=Non
     def mark():
         return FileResponse("dist/mark.svg")
 
+    @admin.get("/manage/nodes")
+    async def node_records():
+        if directory is None:
+            raise HTTPException(503)
+        return directory(private=True)
+
+    @admin.post("/manage/node")
+    async def edit_node(req: Request):
+        if not identity:
+            raise HTTPException(503)
+        async with lock:
+            try:
+                data = await req.json()
+                if not isinstance(data, dict):
+                    raise ValueError
+                if data.get("nodeId") != identity["nodeId"]:
+                    raise HTTPException(403, "仅可修改本地节点")
+                if set(data) != {"nodeId", "revision", "name", "locationName"}:
+                    raise ValueError
+                if data["revision"] != identity["revision"]:
+                    raise HTTPException(409, "名称已在其他窗口修改，请取消编辑后重试")
+                new = nodes.rename(identity, data)
+                if not demo:
+                    persist(home / "node.json", new)
+                identity.update(new)
+                return {"ok": True}
+            except (ValueError, TypeError):
+                raise HTTPException(
+                    400, "地点和节点名称须为 1 至 40 个可显示字符"
+                ) from None
+            except OSError:
+                raise HTTPException(503, "保存失败，原名称已保留") from None
+
     @admin.get("/manage/branding")
     def branding():
         return config.get("branding", DEFAULT)
@@ -147,6 +191,12 @@ def management(config, printers, home, port, demo=False, *, dashboard_access=Non
                 if int(req.headers.get("content-length", "0")) > 96000:
                     raise HTTPException(413, "图片数据过大")
                 data = await req.json()
+                if (
+                    isinstance(data, dict)
+                    and "nodeId" in data
+                    and data["nodeId"] != (identity or {}).get("nodeId")
+                ):
+                    raise HTTPException(403)
                 old = branding()
                 if not isinstance(data, dict) or not isinstance(data.get("name"), str):
                     raise ValueError
@@ -193,6 +243,10 @@ def management(config, printers, home, port, demo=False, *, dashboard_access=Non
                 data = await req.json()
                 if not isinstance(data, dict):
                     raise ValueError
+                if "nodeId" in data and data["nodeId"] != (identity or {}).get(
+                    "nodeId"
+                ):
+                    raise HTTPException(403)
                 if data.get("version") != version:
                     raise HTTPException(409, "配置已变更，请重新加载")
                 rows = config["devices"]

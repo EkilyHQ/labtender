@@ -760,9 +760,6 @@ aside > button.navlink + button.navlink {
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.mobile-status {
-  display: none;
-}
 @media (min-width: 961px) {
   aside {
     overflow: hidden;
@@ -778,10 +775,6 @@ aside > button.navlink + button.navlink {
     flex: 1;
     min-height: 90px;
     padding-bottom: 12px;
-  }
-  .sidebar-status {
-    flex: none;
-    margin: 10px 0 16px;
   }
 }
 @media (min-width: 961px) and (max-height: 820px) {
@@ -813,10 +806,6 @@ aside > button.navlink + button.navlink {
   header .live,
   header small {
     flex: none;
-  }
-  .mobile-status {
-    display: block;
-    margin: var(--gap) 0;
   }
 }
 @media (max-width: 380px) {

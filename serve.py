@@ -4,7 +4,7 @@ import os
 import socket
 import uvicorn
 
-from app import app, config, demo, printers, home, can_manage
+from app import app, config, demo, printers, home, can_manage, identity, directory
 from admin import management
 
 
@@ -15,7 +15,16 @@ def main():
         raise ValueError("Separate listener ports required")
     if demo:
         config.update(lan="192.168.1.0/24", devices=[], lan_management=True)
-    admin = management(config, printers, home, port, demo, dashboard_access=can_manage)
+    admin = management(
+        config,
+        printers,
+        home,
+        port,
+        demo,
+        dashboard_access=can_manage,
+        identity=identity,
+        directory=directory,
+    )
 
     async def route(scope, receive, send):
         is_admin = scope["type"] == "http" and (
