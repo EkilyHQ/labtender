@@ -21,6 +21,14 @@ const src = ref(""),
   error = ref(false),
   zoom = ref(1);
 const dialog = ref<HTMLDialogElement>();
+const preference = "labtender.camera.autoRefresh";
+const auto = ref(localStorage.getItem(preference) !== "off");
+function toggleAuto() {
+  auto.value = !auto.value;
+  if (auto.value) refresh();
+  else suspend();
+  localStorage.setItem(preference, auto.value ? "on" : "off");
+}
 let timer: number, controller: AbortController | undefined;
 function suspend() {
   window.clearTimeout(timer);
@@ -29,7 +37,14 @@ function suspend() {
   busy.value = false;
 }
 async function refresh(manual = false) {
-  if (document.hidden || !props.online || busy.value || props.demo) return;
+  if (
+    (!manual && !auto.value) ||
+    document.hidden ||
+    !props.online ||
+    busy.value ||
+    props.demo
+  )
+    return;
   suspend();
   busy.value = true;
   const c = (controller = new AbortController());
@@ -71,10 +86,11 @@ async function refresh(manual = false) {
     clearTimeout(timeout);
     if (controller === c) {
       busy.value = false;
-      timer = window.setTimeout(
-        () => refresh(),
-        Math.max(500, 5000 - (performance.now() - start)),
-      );
+      if (auto.value)
+        timer = window.setTimeout(
+          () => refresh(),
+          Math.max(500, 5000 - (performance.now() - start)),
+        );
     }
   }
 }
@@ -107,9 +123,23 @@ function enlarge() {
   <section class="camera">
     <div class="row">
       <h3>现场画面</h3>
-      <span class="muted push">{{
-        demo ? "示意图" : stamp ? "采集于 " + stamp : "每 5 秒刷新"
-      }}</span>
+      <button
+        type="button"
+        class="auto"
+        role="switch"
+        aria-label="自动刷新"
+        :aria-checked="auto"
+        @click="toggleAuto"
+      >
+        <span class="toggle"></span>自动刷新
+      </button>
+      <span class="muted push stamp"
+        ><template v-if="stamp"
+          ><span class="prefix">采集于 </span>{{ stamp }}</template
+        ><template v-else>{{
+          demo ? "示意图" : auto ? "每 5 秒刷新" : "手动刷新"
+        }}</template></span
+      >
       <button
         class="icon"
         title="刷新画面"
@@ -136,7 +166,9 @@ function enlarge() {
             ? "设备未连接"
             : error
               ? "暂时无法获取画面"
-              : "正在连接摄像头…"
+              : !auto && !busy
+                ? "点击刷新按钮获取画面"
+                : "正在连接摄像头…"
         }}</span
       >
       <strong v-if="src && (error || !online)">画面未更新 · {{ stamp }}</strong>
@@ -175,3 +207,83 @@ function enlarge() {
     </dialog>
   </section>
 </template>
+
+<style scoped>
+.camera {
+  container-type: inline-size;
+}
+.auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 12px;
+  min-height: 34px;
+  color: var(--sub);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.toggle {
+  display: block;
+  position: relative;
+  width: 32px;
+  height: 18px;
+  border-radius: 18px;
+  background: #879492;
+  transition: background 0.15s;
+}
+.toggle::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  border-radius: 50%;
+  background: white;
+  width: 14px;
+  height: 14px;
+  transition: transform 0.15s;
+}
+.auto[aria-checked="true"] .toggle {
+  background: #16805f;
+}
+.auto[aria-checked="true"] .toggle::before {
+  transform: translateX(14px);
+}
+.auto:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+.stamp {
+  white-space: nowrap;
+}
+@container (max-width:405px) {
+  .camera > .row {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .auto {
+    margin-left: 4px;
+    gap: 5px;
+    font-size: 12px;
+  }
+  .stamp {
+    font-size: 12px;
+  }
+}
+@container (max-width:355px) {
+  .prefix {
+    display: none;
+  }
+  .camera > .row {
+    gap: 3px;
+  }
+  .camera > .row .icon {
+    width: 28px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toggle,
+  .toggle::before {
+    transition: none;
+  }
+}
+</style>
