@@ -27,6 +27,10 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
       );
     await expect(task.locator(".past")).toHaveCount(3);
     await expect(camera).toBeVisible();
+    await expect(page.locator(".temp-label").first()).toContainText(
+      "硬化钢 0.4 mm",
+    );
+    await expect(page.locator(".camera-meta")).toContainText("1080p");
     await page.evaluate(() =>
       Promise.all(
         document
@@ -62,3 +66,39 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
   });
 }
+
+test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
+  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/overview", async (r) => {
+    const d = await (await r.fetch()).json();
+    const [a, x] = d.devices;
+    a.readings.wifiDbm = -80;
+    x.readings.wifiDbm = -51;
+    x.readings.nozzles = [
+      { index: 1, diameter: 0.6, material: "硬化钢" },
+      { index: 0, diameter: 0.4, material: "不锈钢" },
+    ];
+    x.readings.lights = { chamber_light: "关", work_light: "闪烁" };
+    Object.assign(x.temperatures, { tool1: [220, 220], tool0: [25, 0] });
+    await r.fulfill({ json: d });
+  });
+  await page.goto("/#x2d");
+  await expect(page.locator(".entry .signal")).toHaveCount(2);
+  await expect(page.getByTitle("Wi-Fi -51 dBm")).toBeVisible();
+  await expect(page.getByTitle("Wi-Fi -80 dBm")).toBeVisible();
+  await expect(page.locator(".signal svg:last-child")).toHaveCount(2);
+  await expect(page.locator(".temperature-card h3")).toHaveCount(0);
+  await expect(page.locator(".temp-label")).toHaveText([
+    /喷嘴 1\s*不锈钢 0.4 mm/,
+    /喷嘴 2\s*硬化钢 0.6 mm/,
+    "热床",
+    "腔体",
+  ]);
+  const toolbar = page.locator(".camera-toolbar");
+  await expect(toolbar).toContainText("机内灯 关");
+  await expect(toolbar).toContainText("工作灯 闪烁");
+  await expect(toolbar).toContainText("1080p");
+  await page.setViewportSize({ width: 320, height: 820 });
+  await expect(toolbar.getByTitle("全屏查看")).toBeVisible();
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
+});

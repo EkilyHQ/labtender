@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { Expand, CameraOff, X, ZoomIn, ZoomOut } from "lucide-vue-next";
+import {
+  Lightbulb,
+  LightbulbOff,
+  Expand,
+  CameraOff,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-vue-next";
 import PrinterArt from "./PrinterArt.vue";
 import { pictures, videoStream } from "./live";
 const props = defineProps<{
@@ -8,6 +16,8 @@ const props = defineProps<{
   online: boolean;
   demo: boolean;
   model: string;
+  resolution?: string;
+  lights?: { chamber_light?: string; work_light?: string };
 }>();
 const src = ref(""),
   ready = ref(false),
@@ -119,12 +129,27 @@ function enlarge() {
 </script>
 <template>
   <section class="camera">
-    <div class="row">
+    <div class="row camera-toolbar">
       <h3>现场画面</h3>
-      <span class="muted push" v-if="demo">示意图</span>
+      <span class="muted" v-if="demo">示意图</span>
+      <div class="camera-meta push" v-if="online">
+        <template
+          v-for="(label, key) in {
+            chamber_light: '机内灯',
+            work_light: '工作灯',
+          }"
+          :key="key"
+        >
+          <span v-if="lights?.[key]" :class="{ lit: lights[key] !== '关' }">
+            <LightbulbOff v-if="lights[key] === '关'" /><Lightbulb v-else />
+            {{ label }} {{ lights[key] }}
+          </span>
+        </template>
+        <span v-if="resolution" title="相机上报分辨率">{{ resolution }}</span>
+      </div>
       <button
         class="icon"
-        :class="{ push: !demo }"
+        :class="{ push: !online }"
         title="全屏查看"
         :disabled="!ready && !demo"
         @click="enlarge"
@@ -198,3 +223,44 @@ function enlarge() {
     </dialog>
   </section>
 </template>
+
+<style scoped>
+.camera-toolbar {
+  flex-wrap: wrap;
+}
+.camera-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--sub);
+  flex-wrap: wrap;
+}
+.camera-meta span {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  white-space: nowrap;
+}
+.camera-meta svg {
+  width: 15px;
+  height: 15px;
+}
+.lit svg {
+  color: var(--green);
+}
+.camera-toolbar {
+  container-type: inline-size;
+}
+@container (max-width:380px) {
+  .camera-meta:not(:empty) {
+    order: 1;
+    width: 100%;
+    padding: 1px 4px 4px;
+    gap: 6px 12px;
+  }
+  .camera-toolbar button {
+    margin-left: auto;
+  }
+}
+</style>

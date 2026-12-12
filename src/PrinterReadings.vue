@@ -96,15 +96,10 @@ const groups = computed(() => {
         unit.humidity != null ? unit.humidity + "% RH" : null,
       ),
     );
-  const camera = group("灯光与相机", Camera);
-  camera("机内灯", d.lights.chamber_light);
-  camera("工作灯", d.lights.work_light);
+  const camera = group("相机与录像", Camera);
   camera(
     "相机检测",
-    join(
-      props.camera == null ? null : props.camera ? "可用" : "暂不可用",
-      d.resolution,
-    ),
+    props.camera == null ? undefined : props.camera ? "可用" : "暂不可用",
   );
   camera("机内录像", toggle(d.printerRecording));
   camera("延时摄影", toggle(d.timelapse));
@@ -118,12 +113,7 @@ const groups = computed(() => {
 <template>
   <section class="readings" v-if="groups.length">
     <h3 class="row">
-      设备参数<span class="push">{{
-        join(
-          info.phase,
-          info.wifiDbm != null ? "Wi-Fi " + info.wifiDbm + " dBm" : null,
-        )
-      }}</span>
+      设备参数<span class="push">{{ info.phase }}</span>
     </h3>
     <div v-for="group in groups" :key="group.name" class="reading-group">
       <button

@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  Wifi,
+  WifiHigh,
+  WifiLow,
+  WifiZero,
   Menu,
   Settings,
   ChevronRight,
@@ -273,6 +277,36 @@ const temps = (d: Device) =>
       k !== "nozzle" ||
       !("tool0" in d.temperatures && "tool1" in d.temperatures),
   );
+function wifiIcon(dbm: number) {
+  return dbm >= -55
+    ? Wifi
+    : dbm >= -67
+      ? WifiHigh
+      : dbm >= -77
+        ? WifiLow
+        : WifiZero;
+}
+function nozzleSpec(device: Device, key: string) {
+  if (!device.online || !["nozzle", "tool0", "tool1"].includes(key)) return "";
+  const nozzle = device.readings?.nozzles.find((n) =>
+    n.index === null ? key === "nozzle" : key === "tool" + n.index,
+  );
+  if (!nozzle) return "";
+  return [
+    nozzle.material,
+    nozzle.diameter != null ? nozzle.diameter + " mm" : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+const temperatureRows = computed(() => {
+  const device = current.value;
+  if (device?.kind !== "3d") return [];
+  const order = ["tool0", "tool1", "nozzle", "bed", "chamber"];
+  return temps(device)
+    .map(([key, pair]) => ({ key, pair, spec: nozzleSpec(device, key) }))
+    .sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
+});
 const categories = [
   { kind: "3d", label: "3D 打印机", icon: Cube },
   { kind: "photo", label: "照片打印机", icon: Images },
@@ -408,7 +442,21 @@ function hint(p: Device) {
                 :class="{ chosen: current?.id === p.id }"
                 @click="openDevice(p)"
               >
-                <b>{{ p.name }}</b>
+                <b class="entry-name"
+                  ><span>{{ p.name }}</span>
+                  <span
+                    v-if="p.online && !failure && p.readings?.wifiDbm != null"
+                    class="signal push"
+                    role="img"
+                    :title="'Wi-Fi ' + p.readings.wifiDbm + ' dBm'"
+                    :aria-label="'Wi-Fi ' + p.readings.wifiDbm + ' dBm'"
+                  >
+                    <Wifi aria-hidden="true" class="signal-track" />
+                    <component
+                      :is="wifiIcon(p.readings.wifiDbm)"
+                      aria-hidden="true"
+                    /> </span
+                ></b>
                 <div class="row">
                   <i :class="{ attention: issue(p) || failure }" />{{
                     failure ? "未知" : status(p)
@@ -764,6 +812,8 @@ function hint(p: Device) {
                   :model="current.model"
                   :online="current.online"
                   :demo="data.demo"
+                  :lights="current.readings?.lights"
+                  :resolution="current.readings?.resolution"
                 />
                 <PrintTask
                   :key="current.id"
@@ -823,17 +873,21 @@ function hint(p: Device) {
                 >
               </div>
               <div class="stack">
-                <section>
-                  <h3>当前 / 目标温度</h3>
+                <section class="temperature-card" aria-label="当前 / 目标温度">
                   <div class="temps">
-                    <div v-for="[key, pair] in temps(current)" :key="key">
-                      {{ temp[key]
-                      }}<strong
+                    <div
+                      v-for="{ key, pair, spec } in temperatureRows"
+                      :key="key"
+                    >
+                      <div class="temp-label">
+                        {{ temp[key] }}<span v-if="spec">{{ spec }}</span>
+                      </div>
+                      <strong title="当前 / 目标温度"
                         >{{ pair[0] ?? "—" }}°
                         <em>/ {{ pair[1] ?? "—" }}°</em></strong
                       >
                     </div>
-                    <span v-if="!temps(current).length">暂无温度信息</span>
+                    <span v-if="!temperatureRows.length">暂无温度信息</span>
                   </div>
                 </section>
                 <section>
