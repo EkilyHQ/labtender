@@ -31,6 +31,7 @@ import {
   speed,
   issue,
   neutral,
+  deviceMessages,
   time,
   trayText,
   temps,
@@ -253,6 +254,7 @@ function hint(p: Device) {
     return p.progress + "%";
   if (p.state === "RUNNING")
     return (p.progress ?? "—") + "%" + (eta(p) ? " · " + eta(p) + " 完成" : "");
+  if (p.state === "FAILED") return "";
   return p.errors.length ? "有异常" : p.state === "FINISH" ? "任务已结束" : "";
 }
 </script>
@@ -510,8 +512,8 @@ function hint(p: Device) {
                     :model="p.model"
                   /><PrinterArt v-else :openFrame="p.model === 'A1'" />
                 </div>
-                <div v-if="p.errors.length" class="error">
-                  {{ p.errors[0] }}
+                <div v-if="deviceMessages(p).length" class="error">
+                  {{ deviceMessages(p)[0] }}
                 </div>
                 <template v-if="p.kind === 'cnc'"
                   ><div class="placeholder">
@@ -575,15 +577,19 @@ function hint(p: Device) {
                       <div :style="{ width: (p.progress ?? 0) + '%' }" />
                     </div>
                   </div>
-                  <div v-else class="placeholder">
+                  <div
+                    v-else-if="
+                      !p.online ||
+                      !['FAILED', 'CANCELED', 'CANCELLED'].includes(p.state)
+                    "
+                    class="placeholder"
+                  >
                     {{
                       !p.online
                         ? "等待重新连接"
                         : p.state === "IDLE"
                           ? "等待下一次打印"
-                          : p.state === "CANCELLED"
-                            ? "任务已结束"
-                            : status(p)
+                          : status(p)
                     }}
                   </div>
                   <div class="temps">

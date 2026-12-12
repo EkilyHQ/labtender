@@ -400,6 +400,12 @@ async def lifespan(app):
             ],
         )])
     for printer in printers:
+        if isinstance(printer, Printer):
+            # History can be unavailable without preventing live observation.
+            with suppress(sqlite3.Error, ValueError, TypeError):
+                printer.events.terminal = await asyncio.to_thread(
+                    history.last_cancellation, printer.info["id"]
+                )
         printer.start()
     task = asyncio.create_task(collect())
 

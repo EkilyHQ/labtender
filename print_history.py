@@ -10,7 +10,8 @@ from collections import deque
 from threading import Lock
 
 from jobs import Archive, filename
-from diagnostics import decode_history
+from telemetry import integer
+from diagnostics import CANCEL, FAILED, decode_history, number_code
 
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE", "SLICING"}
 ENDED = {"FINISH", "FAILED", "CANCELLED", "CANCELED"}
@@ -42,9 +43,36 @@ class Events:
 
     def __init__(self):
         self.queue = deque(maxlen=128)
+        self.terminal = None
+
+    def restore_cancel(self, data, stamp):
+        """A fresh subscription discards MQTT fields, including dismissed codes."""
+        prior = self.terminal
+        if not prior or prior["state"] != "CANCELLED":
+            return
+        if data.get("gcode_state") != "FAILED" or number_code(data.get("print_error")) != 0:
+            return
+        name = data.get("subtask_name") or data.get("gcode_file")
+        if name and name != prior["task"]:
+            return
+        uid = identifier(data)
+        if uid or prior["identity"]:
+            if uid != prior["identity"]:
+                return
+        else:
+            # Some A1 jobs have no usable ID. Never trust the filename alone.
+            if not (name and 0 <= stamp - prior["seen"] < 45
+                    and prior["layer"] and prior["layers"]
+                    and integer(data.get("layer_num")) == prior["layer"]
+                    and integer(data.get("total_layer_num")) == prior["layers"]):
+                return
+        data["gcode_state"] = "CANCELLED"
 
     def put(self, info, row, data, stamp):
         state = row["state"]
+        if state == "IDLE" and number_code(data.get("print_error")) == CANCEL:
+            # A device can go straight to idle after cancellation.
+            state = "CANCELLED"
         if state not in ACTIVE | ENDED | {"IDLE"}:
             return
         name = row.get("task")
@@ -57,11 +85,25 @@ class Events:
             state=state,
             identity=identifier(data),
             seen=stamp,
+            first=stamp,
             progress=row["progress"],
             layer=row["layer"],
             layers=row["layers"],
             errors=row["errors"][:8],
         )
+        prior = self.terminal
+        same = prior and all(
+            prior[key] == item[key] for key in ("device", "task", "identity")
+        )
+        if same and prior["state"] == "FAILED" and state == "CANCELLED":
+            # Match the first terminal report, even across multiple database flushes.
+            item["corrects"] = prior["first"]
+        if row["state"] not in ("FAILED", "CANCELLED"):
+            self.terminal = None
+        elif same and prior["state"] == state:
+            prior["seen"] = stamp
+        else:
+            self.terminal = item.copy()
         if state == "PAUSE":
             item["pause"] = dict(
                 reason=row.get("pauseReason"),
@@ -74,11 +116,13 @@ class Events:
             for k in ("device", "state", "task", "identity")
         ):
             item["first"] = self.queue[-1]["first"]
+            if "corrects" in self.queue[-1]:
+                item["corrects"] = self.queue[-1]["corrects"]
             if state == "PAUSE":
                 item["pause"] = merge_pause(self.queue[-1]["pause"], item["pause"])
             self.queue[-1] = item
         else:
-            self.queue.append(item | dict(first=stamp))
+            self.queue.append(item)
 
     def drain(self):
         rows = list(self.queue)
@@ -128,6 +172,21 @@ class History:
                     ON prints(device,identity) WHERE format IS NOT NULL""")
             self.db = db
         return self.db
+
+    def last_cancellation(self, device):
+        """Return only the most recent 3D outcome, never an older same-name run."""
+        with self.lock:
+            saved = self.connection().execute(
+                """SELECT device, state, task, identity, layer, layers, seen, errors
+                   FROM prints WHERE device=? AND format IS NULL ORDER BY id DESC LIMIT 1""",
+                (device,),
+            ).fetchone()
+            if saved:
+                row = dict(saved)
+                row["errors"] = json.loads(row["errors"])
+                decode_history(row)
+                if row["state"] == "CANCELLED":
+                    return row
 
     def record(self, events):
         with self.lock:
@@ -206,6 +265,8 @@ class History:
                 )
                 old = None
         if not active and not old:
+            if state == "CANCELLED" and "corrects" in event:
+                History.correct_cancel(db, event)
             return
         pause = event.get("pause")
         if pause and old and old["state"] == "PAUSE" and old["last_pause"]:
@@ -219,6 +280,11 @@ class History:
                 else None
             ),
         )
+        if old and state in ("FAILED", "CANCELLED", "CANCELED"):
+            # The terminal packet often resets counters to zero.
+            for key in ("progress", "layer", "layers"):
+                if values[key] == 0 and old[key]:
+                    values[key] = old[key]
         if not old:
             db.execute(
                 """INSERT INTO prints(device,printer,task,identity,state,first,seen,progress,layer,layers,errors,slice,last_pause)
@@ -248,6 +314,22 @@ class History:
                 id=old["id"], active=active, ended=None if active else event["first"]
             ),
         )
+
+    @staticmethod
+    def correct_cancel(db, event):
+        # Only correct a generic failure for the exact transition we saw.
+        last = db.execute(
+            """SELECT id,state,ended,errors FROM prints WHERE device=? AND format IS NULL
+               ORDER BY id DESC LIMIT 1""", (event["device"],)
+        ).fetchone()
+        if not last or last["state"] != "FAILED" or last["ended"] != event["corrects"]:
+            return
+        prior = json.loads(last["errors"])
+        if FAILED not in prior or any(msg != FAILED and "HMS " not in msg for msg in prior):
+            return
+        errors = list(dict.fromkeys([msg for msg in prior if msg != FAILED] + event["errors"]))
+        db.execute("UPDATE prints SET state='CANCELLED', errors=? WHERE id=?",
+                   (json.dumps(errors, ensure_ascii=False), last["id"]))
 
     def target(self, device, task):
         with self.lock:

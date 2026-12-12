@@ -54,7 +54,7 @@ const labels: Record<string, string> = {
   CANCELLED: "已取消",
   CANCELED: "已取消",
   FINISH: "已完成",
-  FAILED: "失败",
+  FAILED: "打印失败",
   SLICING: "切片中",
 };
 export const temp: Record<string, string> = {
@@ -91,6 +91,11 @@ export function speed(p: Device) {
     .filter(Boolean)
     .join(" ");
 }
+// The status badge already states the outcome. Keep concrete causes and HMS alerts.
+export const deviceMessages = (p: Device) =>
+  p.kind === "3d" && p.state === "FAILED"
+    ? p.errors.filter((message) => message !== "打印失败，请检查打印机")
+    : p.errors;
 export const neutral = (p: Device) =>
   p.online &&
   !p.errors.length &&

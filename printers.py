@@ -183,6 +183,7 @@ class Printer:
         if not any(r.is_failure for r in reasons):
             with self.lock:
                 self.data = {}
+                self.cancel_until = 0
                 self.job_generation = getattr(self, "job_generation", 0) + 1
                 if not hasattr(self, "reports"):
                     self.reports = Reports()
@@ -227,7 +228,7 @@ class Printer:
                 return
             with self.lock:
                 previous = self.data
-                if (
+                reset_job = (
                     patch.get("subtask_name")
                     and patch["subtask_name"] != previous.get("subtask_name")
                 ) or (
@@ -235,8 +236,8 @@ class Printer:
                     in {"FINISH", "FAILED", "IDLE", "CANCELED", "CANCELLED"}
                     and patch.get("gcode_state")
                     in {"PREPARE", "RUNNING", "SLICING", "PAUSE"}
-                ):
-
+                )
+                if reset_job:
                     self.job_generation += 1
                     previous = {
                         k: v
@@ -265,7 +266,9 @@ class Printer:
                 changed_job = old_id and new_id and old_id != new_id
                 if changed_job:
                     self.job_generation += 1
-                merge_diagnostics(previous, patch, merged, changed_job)
+                self.cancel_until = merge_diagnostics(
+                    previous, patch, merged, reset_job or changed_job, self.cancel_until
+                )
                 for key in ("ipcam", "upgrade_state"):
                     if isinstance(patch.get(key), dict):
                         merged[key] = (previous.get(key) or {}) | patch[key]
@@ -273,9 +276,12 @@ class Printer:
                     merged["device"] = (self.data.get("device") or {}) | patch["device"]
                 if "ams" in patch:
                     merged["ams"] = (self.data.get("ams") or {}) | patch["ams"]
+                stamp = time.time()
+                if "gcode_state" not in previous:
+                    self.events.restore_cancel(merged, stamp)
                 normalized = normalize(merged, self.model)
                 self.data = merged
-                self.updated = time.time()
+                self.updated = stamp
                 self.events.put(self.info, normalized, merged, self.updated)
                 self.reports.update(
                     self.info["id"],

@@ -1,6 +1,7 @@
 """Interpret Bambu job outcomes separately from independent device health reports."""
 
 import re
+import time
 
 from telemetry import integer
 
@@ -82,7 +83,7 @@ def number_code(value):
     return None
 
 
-def merge_diagnostics(previous, patch, merged, changed_job):
+def merge_diagnostics(previous, patch, merged, changed_job, cancel_until):
     """Drop stale notices on resume, but keep the outcome of a dismissed cancel."""
     before, now = previous.get("gcode_state"), merged.get("gcode_state")
     old_code = number_code(previous.get("print_error"))
@@ -92,11 +93,29 @@ def merge_diagnostics(previous, patch, merged, changed_job):
             merged.pop("stg_cur", None)
         if "print_error" not in patch and (changed_job or old_code in REQUESTED):
             merged.pop("print_error", None)
-    if old_code == CANCEL and not changed_job and before == "FAILED":
-        if now == "FAILED" and number_code(merged.get("print_error")) == 0:
+    # Firmware can send and dismiss a cancellation *before* sending FAILED.
+    # Only bridge a short gap in the same active task, never a new run.
+    code = number_code(merged.get("print_error"))
+    clock = time.monotonic()
+    if changed_job:
+        cancel_until = 0
+    elif now in ("FAILED", "IDLE") and before != "IDLE":
+        if code == 0 and (old_code == CANCEL or clock < cancel_until):
             merged["print_error"] = CANCEL
-        elif now != "FAILED" and "print_error" not in patch:
-            merged.pop("print_error", None)
+        elif now == "FAILED" and before in ("CANCELLED", "CANCELED") and code == 0:
+            merged["gcode_state"] = "CANCELLED"
+        elif (before == now == "FAILED" and old_code and old_code not in REQUESTED
+              and old_code != CANCEL and code in (0, CANCEL)):
+            # A separate notice must not replace a specific terminal fault.
+            merged["print_error"] = old_code
+    elif before != now and old_code == CANCEL and "print_error" not in patch:
+        merged.pop("print_error", None)
+    if now in ("RUNNING", "PAUSE", "PREPARE", "SLICING"):
+        if number_code(patch.get("print_error")) == CANCEL:
+            return clock + 5
+        if before == now and code in (0, CANCEL):
+            return cancel_until
+    return 0
 
 
 def hms_message(pair):

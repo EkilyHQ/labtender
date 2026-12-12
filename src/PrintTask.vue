@@ -4,7 +4,14 @@ import { ChevronDown, FileBox, Layers, ListChecks } from "lucide-vue-next";
 import PrintHistory from "./PrintHistory.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDisclosure from "./TaskDisclosure.vue";
-import { type Device, active, duration, speed, jobUrl } from "./devices";
+import {
+  type Device,
+  active,
+  deviceMessages,
+  duration,
+  speed,
+  jobUrl,
+} from "./devices";
 const props = defineProps<{ device: Device; eta: string }>();
 const expanded = ref(false);
 watch(
@@ -15,7 +22,9 @@ watch(
 <template>
   <section class="task-list">
     <h3><ListChecks />打印任务</h3>
-    <p v-for="err in device.errors" :key="err" class="error">{{ err }}</p>
+    <p v-for="err in deviceMessages(device)" :key="err" class="error">
+      {{ err }}
+    </p>
     <p v-if="!device.online" class="error">
       {{ device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测" }}
     </p>
@@ -66,7 +75,11 @@ watch(
           <JobPreview :base="jobUrl(device)" :layer="device.layer" />
         </TaskDisclosure>
       </li>
-      <PrintHistory :device="device.id" :active="active(device)" />
+      <PrintHistory
+        :device="device.id"
+        :active="active(device)"
+        :revision="active(device) ? undefined : device.state"
+      />
     </ul>
   </section>
 </template>

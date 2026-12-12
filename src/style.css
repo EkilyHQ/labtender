@@ -308,6 +308,9 @@ small {
   flex-wrap: wrap;
   gap: 12px;
 }
+.device :is(.top, .error) + .temps {
+  margin-top: auto;
+}
 .device .temps {
   border-block: 1px solid var(--line);
   min-height: 84px;

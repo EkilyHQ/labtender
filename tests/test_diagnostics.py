@@ -2,7 +2,7 @@ import json
 from threading import Lock
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from printers import normalize, Printer
 from print_history import History
@@ -116,3 +116,118 @@ class DiagnosticsTests(TestCase):
         self.assertNotIn("lastPause", row)
         self.assertEqual(tuple(db.execute("SELECT state,errors FROM prints").fetchone()),
                          ("FAILED", original))
+
+    def test_cancel_before_failure_and_zeroed_counters(self):
+        self.send(gcode_state="RUNNING", subtask_name="part", mc_percent=64,
+                  layer_num=12, total_layer_num=31)
+        self.send(print_error="0300400C")
+        self.send(nozzle_temper=204)
+        row = self.send(gcode_state="FAILED", print_error=0, mc_percent=0,
+                        layer_num=0, total_layer_num=0)
+        self.assertEqual((row["state"], row["errors"]), ("CANCELLED", []))
+        item, = self.flush()
+        self.assertEqual(item["state"], "CANCELLED")
+        self.assertEqual((item["progress"], item["layer"], item["layers"]), (64, 12, 31))
+        self.assertEqual(self.send(gcode_state="IDLE")["state"], "IDLE")
+        self.assertIsNone(self.p.events.terminal)
+        self.assertEqual(self.send(gcode_state="FAILED")["state"], "FAILED")
+
+    def test_cancel_after_failure_before_and_after_database_commit(self):
+        for flush in (False, True):
+            with self.subTest(flush=flush):
+                self.send(gcode_state="RUNNING", subtask_name="sample", layer_num=3)
+                self.send(gcode_state="FAILED", print_error=0,
+                          hms=[dict(attr=0x03000900, code=0x20002)])
+                ended = self.p.updated
+                if flush:
+                    first = self.flush()[0]
+                    self.assertEqual(first["state"], "FAILED")
+                self.send(gcode_state="FAILED", print_error=0)
+                self.send(print_error=0x0300400C)
+                live = self.send(print_error=0)
+                self.assertEqual(live["state"], "CANCELLED")
+                self.assertEqual(len(live["errors"]), 1)
+                self.assertIn("HMS", live["errors"][0])
+                items = self.flush()
+                self.assertEqual(len(items), 2 if flush else 1)
+                item = items[0]
+                self.assertEqual(item["state"], "CANCELLED")
+                self.assertEqual(item["errors"], live["errors"])
+                self.assertEqual(item["ended"], ended)
+                self.assertFalse(item["open"])
+                if flush:
+                    self.assertEqual(first["id"], item["id"])
+
+    def test_reconnect_after_dismissal_without_id_requires_recent_matching_layers(self):
+        fields = dict(subtask_name="part", layer_num=12, total_layer_num=31)
+        self.send(gcode_state="RUNNING", **fields)
+        self.send(gcode_state="FAILED", print_error=0x0300400C)
+        self.flush()
+        for changes, age, expected in [
+            ({}, 0, "CANCELLED"), (dict(layer_num=11), 0, "FAILED"),
+            (dict(total_layer_num=None), 0, "FAILED"),
+            (dict(subtask_name="different"), 0, "FAILED"),
+            ({}, 60, "FAILED"), (dict(task_id=45), 0, "FAILED"),
+        ]:
+            self.p.events.terminal = self.log.last_cancellation("test")
+            self.p.events.terminal["seen"] -= age
+            self.p.subscribed(self.p.client, None, 0, [], None)
+            self.send(nozzle_temper=124)
+            row = self.send(gcode_state="FAILED", print_error=0, **(fields | changes))
+            self.assertEqual(row["state"], expected, (changes, age))
+
+    def test_reconnect_with_identity_and_new_run(self):
+        self.send(gcode_state="RUNNING", subtask_name="part", task_id=10)
+        self.send(gcode_state="CANCELED")
+        self.flush()
+        self.p.subscribed(self.p.client, None, 0, [], None)
+        row = self.send(gcode_state="FAILED", task_id=10, subtask_name="part")
+        self.assertEqual(row["state"], "CANCELLED")
+        self.assertEqual(self.send(gcode_state="FAILED", task_id=11)["state"], "FAILED")
+        self.send(gcode_state="RUNNING", subtask_name="part", task_id=12)
+        self.flush()
+        self.assertIsNone(self.log.last_cancellation("test"))
+        self.assertEqual(self.send(gcode_state="FAILED", print_error=0)["state"], "FAILED")
+
+    def test_real_fault_not_overwritten_by_late_notice(self):
+        for code in (0x03004006, 0x0BCD7654):
+            self.send(gcode_state="RUNNING", subtask_name="part")
+            self.send(print_error=0x0300400C)
+            row = self.send(gcode_state="FAILED", print_error=code)
+            self.assertEqual(row["state"], "FAILED")
+            self.flush()
+            after = self.send(print_error=0x0300400C)
+            self.assertEqual(after["state"], "FAILED")
+            self.assertEqual(after["errors"], row["errors"])
+            saved = self.flush()[0]
+            self.assertEqual(saved["state"], "FAILED")
+            self.assertIn(f"0x{code:08X}", " ".join(saved["errors"]))
+
+    def test_cancel_to_idle_is_only_in_history(self):
+        self.send(gcode_state="RUNNING", subtask_name="part")
+        row = self.send(gcode_state="IDLE", print_error=0x0300400C)
+        self.assertEqual((row["state"], row["errors"]), ("IDLE", []))
+        item, = self.flush()
+        self.assertEqual(item["state"], "CANCELLED")
+        self.assertIsNone(self.p.events.terminal)
+
+    def test_early_code_cleared_in_separate_packet_has_a_short_lifetime(self):
+        for elapsed, expected in [(1, "CANCELLED"), (10, "FAILED")]:
+            with patch("diagnostics.time.monotonic", return_value=100):
+                self.send(gcode_state="RUNNING", subtask_name="sample")
+                self.send(print_error=0x0300400C)
+                self.send(print_error=0)
+            with patch("diagnostics.time.monotonic", return_value=100 + elapsed):
+                self.assertEqual(self.send(gcode_state="FAILED")["state"], expected)
+            self.assertEqual(self.flush()[0]["state"], expected)
+
+    def test_pending_cancel_cannot_cross_identity_or_resume(self):
+        self.send(gcode_state="RUNNING", subtask_name="sample", task_id=1)
+        self.send(print_error=0x0300400C)
+        self.send(print_error=0)
+        self.send(gcode_state="RUNNING", task_id=2)
+        self.assertEqual(self.send(gcode_state="FAILED")["state"], "FAILED")
+        self.send(gcode_state="PAUSE", subtask_name="sample")
+        self.send(print_error=0x0300400C)
+        self.send(gcode_state="RUNNING")
+        self.assertEqual(self.send(gcode_state="FAILED")["state"], "FAILED")
