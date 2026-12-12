@@ -111,6 +111,10 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
   await expect(toolbar).toContainText("机内灯 关");
   await expect(toolbar).toContainText("工作灯 闪烁");
   await expect(toolbar).toContainText("1080p");
+  // Allow for wider system fonts in the 285px desktop column.
+  await page.addStyleTag({
+    content: ".camera-meta span { letter-spacing: 0.045em; }",
+  });
   for (const width of [1268, 961, 700, 390, 320]) {
     await page.setViewportSize({ width, height: 820 });
     await expect(toolbar.getByTitle("全屏查看")).toBeVisible();
@@ -136,7 +140,7 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
         overflow: camera.scrollWidth > camera.clientWidth,
       };
     });
-    expect(bounds).toEqual({
+    expect(bounds, "Camera overlay at viewport width " + width).toEqual({
       overlay: true,
       clear: true,
       lines: 1,

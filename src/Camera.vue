@@ -342,6 +342,14 @@ h3 {
     height: 68%;
   }
 }
+@container (max-width: 320px) {
+  .camera-toolbar {
+    padding-inline: 0.6875rem;
+  }
+  .camera-meta:not(:empty) {
+    column-gap: 0.4rem;
+  }
+}
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .camera-toolbar {
     position: static;
