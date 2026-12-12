@@ -698,7 +698,7 @@ p {
 .type-row.chosen .type-link svg {
   color: #c3f994;
 }
-.fold {
+.type-row > .type-toggle {
   display: grid;
   place-items: center;
   width: 36px;
@@ -706,11 +706,11 @@ p {
   border-radius: 7px;
 }
 .type-link:hover,
-.fold:hover {
+.type-row > .type-toggle:hover {
   color: white;
   background: #ffffff12;
 }
-.fold[aria-expanded="true"] svg {
+.type-row > .type-toggle[aria-expanded="true"] svg {
   transform: rotate(90deg);
 }
 .type-items {
@@ -734,16 +734,16 @@ p {
       grid-template-rows 0.23s ease,
       opacity 0.18s ease;
   }
-  .fold svg {
+  .type-row > .type-toggle svg {
     transition: transform 0.2s ease;
   }
 }
 @media (max-width: 960px) {
   .type-link,
-  .fold {
+  .type-row > .type-toggle {
     min-height: 44px;
   }
-  .fold {
+  .type-row > .type-toggle {
     width: 44px;
   }
 }

@@ -383,7 +383,7 @@ function hint(p: Device) {
               }}<span class="push">{{ group.devices.length }}</span>
             </button>
             <button
-              class="fold"
+              class="type-toggle"
               :aria-label="(folded[group.kind] ? '展开' : '收起') + group.label"
               :aria-expanded="!folded[group.kind]"
               :aria-controls="'list-' + group.kind"

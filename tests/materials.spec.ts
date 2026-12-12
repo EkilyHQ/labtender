@@ -1,4 +1,34 @@
 import { test, expect } from "@playwright/test";
+// Text assertions alone pass even if an overflow-hidden panel clips every row.
+async function expectFullRows(page: import("@playwright/test").Page) {
+  await expect
+    .poll(() =>
+      page.locator(".toggle-group").evaluateAll(
+        (buttons) =>
+          buttons.length > 0 &&
+          buttons.every((button) => {
+            const panel = button.nextElementSibling!;
+            const box = panel.getBoundingClientRect();
+            return (
+              box.width >= button.clientWidth - 1 &&
+              [...panel.querySelectorAll(".supply")].every((row) => {
+                const r = row.getBoundingClientRect();
+                return (
+                  r.height > 0 &&
+                  r.width >= box.width - 1 &&
+                  r.top >= box.top - 1 &&
+                  r.bottom <= box.bottom + 1 &&
+                  r.left >= box.left - 1 &&
+                  r.right <= box.right + 1
+                );
+              })
+            );
+          }),
+      ),
+    )
+    .toBe(true);
+}
+
 for (const width of [320, 1440]) {
   test(
     "material history and independent estimates " + width,
@@ -8,6 +38,7 @@ for (const width of [320, 1440]) {
       await page.getByRole("button", { name: "耗材库", exact: true }).click();
       const rolls = page.locator(".supply").filter({ hasNotText: "色带" });
       await expect(rolls).toHaveCount(9);
+      await expectFullRows(page);
       await expect(page.locator("main")).toContainText("线材 9 条 · 色带 1 台");
       await expect(
         page.locator(".supply").filter({ hasText: "色带" }),
@@ -27,6 +58,7 @@ for (const width of [320, 1440]) {
         .locator(".toggle-group")
         .filter({ hasText: "PLA Basic" })
         .click();
+      await expectFullRows(page);
       const moved = rolls.filter({ hasText: "约 49%" });
       await expect(moved).toContainText("Bambu Lab A1");
       await expect(moved).toContainText("来自 Bambu Lab X2D");
@@ -40,6 +72,7 @@ for (const width of [320, 1440]) {
       await expect(page.getByLabel("耗材类型")).toHaveValue("");
       await expect(page.locator(".supply")).toHaveCount(1);
       await expect(page.locator(".supply")).toContainText("色带");
+      await expectFullRows(page);
       await page.getByLabel("耗材类型").selectOption("色带");
       await filters.nth(1).click();
       await expect(page.locator(".supply")).toHaveCount(9);
@@ -101,12 +134,18 @@ test("groups animate in both directions and respect reduced motion", async ({
       ).then(() => undefined),
     );
   }
+  expect(
+    await toggle.evaluate((el) => el.nextElementSibling!.clientHeight),
+  ).toBeGreaterThan(0);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await toggle.press("Space");
   expect(
     await toggle.evaluate(
       (el) => el.nextElementSibling!.getAnimations().length,
     ),
+  ).toBe(0);
+  expect(
+    await toggle.evaluate((el) => el.nextElementSibling!.clientHeight),
   ).toBe(0);
   await page.getByLabel("刷新耗材").click();
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
