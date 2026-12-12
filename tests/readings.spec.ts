@@ -109,7 +109,8 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
   ]);
   const toolbar = page.locator(".camera-toolbar");
   await expect(toolbar).toContainText("机内灯 关");
-  await expect(toolbar).toContainText("工作灯 闪烁");
+  await expect(toolbar).not.toContainText("工作灯");
+  await expect(page.getByRole("switch", { name: "机内灯" })).toBeVisible();
   await expect(toolbar).toContainText("1080p");
   // Allow for wider system fonts in the 285px desktop column.
   await page.addStyleTag({

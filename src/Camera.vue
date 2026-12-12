@@ -17,7 +17,7 @@ const props = defineProps<{
   stream?: "mjpeg" | "fmp4";
   openFrame?: boolean;
   resolution?: string;
-  lights?: { chamber_light?: string; work_light?: string };
+  lights?: { chamber_light?: string };
 }>();
 const src = ref(""),
   ready = ref(false),
@@ -137,18 +137,15 @@ function enlarge(event: MouseEvent) {
       <h3><Video />现场画面</h3>
       <span v-if="demo">示意图</span>
       <div class="camera-meta push" v-if="online">
-        <template
-          v-for="(label, key) in {
-            chamber_light: '机内灯',
-            work_light: '工作灯',
-          }"
-          :key="key"
+        <span
+          v-if="lights?.chamber_light"
+          :class="{ lit: lights.chamber_light !== '关' }"
         >
-          <span v-if="lights?.[key]" :class="{ lit: lights[key] !== '关' }">
-            <LightbulbOff v-if="lights[key] === '关'" /><Lightbulb v-else />
-            {{ label }} {{ lights[key] }}
-          </span>
-        </template>
+          <LightbulbOff v-if="lights.chamber_light === '关'" /><Lightbulb
+            v-else
+          />
+          机内灯 {{ lights.chamber_light }}
+        </span>
         <span v-if="resolution" title="相机上报分辨率">{{ resolution }}</span>
       </div>
       <button
