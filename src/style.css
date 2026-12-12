@@ -107,11 +107,6 @@ svg {
 .navlink.chosen svg {
   color: #c3f994;
 }
-.caption {
-  font-size: 12px;
-  color: #91b0ab;
-  padding: 24px 12px 7px;
-}
 i {
   display: inline-block;
   background: #36ba8a;
@@ -643,6 +638,112 @@ p {
     font-size: 20px;
   }
 }
+@media (max-width: 960px) {
+  aside:popover-open {
+    display: block;
+    position: fixed;
+    inset: 0 auto 0 0;
+    margin: 0;
+    width: min(310px, 86vw);
+    height: 100dvh;
+    max-height: none;
+    padding: 0 12px 24px;
+    border: 0;
+    overscroll-behavior: contain;
+  }
+  aside::backdrop {
+    background: #081e1d66;
+  }
+  aside .navlink {
+    width: 100%;
+    font-size: 15px;
+  }
+  aside .brand {
+    padding-bottom: 16px;
+  }
+  header .mobile {
+    font-weight: 650;
+    min-height: 40px;
+  }
+  header .mobile img {
+    display: none;
+  }
+}
+.type-row {
+  display: flex;
+  align-items: center;
+  margin-top: 12px;
+  color: #a3c1bb;
+  font-size: 13px;
+  font-weight: 550;
+  border-radius: 7px;
+}
+.type-link {
+  padding: 0 10px 0 12px;
+  flex: 1;
+  min-height: 36px;
+  border-radius: 7px;
+}
+.type-row svg {
+  width: 16px;
+  height: 16px;
+}
+.type-row.chosen {
+  background: #27514b;
+  color: white;
+}
+.type-row.chosen .type-link svg {
+  color: #c3f994;
+}
+.fold {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+}
+.type-link:hover,
+.fold:hover {
+  color: white;
+  background: #ffffff12;
+}
+.fold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.type-items {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.type-items > div {
+  min-height: 0;
+  overflow: hidden;
+}
+.type-items[inert] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+.type-items .navlink:focus-visible {
+  outline-offset: -2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .type-items {
+    transition:
+      grid-template-rows 0.23s ease,
+      opacity 0.18s ease;
+  }
+  .fold svg {
+    transition: transform 0.2s ease;
+  }
+}
+@media (max-width: 960px) {
+  .type-link,
+  .fold {
+    min-height: 44px;
+  }
+  .fold {
+    width: 44px;
+  }
+}
 @media (min-width: 961px) {
   .shell:not(.management) {
     grid-template-columns: clamp(246px, 22vw, 340px) minmax(0, 1fr);
@@ -657,38 +758,34 @@ p {
   .brand {
     padding: 22px 12px 26px;
   }
-  .caption {
-    padding: 21px 12px 7px;
-    font-size: 13px;
-  }
-  .caption svg {
-    width: 16px;
-  }
-  .entry {
-    display: block;
-    width: 100%;
-    padding: 12px;
-    margin: 3px 0;
-  }
-  .entry b {
-    font-size: 15px;
-    font-weight: 550;
-    color: #f4fcfa;
-  }
-  .entry .row {
-    font-size: 12px;
-    margin-top: 6px;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .entry .track {
-    height: 4px;
-    background: #ffffff24;
-    margin-top: 10px;
-  }
-  .entry .track div {
-    background: #9bdca9;
-  }
+}
+
+.entry {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  margin: 3px 0;
+}
+.entry b {
+  font-size: 15px;
+  font-weight: 550;
+  color: #f4fcfa;
+}
+.entry .row {
+  font-size: 12px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.entry .track {
+  height: 4px;
+  background: #ffffff24;
+  margin-top: 10px;
+}
+.entry .track div {
+  background: #9bdca9;
+}
+@media (min-width: 961px) {
   .grid:has(.device:nth-child(4)) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -780,9 +877,6 @@ aside > button.navlink + button.navlink {
 @media (min-width: 961px) and (max-height: 820px) {
   .brand {
     padding-block: 15px;
-  }
-  .caption {
-    padding-top: 13px;
   }
   .entry {
     padding-block: 9px;

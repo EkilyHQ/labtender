@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  Menu,
   Settings,
   ChevronRight,
   Moon,
@@ -84,9 +85,6 @@ function theme() {
 }
 const failure = ref(false);
 const selected = ref("");
-const current = computed(() =>
-  data.value?.devices.find((p) => p.id === selected.value),
-);
 const labels: Record<string, string> = {
   STOPPED: "已停止",
   IDLE: "空闲",
@@ -225,12 +223,27 @@ permissions();
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) permissions();
 });
+const narrow = matchMedia("(max-width: 960px)");
+const mobile = ref(narrow.matches);
+const sidebar = ref<HTMLElement>();
+narrow.addEventListener("change", () => {
+  mobile.value = narrow.matches;
+});
+function closeNav() {
+  if (mobile.value && sidebar.value?.matches(":popover-open"))
+    sidebar.value.hidePopover();
+}
+function back() {
+  show(current.value && category.value ? category.value.path : "");
+}
 function show(id = "") {
-  location.hash = id ? encodeURIComponent(id) : "";
+  closeNav();
+  location.hash = id ? id.split("/").map(encodeURIComponent).join("/") : "";
   selected.value = id;
   window.scrollTo(0, 0);
 }
 function restore() {
+  closeNav();
   try {
     selected.value = decodeURIComponent(location.hash.slice(1));
   } catch {
@@ -243,9 +256,10 @@ window.addEventListener("keydown", (e) => {
   if (
     e.key === "Escape" &&
     !document.querySelector("dialog[open]") &&
+    !(mobile.value && sidebar.value?.matches(":popover-open")) &&
     selected.value
   )
-    show();
+    back();
 });
 const media = (p: Device) =>
   p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
@@ -256,25 +270,58 @@ const temps = (d: Device) =>
       k !== "nozzle" ||
       !("tool0" in d.temperatures && "tool1" in d.temperatures),
   );
-const groups = computed(() =>
-  [
-    {
-      label: "3D 打印机",
-      icon: Cube,
-      devices: data.value?.devices.filter((p) => p.kind === "3d"),
-    },
-    {
-      label: "照片打印机",
-      icon: Images,
-      devices: data.value?.devices.filter((p) => p.kind === "photo"),
-    },
-    {
-      label: "CNC",
-      icon: Factory,
-      devices: data.value?.devices.filter((p) => p.kind === "cnc"),
-    },
-  ].filter((g) => g.devices?.length),
+const categories = [
+  { kind: "3d", label: "3D 打印机", icon: Cube },
+  { kind: "photo", label: "照片打印机", icon: Images },
+  { kind: "cnc", label: "CNC", icon: Factory },
+].map((g) => ({ ...g, path: "type/" + g.kind }));
+const category = computed(() =>
+  categories.find(
+    (g) => selected.value === g.path || selected.value.startsWith(g.path + "/"),
+  ),
 );
+const groups = computed(() =>
+  categories
+    .map((g) => ({
+      ...g,
+      devices: data.value?.devices.filter((p) => p.kind === g.kind) ?? [],
+    }))
+    .filter((g) => g.devices.length),
+);
+const visibleDevices = computed(() =>
+  category.value
+    ? (groups.value.find((g) => g.kind === category.value?.kind)?.devices ?? [])
+    : (data.value?.devices ?? []),
+);
+const current = computed(() =>
+  visibleDevices.value.find(
+    (p) =>
+      selected.value ===
+      (category.value ? category.value.path + "/" + p.id : p.id),
+  ),
+);
+function openDevice(p: Device) {
+  show(
+    category.value && category.value.kind === p.kind
+      ? category.value.path + "/" + p.id
+      : p.id,
+  );
+}
+const folded = ref<Record<string, boolean>>({});
+for (const { kind } of categories) {
+  try {
+    folded.value[kind] = localStorage.getItem("labtender.fold." + kind) === "1";
+  } catch {}
+}
+function toggleGroup(kind: string) {
+  folded.value[kind] = !folded.value[kind];
+  try {
+    localStorage.setItem(
+      "labtender.fold." + kind,
+      folded.value[kind] ? "1" : "0",
+    );
+  } catch {}
+}
 function hint(p: Device) {
   if (failure.value) return "看板已断开";
   if (!p.online) return "上次上报 " + time(p.updated);
@@ -288,7 +335,7 @@ function hint(p: Device) {
 </script>
 <template>
   <div class="shell" :class="{ dark }">
-    <aside>
+    <aside id="navigation" ref="sidebar" :popover="mobile ? 'auto' : undefined">
       <div class="brand">
         <img
           :src="brand.logo || '/mark.svg'"
@@ -299,7 +346,7 @@ function hint(p: Device) {
       </div>
       <button
         class="navlink"
-        :class="{ chosen: !current && !settings && !library }"
+        :class="{ chosen: !category && !current && !settings && !library }"
         @click="show()"
       >
         <LayoutDashboard />实验室总览
@@ -320,43 +367,79 @@ function hint(p: Device) {
       </button>
       <div class="device-nav">
         <div class="group" v-for="group in groups" :key="group.label">
-          <div class="caption row">
-            <component :is="group.icon" />{{ group.label
-            }}<span class="push">{{ group.devices?.length }}</span>
-          </div>
-          <button
-            v-for="p in group.devices"
-            :key="p.id"
-            class="navlink entry"
-            :class="{ chosen: selected === p.id }"
-            @click="show(p.id)"
+          <div
+            class="type-row"
+            :class="{ chosen: category?.kind === group.kind && !current }"
           >
-            <b>{{ p.name }}</b>
-            <div class="row">
-              <i :class="{ attention: issue(p) || failure }" />{{
-                failure ? "未知" : status(p)
-              }}<span class="push">{{ hint(p) }}</span>
+            <button
+              class="row type-link"
+              :aria-label="group.label + '总览'"
+              :aria-current="
+                category?.kind === group.kind && !current ? 'page' : undefined
+              "
+              @click="show(group.path)"
+            >
+              <component :is="group.icon" />{{ group.label
+              }}<span class="push">{{ group.devices.length }}</span>
+            </button>
+            <button
+              class="fold"
+              :aria-label="(folded[group.kind] ? '展开' : '收起') + group.label"
+              :aria-expanded="!folded[group.kind]"
+              :aria-controls="'list-' + group.kind"
+              @click="toggleGroup(group.kind)"
+            >
+              <ChevronRight />
+            </button>
+          </div>
+          <div
+            class="type-items"
+            :id="'list-' + group.kind"
+            :inert="folded[group.kind]"
+          >
+            <div>
+              <button
+                v-for="p in group.devices"
+                :key="p.id"
+                class="navlink entry"
+                :class="{ chosen: current?.id === p.id }"
+                @click="openDevice(p)"
+              >
+                <b>{{ p.name }}</b>
+                <div class="row">
+                  <i :class="{ attention: issue(p) || failure }" />{{
+                    failure ? "未知" : status(p)
+                  }}<span class="push">{{ hint(p) }}</span>
+                </div>
+                <div
+                  v-if="p.kind === '3d' && active(p) && !failure"
+                  class="track"
+                >
+                  <div :style="{ width: (p.progress ?? 0) + '%' }" />
+                </div>
+              </button>
             </div>
-            <div v-if="p.kind === '3d' && active(p) && !failure" class="track">
-              <div :style="{ width: (p.progress ?? 0) + '%' }" />
-            </div>
-          </button>
+          </div>
         </div>
       </div>
     </aside>
     <main>
       <header class="row">
-        <b class="mobile"
-          ><img
+        <button class="mobile" aria-label="设备导航" popovertarget="navigation">
+          <Menu /><img
             :src="brand.logo || '/mark.svg'"
             width="24"
             height="24"
             alt=""
-          /><span>{{ brand.name }}</span></b
+          /><span>{{ brand.name }}</span></button
         ><span class="crumb"
           >实验室　 /　
           {{
-            library ? "耗材库" : settings ? "设置" : (current?.name ?? "总览")
+            library
+              ? "耗材库"
+              : settings
+                ? "设置"
+                : (current?.name ?? category?.label ?? "总览")
           }}</span
         ><small v-if="data?.demo">模拟数据</small>
         <span v-if="data && !failure" class="live push"
@@ -398,33 +481,44 @@ function hint(p: Device) {
         <template v-else>
           <template v-if="!current">
             <div class="row title">
-              <h1>实验室总览</h1>
+              <button
+                v-if="category"
+                class="icon"
+                aria-label="返回总览"
+                @click="show()"
+              >
+                <ArrowLeft />
+              </button>
+              <h1>{{ category ? category.label + "总览" : "实验室总览" }}</h1>
               <div class="summary">
                 <span
                   ><b
-                    >{{ data.devices.filter((p) => p.online).length }} /
-                    {{ data.devices.length }}</b
+                    >{{ visibleDevices.filter((p) => p.online).length }} /
+                    {{ visibleDevices.length }}</b
                   >
                   在线</span
-                ><span
-                  ><b>{{
-                    data.devices.filter(
-                      (p) => p.kind !== "cnc" && p.state === "RUNNING",
+                ><span v-if="category?.kind !== 'cnc'">
+                  <b>{{
+                    visibleDevices.filter(
+                      (p) =>
+                        p.online && p.kind !== "cnc" && p.state === "RUNNING",
                     ).length
                   }}</b>
                   打印中</span
-                ><span :class="{ attention: data.devices.some(issue) }"
-                  ><b>{{ data.devices.filter(issue).length }}</b> 需关注</span
+                ><span :class="{ attention: visibleDevices.some(issue) }"
+                  ><b>{{ visibleDevices.filter(issue).length }}</b> 需关注</span
                 >
               </div>
             </div>
-            <section v-if="!data.devices.length">还没有配置设备</section>
+            <section v-if="!visibleDevices.length">
+              {{ category ? "该类型暂无设备" : "还没有配置设备" }}
+            </section>
             <div class="grid">
               <button
                 class="device"
-                v-for="p in data.devices"
+                v-for="p in visibleDevices"
                 :key="p.id"
-                @click="show(p.id)"
+                @click="openDevice(p)"
               >
                 <div class="row top">
                   <div>
@@ -565,7 +659,13 @@ function hint(p: Device) {
           </template>
           <template v-else>
             <div class="row title">
-              <button class="icon" aria-label="返回总览" @click="show()">
+              <button
+                class="icon"
+                :aria-label="
+                  category ? '返回' + category.label + '总览' : '返回总览'
+                "
+                @click="back()"
+              >
                 <ArrowLeft />
               </button>
               <h1>{{ current.name }}</h1>

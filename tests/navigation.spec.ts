@@ -86,3 +86,74 @@ test("mobile device selection and reduced motion", async ({ page }) => {
   await expect(page.locator("#panel-2")).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
 });
+
+test("type overview scopes devices, summaries and detail navigation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.goto("/");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await button("3D 打印机总览").click();
+  await expect(page.locator(".device")).toHaveCount(2);
+  await expect(page.locator(".summary")).toContainText("2 / 2");
+  await button("收起3D 打印机").press("Enter");
+  await expect(button("展开3D 打印机")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  await expect(page).toHaveURL(/#type\/3d$/);
+  await page.reload();
+  await expect(button("展开3D 打印机")).toBeVisible();
+  await expect(page.locator("#list-3d")).toHaveJSProperty("inert", true);
+  await expect(page.locator("#list-photo")).toHaveJSProperty("inert", false);
+  await page.locator(".device").first().click();
+  await expect(page.locator(".camera")).toBeVisible();
+  await button("返回3D 打印机总览").click();
+  await expect(page.locator(".device")).toHaveCount(2);
+  await button("展开3D 打印机").click();
+  await button("照片打印机总览").click();
+  await expect(page.locator(".device")).toHaveCount(1);
+  await expect(page.locator(".device")).toContainText("色带");
+  await button("CNC总览").click();
+  await expect(page.locator(".device")).toHaveCount(1);
+  await expect(page.locator(".summary")).not.toContainText("打印中");
+  await button("返回总览").click();
+  await expect(page.locator(".device")).toHaveCount(4);
+});
+
+test("mobile type navigation folds independently and dismisses on selection", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto("/");
+  const menu = page.getByLabel("设备导航");
+  await menu.click();
+  await page.getByLabel("收起CNC").click();
+  await expect(page.locator("aside")).toBeVisible();
+  await page.getByLabel("3D 打印机总览").click();
+  await expect(page.locator("aside")).toBeHidden();
+  await expect(page.locator(".device")).toHaveCount(2);
+  await menu.click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("aside")).toBeHidden();
+  await expect(page).toHaveURL(/#type\/3d$/);
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
+});
+
+test("empty type and disconnected overview stay scoped", async ({ page }) => {
+  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/overview", async (r) => {
+    const data = await (await r.fetch()).json();
+    data.devices = data.devices.filter(
+      (d: { kind: string }) => d.kind !== "3d",
+    );
+    await r.fulfill({ json: data });
+  });
+  await page.goto("/#type/3d");
+  await expect(page.getByText("该类型暂无设备")).toBeVisible();
+  await expect(page.locator(".device")).toHaveCount(0);
+  await page.route("**/api/v1/overview", (r) => r.abort());
+  await page.reload();
+  await expect(page.getByRole("alert")).toBeVisible();
+});
