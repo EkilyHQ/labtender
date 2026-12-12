@@ -262,7 +262,7 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
   padding: 0;
   margin: 0;
   border: none;
-  background: #0b1011;
+  background: #0b111d;
   width: 100vw;
   height: 100dvh;
   max-width: none;
@@ -302,7 +302,7 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
 .glass,
 .viewer-status {
   position: absolute;
-  background: #161c1ebf;
+  background: #111b2dc7;
   border-radius: 2rem;
   box-shadow:
     inset 0 0 0 1px #ffffff26,
@@ -344,13 +344,13 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
   font-size: 0.9rem;
 }
 .viewer button:enabled:hover {
-  background-color: #344041;
+  background-color: #32405b;
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .glass,
   .viewer-status {
     backdrop-filter: none;
-    background: #141a1c;
+    background: #121d30;
     outline: 1px solid white;
   }
 }

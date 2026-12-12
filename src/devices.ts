@@ -140,3 +140,16 @@ export const temps = (d: Device) =>
       k !== "nozzle" ||
       !("tool0" in d.temperatures && "tool1" in d.temperatures),
   );
+
+/** Keep the same state colours in navigation, summaries and detail views. */
+export function deviceTone(p: Device) {
+  if (!p.online) return "offline";
+  if (issue(p)) return "fault";
+  if (neutral(p)) return "neutral";
+  if (active(p)) return "printing";
+  return "ready";
+}
+export const media = (p: Device) =>
+  p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
+export const ribbon = (p: Device) =>
+  p.ribbon == null ? "未知" : p.ribbon + "%";

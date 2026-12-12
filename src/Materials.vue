@@ -321,10 +321,13 @@ label,
   flex-wrap: wrap;
 }
 .filters {
-  gap: 4px;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--line) 62%, var(--bg));
 }
 .filters button {
-  padding: 8px 15px;
+  padding: 7px 15px;
   border-radius: 8px;
   color: var(--sub);
   font-size: 14px;
@@ -334,17 +337,25 @@ label,
   background: var(--card);
 }
 .filters button[aria-pressed="true"] {
-  font-weight: 650;
-  background: var(--pale);
-  color: var(--green);
+  font-weight: 600;
+  background: var(--card);
+  box-shadow: var(--selection-shadow);
+  color: var(--accent);
 }
 label {
   padding: 0 12px;
   gap: 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
+  border-radius: 10px;
+  border: 1px solid var(--field-line);
   color: var(--sub);
   background: var(--card);
+}
+label:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+label input:focus-visible {
+  outline: 0;
 }
 input {
   min-width: 0;
@@ -363,21 +374,21 @@ input {
   display: grid;
   grid-template-columns: 1.15fr 1fr 1.2fr 1fr;
   gap: 16px;
-  padding: 17px 22px;
+  padding: 16px 22px;
   align-items: center;
   overflow-wrap: anywhere;
 }
 .headings {
   font-size: 13px;
   color: var(--sub);
-  padding-block: 13px;
-  background: color-mix(in srgb, var(--card), var(--bg) 50%);
+  padding-block: 14px;
+  font-weight: 580;
 }
 .supply {
   border-top: 1px solid var(--line);
 }
 .supply:hover {
-  background: color-mix(in srgb, var(--card), var(--bg) 50%);
+  background: var(--panel);
 }
 .material {
   gap: 12px;
@@ -395,19 +406,25 @@ input {
   border-radius: 50%;
   width: 100%;
   height: 100%;
-  background: var(--spool);
-  border: 1px solid #83999455;
+  background:
+    radial-gradient(ellipse at 40% 12%, #ffffff47, transparent 65%),
+    var(--spool);
+  border: 1px solid #77809044;
   display: grid;
   place-items: center;
-  box-shadow: inset 0 0 0 3px #ffffff42;
+  box-shadow: inset 0 -3px 4px #0b163b20;
 }
 .sample span:after {
   content: "";
-  width: 11px;
-  height: 11px;
+  width: 30%;
+  height: 30%;
   border-radius: 50%;
   background: var(--card);
-  border: 1px solid #73898366;
+  border: 1px solid #6d819744;
+  box-shadow:
+    0 0 0 3px #ffffff38,
+    0 0 0 4px #0000000d,
+    0 0 0 6px #ffffff1c;
 }
 .note {
   font-size: 12px;
@@ -424,14 +441,15 @@ input {
   gap: 10px;
 }
 .gauge b {
-  font-size: 14px;
-  min-width: 60px;
+  font-size: 15px;
+  min-width: 62px;
+  font-weight: 630;
 }
 .track {
   flex: 1;
   max-width: 110px;
   margin: 0;
-  height: 5px;
+  height: 6px;
 }
 .seen {
   font-size: 13px;
@@ -507,11 +525,14 @@ input {
   gap: 8px;
   padding: 11px 20px;
   cursor: pointer;
-  background: color-mix(in srgb, var(--pale) 43%, var(--card));
-  color: var(--green);
+  background: color-mix(in srgb, var(--accent-soft) 60%, var(--card));
+  color: var(--accent);
   border-top: 1px solid var(--line);
 }
 
+.toggle-group:hover {
+  background: var(--accent-soft);
+}
 .toggle-group span {
   font-size: 12px;
   color: var(--sub);
@@ -555,8 +576,8 @@ input {
 select {
   padding: 8px 12px;
   background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
   color: var(--ink);
   max-width: 155px;
 }

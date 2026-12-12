@@ -166,7 +166,10 @@ const destinations = computed(() =>
 </template>
 <style scoped>
 .source {
-  margin: 12px 0 4px;
+  margin: 14px 0 4px;
+  background: var(--panel);
+  padding: 14px;
+  border-radius: 12px;
 }
 .source-text {
   display: flex;
@@ -178,7 +181,7 @@ const destinations = computed(() =>
 }
 .source-text b {
   font-weight: 550;
-  color: var(--green);
+  color: var(--accent);
 }
 .source-text span,
 .fields span,
@@ -198,7 +201,10 @@ p {
   margin-top: 13px;
 }
 h3 {
-  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
   font-weight: 630;
   margin: 0;
 }
@@ -222,6 +228,8 @@ h3 {
   color: var(--ink);
   font-size: 14px;
   overflow-wrap: anywhere;
+  white-space: normal;
+  margin: 0;
 }
 .fields code {
   font:
@@ -238,19 +246,11 @@ h3 {
 input:not([type="checkbox"]),
 select {
   box-sizing: border-box;
-  background: var(--card);
-  color: var(--ink);
-  height: 39px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
+  height: 40px;
   padding: 7px 9px;
   font-size: 14px;
   min-width: 0;
   width: 100%;
-}
-select:disabled {
-  color: var(--sub);
-  background: var(--bg);
 }
 .options {
   display: flex;
@@ -268,16 +268,19 @@ summary {
   gap: 6px;
 }
 input[type="checkbox"] {
-  accent-color: var(--green);
+  accent-color: var(--accent);
   width: 16px;
   height: 16px;
   margin: 0;
+}
+.options span svg {
+  color: var(--positive);
 }
 .options svg,
 summary svg {
   width: 16px;
   height: 16px;
-  color: var(--green);
+  color: var(--accent);
   flex: none;
 }
 summary {

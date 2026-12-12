@@ -4,7 +4,14 @@ import { ChevronDown, FileBox, Layers } from "lucide-vue-next";
 import PrintHistory from "./PrintHistory.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDisclosure from "./TaskDisclosure.vue";
-import { type Device, active, duration, speed, jobUrl } from "./devices";
+import {
+  type Device,
+  active,
+  deviceTone,
+  duration,
+  speed,
+  jobUrl,
+} from "./devices";
 const props = defineProps<{ device: Device; eta: string }>();
 const expanded = ref(false);
 watch(
@@ -15,7 +22,11 @@ watch(
 <template>
   <div class="task-list" role="region" aria-label="打印任务">
     <ul role="list">
-      <li v-if="active(device)" class="task-card">
+      <li
+        v-if="active(device)"
+        class="task-card"
+        :data-tone="deviceTone(device)"
+      >
         <component
           :is="device.jobId ? 'button' : 'div'"
           class="task-line"
@@ -78,9 +89,17 @@ watch(
   gap: 0.5rem;
 }
 .name svg {
-  color: var(--green);
+  color: var(--accent);
   width: 1.15rem;
   height: 1.15rem;
+}
+.name svg:first-child {
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  border-radius: 9px;
+  color: var(--tone);
+  background: var(--tint);
 }
 .task-line {
   display: block;
@@ -94,25 +113,27 @@ watch(
 }
 button.task-line:hover,
 button[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--green) 4%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 .task-name {
   overflow-wrap: anywhere;
-  font-size: 0.96rem;
+  font-size: 1rem;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
 .name .chevron {
+  width: 18px;
+  height: 18px;
   color: var(--sub);
 }
 [aria-expanded="true"] .chevron {
   transform: rotate(180deg);
 }
 .task-progress {
-  margin: 0.72rem 0 0.6rem;
+  margin: 0.85rem 0 0.7rem;
 }
 .task-progress b {
-  font-size: 1.52rem;
+  font-size: clamp(1.55rem, 5.5cqi, 2.15rem);
   line-height: 1.25;
   letter-spacing: -0.035em;
   font-weight: 630;
@@ -125,7 +146,7 @@ button[aria-expanded="true"] {
 .layers,
 .task-time {
   color: var(--sub);
-  font-size: 0.82rem;
+  font-size: 0.85rem;
 }
 .layers svg {
   width: 1rem;
@@ -133,7 +154,7 @@ button[aria-expanded="true"] {
 }
 .track {
   margin-top: 0.6rem;
-  height: 0.42rem;
+  height: 0.5rem;
   border-radius: 1rem;
   background: var(--hairline);
 }
@@ -145,7 +166,7 @@ button[aria-expanded="true"] {
   flex-wrap: wrap;
 }
 .task-time b {
-  color: var(--green);
+  color: var(--accent);
   font-weight: 580;
 }
 [aria-expanded="true"].task-line {

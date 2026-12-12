@@ -10,6 +10,12 @@ import {
   Settings,
   ChevronRight,
   Activity,
+  LoaderCircle,
+  LayoutGrid,
+  Radio,
+  WifiOff,
+  ListChecks,
+  Image as PhotoIcon,
 } from "lucide-vue-next";
 import { Spool } from "lucide-vue-next";
 import MetricList from "./MetricList.vue";
@@ -20,23 +26,22 @@ import Admin from "./Admin.vue";
 import { dark } from "./theme";
 import ThemePicker from "./ThemePicker.vue";
 import CncArt from "./CncArt.vue";
-import PhotoArt from "./PhotoArt.vue";
+import DeviceCard from "./DeviceCard.vue";
+import DeviceBadge from "./DeviceBadge.vue";
 import PhotoTasks from "./PhotoTasks.vue";
 import PrinterDetail from "./PrinterDetail.vue";
 import {
   type Device,
   status,
-  jobUrl,
+  deviceTone,
+  media,
+  ribbon,
   active,
-  speed,
   issue,
   neutral,
-  deviceMessages,
   time,
 } from "./devices";
-import JobThumbnail from "./JobThumbnail.vue";
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
-import PrinterArt from "./PrinterArt.vue";
 import "./style.css";
 import "./sidebar.css";
 type Snapshot = {
@@ -170,9 +175,6 @@ window.addEventListener("keydown", (e) => {
   )
     back();
 });
-const media = (p: Device) =>
-  p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
-const ribbon = (p: Device) => (p.ribbon == null ? "未知" : p.ribbon + "%");
 function wifiIcon(dbm: number) {
   return dbm >= -55
     ? Wifi
@@ -382,6 +384,7 @@ function hint(p: Device) {
                 v-for="p in group.devices"
                 :key="p.id"
                 class="navlink entry"
+                :data-tone="failure ? 'offline' : deviceTone(p)"
                 :class="{
                   chosen: current?.id === p.id,
                   offline: !p.online || failure,
@@ -485,10 +488,13 @@ function hint(p: Device) {
             <NodePanel active
           /></template>
         </template>
-        <section v-else-if="failure" role="alert">
+        <section v-else-if="failure" class="device-note" role="alert">
+          <WifiOff aria-hidden="true" />
           看板连接中断，正在尝试重新连接…
         </section>
-        <section v-else-if="!data">正在获取设备状态…</section>
+        <section v-else-if="!data" class="device-note" role="status">
+          <LoaderCircle class="spin" aria-hidden="true" />正在获取设备状态…
+        </section>
         <template v-else>
           <template v-if="!current">
             <div class="row title">
@@ -501,14 +507,15 @@ function hint(p: Device) {
                 <ArrowLeft />
               </button>
               <h1>{{ category ? category.label + "总览" : "实验室总览" }}</h1>
-              <div class="summary">
-                <span
+              <div v-if="visibleDevices.length" class="summary">
+                <span data-tone="ready"
                   ><b
                     >{{ visibleDevices.filter((p) => p.online).length }} /
                     {{ visibleDevices.length }}</b
                   >
                   在线</span
                 ><span
+                  data-tone="printing"
                   v-if="
                     visibleDevices.some(
                       (p) => p.kind === '3d' || p.kind === 'photo',
@@ -524,161 +531,33 @@ function hint(p: Device) {
                     ).length
                   }}</b>
                   打印中</span
-                ><span :class="{ attention: visibleDevices.some(issue) }"
+                ><span
+                  :data-tone="
+                    visibleDevices.some(issue) ? 'offline' : 'neutral'
+                  "
+                  :class="{ attention: visibleDevices.some(issue) }"
                   ><b>{{ visibleDevices.filter(issue).length }}</b> 需关注</span
                 >
               </div>
             </div>
-            <section v-if="!visibleDevices.length">
-              {{ category ? "该类型暂无设备" : "还没有配置设备" }}
+            <section
+              v-if="!visibleDevices.length"
+              class="device-note empty-devices"
+            >
+              <LayoutGrid aria-hidden="true" />
+              <span>{{ category ? "该类型暂无设备" : "还没有配置设备" }}</span>
+              <button v-if="manage" @click="show('settings')">
+                前往设备管理
+              </button>
             </section>
             <div class="grid">
-              <button
-                class="device"
-                :class="{
-                  'printer-card': p.kind === '3d',
-                  'generic-card': p.kind === 'generic',
-                }"
+              <DeviceCard
                 v-for="p in visibleDevices"
                 :key="p.id"
+                :device="p"
+                :eta="eta(p)"
                 @click="openDevice(p)"
-              >
-                <div class="row top">
-                  <div>
-                    <span
-                      class="badge"
-                      :class="{ warn: issue(p), neutral: neutral(p) }"
-                      :title="p.statusCode"
-                      ><i />{{ status(p) }}</span
-                    >
-                    <h2>{{ p.name }}</h2>
-                    <div class="sub" v-if="p.kind === 'generic'">
-                      {{ p.templateName }} ·
-                      {{
-                        p.online
-                          ? "上报 " + time(p.updated)
-                          : "上次上报 " + time(p.updated)
-                      }}
-                    </div>
-                    <div class="sub" v-else-if="p.kind === 'cnc'">
-                      {{ p.templateName }} · 被动监听
-                    </div>
-                    <div class="sub" v-else-if="p.kind === 'photo'">
-                      {{
-                        p.online
-                          ? "照片打印机 · " + (p.message || status(p))
-                          : "上次上报 " + time(p.updated)
-                      }}
-                    </div>
-                    <div v-else class="sub">
-                      {{
-                        !p.online
-                          ? "上次上报 " + time(p.updated)
-                          : p.state === "IDLE"
-                            ? "暂无打印任务"
-                            : p.task || "任务名未知"
-                      }}
-                    </div>
-                  </div>
-                  <Activity
-                    v-if="p.kind === 'generic'"
-                    aria-hidden="true"
-                  /><CncArt v-else-if="p.kind === 'cnc'" /><PhotoArt
-                    v-else-if="p.kind === 'photo'"
-                  /><JobThumbnail
-                    v-else-if="p.jobId"
-                    :key="p.jobId"
-                    :base="jobUrl(p)"
-                    :open-frame="p.openFrame"
-                  /><PrinterArt v-else :open-frame="p.openFrame" />
-                </div>
-                <div v-if="deviceMessages(p).length" class="error">
-                  {{ deviceMessages(p)[0] }}
-                </div>
-                <MetricList
-                  v-if="p.kind === 'generic'"
-                  :items="p.metrics?.slice(0, 3) ?? []"
-                  compact
-                />
-                <template v-else-if="p.kind === 'cnc'"
-                  ><div class="placeholder">
-                    {{ p.online ? "正在接收广播" : "未收到近期广播" }}
-                  </div>
-                  <div class="temps">
-                    <div>
-                      设备上报<strong>{{ p.online ? p.state : "—" }}</strong>
-                    </div>
-                    <div>
-                      最近上报<strong>{{ time(p.updated) }}</strong>
-                    </div>
-                  </div>
-                  <div class="row foot">
-                    UDP<span class="push">查看详情</span><ChevronRight /></div
-                ></template>
-                <template v-else-if="p.kind === 'photo'"
-                  ><div class="placeholder">
-                    {{
-                      p.accepting == null
-                        ? "等待上报"
-                        : p.accepting
-                          ? "可接收任务"
-                          : "暂停接收任务"
-                    }}
-                  </div>
-                  <div class="temps">
-                    <div>
-                      队列<strong>{{ p.queue ?? "—" }}</strong>
-                    </div>
-                    <div>
-                      相纸<strong>{{ media(p) }}</strong>
-                    </div>
-                    <div>
-                      色带上报<strong>{{ ribbon(p) }}</strong>
-                    </div>
-                  </div>
-                  <div class="row foot">
-                    {{ p.resolution }}<span class="push">查看详情</span
-                    ><ChevronRight /></div
-                ></template>
-                <template v-else
-                  ><div
-                    class="progress"
-                    v-if="active(p) || p.state === 'FINISH'"
-                  >
-                    <div class="row">
-                      <b>{{ p.progress ?? "—" }}%</b
-                      ><span
-                        class="speed-mode"
-                        v-if="speed(p)"
-                        title="打印速度模式与倍率"
-                        >{{ speed(p) }}</span
-                      ><span
-                        >{{ p.layer ?? "—" }} / {{ p.layers ?? "—" }} 层</span
-                      ><span class="push" v-if="p.state !== 'PAUSE'">{{
-                        eta(p) ? "预计 " + eta(p) + " 完成" : status(p)
-                      }}</span>
-                    </div>
-                    <div class="track">
-                      <div :style="{ width: (p.progress ?? 0) + '%' }" />
-                    </div>
-                  </div>
-                  <div
-                    v-else-if="
-                      !p.online ||
-                      !['FAILED', 'CANCELED', 'CANCELLED'].includes(p.state)
-                    "
-                    class="placeholder"
-                  >
-                    {{
-                      !p.online
-                        ? "等待重新连接"
-                        : p.state === "IDLE"
-                          ? "等待下一次打印"
-                          : status(p)
-                    }}
-                  </div>
-                </template>
-              </button>
+              />
             </div>
           </template>
           <template v-else>
@@ -693,9 +572,9 @@ function hint(p: Device) {
                 <ArrowLeft />
               </button>
               <h1>{{ current.name }}</h1>
-              <span class="badge" :class="{ warn: issue(current) }"
-                ><i />{{ status(current) }}</span
-              ><span class="push muted"
+              <DeviceBadge :device="current" /><span
+                v-if="current.kind !== 'cnc'"
+                class="push muted"
                 >上次上报 {{ time(current.updated) }}</span
               >
             </div>
@@ -710,30 +589,34 @@ function hint(p: Device) {
               </p>
               <MetricList :items="current.metrics ?? []" />
             </section>
-            <div v-else-if="current.kind === 'cnc'" class="workspace photo">
-              <section>
-                <CncArt />
-                <h3>{{ current.templateName }}</h3>
-              </section>
-              <section>
-                <h3>设备广播</h3>
-                <div class="tray">
-                  连接<b class="push">{{ current.online ? "在线" : "离线" }}</b>
+            <section v-else-if="current.kind === 'cnc'" class="cnc-detail">
+              <div>
+                <div>
+                  <h3 class="row"><Radio aria-hidden="true" />设备广播</h3>
+                  <p class="muted">
+                    {{ current.templateName }} · 仅读取局域网状态广播。
+                  </p>
                 </div>
-                <div class="tray">
-                  设备上报<b class="push">{{
-                    current.online ? current.state : "—"
-                  }}</b>
-                </div>
-                <div class="tray">
-                  最近上报<b class="push">{{ time(current.updated) }}</b>
-                </div>
-                <p class="muted">仅读取局域网状态广播。</p>
-              </section>
-            </div>
+                <dl>
+                  <div>
+                    <dt>连接</dt>
+                    <dd>{{ current.online ? "在线" : "离线" }}</dd>
+                  </div>
+                  <div>
+                    <dt>设备上报</dt>
+                    <dd>{{ current.online ? current.state : "—" }}</dd>
+                  </div>
+                  <div>
+                    <dt>最近上报</dt>
+                    <dd>{{ time(current.updated) }}</dd>
+                  </div>
+                </dl>
+              </div>
+              <CncArt />
+            </section>
             <div
               v-else-if="current.kind === 'photo'"
-              class="workspace printer-workspace"
+              class="workspace printer-workspace photo-details"
               :class="{ 'tasks-only': !current.panels.length }"
             >
               <PhotoTasks
@@ -746,7 +629,7 @@ function hint(p: Device) {
               />
               <div v-if="current.panels.length" class="stack">
                 <section v-if="current.panels.includes('queue')">
-                  <h3>打印队列</h3>
+                  <h3 class="row"><ListChecks aria-hidden="true" />打印队列</h3>
                   <p v-if="!current.online" class="error">设备未连接</p>
                   <p
                     v-else-if="
@@ -774,7 +657,9 @@ function hint(p: Device) {
                   </div>
                 </section>
                 <section v-if="current.panels.includes('media')">
-                  <h3>介质与耗材</h3>
+                  <h3 class="row">
+                    <PhotoIcon aria-hidden="true" />介质与耗材
+                  </h3>
                   <div class="tray">
                     相纸规格<b class="push">{{ media(current) }}</b>
                   </div>

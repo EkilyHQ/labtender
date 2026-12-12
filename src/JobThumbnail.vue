@@ -25,12 +25,8 @@ onBeforeUnmount(() => clearTimeout(timer));
 </template>
 <style scoped>
 .thumbnail {
-  flex: none;
-  width: 33%;
-  aspect-ratio: 1;
-  max-height: 100px;
-  align-self: center;
-  position: relative;
+  width: 100%;
+  height: 100%;
 }
 .thumbnail img,
 .thumbnail svg {

@@ -18,6 +18,7 @@ import {
   ChevronRight,
 } from "lucide-vue-next";
 import "./style.css";
+import "./settings.css";
 import NodePanel from "./NodePanel.vue";
 import BrandEditor from "./BrandEditor.vue";
 import TemplateLibrary from "./TemplateLibrary.vue";
@@ -262,6 +263,7 @@ onUnmounted(() => clearInterval(timer));
 </script>
 <template>
   <div
+    class="settings"
     :class="embedded ? 'inline-management' : ['shell', 'management', { dark }]"
   >
     <header v-if="!embedded" class="row">
@@ -319,7 +321,10 @@ onUnmounted(() => clearInterval(timer));
                 :disabled="busy"
                 @click="openEditor(d)"
               >
-                <component :is="kindIcon(profile(d.templateId)?.kind)" />
+                <component
+                  class="record-symbol"
+                  :is="kindIcon(profile(d.templateId)?.kind)"
+                />
                 <span class="identity"
                   ><b>{{ d.name }}</b
                   ><span
@@ -331,7 +336,9 @@ onUnmounted(() => clearInterval(timer));
                 >
                 <span
                   class="connection"
-                  :class="{ offline: !d.online || !d.enabled }"
+                  :data-tone="
+                    !d.enabled ? 'neutral' : d.online ? 'ready' : 'offline'
+                  "
                   ><i />{{
                     !d.enabled ? "停用" : d.online ? "在线" : "离线"
                   }}</span
@@ -578,12 +585,12 @@ button,
   gap: 6px;
 }
 button {
-  color: var(--green);
+  color: var(--accent);
   font-weight: 550;
   min-height: 36px;
 }
 .tabs {
-  --tab-width: min(104px, 25%);
+  --tab-width: min(112px, 25%);
   --tab-gap: 0px;
   display: flex;
   gap: var(--tab-gap);
@@ -595,10 +602,12 @@ button {
   width: var(--tab-width);
   justify-content: center;
   height: 46px;
+  border-radius: 10px 10px 0 0;
   color: var(--sub);
 }
 .tabs [aria-selected="true"] {
-  color: var(--green);
+  color: var(--accent);
+  font-weight: 620;
 }
 .tabs::after {
   position: absolute;
@@ -607,22 +616,17 @@ button {
   left: 0;
   width: var(--tab-width);
   height: 3px;
-  background: var(--green);
+  background: var(--accent);
   border-radius: 4px;
   transform: translateX(calc(var(--active) * (100% + var(--tab-gap))));
 }
 .directory {
   display: grid;
-  grid-template-columns: minmax(255px, 37%) minmax(0, 1fr);
-  border: 1px solid var(--line);
-  background: var(--card);
-  border-radius: 13px;
-  overflow: hidden;
+  grid-template-columns: minmax(257px, 35%) minmax(0, 1fr);
 }
 .records {
   border-right: 1px solid var(--line);
   min-width: 0;
-  background: color-mix(in srgb, var(--bg) 45%, var(--card));
 }
 .heading {
   min-height: 40px;
@@ -646,23 +650,23 @@ h2 {
 .choice {
   width: 100%;
   padding: 14px 12px;
-  gap: 12px;
+  gap: 10px;
   color: var(--ink);
-  border-radius: 8px;
-  margin: 1px 0;
+  border-radius: 12px;
+  margin: 2px 0;
 }
 .choice:hover {
   background: var(--bg);
 }
 .choice[aria-pressed="true"] {
-  background: var(--pale);
-  box-shadow: inset 3px 0 var(--green);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
 }
 .choice svg {
   color: var(--sub);
 }
 .choice[aria-pressed="true"] svg {
-  color: var(--green);
+  color: var(--accent);
 }
 .identity {
   display: grid;
@@ -687,9 +691,6 @@ h2 {
 .connection {
   margin-left: auto;
   white-space: nowrap;
-}
-.connection.offline i {
-  background: var(--sub);
 }
 .editor {
   padding: 18px clamp(18px, 2.3vw, 38px) 12px;
@@ -724,6 +725,9 @@ details {
   grid-column: 1/-1;
 }
 .profile-hint {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 10px 14px 13px;
   display: grid;
   grid-template-columns: 1fr auto;
   align-items: center;
@@ -763,31 +767,18 @@ select {
   width: 100%;
   margin-top: 6px;
   padding: 9px 11px;
-  border-radius: 7px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  height: 41px;
+  height: 42px;
   font-size: 14px;
-}
-input:disabled,
-select:disabled {
-  color: var(--sub);
-  background: var(--bg);
 }
 .actions {
   justify-content: flex-end;
 }
 .test,
 .primary {
-  border-radius: 7px;
+  border-radius: var(--control-radius);
   padding: 9px 15px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   justify-content: center;
-}
-.primary {
-  background: #17614f;
-  color: white;
-  border-color: transparent;
 }
 .bottom {
   margin-top: 24px;
@@ -799,7 +790,9 @@ select:disabled {
 .camera-label svg {
   width: 15px;
 }
-.remove,
+.remove {
+  color: var(--danger);
+}
 .error {
   color: var(--alert);
 }
@@ -808,12 +801,12 @@ select:disabled {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 16px;
-  background: var(--pale);
+  background: var(--positive-soft);
   padding: 12px;
   border-radius: 8px;
   margin-bottom: 16px;
   font-size: 13px;
-  color: var(--green);
+  color: var(--positive);
 }
 .back,
 .arrow {
@@ -886,7 +879,11 @@ select:disabled {
   .tabs::after {
     transition: transform 0.24s cubic-bezier(0.2, 0.75, 0.2, 1);
   }
-  .tabs button:hover,
+  .tabs button:hover {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
   .add:hover,
   .back:hover,
   .test:hover,

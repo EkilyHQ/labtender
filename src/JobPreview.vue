@@ -342,7 +342,7 @@ onBeforeUnmount(() => {
   width: calc((100% - 6px) / 3);
   background: var(--card);
   box-shadow:
-    0 1px 3px #06191620,
+    0 1px 3px #07153020,
     0 0 0 1px var(--hairline);
   border-radius: 7px;
   z-index: -1;
@@ -358,7 +358,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .modes [aria-pressed="true"] {
-  color: var(--green);
+  color: var(--accent);
   font-weight: 620;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -372,8 +372,8 @@ onBeforeUnmount(() => {
   }
 }
 .layers button {
-  background: var(--pale);
-  color: var(--green);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 .stage {
@@ -381,8 +381,8 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   position: relative;
-  background: radial-gradient(ellipse at center, #223f3e, #101b1c);
-  color: #e5efed;
+  background: radial-gradient(ellipse at center, #2f415e, #101a2b);
+  color: #edf3ff;
 }
 .stage button {
   color: #bff594;
@@ -415,7 +415,7 @@ canvas:active {
   position: absolute;
   bottom: 6px;
   left: 12px;
-  color: #c2d6d2;
+  color: #c7d6ec;
   font-size: 12px;
   pointer-events: none;
 }
@@ -434,7 +434,7 @@ canvas:active {
 .layers input[type="range"] {
   min-width: 78px;
   flex: 1;
-  accent-color: var(--green);
+  accent-color: var(--accent);
 }
 .large {
   position: fixed;

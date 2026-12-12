@@ -38,6 +38,10 @@ for (const width of [320, 1440]) {
       await page.getByRole("button", { name: "耗材库", exact: true }).click();
       const rolls = page.locator(".supply").filter({ hasNotText: "色带" });
       await expect(rolls).toHaveCount(9);
+      const refresh = page.getByRole("button", { name: "刷新耗材" });
+      const size = await refresh.boundingBox();
+      expect(size).not.toBeNull();
+      expect(size!.width).toBe(size!.height);
       await expectFullRows(page);
       await expect(page.locator("main")).toContainText("线材 9 条 · 色带 1 台");
       await expect(

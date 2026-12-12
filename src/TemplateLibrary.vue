@@ -356,6 +356,7 @@ async function upload() {
             @click="choose(item.id)"
           >
             <component
+              class="record-symbol"
               :is="kindIcon(profileFor(item.definition.driver)?.kind)"
             />
             <span class="item-text"
@@ -726,15 +727,10 @@ async function upload() {
 .layout {
   display: grid;
   grid-template-columns: minmax(240px, 30%) minmax(0, 1fr);
-  border: 1px solid var(--line);
-  background: var(--card);
-  border-radius: 13px;
-  overflow: hidden;
 }
 .catalog {
   min-width: 0;
   padding: 16px 10px;
-  background: color-mix(in srgb, var(--bg) 45%, var(--card));
   border-right: 1px solid var(--line);
 }
 .tools,
@@ -749,7 +745,7 @@ button {
 button {
   min-height: 36px;
   font-weight: 550;
-  color: var(--green);
+  color: var(--accent);
   border-radius: 8px;
   justify-content: center;
   white-space: nowrap;
@@ -771,14 +767,6 @@ button:disabled {
   padding: 8px 13px;
   border: 1px solid var(--line);
 }
-.primary {
-  background: #17614f;
-  color: white;
-  border-color: transparent;
-}
-.primary:not(:disabled):hover {
-  background: #124e40;
-}
 .group-label {
   margin: 20px 10px 6px;
   color: var(--sub);
@@ -795,12 +783,13 @@ button:disabled {
   color: var(--sub);
   padding: 13px 10px;
   gap: 10px;
+  border-radius: 12px;
 }
 .item[aria-pressed="true"],
 .item[aria-pressed="true"]:hover {
-  background: var(--pale);
-  color: var(--green);
-  box-shadow: inset 3px 0 var(--green);
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent);
 }
 .item-text {
   display: grid;
@@ -884,16 +873,9 @@ select {
   min-width: 0;
   width: 100%;
   padding: 9px 10px;
-  border-radius: 7px;
-  background: var(--card);
-  color: var(--ink);
-  border: 1px solid var(--line);
+
   font-size: 14px;
   height: 40px;
-}
-select:disabled {
-  color: var(--sub);
-  background: var(--bg);
 }
 .field-row,
 .field-titles {
@@ -920,7 +902,7 @@ select:disabled {
   width: 16px;
 }
 .danger {
-  color: var(--alert);
+  color: var(--danger);
 }
 .divider,
 .bottom {
@@ -961,7 +943,7 @@ details {
   margin: 16px 0 0;
 }
 summary {
-  color: var(--green);
+  color: var(--accent);
   padding: 6px 0;
   cursor: pointer;
   font-weight: 500;
@@ -985,9 +967,9 @@ textarea {
   overflow-wrap: anywhere;
 }
 .notice {
-  color: var(--green);
+  color: var(--positive);
   padding: 10px 12px;
-  background: var(--pale);
+  background: var(--positive-soft);
   border-radius: 8px;
 }
 @container (max-width:480px) {
@@ -1133,7 +1115,7 @@ textarea {
 }
 .matches {
   margin: 16px 0 0;
-  color: var(--green);
+  color: var(--positive);
 }
 .matches svg {
   width: 16px;
@@ -1174,13 +1156,13 @@ textarea {
   height: 16px;
 }
 .protocols label.picked {
-  color: var(--green);
+  color: var(--accent);
   background: var(--card);
-  box-shadow: 0 1px 3px #001d1917;
+  box-shadow: var(--selection-shadow);
   font-weight: 600;
 }
 .protocols label:has(input:focus-visible) {
-  outline: 2px solid var(--green);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 .protocols label:has(:disabled):not(.picked) {

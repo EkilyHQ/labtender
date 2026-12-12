@@ -3,10 +3,15 @@ aside {
   --edge: 14px;
   --inset: 11px;
   --indent: 28px;
-  --rule: #ffffff21;
-  --accent: #a1efc6;
-  --secondary: #adc9c3;
-  --selected: #25534c;
+  --rule: #b7c8eb2b;
+  --nav-accent: #9cbfff;
+  --secondary: #afc0db;
+  --selected: #273f67;
+  --accent: #8cb7ff;
+  --positive: #54d6af;
+  --sub: #bbc6d8;
+  --alert: #ffc16d;
+  --danger: #ff929c;
   display: flex;
   flex-direction: column;
   position: sticky;
@@ -14,8 +19,9 @@ aside {
   height: 100dvh;
   min-width: 0;
   overflow: hidden;
-  background: #112f2d;
-  color: #f4fcfa;
+  background: var(--rail-bg);
+  box-shadow: inset -1px 0 var(--rule);
+  color: #f5f8ff;
 }
 .brand,
 .navlink,
@@ -29,11 +35,20 @@ aside {
 }
 .brand {
   margin: 0 var(--edge);
-  padding: 22px var(--inset) 18px;
+  padding: 25px var(--inset) 23px;
   gap: 10px;
-  font-size: 21px;
+  font-size: 22px;
   font-weight: 650;
   letter-spacing: -0.7px;
+}
+.brand small {
+  color: #bed5ff;
+  background: #91b8ff1a;
+  border: 1px solid #91b8ff25;
+  font-size: 11px;
+  letter-spacing: 0;
+  flex: none;
+  padding: 2px 7px;
 }
 .brand img {
   object-fit: contain;
@@ -62,16 +77,16 @@ aside {
 .type-link,
 .type-toggle,
 .close-nav {
-  border-radius: 8px;
+  border-radius: 11px;
 }
 .navlink {
   width: 100%;
   padding-inline: var(--inset);
-  min-height: 41px;
+  min-height: 43px;
   gap: 10px;
   font-size: 15px;
   font-weight: 500;
-  color: #dfede9;
+  color: #e1ebfd;
 }
 .navlink > svg,
 .type-link > svg {
@@ -82,17 +97,29 @@ aside {
   background: var(--selected);
   color: white;
 }
+.primary-nav .navlink.chosen,
+.nav-footer .navlink.chosen {
+  background: #2d60d9;
+  box-shadow:
+    inset 0 1px #ffffff20,
+    0 3px 8px #060f2717;
+  font-weight: 600;
+}
+.primary-nav .navlink.chosen > svg,
+.nav-footer .navlink.chosen > svg {
+  color: white;
+}
 .navlink.chosen svg,
 .type-row.chosen .type-link svg,
 .type-row.contains-current .type-link {
-  color: var(--accent);
+  color: var(--nav-accent);
 }
 .device-heading {
   justify-content: space-between;
   margin-inline: var(--edge);
   padding-inline: var(--inset);
   border-top: 1px solid var(--rule);
-  padding-block: 18px 7px;
+  padding-block: 20px 9px;
   font-size: 12px;
   color: var(--secondary);
 }
@@ -107,7 +134,7 @@ aside {
   overscroll-behavior: contain;
   padding: 2px var(--edge) 14px;
   scrollbar-width: thin;
-  scrollbar-color: #42635f transparent;
+  scrollbar-color: #435677 transparent;
 }
 .group + .group {
   margin-top: 12px;
@@ -128,14 +155,14 @@ aside {
 }
 .type-count {
   min-width: 20px;
-  line-height: 18px;
+  line-height: 19px;
   border-radius: 6px;
-  background: #ffffff0f;
+  background: #d9e6ff14;
   margin-left: -3px;
   text-align: center;
   font-size: 11px;
   font-weight: 550;
-  color: #bed6d0;
+  color: #c4d3e9;
 }
 .type-toggle,
 .close-nav {
@@ -193,7 +220,7 @@ aside {
 }
 .entry-name {
   gap: 8px;
-  font-weight: 500;
+  font-weight: 540;
   line-height: 1.45;
   overflow-wrap: anywhere;
   text-wrap: balance;
@@ -226,18 +253,16 @@ aside {
   margin-top: 4px;
 }
 .chosen .entry-meta {
-  color: #daeee8;
+  color: #dfebff;
 }
 .entry-state {
-  gap: 5px;
+  gap: 6px;
 }
 .entry-state i {
   height: 6px;
   width: 6px;
 }
-.entry-state i.neutral {
-  background: #bbced3;
-}
+
 .entry-hint {
   min-width: 0;
   max-width: 100%;
@@ -248,15 +273,13 @@ aside {
   text-align: right;
 }
 .entry .track {
-  height: 3px;
-  background: #ffffff26;
+  height: 4px;
+  background: #d3e3ff29;
   margin-top: 8px;
 }
-.entry .track div {
-  background: var(--accent);
-}
+
 .shell aside :focus-visible {
-  outline-color: #b9efc9;
+  outline-color: #c7d9ff;
   outline-offset: -2px;
 }
 @media (hover: hover) {
@@ -317,7 +340,7 @@ aside {
     overscroll-behavior: contain;
   }
   aside::backdrop {
-    background: #081e1d66;
+    background: #07142a80;
   }
   .brand {
     padding-right: 0;

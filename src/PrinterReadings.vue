@@ -140,6 +140,6 @@ b {
 .states {
   flex-wrap: wrap;
   gap: 6px 12px;
-  color: var(--green);
+  color: var(--accent);
 }
 </style>

@@ -120,8 +120,12 @@ function mirror() {
   }
   animation = requestAnimationFrame(mirror);
 }
-function enlarge() {
+function enlarge(event: MouseEvent) {
   if (!frame.value) return;
+  // A pointer click in WebKit need not focus the button. Give the native
+  // dialog the correct return target for both the frame and its toolbar.
+  if (event.currentTarget instanceof HTMLElement)
+    event.currentTarget.focus({ preventScroll: true });
   dialog.value?.show(frame.value);
   cancelAnimationFrame(animation);
   mirror();
@@ -215,7 +219,7 @@ function enlarge() {
   overflow: hidden;
   padding: 0;
   container-type: inline-size;
-  background: #0d1819;
+  background: #0c1421;
 }
 .camera-toolbar,
 .camera-meta,
@@ -281,7 +285,7 @@ h3 {
   width: 100%;
   aspect-ratio: 64/45;
   place-items: center;
-  color: #d5e1de;
+  color: #e0e9f5;
   position: relative;
   cursor: zoom-in;
 }
@@ -307,9 +311,9 @@ h3 {
 .demo {
   background: radial-gradient(
     ellipse at 50% 46%,
-    #344d50,
-    #142628 68%,
-    #0d1b1d
+    #3a536e,
+    #162538 68%,
+    #0f1b2d
   );
 }
 .frame > svg {
@@ -317,7 +321,7 @@ h3 {
   height: 74%;
   margin: auto;
   top: 7%;
-  filter: drop-shadow(0 18px 18px #06161780);
+  filter: drop-shadow(0 18px 18px #030a1c80);
 }
 @container (max-width:470px) {
   .camera-toolbar {
@@ -354,12 +358,12 @@ h3 {
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .camera-toolbar {
     position: static;
-    background: #0d1819;
+    background: #0c1421;
     padding-block: 0.5rem;
   }
   .camera-toolbar .icon {
     backdrop-filter: none;
-    background: #2e4142;
+    background: #293d57;
   }
 }
 </style>

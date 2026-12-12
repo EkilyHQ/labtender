@@ -6,10 +6,17 @@ const emit = defineEmits<{ closed: [] }>();
 const mounted = ref(props.open);
 const amount = ref(+props.open);
 const spring = new Spring(amount.value);
+let settledClosed = false;
 const motion = useMotionFrame((dt) => {
   const done = spring.step(+props.open, dt);
   amount.value = spring.value;
   if (done && !props.open) {
+    // A reversal before the first paint can leave the spring at zero.
+    // Keep the viewer for one frame so it can reopen without another fetch.
+    if (!settledClosed) {
+      settledClosed = true;
+      return false;
+    }
     mounted.value = false;
     emit("closed");
   }
@@ -18,6 +25,7 @@ const motion = useMotionFrame((dt) => {
 watch(
   () => props.open,
   (open) => {
+    settledClosed = false;
     if (open) mounted.value = true;
     motion.start();
   },

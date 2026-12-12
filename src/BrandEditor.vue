@@ -174,7 +174,7 @@ button {
   gap: 6px;
   justify-content: center;
   font-weight: 550;
-  color: var(--green);
+  color: var(--accent);
   min-height: 38px;
 }
 .reset {
@@ -192,7 +192,7 @@ form {
 }
 .preview {
   grid-row: 1/4;
-  background: #112f2d;
+  background: var(--rail-bg);
   color: white;
   display: flex;
   align-items: center;
@@ -200,8 +200,8 @@ form {
   gap: 12px;
   min-height: 140px;
   padding: 22px;
-  border-radius: 10px;
-  font-size: 21px;
+  border-radius: 13px;
+  font-size: 22px;
   letter-spacing: -0.6px;
 }
 .preview b {
@@ -224,24 +224,23 @@ label {
 input {
   width: 100%;
   min-width: 0;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 7px;
+
   padding: 9px 11px;
   font-size: 16px;
 }
 .pick,
 .save {
   padding: 8px 14px;
-  border-radius: 7px;
+  border-radius: var(--control-radius);
   justify-self: start;
 }
 .pick {
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
+}
+.pick:hover {
+  background: var(--accent-soft);
 }
 .save {
-  background: #17614f;
-  color: white;
   justify-self: end;
 }
 .logo-controls {
@@ -261,7 +260,7 @@ p {
   font-size: 13px;
 }
 [role="status"] {
-  color: var(--green);
+  color: var(--positive);
 }
 .error {
   color: var(--alert);

@@ -28,7 +28,11 @@ const labels: Record<string, string> = {
           <b>{{ job.task || "未命名任务" }}</b>
           <div class="muted">{{ job.format || "格式未上报" }}</div>
         </div>
-        <span class="badge push"><i />{{ labels[job.state] }}</span>
+        <span
+          :data-tone="job.state === 'RUNNING' ? 'printing' : 'neutral'"
+          class="badge push"
+          ><i />{{ labels[job.state] }}</span
+        >
       </li>
       <PrintHistory
         photo
@@ -62,7 +66,7 @@ footer {
   min-width: 0;
 }
 .now svg {
-  color: var(--green);
+  color: var(--accent);
 }
 .now span {
   flex: none;

@@ -235,7 +235,7 @@ summary {
   grid-template-columns: auto minmax(0, 1fr) auto auto;
   cursor: pointer;
   gap: 0.45rem 0.65rem;
-  padding: 0.9rem var(--inset, 1.25rem);
+  padding: 1rem var(--inset, 1.25rem);
   font-size: 0.875rem;
   list-style: none;
   scroll-margin-top: 6rem;
@@ -244,15 +244,15 @@ summary::-webkit-details-marker {
   display: none;
 }
 summary:focus-visible {
-  outline: 2px solid var(--green);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 summary:hover {
-  background: color-mix(in srgb, var(--green) 4%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 details[open] summary {
   border-radius: var(--panel-radius, 13px) var(--panel-radius, 13px) 0 0;
-  background: color-mix(in srgb, var(--green) 6%, var(--card));
+  background: color-mix(in srgb, var(--accent) 6%, var(--card));
   box-shadow: inset 0 -1px var(--hairline, var(--line));
 }
 .name small {
@@ -285,19 +285,23 @@ details[open] summary {
   white-space: nowrap;
 }
 .FINISH {
-  color: var(--green);
+  color: var(--positive);
+  background: var(--positive-soft);
 }
-.FAILED,
+.FAILED {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
 .photo .PAUSE {
   color: var(--alert);
 }
 summary svg {
-  width: 1.1rem;
-  height: 1.1rem;
+  width: 18px;
+  height: 18px;
   color: var(--sub);
 }
 details[open] summary svg {
-  color: var(--green);
+  color: var(--accent);
 }
 [aria-expanded="true"] .arrow {
   transform: rotate(180deg);
@@ -347,7 +351,7 @@ details[open] summary svg {
 }
 .archive-bar a {
   flex-shrink: 0;
-  color: var(--green);
+  color: var(--accent);
   font-weight: 550;
   text-decoration: none;
   min-height: 2rem;
@@ -369,7 +373,7 @@ details[open] summary svg {
 .older {
   display: block;
   width: 100%;
-  color: var(--green);
+  color: var(--accent);
 }
 @container (max-width: 540px) {
   .past {

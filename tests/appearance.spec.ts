@@ -135,3 +135,71 @@ test("mobile settings and appearance tab fit at the start of both transitions", 
   }
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
 });
+
+for (const scheme of ["light", "dark"] as const) {
+  test(
+    "device states stay legible and distinct in " + scheme,
+    async ({ page }) => {
+      await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
+      await page.setViewportSize({ width: 1280, height: 850 });
+      await page.route("**/api/v1/events", (r) => r.abort());
+      await page.route("**/api/v1/overview", async (r) => {
+        const data = await (await r.fetch()).json();
+        // Settings tests may add a temporary device to the same demo server.
+        data.devices = ["a1", "x2d", "photo", "cnc"].map((id) =>
+          data.devices.find((d: { id: string }) => d.id === id),
+        );
+        const [a1, second, , cnc] = data.devices;
+        Object.assign(second, {
+          state: "PAUSE",
+          pauseReason: "manual",
+          errors: [],
+        });
+        Object.assign(cnc, { online: false });
+        data.devices.push({
+          ...a1,
+          id: "fault",
+          state: "FAILED",
+          errors: ["示例故障"],
+        });
+        await r.fulfill({ json: data });
+      });
+      await page.goto("/");
+      const badges = page.locator(".device .badge");
+      await expect(badges).toHaveText([
+        "打印中",
+        "手动暂停",
+        "就绪",
+        "离线",
+        "打印失败",
+      ]);
+      const styles = await badges.evaluateAll((nodes) => {
+        function luminance(rgb: string) {
+          const [r, g, b] = rgb
+            .match(/\d+/g)!
+            .map((x) => Number(x) / 255)
+            .map((x) =>
+              x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4,
+            );
+          return r * 0.2126 + g * 0.7152 + b * 0.0722;
+        }
+        return nodes.map((node) => {
+          const { color, backgroundColor } = getComputedStyle(node);
+          const fg = luminance(color),
+            bg = luminance(backgroundColor);
+          return {
+            color,
+            contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+          };
+        });
+      });
+      expect(new Set(styles.map((s) => s.color)).size).toBe(styles.length);
+      for (const s of styles) expect(s.contrast).toBeGreaterThanOrEqual(4.5);
+      await page.locator(".printer-card").nth(1).click();
+      await expect(page.locator(".printer-head .badge")).toHaveCSS(
+        "color",
+        styles[1].color,
+      );
+    },
+  );
+}

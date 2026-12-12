@@ -33,6 +33,7 @@ defineProps<{ items: Reading[]; compact?: boolean }>();
 }
 strong {
   font-size: clamp(18px, 2vw, 24px);
+  white-space: normal;
   font-weight: 600;
   line-height: 1.25;
 }

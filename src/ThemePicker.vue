@@ -25,8 +25,19 @@ const modes = [
         :class="{ chosen: theme === item.id }"
       >
         <input v-model="theme" type="radio" name="theme" :value="item.id" />
-        <component :is="item.icon" aria-hidden="true" />
-        {{ item.label }}
+        <span class="sample" aria-hidden="true">
+          <span v-if="item.id !== 'dark'" class="theme-sample"
+            ><span /><span
+          /></span>
+          <span v-if="item.id !== 'light'" class="theme-sample night"
+            ><span /><span
+          /></span>
+        </span>
+        <span class="caption"
+          ><component :is="item.icon" aria-hidden="true" />{{
+            item.label
+          }}</span
+        >
       </label>
     </div>
   </section>
@@ -51,26 +62,85 @@ p {
 }
 .modes {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 1fr;
-  width: min(100%, 21rem);
-  padding: 4px;
-  border-radius: 11px;
-  background: var(--bg);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: min(100%, 25rem);
 }
 label {
   position: relative;
+  display: grid;
+  gap: 8px;
+  border-radius: 12px;
+  color: var(--sub);
+  padding: 6px 6px 8px;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+}
+.sample {
+  height: 62px;
+  position: relative;
+  overflow: hidden;
+  border-radius: 7px;
+}
+.theme-sample {
+  position: absolute;
+  inset: 0;
+  background: var(--bg);
+  border-left: 23px solid var(--rail-bg);
+  display: grid;
+  gap: 4px;
+  padding: 7px;
+}
+.theme-sample + .night {
+  clip-path: polygon(60% 0, 100% 0, 100% 100%, 40% 100%);
+}
+.theme-sample::before {
+  content: "";
+  position: absolute;
+  width: 15px;
+  height: 5px;
+  top: 9px;
+  left: -19px;
+  border-radius: 2px;
+  background: #568aff;
+  box-shadow:
+    0 10px #ffffff40,
+    0 20px #ffffff40;
+}
+.theme-sample span {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px;
+}
+.theme-sample span::before,
+.theme-sample span::after {
+  content: "";
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  width: 42%;
+}
+.theme-sample span::after {
+  width: 76%;
+  background: var(--line);
+  margin-top: 3px;
+}
+.theme-sample span + span::before {
+  background: var(--positive);
+}
+.caption {
   display: flex;
   align-items: center;
+  gap: 6px;
   justify-content: center;
-  min-height: 2.35rem;
-  gap: 0.38rem;
-  border-radius: 8px;
-  color: var(--sub);
-  white-space: nowrap;
+  font-size: 13px;
 }
 input {
   position: absolute;
   inset: 0;
+  z-index: 1;
   width: 100%;
   height: 100%;
   cursor: pointer;
@@ -78,32 +148,47 @@ input {
   margin: 0;
 }
 label:has(:focus-visible) {
-  outline: 2px solid var(--green);
-  outline-offset: 1px;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 label:hover {
-  color: var(--green);
+  color: var(--accent);
+  border-color: var(--field-focus);
 }
 .chosen {
-  color: var(--green);
-  background: var(--card);
+  color: var(--accent);
+  background: var(--accent-soft);
   font-weight: 600;
-  box-shadow:
-    0 1px 3px #081b1730,
-    0 0 0 1px var(--line);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 svg {
   width: 1rem;
   height: 1rem;
 }
-@media (max-width: 720px) {
+@media (max-width: 780px) {
   .modes {
     width: 100%;
+    gap: 8px;
   }
-  label {
-    font-size: 13px;
-    gap: 0.22rem;
-    min-height: 2.6rem;
+}
+@media (max-width: 400px) {
+  .modes {
+    gap: 6px;
+  }
+  .caption {
+    font-size: 12px;
+  }
+  .caption svg {
+    display: none;
+  }
+  .theme-sample {
+    border-left-width: 16px;
+    padding: 6px;
+  }
+  .theme-sample::before {
+    left: -13px;
+    width: 10px;
   }
 }
 @media (prefers-reduced-motion: no-preference) {

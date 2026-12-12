@@ -9,15 +9,15 @@ import {
   Thermometer,
   Spool,
 } from "lucide-vue-next";
+import DeviceBadge from "./DeviceBadge.vue";
 import Camera from "./Camera.vue";
 import PrinterReadings from "./PrinterReadings.vue";
 import PrintTask from "./PrintTask.vue";
 import {
   type Device,
   deviceMessages,
+  deviceTone,
   status,
-  issue,
-  neutral,
   temps,
   temp,
   trayText,
@@ -70,12 +70,7 @@ const temperatureRows = computed(() => {
         </button>
         <div class="identity">
           <h1>{{ device.name }}</h1>
-          <span
-            class="badge"
-            :class="{ warn: issue(device), neutral: neutral(device) }"
-            :title="device.statusCode"
-            ><i />{{ status(device) }}</span
-          >
+          <DeviceBadge :device="device" />
           <small v-if="demo">模拟数据</small>
         </div>
       </div>
@@ -85,6 +80,7 @@ const temperatureRows = computed(() => {
         v-for="err in deviceMessages(device)"
         :key="err"
         class="error device-alert"
+        :data-tone="deviceTone(device)"
         role="alert"
       >
         {{ err }}
@@ -193,30 +189,7 @@ const temperatureRows = computed(() => {
   min-width: 0;
   --gap: clamp(0.875rem, 1.5vw, 1.375rem);
   --inset: clamp(1rem, 1.55vw, 1.5rem);
-  --panel-radius: 1.15rem;
-  --hairline: color-mix(in srgb, var(--ink) 9%, transparent);
-  --canvas: #f3f5f6;
-  --bg: var(--canvas);
-  --sub: #58696b;
-  --ink: #172626;
-  --green: #06775c;
-  --pale: #e0f5eb;
-  color: var(--ink);
-  background: var(--canvas);
-  font-family:
-    -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
-  font-size: 0.875rem;
-  font-optical-sizing: auto;
-  -webkit-font-smoothing: antialiased;
-}
-.dark .printer-page {
-  --canvas: #101515;
-  --card: #1c2323;
-  --ink: #f3f6f5;
-  --sub: #b0bdbc;
-  --green: #77e2bc;
-  --pale: #203e35;
-  --hairline: #ffffff1c;
+  --canvas: var(--bg);
 }
 .printer-page .content,
 .head-inner {
@@ -270,15 +243,15 @@ const temperatureRows = computed(() => {
   width: 2.25rem;
   height: 2.25rem;
   box-shadow:
-    0 1px 4px #102d2710,
+    0 1px 4px #142c580c,
     inset 0 0 0 1px var(--hairline);
 }
 .head-inner .menu {
   display: none;
 }
 .printer-head .icon:hover {
-  background: var(--pale);
-  color: var(--green);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .printer-head .icon:hover svg {
   transform: none;
@@ -320,8 +293,8 @@ const temperatureRows = computed(() => {
   border: none;
   border-radius: var(--panel-radius);
   box-shadow:
-    0 1px 3px #142a2910,
-    0 0 0 1px color-mix(in srgb, var(--ink) 4%, transparent);
+    var(--elevation),
+    0 0 0 1px var(--line);
 }
 .temperature-card,
 .filament {
@@ -341,7 +314,7 @@ const temperatureRows = computed(() => {
 .temp-label svg {
   width: 1rem;
   height: 1rem;
-  color: var(--green);
+  color: var(--accent);
 }
 .temp-label span {
   font-size: 0.71rem;
@@ -373,7 +346,7 @@ const temperatureRows = computed(() => {
   margin-bottom: 0.4rem;
 }
 .filament h3 svg {
-  color: var(--green);
+  color: var(--accent);
   width: 1.15rem;
   height: 1.15rem;
 }

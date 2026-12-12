@@ -397,7 +397,7 @@ async function save() {
 }
 .list {
   border-right: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 50%, var(--card));
+  background: var(--panel);
   padding: 20px 12px;
 }
 h3,
@@ -436,11 +436,12 @@ dt,
   overflow-wrap: anywhere;
 }
 .node-choice[aria-pressed="true"] {
-  background: var(--pale);
-  color: var(--green);
+  box-shadow: inset 3px 0 var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .node-choice:hover {
-  box-shadow: inset 0 0 0 1px var(--green);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 .node-name {
   font-weight: 650;
@@ -454,10 +455,10 @@ dt,
 }
 svg {
   flex: none;
-  color: var(--green);
+  color: var(--accent);
 }
 .down {
-  background: var(--sub);
+  background: var(--alert);
 }
 .arrow,
 .back {
@@ -486,7 +487,7 @@ small {
   height: 44px;
   display: grid;
   place-items: center;
-  background: var(--pale);
+  background: var(--accent-soft);
   border-radius: 11px;
   flex: none;
 }
@@ -508,10 +509,11 @@ h2 {
 }
 .state {
   font-size: 12px;
-  border-radius: 6px;
-  padding: 2px 7px;
-  background: var(--pale);
-  color: var(--green);
+  border-radius: 20px;
+  font-weight: 560;
+  padding: 3px 10px;
+  background: var(--positive-soft);
+  color: var(--positive);
 }
 .stale {
   background: var(--amber);
@@ -521,17 +523,17 @@ h2 {
 .actions button,
 .back,
 .error button {
-  color: var(--green);
+  color: var(--accent);
   font-weight: 550;
   padding: 8px 10px;
   border-radius: 7px;
 }
 .edit {
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
 }
 .edit:hover,
 .actions button:hover {
-  background: var(--pale);
+  background: var(--accent-soft);
 }
 form {
   display: flex;
@@ -550,19 +552,12 @@ label {
   min-width: 145px;
 }
 input {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 6px;
   padding: 8px;
   width: 100%;
   min-width: 0;
 }
-.actions button.save {
-  background: var(--green);
-  color: var(--card);
-}
 p[role="status"] {
-  color: var(--green);
+  color: var(--positive);
 }
 .metadata {
   display: flex;
@@ -576,9 +571,9 @@ p[role="status"] {
   gap: 12px;
 }
 .resources > div {
-  border: 1px solid var(--line);
-  padding: 15px;
-  border-radius: 10px;
+  background: var(--panel);
+  padding: 16px;
+  border-radius: 12px;
 }
 .resources .row {
   gap: 7px;

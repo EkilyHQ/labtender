@@ -37,6 +37,31 @@ test("reversing task disclosure preserves the panel and scroll position", async 
   await expect(page.locator(".past details[open]")).toHaveCount(0);
 });
 
+test("reopening across the first paint retains the slice viewer", async ({
+  page,
+}) => {
+  await page.goto("/#a1");
+  const retained = await page.locator(".task-line").evaluate(async (el) => {
+    const frame = () => new Promise(requestAnimationFrame);
+    const task = el as HTMLButtonElement;
+    await frame();
+    task.click();
+    await Promise.resolve(); // Vue has mounted the viewer, before the next paint.
+    const first = document.querySelector("#job-detail .job");
+    task.click();
+    await frame();
+    task.click();
+    await frame();
+    return (
+      first !== null && first === document.querySelector("#job-detail .job")
+    );
+  });
+  expect(retained).toBe(true);
+  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await page.locator(".task-line").click();
+  await expect(page.locator("#job-detail .job")).toHaveCount(0);
+});
+
 test("viewer zoom, grab, reset and dismissal stay in the printer", async ({
   page,
 }) => {
