@@ -19,6 +19,7 @@ import {
   type Device,
   status,
   issue,
+  neutral,
   time,
   temps,
   temp,
@@ -74,7 +75,10 @@ const temperatureRows = computed(() => {
         </button>
         <div class="identity">
           <h1>{{ device.name }}</h1>
-          <span class="badge" :class="{ warn: issue(device) }"
+          <span
+            class="badge"
+            :class="{ warn: issue(device), neutral: neutral(device) }"
+            :title="device.statusCode"
             ><i />{{ status(device) }}</span
           >
           <small v-if="demo">模拟数据</small>

@@ -10,6 +10,7 @@ from collections import deque
 from threading import Lock
 
 from jobs import Archive, filename
+from diagnostics import decode_history
 
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE", "SLICING"}
 ENDED = {"FINISH", "FAILED", "CANCELLED", "CANCELED"}
@@ -21,6 +22,19 @@ def identifier(data):
         if value not in (None, 0, "0", "", -1, "-1") and isinstance(value, (str, int)):
             return hashlib.sha256(f"{field}/{value}".encode()).hexdigest()[:24]
     return None
+
+
+def merge_pause(prior, current):
+    # An MQTT burst can contain the state, stage and code in separate patches.
+    if not prior:
+        return current
+    pause = {k: v if v is not None else prior.get(k) for k, v in current.items()}
+    pause["at"] = prior["at"]
+    if prior["layer"] is not None:
+        pause["layer"] = prior["layer"]
+    if pause["reason"] == "requested" and prior["reason"]:
+        pause["reason"] = prior["reason"]
+    return pause
 
 
 class Events:
@@ -48,11 +62,20 @@ class Events:
             layers=row["layers"],
             errors=row["errors"][:8],
         )
+        if state == "PAUSE":
+            item["pause"] = dict(
+                reason=row.get("pauseReason"),
+                code=row.get("statusCode"),
+                layer=row["layer"],
+                at=stamp,
+            )
         if self.queue and all(
             self.queue[-1][k] == item[k]
             for k in ("device", "state", "task", "identity")
         ):
             item["first"] = self.queue[-1]["first"]
+            if state == "PAUSE":
+                item["pause"] = merge_pause(self.queue[-1]["pause"], item["pause"])
             self.queue[-1] = item
         else:
             self.queue.append(item | dict(first=stamp))
@@ -93,7 +116,10 @@ class History:
             # The one-open-task constraint applies only to 3D printers.
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                if "format" not in {r[1] for r in db.execute("PRAGMA table_info(prints)")}:
+                columns = {r[1] for r in db.execute("PRAGMA table_info(prints)")}
+                if "last_pause" not in columns:
+                    db.execute("ALTER TABLE prints ADD COLUMN last_pause TEXT")
+                if "format" not in columns:
                     db.execute("ALTER TABLE prints ADD COLUMN format TEXT")
                     db.execute("DROP INDEX IF EXISTS current_print")
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS current_print
@@ -181,7 +207,11 @@ class History:
                 old = None
         if not active and not old:
             return
+        pause = event.get("pause")
+        if pause and old and old["state"] == "PAUSE" and old["last_pause"]:
+            pause = merge_pause(json.loads(old["last_pause"]), pause)
         values = event | dict(
+            last_pause=json.dumps(pause) if pause else None,
             errors=json.dumps(event["errors"], ensure_ascii=False),
             slice=(
                 json.dumps(event["slice"], ensure_ascii=False)
@@ -191,8 +221,8 @@ class History:
         )
         if not old:
             db.execute(
-                """INSERT INTO prints(device,printer,task,identity,state,first,seen,progress,layer,layers,errors,slice)
-              VALUES(:device,:printer,:task,:identity,:state,:first,:seen,:progress,:layer,:layers,:errors,:slice)""",
+                """INSERT INTO prints(device,printer,task,identity,state,first,seen,progress,layer,layers,errors,slice,last_pause)
+              VALUES(:device,:printer,:task,:identity,:state,:first,:seen,:progress,:layer,:layers,:errors,:slice,:last_pause)""",
                 values,
             )
             return
@@ -203,6 +233,7 @@ class History:
             and all(
                 old[k] == values[k] for k in ("state", "progress", "errors", "printer")
             )
+            and (not pause or old["last_pause"] == values["last_pause"])
             and not any(values[k] and not old[k] for k in ("slice", "identity"))
         ):
             return
@@ -210,7 +241,8 @@ class History:
             """UPDATE prints SET printer=:printer,identity=coalesce(identity,:identity),
             state=:state,seen=:seen,progress=coalesce(:progress,progress),
             layer=coalesce(:layer,layer),layers=coalesce(:layers,layers),
-            errors=:errors,slice=coalesce(:slice,slice),open=:active,ended=:ended WHERE id=:id""",
+            errors=:errors,slice=coalesce(:slice,slice),last_pause=coalesce(:last_pause,last_pause),
+            open=:active,ended=:ended WHERE id=:id""",
             values
             | dict(
                 id=old["id"], active=active, ended=None if active else event["first"]
@@ -281,6 +313,11 @@ class History:
                 if item["open"] and item["device"] not in online:
                     item["state"] = "OFFLINE"
                 item["errors"] = json.loads(item["errors"])
+                pause = item.pop("last_pause")
+                if pause:
+                    item["lastPause"] = json.loads(pause)
+                if "format" not in item:
+                    decode_history(item)
                 item["slice"] = json.loads(item["slice"]) if item["slice"] else None
                 items.append(item)
             return dict(items=items, more=len(result) > limit, error=self.error)

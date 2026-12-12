@@ -105,6 +105,10 @@ curl http://127.0.0.1:8080/healthz
 
 ## 打印任务
 
+3D 打印机的 `PAUSE` 表示任务仍在进行。根据 [Bambu Studio 打印阶段](https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/DeviceManager.cpp#L120-L194)，阶段 5 和 30 显示「G-code 暂停」，16 显示「手动暂停」。[093 码表](https://github.com/bambulab/BambuStudio/blob/master/resources/hms/hms_zh-cn_093.json)和 [31B 码表](https://github.com/bambulab/BambuStudio/blob/master/resources/hms/hms_zh-cn_31B.json)对 `03008001`、`03008013` 的描述相反。只有这两个码而没有明确阶段时显示「已暂停」。以上正常暂停在没有独立告警时不计入「需关注」。缺料等故障和 HMS 告警保留，已知错误显示中文含义和原码，未收录的保留原码。固件上报 `FAILED` 并带 `0300400C` 表示任务已取消。历史接口也对旧记录按此规则解读，不更改其原始结果。
+
+正常暂停时，设备快照的 `pauseReason` 可为 `gcode`、`manual` 或 `requested`（来源未区分）。如有对应的暂停或取消提示码，快照用 `statusCode` 表示。历史任务的可选 `lastPause` 记录最近一次观察到的暂停，包括时间 `at`、层号 `layer`、原因 `reason` 和提示码 `code`。不从切片指令推断实际发生的暂停。
+
 每台 3D 打印机的现场画面下方都有一个任务列表。当前任务置顶，下面按首次记录顺序倒序显示历史任务，展开查看最后进度、层数、异常和已读到的切片摘要。Pi 持续记录，无需打开网页。仅从启用后观察到的进行中任务开始，不补录旧文件。「首次记录」可能晚于实际开打时间。完成、失败和取消以设备上报为准。断线时待确认，直接回到空闲或换单而未上报结果时记为结果未知。如果设备不提供有效任务编号，断线期间连续重打同名文件可能无法区分。
 
 照片打印机的任务列表同时显示当前任务、排队任务和历史记录。首次连接时导入设备仍保留的结束记录，之后按设备和任务 UUID 摘要去重（缺少 UUID 时使用任务号和创建时刻）。同名重打分别记录。任务状态按 [IPP job-state](https://www.rfc-editor.org/rfc/rfc8011.html#section-5.3.7) 映射，成功读取列表但任务消失时先记为结果未知，若稍后读到结束记录再更新。时间依据打印机运行时长换算，缺失时使用观察时间。打印机清除历史前未采集到的任务无法补回。看板访问者可见任务名、文件格式、时间与状态，Pi 不下载照片，不记录提交者。设备快照中的 `photoJobs` 列出未结束任务，`jobsError` 表示任务读取失败。历史接口的照片记录包含 `format`（MIME 类型，空字符串表示未上报）。

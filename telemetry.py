@@ -29,7 +29,7 @@ STAGES = {
     2: "热床预热",
     3: "振动补偿",
     4: "换料",
-    5: "指令暂停",
+    5: "G-code 暂停",
     6: "缺料暂停",
     7: "喷嘴加热",
     8: "动态流量校准",
@@ -45,6 +45,7 @@ STAGES = {
     24: "进料",
     25: "电机降噪校准",
     29: "腔体降温",
+    30: "G-code 暂停",
 }
 MATERIALS = {
     "hardened_steel": "硬化钢",
@@ -96,7 +97,9 @@ def readings(data, model, temps):
         speed = numeric(data.get("spd_mag"), 1, 500)
         if mode or speed:
             result["speed"] = dict(mode=mode, percent=speed)
-        if stage_id in STAGES and (stage_id or stage == "RUNNING"):
+        if stage_id in STAGES and (stage_id or stage == "RUNNING") and (
+            stage == "PAUSE" or stage_id not in (5, 6, 16, 30)
+        ):
             result["phase"] = STAGES[stage_id]
         prep = integer(data.get("gcode_file_prepare_percent"), 100)
         if prep is not None and (stage in ("SLICING", "PREPARE") or prep < 100):

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import TaskDisclosure from "./TaskDisclosure.vue";
+import { pauseLabel, type PauseReason } from "./devices";
 import JobPreview from "./JobPreview.vue";
 import { ChevronDown, FileBox, FileImage, Download } from "lucide-vue-next";
 const props = defineProps<{
@@ -23,6 +24,12 @@ type Entry = {
   layers: number | null;
   progress: number | null;
   errors: string[];
+  lastPause?: {
+    reason: PauseReason | null;
+    code: string | null;
+    layer: number | null;
+    at: number;
+  };
   slice?: { filename: string; plate: number; grams?: number; seconds?: number };
 };
 const expanded = ref(new Set<number>());
@@ -103,6 +110,7 @@ onBeforeUnmount(() => {
     v-for="r in rows.filter((item) => !item.open || !active)"
     :key="r.id"
     class="past"
+    :class="{ photo }"
   >
     <details :open="visible.has(r.id)">
       <summary
@@ -147,6 +155,22 @@ onBeforeUnmount(() => {
               切片预计用量<b>{{ r.slice.grams }} g</b>
             </div>
           </template>
+          <div
+            v-if="r.lastPause"
+            class="last-pause"
+            :title="r.lastPause.code ?? undefined"
+          >
+            最近暂停<b>{{ date(r.lastPause.at) }}</b>
+            <b
+              >{{
+                r.lastPause.reason && r.lastPause.reason !== "requested"
+                  ? pauseLabel(r.lastPause.reason)
+                  : "暂停"
+              }}<template v-if="r.lastPause.layer != null">
+                · 第 {{ r.lastPause.layer }} 层</template
+              ></b
+            >
+          </div>
           <p v-for="msg in r.errors" :key="msg" class="error">{{ msg }}</p>
         </div>
         <template v-if="r.archived">
@@ -252,9 +276,7 @@ time {
   color: var(--green);
 }
 .FAILED,
-.PAUSE,
-.CANCELED,
-.CANCELLED {
+.photo :is(.PAUSE, .CANCELLED, .CANCELED) {
   color: var(--alert);
 }
 summary svg {

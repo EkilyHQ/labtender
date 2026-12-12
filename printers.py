@@ -8,6 +8,7 @@ from threading import Lock
 
 import paho.mqtt.client as mqtt
 from camera import Camera
+from diagnostics import diagnose, merge_diagnostics
 from jobs import CurrentJob
 from print_history import Events, identifier
 from materials import Reports
@@ -102,16 +103,8 @@ def normalize(data, model=None):
                     value & 65535,
                     number(value >> 16, 500),
                 ]
-    errors = []
-    if data.get("print_error") not in (None, 0, "0"):
-        errors.append(f"打印错误 0x{int(data['print_error']):08X}")
-    for item in data.get("hms") or []:
-        errors.append(f"HMS {int(item['attr']):08X}-{int(item['code']):08X}")
-    state = data.get("gcode_state", "UNKNOWN")
-    if state == "FAILED":
-        errors.insert(0, "打印失败，请检查打印机")
     return dict(
-        state=state,
+        **diagnose(data),
         readings=readings(data, model, temps),
         task=data.get("subtask_name") or data.get("gcode_file"),
         progress=number(data.get("mc_percent"), 100),
@@ -119,7 +112,6 @@ def normalize(data, model=None):
         layers=number(data.get("total_layer_num")),
         minutes=number(data.get("mc_remaining_time")),
         temperatures=temps,
-        errors=errors,
         materials=trays(
             data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")], model
         ),
@@ -239,8 +231,10 @@ class Printer:
                     patch.get("subtask_name")
                     and patch["subtask_name"] != previous.get("subtask_name")
                 ) or (
-                    previous.get("gcode_state") in {"FINISH", "FAILED", "IDLE"}
-                    and patch.get("gcode_state") in {"PREPARE", "RUNNING"}
+                    previous.get("gcode_state")
+                    in {"FINISH", "FAILED", "IDLE", "CANCELED", "CANCELLED"}
+                    and patch.get("gcode_state")
+                    in {"PREPARE", "RUNNING", "SLICING", "PAUSE"}
                 ):
 
                     self.job_generation += 1
@@ -268,8 +262,10 @@ class Printer:
                 merged = previous | patch
                 # Consecutive same-name runs can have different files.
                 old_id, new_id = identifier(previous), identifier(merged)
-                if old_id and new_id and old_id != new_id:
+                changed_job = old_id and new_id and old_id != new_id
+                if changed_job:
                     self.job_generation += 1
+                merge_diagnostics(previous, patch, merged, changed_job)
                 for key in ("ipcam", "upgrade_state"):
                     if isinstance(patch.get(key), dict):
                         merged[key] = (previous.get(key) or {}) | patch[key]

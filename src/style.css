@@ -262,6 +262,13 @@ small {
 .badge i {
   background: currentColor;
 }
+.badge.neutral {
+  color: var(--sub);
+  background: color-mix(in srgb, var(--sub) 11%, transparent);
+}
+.entry i.neutral {
+  background: #bbced3;
+}
 .warn,
 .error {
   background: var(--amber);

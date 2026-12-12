@@ -30,6 +30,7 @@ import {
   active,
   speed,
   issue,
+  neutral,
   time,
   trayText,
   temps,
@@ -248,6 +249,8 @@ function hint(p: Device) {
   if (p.kind === "cnc") return "上报 " + time(p.updated);
   if (p.kind === "photo")
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
+  if (p.state === "PAUSE" && !p.errors.length && p.progress != null)
+    return p.progress + "%";
   if (p.state === "RUNNING")
     return (p.progress ?? "—") + "%" + (eta(p) ? " · " + eta(p) + " 完成" : "");
   return p.errors.length ? "有异常" : p.state === "FINISH" ? "任务已结束" : "";
@@ -341,8 +344,12 @@ function hint(p: Device) {
                     /> </span
                 ></b>
                 <div class="row">
-                  <i :class="{ attention: issue(p) || failure }" />{{
-                    failure ? "未知" : status(p)
+                  <i
+                    :class="{
+                      attention: issue(p) || failure,
+                      neutral: !failure && neutral(p),
+                    }"
+                  />{{ failure ? "未知" : status(p)
                   }}<span class="push">{{ hint(p) }}</span>
                 </div>
                 <div
@@ -467,7 +474,10 @@ function hint(p: Device) {
               >
                 <div class="row top">
                   <div>
-                    <span class="badge" :class="{ warn: issue(p) }"
+                    <span
+                      class="badge"
+                      :class="{ warn: issue(p), neutral: neutral(p) }"
+                      :title="p.statusCode"
                       ><i />{{ status(p) }}</span
                     >
                     <h2>{{ p.name }}</h2>
@@ -557,7 +567,7 @@ function hint(p: Device) {
                         >{{ speed(p) }}</span
                       ><span
                         >{{ p.layer ?? "—" }} / {{ p.layers ?? "—" }} 层</span
-                      ><span class="push">{{
+                      ><span class="push" v-if="p.state !== 'PAUSE'">{{
                         eta(p) ? "预计 " + eta(p) + " 完成" : status(p)
                       }}</span>
                     </div>
@@ -571,7 +581,9 @@ function hint(p: Device) {
                         ? "等待重新连接"
                         : p.state === "IDLE"
                           ? "等待下一次打印"
-                          : status(p)
+                          : p.state === "CANCELLED"
+                            ? "任务已结束"
+                            : status(p)
                     }}
                   </div>
                   <div class="temps">

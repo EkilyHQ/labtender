@@ -7,7 +7,16 @@ type Tray = {
   remaining: number | null;
   active: boolean;
 };
+export type PauseReason = "gcode" | "manual" | "requested";
+export const pauseLabel = (reason?: PauseReason | null) =>
+  reason === "gcode"
+    ? "G-code 暂停"
+    : reason === "manual"
+      ? "手动暂停"
+      : "已暂停";
 export type Device = {
+  pauseReason?: PauseReason;
+  statusCode?: string;
   readings?: Readings;
   camera?: boolean | null;
   jobId?: string;
@@ -42,6 +51,8 @@ const labels: Record<string, string> = {
   RUNNING: "打印中",
   PREPARE: "准备中",
   PAUSE: "已暂停",
+  CANCELLED: "已取消",
+  CANCELED: "已取消",
   FINISH: "已完成",
   FAILED: "失败",
   SLICING: "切片中",
@@ -63,7 +74,9 @@ export const status = (p: Device) =>
         ? p.accepting
           ? "就绪"
           : "空闲"
-        : labels[p.state] || p.state
+        : p.state === "PAUSE"
+          ? pauseLabel(p.pauseReason)
+          : labels[p.state] || p.state
     : p.connection === "stale"
       ? "数据过期"
       : "离线";
@@ -78,11 +91,15 @@ export function speed(p: Device) {
     .filter(Boolean)
     .join(" ");
 }
+export const neutral = (p: Device) =>
+  p.online &&
+  !p.errors.length &&
+  (!!p.pauseReason || p.state === "CANCELLED" || p.state === "CANCELED");
 export const issue = (p: Device) =>
   !p.online ||
   p.accepting === false ||
   p.state === "STOPPED" ||
-  p.state === "PAUSE" ||
+  (p.state === "PAUSE" && !p.pauseReason) ||
   p.errors.length ||
   p.state === "FAILED";
 export const time = (n: number | null) =>
