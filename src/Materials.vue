@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onBeforeUnmount } from "vue";
-import { Search, Spool, ChevronDown, RefreshCw } from "lucide-vue-next";
+import {
+  Search,
+  Spool,
+  CassetteTape,
+  ChevronDown,
+  RefreshCw,
+} from "lucide-vue-next";
 defineProps<{ offline: boolean }>();
 type Supply = {
   id: string;
+  kind?: "ribbon";
   name: string;
   type: string;
-  profile: string | null;
-  color: string | null;
-  identified: boolean;
+  profile?: string | null;
+  color?: string | null;
+  identified?: boolean;
   device: string;
   model: string;
   slot: string;
@@ -19,8 +26,15 @@ type Supply = {
   remainingAt: number | null;
   remainingSource?: string;
 };
-const rows = ref<Supply[]>([]),
-  query = ref(""),
+const collapsed = ref(new Set<string>());
+function toggle(name: string) {
+  if (collapsed.value.has(name)) collapsed.value.delete(name);
+  else collapsed.value.add(name);
+}
+const rolls = ref<Supply[]>([]),
+  ribbons = ref<Supply[]>([]);
+const rows = computed(() => [...rolls.value, ...ribbons.value]);
+const query = ref(""),
   filter = ref("全部"),
   error = ref(""),
   loading = ref(false),
@@ -37,7 +51,8 @@ async function load() {
     });
     if (!r.ok) throw Error();
     const data = await r.json();
-    rows.value = data.items;
+    rolls.value = data.items;
+    ribbons.value = data.ribbons ?? [];
     ready.value = true;
     error.value = data.error || "";
   } catch {
@@ -78,7 +93,8 @@ const visible = computed(() =>
         (category.value && r.type !== category.value) ||
         (filter.value === "当前" && !r.loaded) ||
         (filter.value === "历史" && r.loaded) ||
-        (filter.value === "有估算" && r.remaining === null)
+        (filter.value === "有估算" &&
+          (r.kind === "ribbon" || r.remaining === null))
       )
         return false;
       return [
@@ -106,19 +122,28 @@ const visible = computed(() =>
 const groups = computed(() => {
   const map = new Map<string, Supply[]>();
   for (const row of visible.value) {
-    const name = row.name.toUpperCase().startsWith(row.type.toUpperCase())
-      ? row.name
-      : row.type + " · " + row.name;
+    const name =
+      row.kind === "ribbon"
+        ? "照片打印机色带"
+        : row.name.toUpperCase().startsWith(row.type.toUpperCase())
+          ? row.name
+          : row.type + " · " + row.name;
     if (!map.has(name)) map.set(name, []);
     map.get(name)!.push(row);
   }
-  return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b));
+  return Array.from(map.entries()).sort(
+    ([a], [b]) =>
+      Number(a === "照片打印机色带") - Number(b === "照片打印机色带") ||
+      a.localeCompare(b),
+  );
 });
 </script>
 <template>
   <div class="row title">
     <h1>耗材库</h1>
-    <span class="muted" v-if="ready">{{ rows.length }} 条记录</span>
+    <span class="muted" v-if="ready"
+      >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
+    >
     <button
       class="icon push"
       aria-label="刷新耗材"
@@ -159,91 +184,123 @@ const groups = computed(() => {
     <div v-if="!ready && !error" role="status" class="empty">正在读取耗材…</div>
     <template v-else-if="visible.length">
       <div class="columns headings">
-        <span>耗材</span><span>最近位置</span><span>余量估算</span
+        <span>耗材</span><span>最近位置</span><span>余量</span
         ><span>最近识别</span>
       </div>
-      <details open v-for="[name, items] in groups" :key="name">
-        <summary>
+      <div v-for="([name, items], index) in groups" :key="name">
+        <button
+          class="toggle-group"
+          :aria-expanded="!collapsed.has(name)"
+          :aria-controls="'supplies-' + index"
+          @click="toggle(name)"
+        >
           <ChevronDown /><b>{{ name }}</b
-          ><span>{{ items.length }} 条</span>
-        </summary>
-        <div v-for="r in items" :key="r.id" class="columns supply">
-          <div class="material">
-            <div
-              class="sample"
-              :style="r.color ? { '--spool': '#' + r.color } : {}"
-            >
-              <Spool v-if="!r.color" /><span v-else />
-            </div>
-            <div>
-              <b>{{ r.name }}</b>
-              <div class="note">
-                {{
-                  [r.color && "#" + r.color, r.profile]
-                    .filter(Boolean)
-                    .join(" · ") || "颜色未知"
-                }}
-              </div>
-            </div>
-          </div>
-          <div>
-            <div class="source">
-              <i :class="{ past: !r.loaded }" />{{ r.device }}
-            </div>
-            <div class="note">
-              {{ r.slot }} ·
-              {{
-                !r.loaded
-                  ? "历史"
-                  : r.slot.startsWith("外置")
-                    ? "已配置"
-                    : "当前"
-              }}{{ !r.identified ? " · 无标签" : "" }}
-            </div>
-          </div>
-          <div class="estimate">
-            <template v-if="r.remaining !== null && r.remainingAt">
-              <div class="gauge">
-                <b>约 {{ r.remaining }}%</b>
-                <div class="track">
-                  <div :style="{ width: r.remaining + '%' }" />
+          ><span
+            >{{ items.length }}
+            {{ items[0].kind === "ribbon" ? "台" : "条" }}</span
+          >
+        </button>
+        <div
+          class="fold"
+          :id="'supplies-' + index"
+          :inert="collapsed.has(name)"
+        >
+          <div class="contents">
+            <div v-for="r in items" :key="r.id" class="columns supply">
+              <div class="material">
+                <div
+                  class="sample"
+                  :style="r.color ? { '--spool': '#' + r.color } : {}"
+                >
+                  <CassetteTape v-if="r.kind === 'ribbon'" /><Spool
+                    v-else-if="!r.color"
+                  /><span v-else />
+                </div>
+                <div>
+                  <b>{{ r.kind === "ribbon" ? "色带" : r.name }}</b>
+                  <div class="note" v-if="r.kind === 'ribbon'">
+                    {{ r.model }}
+                  </div>
+                  <div v-else class="note">
+                    {{
+                      [r.color && "#" + r.color, r.profile]
+                        .filter(Boolean)
+                        .join(" · ") || "颜色未知"
+                    }}
+                  </div>
                 </div>
               </div>
-              <div class="note">
-                {{ r.remainingAt < r.lastSeen ? "上次估算" : "更新" }}
-                {{ time(r.remainingAt) }}
+              <div>
+                <div class="source">
+                  <i :class="{ past: !r.loaded }" />{{ r.device }}
+                </div>
+                <div class="note">
+                  {{ r.slot }} ·
+                  {{
+                    !r.loaded
+                      ? "历史"
+                      : r.slot.startsWith("外置")
+                        ? "已配置"
+                        : "当前"
+                  }}{{ !r.kind && !r.identified ? " · 无标签" : "" }}
+                </div>
               </div>
-              <div
-                v-if="r.remainingSource && r.remainingSource !== r.device"
-                class="note"
-              >
-                来自 {{ r.remainingSource }}
+              <div class="estimate">
+                <template v-if="r.remaining !== null && r.remainingAt">
+                  <div class="gauge">
+                    <b
+                      >{{ r.kind === "ribbon" ? "" : "约 "
+                      }}{{ r.remaining }}%</b
+                    >
+                    <div class="track">
+                      <div :style="{ width: r.remaining + '%' }" />
+                    </div>
+                  </div>
+                  <div class="note">
+                    {{
+                      r.kind === "ribbon"
+                        ? r.loaded
+                          ? "设备上报"
+                          : "上次上报"
+                        : r.remainingAt < r.lastSeen
+                          ? "上次估算"
+                          : "更新"
+                    }}
+                    {{ time(r.remainingAt) }}
+                  </div>
+                  <div
+                    v-if="r.remainingSource && r.remainingSource !== r.device"
+                    class="note"
+                  >
+                    来自 {{ r.remainingSource }}
+                  </div>
+                </template>
+                <template v-else
+                  ><span class="muted">余量未知</span>
+                  <div class="note">
+                    {{
+                      r.model === "A1" || r.slot.startsWith("外置")
+                        ? "不支持读取"
+                        : "没有可靠估算"
+                    }}
+                  </div></template
+                >
               </div>
-            </template>
-            <template v-else
-              ><span class="muted">余量未知</span>
-              <div class="note">
-                {{
-                  r.model === "A1" || r.slot.startsWith("外置")
-                    ? "不支持读取"
-                    : "没有可靠估算"
-                }}
-              </div></template
-            >
-          </div>
-          <div class="seen">
-            <span>{{ time(r.lastSeen) }}</span>
-            <div class="note">首次 {{ time(r.firstSeen) }}</div>
+              <div class="seen">
+                <span>{{ time(r.lastSeen) }}</span>
+                <div class="note">首次 {{ time(r.firstSeen) }}</div>
+              </div>
+            </div>
           </div>
         </div>
-      </details></template
+      </div></template
     >
     <div v-else-if="ready" class="empty">
       {{ rows.length ? "没有符合条件的耗材" : "尚未识别到耗材" }}
     </div>
   </section>
   <p class="note explanation">
-    有标签的耗材按卷记录，无标签的按设备、槽位和规格归类。历史记录表示当前未识别到，余量以标注的更新时间为准。
+    色带按设备记录，不推算相纸张数。有标签的线材按卷记录，无标签的按设备、槽位和规格归类。历史记录表示当前未识别到，余量以标注的更新时间为准。
   </p>
 </template>
 <style scoped>
@@ -442,8 +499,8 @@ input {
     padding: 8px;
   }
 }
-summary {
-  list-style: none;
+.toggle-group {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -453,23 +510,40 @@ summary {
   color: var(--green);
   border-top: 1px solid var(--line);
 }
-summary::-webkit-details-marker {
-  display: none;
-}
-summary span {
+
+.toggle-group span {
   font-size: 12px;
   color: var(--sub);
 }
-summary svg {
+.toggle-group svg {
   width: 16px;
   height: 16px;
 }
-details:not([open]) summary svg {
+.toggle-group[aria-expanded="false"] svg {
   transform: rotate(-90deg);
 }
+.fold {
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.contents {
+  min-height: 0;
+}
+.fold[inert] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+}
 @media (prefers-reduced-motion: no-preference) {
-  summary svg {
-    transition: transform 0.16s;
+  .fold {
+    transition:
+      grid-template-rows 240ms cubic-bezier(0.32, 0, 0.2, 1),
+      opacity 180ms,
+      visibility 240ms;
+  }
+  .toggle-group svg {
+    transition: transform 0.24s;
   }
 }
 .pickers {
@@ -499,7 +573,7 @@ select {
     max-width: 35%;
     padding: 6px;
   }
-  summary {
+  .toggle-group {
     padding-inline: 13px;
   }
 }

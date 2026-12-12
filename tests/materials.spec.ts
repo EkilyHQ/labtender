@@ -6,16 +6,27 @@ for (const width of [320, 1440]) {
       await page.setViewportSize({ width, height: 850 });
       await page.goto("/");
       await page.getByRole("button", { name: "耗材库", exact: true }).click();
-      const rolls = page.locator(".supply");
+      const rolls = page.locator(".supply").filter({ hasNotText: "色带" });
       await expect(rolls).toHaveCount(9);
-      await expect(page.locator("main").getByText(/色带/)).toHaveCount(0);
+      await expect(page.locator("main")).toContainText("线材 9 条 · 色带 1 台");
+      await expect(
+        page.locator(".supply").filter({ hasText: "色带" }),
+      ).toContainText("80%");
+      await page.getByLabel("耗材类型").selectOption("色带");
+      await expect(page.locator(".supply")).toHaveCount(1);
       await page.getByLabel("耗材类型").selectOption("PETG");
       await expect(rolls).toHaveCount(1);
       await page.getByLabel("耗材类型").selectOption("");
-      await expect(page.locator("summary")).toHaveCount(3);
-      await page.locator("summary").filter({ hasText: "PLA Basic" }).click();
+      await expect(page.locator(".toggle-group")).toHaveCount(4);
+      await page
+        .locator(".toggle-group")
+        .filter({ hasText: "PLA Basic" })
+        .click();
       await expect(rolls.filter({ hasText: "PLA Basic" }).first()).toBeHidden();
-      await page.locator("summary").filter({ hasText: "PLA Basic" }).click();
+      await page
+        .locator(".toggle-group")
+        .filter({ hasText: "PLA Basic" })
+        .click();
       const moved = rolls.filter({ hasText: "约 49%" });
       await expect(moved).toContainText("Bambu Lab A1");
       await expect(moved).toContainText("来自 Bambu Lab X2D");
@@ -45,4 +56,47 @@ test("materials remain accessible to read-only viewers", async ({ page }) => {
   await page.route("**/api/v1/materials", (r) => r.fulfill({ status: 503 }));
   await page.getByLabel("刷新耗材").click();
   await expect(page.getByRole("alert")).toContainText("无法更新");
+});
+test("groups animate in both directions and respect reduced motion", async ({
+  page,
+}) => {
+  await page.goto("/#materials");
+  const toggle = page.getByRole("button", { name: /PLA Basic/ });
+  await toggle.waitFor();
+  for (const expanded of [false, true]) {
+    const middle = await toggle.evaluate(async (el) => {
+      const panel = el.nextElementSibling!;
+      const full = panel.firstElementChild!.scrollHeight;
+      (el as HTMLButtonElement).click();
+      await Promise.resolve();
+      const animation = panel
+        .getAnimations()
+        .find(
+          (a) =>
+            (a as CSSTransition).transitionProperty === "grid-template-rows",
+        )!;
+      animation.pause();
+      animation.currentTime = 120;
+      const fraction = panel.getBoundingClientRect().height / full;
+      animation.finish();
+      return fraction;
+    });
+    expect(middle).toBeGreaterThan(0);
+    expect(middle).toBeLessThan(1);
+    await expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
+    await toggle.evaluate((el) =>
+      Promise.all(
+        el.nextElementSibling!.getAnimations().map((a) => a.finished),
+      ).then(() => undefined),
+    );
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await toggle.press("Space");
+  expect(
+    await toggle.evaluate(
+      (el) => el.nextElementSibling!.getAnimations().length,
+    ),
+  ).toBe(0);
+  await page.getByLabel("刷新耗材").click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
 });

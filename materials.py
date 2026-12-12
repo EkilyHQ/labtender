@@ -53,6 +53,32 @@ def record(device, tray, item, stamp):
     )
 
 
+def ribbon_batch(device):
+    """IPP identifies a printer's ribbon slot, not an individual cartridge."""
+    level = device.get("ribbon")
+    stamp = device.get("updated")
+    if (
+        not device["online"]
+        or not stamp
+        or type(level) is not int
+        or not 0 <= level <= 100
+    ):
+        return device, [], {}
+    key = digest("ribbon", device["id"])
+    row = dict(
+        id=key,
+        kind="ribbon",
+        deviceId=device["id"],
+        slot="色带",
+        name="照片打印机色带",
+        type="色带",
+        lastSeen=stamp,
+        remaining=level,
+        remainingAt=stamp,
+    )
+    return device, [row], {"色带": key}
+
+
 def combine(old, new):
     result = new.copy()
     result["firstSeen"] = min(
@@ -136,7 +162,7 @@ class Inventory:
         for device, observations, slots in batches:
             for observation in observations:
                 r = observation.copy()
-                if device["model"] != "X2D":
+                if device["model"] != "X2D" and r.get("kind") != "ribbon":
                     r.update(remaining=None, remainingAt=None)
                 key = r["id"]
                 old = self.rows.get(key, {})
@@ -167,10 +193,11 @@ class Inventory:
         }
 
     def response(self):
-        return dict(
-            error=self.error,
-            items=[r | dict(loaded=k in self.loaded) for k, r in self.rows.items()],
-        )
+        items, ribbons = [], []
+        for k, r in self.rows.items():
+            target = ribbons if r.get("kind") == "ribbon" else items
+            target.append(r | dict(loaded=k in self.loaded))
+        return dict(error=self.error, items=items, ribbons=ribbons)
 
     def due(self):
         now = time.monotonic()

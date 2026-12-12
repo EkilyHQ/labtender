@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 import print_history
 from branding import DEFAULT
-from materials import Inventory, record
+from materials import Inventory, record, ribbon_batch
 from printers import normalize, Printer
 from photo import adapter, MODEL, Photo
 from cnc import CNC, CNC_MODEL
@@ -204,7 +204,9 @@ def fixtures():
 def read_materials(devices):
     batches = []
     for pos, row in enumerate(devices):
-        if row["kind"] == "3d":
+        if row["kind"] == "photo":
+            batches.append(ribbon_batch(row))
+        elif row["kind"] == "3d":
             if demo:
                 entries = []
                 for i, item in enumerate(row["materials"]):
@@ -364,7 +366,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Labtender", version="0.7.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.8.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 

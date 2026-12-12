@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from materials import Reports, Inventory
+from materials import Reports, Inventory, ribbon_batch
 from printers import normalize
 
 
@@ -105,3 +105,34 @@ class Materials(unittest.TestCase):
         inv.collect([(device, rows, slots)])
         (item,) = inv.response()["items"]
         self.assertEqual((item["remaining"], item["remainingAt"]), (49, 1))
+
+    def test_ribbon_per_device_with_separate_readings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inventory.json"
+            inv = Inventory(path)
+            device = dict(
+                id="photo",
+                model="Smart 2 Pro",
+                name="Printer",
+                online=True,
+                ribbon=0,
+                updated=10,
+            )
+            inv.collect([batch("A1", 10, 100), ribbon_batch(device)])
+            self.assertEqual(len(inv.response()["items"]), 1)
+            self.assertEqual(inv.response()["ribbons"][0]["remaining"], 0)
+            inv.flush()
+            inv = Inventory(path)
+            for level in [None, -1, 101]:
+                inv.collect([ribbon_batch(device | dict(ribbon=level, updated=12))])
+                (row,) = inv.response()["ribbons"]
+                self.assertFalse(row["loaded"])
+                self.assertEqual(row["remainingAt"], 10)
+            inv.collect([ribbon_batch(device | dict(ribbon=100, updated=15))])
+            (row,) = inv.response()["ribbons"]
+            self.assertTrue(row["loaded"])
+            self.assertEqual(
+                (row["remaining"], row["remainingAt"], row["firstSeen"]), (100, 15, 10)
+            )
+            inv.collect([ribbon_batch(device | dict(online=False, updated=20))])
+            self.assertEqual(inv.response()["ribbons"][0]["remainingAt"], 15)
