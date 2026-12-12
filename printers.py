@@ -9,6 +9,7 @@ from threading import Lock
 import paho.mqtt.client as mqtt
 from camera import Camera
 from jobs import CurrentJob
+from materials import Reports
 
 
 def number(value, maximum=1000000):
@@ -40,7 +41,7 @@ def trays(ams, external, model):
                 item.update(status="reading", type=None, color=None, remaining=None)
             elif present is False and not active:
                 item.update(status="empty", type=None, color=None, remaining=None)
-            if model == "A1" or not bit("tray_is_bbl_bits", index) or not item["type"]:
+            if model != "X2D" or not bit("tray_is_bbl_bits", index) or not item["type"]:
                 item["remaining"] = None
             result.append(item)
     for index, tray in enumerate(external):
@@ -141,6 +142,7 @@ class Printer:
         self.info.update(model=self.model, kind="3d")
         self.camera = Camera(self)
         self.job = CurrentJob()
+        self.reports = Reports()
         self.job_generation = 0
         self.host = config["host"]
         self.ca, self.code = ca, config["code"]
@@ -186,6 +188,9 @@ class Printer:
             with self.lock:
                 self.data = {}
                 self.job_generation = getattr(self, "job_generation", 0) + 1
+                if not hasattr(self, "reports"):
+                    self.reports = Reports()
+                self.reports.slots.clear()
                 self.connected = True
                 self.refresh()
 
@@ -210,6 +215,7 @@ class Printer:
                 "layer_num",
                 "mc_remaining_time",
                 "vir_slot",
+                "vt_tray",
                 "device",
                 "subtask_name",
                 "total_layer_num",
@@ -249,9 +255,16 @@ class Printer:
                     merged["device"] = (self.data.get("device") or {}) | patch["device"]
                 if "ams" in patch:
                     merged["ams"] = (self.data.get("ams") or {}) | patch["ams"]
-                normalize(merged, self.model)
+                normalized = normalize(merged, self.model)
                 self.data = merged
                 self.updated = time.time()
+                self.reports.update(
+                    self.info["id"],
+                    patch,
+                    merged,
+                    normalized["materials"],
+                    self.updated,
+                )
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
 

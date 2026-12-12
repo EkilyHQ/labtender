@@ -9,6 +9,8 @@ import {
   Images,
   Box as Cube,
 } from "lucide-vue-next";
+import { Spool } from "lucide-vue-next";
+import Materials from "./Materials.vue";
 import PiStatus from "./PiStatus.vue";
 import Admin from "./Admin.vue";
 import CncArt from "./CncArt.vue";
@@ -199,6 +201,7 @@ function eta(p: Device) {
   );
 }
 const manage = ref<boolean | null>(null);
+const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
 async function permissions() {
   try {
@@ -286,10 +289,17 @@ function hint(p: Device) {
       </div>
       <button
         class="navlink"
-        :class="{ chosen: !current && !settings }"
+        :class="{ chosen: !current && !settings && !library }"
         @click="show()"
       >
         <LayoutDashboard />实验室总览
+      </button>
+      <button
+        class="navlink"
+        :class="{ chosen: library }"
+        @click="show('materials')"
+      >
+        <Spool />耗材库
       </button>
       <button
         v-if="manage"
@@ -341,10 +351,18 @@ function hint(p: Device) {
           /><span>{{ brand.name }}</span></b
         ><span class="crumb"
           >实验室　 /　
-          {{ settings ? "设置" : (current?.name ?? "总览") }}</span
+          {{
+            library ? "耗材库" : settings ? "设置" : (current?.name ?? "总览")
+          }}</span
         ><small v-if="data?.demo">模拟数据</small>
         <span v-if="data && !failure" class="live push"
           ><i />实时更新 · {{ time(data.timestamp) }}</span
+        ><button
+          class="icon mobile-settings"
+          :aria-label="library ? '返回总览' : '耗材库'"
+          @click="show(library ? '' : 'materials')"
+        >
+          <ArrowLeft v-if="library" /><Spool v-else /></button
         ><button
           v-if="manage"
           class="icon mobile-settings"
@@ -358,7 +376,8 @@ function hint(p: Device) {
         </button>
       </header>
       <div class="content" :key="selected" :class="{ overview: !selected }">
-        <template v-if="settings">
+        <Materials v-if="library" :offline="failure" />
+        <template v-else-if="settings">
           <template v-if="manage"
             ><Admin embedded /><PiStatus
               class="mobile-status"

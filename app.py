@@ -15,12 +15,15 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from branding import DEFAULT
+from materials import Inventory, record
 from printers import normalize, Printer
 from photo import adapter, MODEL, Photo
 from cnc import CNC, CNC_MODEL
 
 home = Path.home() / ".config/labtender"
 demo = os.getenv("LABTENDER_DEMO") == "1"
+demo_since = time.time()
+inventory = Inventory(None if demo else home / "materials.json")
 config = {} if demo else json.loads((home / "config.json").read_text())
 printers = [
     adapter(p, home / "printer.cer")
@@ -195,6 +198,56 @@ def fixtures():
     return result
 
 
+def read_materials(devices):
+    batches = []
+    for pos, row in enumerate(devices):
+        if row["kind"] == "3d":
+            if demo:
+                entries = []
+                for i, item in enumerate(row["materials"]):
+                    source = dict(
+                        tray_uuid=f"ab{pos}{i:013}",
+                        tray_sub_brands=(
+                            "PLA Translucent" if pos and not i else "PLA Basic"
+                        ),
+                    )
+                    level = None if pos == 0 else [63, 39, 12, 0][i]
+                    entries.append(
+                        record(
+                            row["id"],
+                            source,
+                            item | dict(type="PLA", status="loaded", remaining=level),
+                            row["updated"],
+                        )
+                    )
+                slots = {entry["slot"]: entry["id"] for entry in entries}
+                if pos == 0:
+                    prior = entries[0] | dict(
+                        deviceId="x2d",
+                        slot="AMS 1 · 3",
+                        remaining=49,
+                        remainingAt=demo_since - 3600,
+                        lastSeen=demo_since - 3600,
+                    )
+                    batches.append((devices[1], [prior], {}))
+                if pos == 1:
+                    older = entries[1] | dict(
+                        id="old",
+                        name="PETG HF",
+                        type="PETG",
+                        lastSeen=demo_since - 86400,
+                        remainingAt=demo_since - 86400,
+                        remaining=26,
+                    )
+                    entries.append(older)
+            else:
+                printer = printers[pos]
+                with printer.lock:
+                    entries, slots = printer.reports.drain(row["online"])
+            batches.append((row, entries, slots))
+    inventory.collect(batches)
+
+
 async def collect():
     global local, peers, sample, last_tick
     next_check = 0
@@ -209,6 +262,9 @@ async def collect():
             for printer, row in zip(printers, devices):
                 if isinstance(printer, Printer):
                     printer.job.observe(printer, row)
+        read_materials(devices)
+        if inventory.due():
+            await asyncio.to_thread(inventory.flush)
         system = (
             dict(
                 cpu=12,
@@ -257,10 +313,11 @@ async def lifespan(app):
             await task
         for printer in printers:
             printer.stop()
+        inventory.flush()
 
 
 app = FastAPI(
-    title="Labtender", version="0.5.0", lifespan=lifespan, docs_url=None, redoc_url=None
+    title="Labtender", version="0.6.0", lifespan=lifespan, docs_url=None, redoc_url=None
 )
 
 
@@ -398,6 +455,11 @@ async def job(device_id: str, job_id: str, part: str = "info"):
     return Response(
         image, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"}
     )
+
+
+@app.get("/api/v1/materials")
+async def materials():
+    return inventory.response()
 
 
 @app.get("/api/v1/system")
