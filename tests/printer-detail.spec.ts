@@ -69,14 +69,17 @@ test("viewer zoom, grab, reset and dismissal stay in the printer", async ({
   await expect(dialog).toBeHidden();
 });
 
-test("narrow camera toolbar and reduced motion", async ({ page }) => {
+test("narrow camera overlay stays interactive with reduced motion", async ({
+  page,
+}) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 320, height: 740 });
   await page.goto("/#x2d");
   await expect(page.locator(".camera-meta")).toBeVisible();
-  const frame = await page.locator(".frame").boundingBox();
-  const toolbar = await page.locator(".camera-toolbar").boundingBox();
-  expect(toolbar!.y + toolbar!.height).toBeLessThanOrEqual(frame!.y + 0.5);
+  const toolbar = page.locator(".camera-toolbar");
+  await expect(toolbar).toHaveCSS("position", "absolute");
+  await expect(toolbar).toHaveCSS("background-image", /linear-gradient/);
+  await expect(toolbar).toHaveCSS("pointer-events", "none");
   await page.getByTitle("全屏查看").click();
   const dialog = page.getByRole("dialog");
   expect(await dialog.evaluate((el) => el.getAnimations().length)).toBe(0);
@@ -97,6 +100,16 @@ test("narrow camera toolbar and reduced motion", async ({ page }) => {
       () => document.elementFromPoint(20, 20)?.closest(".job.large") != null,
     ),
   ).toBe(true);
+});
+
+test("high contrast keeps camera text off the image", async ({ page }) => {
+  await page.emulateMedia({ contrast: "more" });
+  await page.setViewportSize({ width: 1268, height: 897 });
+  await page.goto("/#x2d");
+  const toolbar = page.locator(".camera-toolbar");
+  await expect(toolbar).toHaveCSS("position", "static");
+  await expect(toolbar).toHaveCSS("background-image", "none");
+  await expect(toolbar.getByTitle("全屏查看")).toBeVisible();
 });
 
 test("two touch points zoom the same live viewer without scrolling the page", async ({

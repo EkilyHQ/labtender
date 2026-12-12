@@ -322,15 +322,11 @@ h3 {
   .camera-toolbar {
     display: grid;
     grid-template-columns: auto 1fr auto;
-    padding: 0.7rem 0.92rem;
+    padding: 0.65rem 0.92rem 1.85rem;
     gap: 0.22rem 0.45rem;
-    position: static;
-    background: #122123;
   }
   .camera-toolbar .icon {
     grid-area: 1/3/3/4;
-  }
-  .camera-toolbar .icon {
     margin-left: auto;
     width: 2.35rem;
     height: 2.35rem;
@@ -342,9 +338,8 @@ h3 {
     font-size: 0.72rem;
   }
   .frame > svg {
-    width: 50%;
-    top: 0;
-    height: 78%;
+    top: 18%;
+    height: 68%;
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {

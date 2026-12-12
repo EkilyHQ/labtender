@@ -99,7 +99,7 @@ curl http://127.0.0.1:8080/healthz
 
 ## 设备参数
 
-3D 打印机的进度旁显示设备上报的速度档位和倍率，不推算喷头瞬时速度。展开当前任务可查看文件详情。温度卡显示喷嘴规格、风扇档位、AMS 环境读数以及换料、录像、升级等动态状态。侧栏显示 Wi-Fi，现场画面工具栏显示灯光和分辨率。机内录像开关来自打印机，Labtender 不录制画面。风扇按设备档位展示，AMS Lite 不显示温湿度。仅在可核实的换料阶段显示子步骤，维护信息以设备健康提示为准，不计算保养日期。
+3D 打印机的进度旁显示设备上报的速度档位和倍率，不推算喷头瞬时速度。展开当前任务可查看文件详情。温度卡显示喷嘴规格、风扇档位、AMS 环境读数以及换料、录像、升级等动态状态。侧栏显示 Wi-Fi，灯光和分辨率叠加在现场画面顶部。系统开启减少透明度或增强对比度时，工具栏单独显示在画面上方。机内录像开关来自打印机，Labtender 不录制画面。风扇按设备档位展示，AMS Lite 不显示温湿度。仅在可核实的换料阶段显示子步骤，维护信息以设备健康提示为准，不计算保养日期。
 
 公开设备数据的 `readings` 仅含筛选和规范化后的读数。未上报或无法确定的参数省略。字段映射参考 [Bambu Studio](https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/DeviceManager.cpp)、[Bambu Printer Manager 协议参考](https://synman.github.io/bambu-printer-manager/mqtt-protocol-reference/)、[AMS 字段资料](https://github.com/ClusterM/open-bamboo-networking/blob/master/research/12.01.03-fields-ams.md) 与 [Bambuddy](https://github.com/maziggy/bambuddy/blob/main/backend/app/services/bambu_mqtt.py)。
 

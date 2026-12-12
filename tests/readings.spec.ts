@@ -111,7 +111,37 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
   await expect(toolbar).toContainText("机内灯 关");
   await expect(toolbar).toContainText("工作灯 闪烁");
   await expect(toolbar).toContainText("1080p");
-  await page.setViewportSize({ width: 320, height: 820 });
-  await expect(toolbar.getByTitle("全屏查看")).toBeVisible();
-  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
+  for (const width of [1268, 961, 700, 390, 320]) {
+    await page.setViewportSize({ width, height: 820 });
+    await expect(toolbar.getByTitle("全屏查看")).toBeVisible();
+    const bounds = await page.locator(".camera").evaluate((camera) => {
+      const rect = (selector: string) =>
+        camera.querySelector(selector)!.getBoundingClientRect();
+      const frame = rect(".frame"),
+        bar = rect(".camera-toolbar"),
+        icon = rect(".camera-toolbar .icon");
+      const items = Array.from(
+        camera.querySelectorAll(".camera-meta span"),
+        (el) => el.getBoundingClientRect(),
+      );
+      return {
+        overlay: Math.abs(bar.top - frame.top) < 1 && bar.bottom < frame.bottom,
+        clear: items.every(
+          (item) =>
+            item.left >= frame.left &&
+            item.right < icon.left &&
+            item.bottom <= bar.bottom,
+        ),
+        lines: new Set(items.map((item) => Math.round(item.top))).size,
+        overflow: camera.scrollWidth > camera.clientWidth,
+      };
+    });
+    expect(bounds).toEqual({
+      overlay: true,
+      clear: true,
+      lines: 1,
+      overflow: false,
+    });
+    expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
+  }
 });
