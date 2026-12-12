@@ -620,7 +620,8 @@ p {
 @keyframes reveal-panel {
   from {
     opacity: 0.25;
-    transform: translateX(10px);
+    /* A page and its tab can enter together within the 3vw side gutter. */
+    transform: translateX(min(10px, 1.25vw));
   }
 }
 @keyframes return-overview {

@@ -112,3 +112,24 @@ test("theme applies across tabs and tolerates blocked browser storage", async ({
   await page.getByRole("radio", { name: "深色" }).check();
   await expect(page.locator(".shell")).toHaveClass(/dark/);
 });
+
+test("mobile settings and appearance tab fit at the start of both transitions", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 850 });
+  await page.goto("/");
+  await page.addStyleTag({
+    content:
+      'main > .content, [role="tabpanel"] { animation-play-state: paused !important; }',
+  });
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tab", { name: "看板外观" }).click();
+  await expect(page.getByRole("radiogroup")).toBeVisible();
+  for (const panel of ["main > .content", "#panel-2"]) {
+    await expect(page.locator(panel)).toHaveCSS(
+      "animation-play-state",
+      "paused",
+    );
+  }
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
+});
