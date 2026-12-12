@@ -29,11 +29,13 @@ test("requested pause is neutral across navigation, hardware alerts remain visib
     "G-code 暂停",
   );
   await expect(page.locator(".task-line")).toContainText("68%");
-  await expect(page.locator(".task-list .error")).toHaveCount(0);
+  await expect(page.locator(".printer-page .device-alert")).toHaveCount(0);
   await expect(page.locator(".readings")).not.toContainText("G-code 暂停");
   alert = true;
   await page.reload();
-  await expect(page.locator(".task-list .error")).toContainText("挤出阻力异常");
+  await expect(page.locator(".printer-page .device-alert")).toContainText(
+    "挤出阻力异常",
+  );
   await expect(side.locator("i.attention")).toHaveCount(1);
   await page.getByLabel("返回总览").click();
   await expect(page.locator(".summary")).toContainText("1 需关注");
@@ -134,7 +136,9 @@ for (const width of [1340, 390]) {
     await page.reload();
     await expect(card.locator(".error")).toHaveText(errors[1]);
     await card.click();
-    await expect(page.locator(".task-list > .error")).toHaveText(errors[1]);
+    await expect(page.locator(".printer-page .device-alert")).toHaveText(
+      errors[1],
+    );
   });
 }
 

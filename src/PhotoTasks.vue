@@ -16,14 +16,13 @@ const labels: Record<string, string> = {
 };
 </script>
 <template>
-  <section class="photo-tasks">
-    <h3>打印任务</h3>
+  <div class="photo-tasks task-list" role="region" aria-label="打印任务">
     <p role="alert" v-if="error">暂时无法读取任务，已保留历史记录</p>
     <p v-else-if="online && printing && !jobs?.length">
       正在打印，等待任务信息
     </p>
-    <ul>
-      <li v-for="(job, i) in jobs" :key="i" class="now">
+    <ul role="list">
+      <li v-for="(job, i) in jobs" :key="i" class="now task-card">
         <FileImage />
         <div>
           <b>{{ job.task || "未命名任务" }}</b>
@@ -39,39 +38,24 @@ const labels: Record<string, string> = {
       />
     </ul>
     <footer>时间按打印机运行时长估算，缺失时使用看板记录时间。</footer>
-  </section>
+  </div>
 </template>
 <style scoped>
-.photo-tasks {
-  padding: 0;
-  container-type: inline-size;
-  overflow: hidden;
-}
-h3 {
-  padding: 16px 20px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-p,
-footer,
-.now {
-  padding: 14px 20px;
-  border-top: 1px solid var(--line);
-  margin: 0;
+p {
+  margin: 0 0 0.75rem;
+  color: var(--sub);
 }
 footer {
+  margin: 0.8rem 0.35rem 0;
   color: var(--sub);
   font-size: 12px;
   line-height: 1.6;
 }
 .now {
+  padding: 1rem var(--inset, 1.25rem);
   display: flex;
   gap: 12px;
   align-items: center;
-  background: var(--pale);
 }
 .now div {
   overflow-wrap: anywhere;

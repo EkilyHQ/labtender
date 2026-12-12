@@ -12,6 +12,11 @@ for (const width of [320, 1268]) {
       await expect(
         page.locator(".past details[open]").getByText("image/jpeg"),
       ).toBeVisible();
+      await page.locator(".past summary").nth(1).click();
+      await expect(page.locator(".past details[open]")).toHaveCount(1);
+      await expect(page.locator(".past details[open]")).toContainText(
+        "image/urf",
+      );
       await expect(page.getByText("最后层数")).toHaveCount(0);
       await expect(page.locator(".photo-tasks")).not.toContainText("切片");
       expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);

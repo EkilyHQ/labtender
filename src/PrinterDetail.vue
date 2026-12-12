@@ -17,6 +17,7 @@ import PrinterReadings from "./PrinterReadings.vue";
 import PrintTask from "./PrintTask.vue";
 import {
   type Device,
+  deviceMessages,
   status,
   issue,
   neutral,
@@ -97,6 +98,19 @@ const temperatureRows = computed(() => {
       </div>
     </header>
     <div class="content" :key="device.id">
+      <p
+        v-for="err in deviceMessages(device)"
+        :key="err"
+        class="error device-alert"
+        role="alert"
+      >
+        {{ err }}
+      </p>
+      <p v-if="!device.online" class="error device-alert" role="alert">
+        {{
+          device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测"
+        }}
+      </p>
       <div class="workspace printer-workspace">
         <div class="stack">
           <Camera
@@ -306,6 +320,10 @@ const temperatureRows = computed(() => {
 .live svg {
   width: 0.92rem;
   height: 0.92rem;
+}
+.device-alert {
+  margin: 0 0 var(--gap);
+  overflow-wrap: anywhere;
 }
 .printer-workspace {
   gap: var(--gap);

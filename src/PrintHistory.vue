@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import TaskDisclosure from "./TaskDisclosure.vue";
 import { pauseLabel, type PauseReason } from "./devices";
 import JobPreview from "./JobPreview.vue";
-import { ChevronDown, FileBox, FileImage, Download } from "lucide-vue-next";
+import {
+  Archive,
+  ChevronDown,
+  FileBox,
+  FileImage,
+  Download,
+} from "lucide-vue-next";
 const props = defineProps<{
   device: string;
   active: boolean;
@@ -32,15 +38,27 @@ type Entry = {
   };
   slice?: { filename: string; plate: number; grams?: number; seconds?: number };
 };
-const expanded = ref(new Set<number>());
+const expanded = ref<number | null>(null);
 const archiveUrl = (id: number) => "/api/v1/print-history/" + id + "/archive";
+// Keep the outgoing row mounted only for its closing animation.
 const visible = ref(new Set<number>());
-function toggle(id: number) {
-  if (expanded.value.has(id)) expanded.value.delete(id);
-  else {
-    visible.value.add(id);
-    expanded.value.add(id);
+let selectedSummary: HTMLElement | null = null;
+function toggle(id: number, event: MouseEvent) {
+  if (expanded.value === id) {
+    expanded.value = null;
+    selectedSummary = null;
+    return;
   }
+  selectedSummary = event.currentTarget as HTMLElement;
+  visible.value.add(id);
+  expanded.value = id;
+}
+async function closed(id: number) {
+  visible.value.delete(id);
+  // Collapsing a tall preview above the selection can hide it under the header.
+  await nextTick();
+  if (selectedSummary?.isConnected)
+    selectedSummary.scrollIntoView({ block: "nearest" });
 }
 const titles: Record<string, string> = {
   SLICING: "切片中",
@@ -109,13 +127,13 @@ onBeforeUnmount(() => {
   <li
     v-for="r in rows.filter((item) => !item.open || !active)"
     :key="r.id"
-    class="past"
+    class="past task-card"
     :class="{ photo }"
   >
     <details :open="visible.has(r.id)">
       <summary
-        :aria-expanded="expanded.has(r.id)"
-        @click.prevent="toggle(r.id)"
+        :aria-expanded="expanded === r.id"
+        @click.prevent="toggle(r.id, $event)"
       >
         <FileImage v-if="photo" class="file" /><FileBox v-else class="file" />
         <b class="name"
@@ -124,14 +142,16 @@ onBeforeUnmount(() => {
             r.format.split("/").pop()?.toUpperCase()
           }}</small></b
         >
-        <span class="result" :class="r.state"
-          >{{ titles[r.state] || "未知"
-          }}<span v-if="r.progress != null"> · {{ r.progress }}%</span></span
+        <span class="outcome"
+          ><span class="result" :class="r.state"
+            >{{ titles[r.state] || "未知"
+            }}<span v-if="r.progress != null"> · {{ r.progress }}%</span></span
+          >
+          <time>{{ date(r.ended ?? r.seen) }}</time></span
         >
-        <time>{{ date(r.ended ?? r.seen) }}</time>
         <ChevronDown class="arrow" />
       </summary>
-      <TaskDisclosure :open="expanded.has(r.id)" @closed="visible.delete(r.id)">
+      <TaskDisclosure :open="expanded === r.id" @closed="closed(r.id)">
         <div class="more">
           <div>
             {{ photo ? "创建或首次记录" : "首次记录"
@@ -149,7 +169,10 @@ onBeforeUnmount(() => {
           </div>
           <template v-if="r.slice && !r.archived">
             <div>
-              切片文件<b>{{ r.slice.filename }} · 第 {{ r.slice.plate }} 盘</b>
+              切片文件<b
+                >{{ r.slice.filename }}
+                <span class="plate">· 第 {{ r.slice.plate }} 盘</span></b
+              >
             </div>
             <div v-if="r.slice.grams != null">
               切片预计用量<b>{{ r.slice.grams }} g</b>
@@ -173,17 +196,24 @@ onBeforeUnmount(() => {
           </div>
           <p v-for="msg in r.errors" :key="msg" class="error">{{ msg }}</p>
         </div>
-        <template v-if="r.archived">
-          <div class="archive-bar">
-            <span>切片已归档</span
-            ><a
-              :href="archiveUrl(r.id) + '/download'"
-              :download="r.slice?.filename"
-              ><Download />下载原文件</a
-            >
-          </div>
-          <JobPreview archived :base="archiveUrl(r.id)" :layer="r.layer" />
-        </template>
+        <div v-if="r.archived" class="archive">
+          <JobPreview archived :base="archiveUrl(r.id)" :layer="r.layer">
+            <template #archive="{ filename }">
+              <div class="archive-bar">
+                <span class="archive-name" title="切片已归档">
+                  <Archive aria-label="切片已归档" />
+                  <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
+                </span>
+                <a
+                  :href="archiveUrl(r.id) + '/download'"
+                  :download="r.slice?.filename || filename"
+                >
+                  <Download />下载原文件
+                </a>
+              </div>
+            </template>
+          </JobPreview>
+        </div>
       </TaskDisclosure>
     </details>
   </li>
@@ -200,51 +230,42 @@ onBeforeUnmount(() => {
   </li>
 </template>
 <style scoped>
-.archive-bar,
-.archive-bar a {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-}
-.archive-bar {
-  padding: 10px 16px;
-  border-top: 1px solid var(--line);
-  color: var(--sub);
-  background: var(--card);
-}
-.archive-bar a {
-  margin-left: auto;
-  color: var(--green);
-  font-weight: 550;
-  text-decoration: none;
-  min-height: 30px;
-}
-.archive-bar a:hover {
-  text-decoration: underline;
-}
-.archive-bar svg {
-  width: 16px;
-}
-
-li {
-  border-top: 1px solid var(--line);
+details,
+summary {
+  border-radius: inherit;
 }
 summary {
   display: grid;
   align-items: center;
-  grid-template-columns: auto minmax(0, 1.3fr) minmax(130px, 1fr) 160px auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   cursor: pointer;
-  gap: 22px;
-  padding: 15px 21px;
+  gap: 0.45rem 0.65rem;
+  padding: 0.9rem var(--inset, 1.25rem);
+  font-size: 0.875rem;
   list-style: none;
+  scroll-margin-top: 6rem;
 }
 summary::-webkit-details-marker {
   display: none;
 }
-summary:hover,
-details[open] {
-  background: var(--bg);
+summary:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: -2px;
+}
+summary:hover {
+  background: color-mix(in srgb, var(--green) 4%, transparent);
+}
+details[open] summary {
+  border-radius: var(--panel-radius, 13px) var(--panel-radius, 13px) 0 0;
+  background: color-mix(in srgb, var(--green) 6%, var(--card));
+  border-bottom: 1px solid var(--hairline, var(--line));
+}
+details[open] .name {
+  font-weight: 630;
+  font-size: 0.95rem;
+}
+details[open] time {
+  display: none;
 }
 .name small {
   display: inline-block;
@@ -256,53 +277,100 @@ details[open] {
   border-radius: 4px;
 }
 .name,
-.more b {
+.more b,
+.archive-name b {
   overflow-wrap: anywhere;
   font-weight: 500;
 }
-.more,
-time {
+.outcome {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  font-size: 0.775rem;
   color: var(--sub);
-  font-size: 13px;
-}
-time {
-  text-align: right;
 }
 .result {
-  color: var(--sub);
-  font-size: 13px;
+  border-radius: 1rem;
+  padding: 0.16rem 0.55rem;
+  background: color-mix(in srgb, currentColor 10%, var(--card));
+  font-weight: 550;
+  white-space: nowrap;
 }
 .FINISH {
   color: var(--green);
 }
 .FAILED,
-.photo :is(.PAUSE, .CANCELLED, .CANCELED) {
+.photo .PAUSE {
   color: var(--alert);
 }
 summary svg {
+  width: 1.1rem;
+  height: 1.1rem;
   color: var(--sub);
 }
-.file {
-  width: 21px;
-  height: 21px;
+details[open] summary svg {
+  color: var(--green);
 }
 [aria-expanded="true"] .arrow {
   transform: rotate(180deg);
 }
 .more {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  padding: 3px 21px 18px;
-  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  padding: 0.85rem var(--inset, 1.25rem);
+  gap: 0.75rem;
+  font-size: 0.8rem;
+  color: var(--sub);
 }
 .more b {
   display: block;
-  margin-top: 4px;
+  margin-top: 0.2rem;
   color: var(--ink);
+}
+.plate {
+  white-space: nowrap;
 }
 .more p {
   grid-column: 1/-1;
   margin: 0;
+}
+.archive {
+  margin-inline: var(--inset, 1.25rem);
+  padding-bottom: 0.85rem;
+  border-top: 1px solid var(--hairline, var(--line));
+}
+.archive-bar,
+.archive-name,
+.archive-bar a {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8125rem;
+}
+.archive-bar {
+  padding-top: 0.55rem;
+  justify-content: space-between;
+}
+.archive-name {
+  min-width: 0;
+}
+.archive-name svg {
+  color: var(--sub);
+}
+.archive-bar a {
+  flex-shrink: 0;
+  color: var(--green);
+  font-weight: 550;
+  text-decoration: none;
+  min-height: 2rem;
+}
+.archive-bar a:hover {
+  text-decoration: underline;
+}
+.archive-bar svg {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
 }
 .empty,
 .older {
@@ -315,32 +383,45 @@ summary svg {
   width: 100%;
   color: var(--green);
 }
-@container (max-width:670px) {
+@container (max-width: 540px) {
+  .past {
+    --inset: 1rem;
+  }
   summary {
-    grid-template-columns: auto 1fr auto;
-    padding: 13px 15px;
-    gap: 10px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding-block: 0.8rem;
   }
   .arrow {
     grid-area: 1/3;
   }
-  time {
-    grid-area: 2/2/3/4;
-    font-size: 12px;
-  }
-  .result {
-    grid-area: 2/1/3/3;
-    font-size: 12px;
-    justify-self: start;
+  .outcome {
+    grid-area: 2/1/3/-1;
+    justify-content: space-between;
+    flex-wrap: wrap;
   }
   .more {
-    padding-inline: 15px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+  .more > div {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 0.8rem;
+  }
+  .more b {
+    grid-column: 2;
+    margin: 0;
+    text-align: right;
   }
 }
-@container (max-width: 280px) {
-  time {
-    grid-area: 3/1/4/4;
-    text-align: left;
+@container (max-width: 370px) {
+  .archive-bar {
+    flex-wrap: wrap;
+    gap: 0;
+  }
+  .archive-bar a {
+    margin-left: auto;
   }
 }
 @media (prefers-reduced-motion: no-preference) {

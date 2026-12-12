@@ -8,6 +8,9 @@ for (const width of [320, 1440])
       const list = page.locator(".task-list");
       const rows = list.locator("ul > li");
       await expect(rows).toHaveCount(4);
+      await expect(list).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await expect(list).toHaveCSS("box-shadow", "none");
+      await expect(list.locator("ul > li.task-card")).toHaveCount(4);
       await expect(rows.first()).toContainText("Gridfinity");
       await expect(rows.nth(1)).toContainText("收纳盒底座");
       const failed = rows.nth(2);
@@ -15,6 +18,15 @@ for (const width of [320, 1440])
       await failed.locator("summary").click();
       await expect(failed.locator(".more")).toContainText("打印失败");
       await expect(failed.locator(".more")).toContainText("首次记录");
+      await expect(failed.locator(".moving")).toHaveCount(0);
+      const boxes = await rows.evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const { top, bottom } = node.getBoundingClientRect();
+          return { top, bottom };
+        }),
+      );
+      for (let i = 1; i < boxes.length; i++)
+        expect(boxes[i].top - boxes[i - 1].bottom).toBeGreaterThanOrEqual(10);
       expect(
         await page.evaluate(() => document.body.scrollWidth),
       ).toBeLessThanOrEqual(width);
@@ -39,7 +51,7 @@ test("saved slices load only for an expanded print and offer the original", asyn
   let reads = 0;
   await page.route("**/print-history?*", async (route) => {
     const data = await (await route.fetch()).json();
-    data.items.find((r: { open: boolean }) => !r.open).archived = true;
+    for (const row of data.items) row.archived = true;
     await route.fulfill({ json: data });
   });
   await page.route("**/print-history/*/archive**", async (route) => {
@@ -61,6 +73,7 @@ test("saved slices load only for an expanded print and offer the original", asyn
     });
   });
   await page.goto("/#a1");
+  await page.locator("button.task-line").click();
   const first = page.locator(".past").first();
   await expect(first).toBeVisible();
   expect(reads).toBe(0);
@@ -71,7 +84,40 @@ test("saved slices load only for an expanded print and offer the original", asyn
   const download = page.waitForEvent("download");
   await first.getByRole("link", { name: "下载原文件" }).click();
   expect((await download).suggestedFilename()).toBe("收纳盒底座.gcode.3mf");
-  await first.locator("summary").click();
-  await expect(first.locator(".job")).toHaveCount(0);
   expect(reads).toBe(1);
+  const original = await first.locator("a[download]").getAttribute("href");
+  const second = page.locator(".past").nth(1);
+  await second.locator("summary").click();
+  await expect(first.locator(".job")).toHaveCount(0);
+  await expect(page.locator(".past details[open]")).toHaveCount(1);
+  await expect(second.getByAltText("归档切片预览")).toBeVisible();
+  await expect(second.locator("a[download]")).not.toHaveAttribute(
+    "href",
+    original!,
+  );
+  await expect(second.locator("summary")).toBeInViewport({ ratio: 1 });
+  await expect
+    .poll(() =>
+      second
+        .locator("summary")
+        .evaluate(
+          (el) =>
+            el.getBoundingClientRect().top >=
+            document.querySelector(".printer-head")!.getBoundingClientRect()
+              .bottom,
+        ),
+    )
+    .toBe(true);
+  await expect(page.locator("button.task-line")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  expect(reads).toBe(2);
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
+  await second.getByRole("button", { name: "全屏预览" }).click();
+  await expect(second.locator(".job.large")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await second.locator("summary").press("Enter");
+  await expect(page.locator(".past .job")).toHaveCount(0);
 });

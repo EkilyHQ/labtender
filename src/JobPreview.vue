@@ -195,7 +195,8 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="job" ref="box" :class="{ large }">
+  <div class="job" ref="box" :class="{ large, archived }">
+    <slot v-if="archived && !large" name="archive" :filename="info?.filename" />
     <div class="visual">
       <div class="tools">
         <div class="modes" role="group" aria-label="预览视图" :data-mode="mode">
@@ -286,8 +287,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="meta" v-if="info">
-      <h3>文件详情</h3>
-      <b>{{ info.filename }}</b>
+      <template v-if="!archived">
+        <h3>文件详情</h3>
+        <b>{{ info.filename }}</b>
+      </template>
       <span>第 {{ info.plate }} 盘</span
       ><span>{{ (info.size / 1048576).toFixed(2) }} MB</span
       ><span v-if="info.grams">预计 {{ materials }} {{ info.grams }} g</span>
@@ -485,21 +488,40 @@ canvas:active {
   color: var(--ink);
 }
 @container (min-width:720px) {
-  .job:not(.large) {
+  .job:not(.large, .archived) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) clamp(235px, 32%, 400px);
   }
-  .job:not(.large) .meta {
+  .job:not(.large, .archived) .meta {
     display: grid;
     align-content: start;
     padding: 24px;
     gap: 14px;
     border-left: 1px solid var(--line);
   }
-  .job:not(.large) .meta b {
+  .job:not(.large, .archived) .meta b {
     border-bottom: 1px solid var(--line);
     padding-bottom: 14px;
   }
+}
+.job.archived:not(.large) {
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+}
+.archived:not(.large) .tools {
+  padding-inline: 0;
+}
+.archived:not(.large) .stage {
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  max-height: 16rem;
+}
+.archived:not(.large) .meta {
+  padding: 0.6rem 0 0;
+  gap: 0.25rem 0.8rem;
+  font-size: 0.775rem;
 }
 .large .visual {
   flex: 1;

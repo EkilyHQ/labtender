@@ -1,17 +1,10 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { ChevronDown, FileBox, Layers, ListChecks } from "lucide-vue-next";
+import { ChevronDown, FileBox, Layers } from "lucide-vue-next";
 import PrintHistory from "./PrintHistory.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDisclosure from "./TaskDisclosure.vue";
-import {
-  type Device,
-  active,
-  deviceMessages,
-  duration,
-  speed,
-  jobUrl,
-} from "./devices";
+import { type Device, active, duration, speed, jobUrl } from "./devices";
 const props = defineProps<{ device: Device; eta: string }>();
 const expanded = ref(false);
 watch(
@@ -20,16 +13,9 @@ watch(
 );
 </script>
 <template>
-  <section class="task-list">
-    <h3><ListChecks />打印任务</h3>
-    <p v-for="err in deviceMessages(device)" :key="err" class="error">
-      {{ err }}
-    </p>
-    <p v-if="!device.online" class="error">
-      {{ device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测" }}
-    </p>
-    <ul>
-      <li v-if="active(device)">
+  <div class="task-list" role="region" aria-label="打印任务">
+    <ul role="list">
+      <li v-if="active(device)" class="task-card">
         <component
           :is="device.jobId ? 'button' : 'div'"
           class="task-line"
@@ -81,15 +67,9 @@ watch(
         :revision="active(device) ? undefined : device.state"
       />
     </ul>
-  </section>
+  </div>
 </template>
 <style scoped>
-.task-list {
-  padding: 0;
-  container-type: inline-size;
-  scroll-margin-top: 6rem;
-}
-h3,
 .name,
 .task-time,
 .layers {
@@ -97,32 +77,16 @@ h3,
   align-items: center;
   gap: 0.5rem;
 }
-h3 {
-  padding: 1rem var(--inset);
-  font-size: 1rem;
-  letter-spacing: -0.012em;
-}
-h3 svg,
 .name svg {
   color: var(--green);
   width: 1.15rem;
   height: 1.15rem;
 }
-.error {
-  margin: 0 var(--inset) 0.85rem;
-}
-ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-li {
-  border-top: 1px solid var(--hairline);
-}
 .task-line {
   display: block;
   width: 100%;
   text-align: left;
+  border-radius: inherit;
   padding: 1rem var(--inset);
 }
 .task-line:focus-visible {
@@ -184,35 +148,8 @@ button[aria-expanded="true"] {
   color: var(--green);
   font-weight: 580;
 }
-:deep(.past) {
-  border-color: var(--hairline);
-}
-:deep(.past:last-child details),
-:deep(.past:last-child summary),
-li:last-child .task-line {
-  border-radius: 0 0 var(--panel-radius) var(--panel-radius);
-}
-:deep(.past summary) {
-  padding: 0.9rem var(--inset);
-  gap: 0.45rem 0.65rem;
-  font-size: 0.875rem;
-  scroll-margin-top: 6rem;
-}
-:deep(.past summary svg) {
-  width: 1.1rem;
-  height: 1.1rem;
-}
-:deep(.past time),
-:deep(.past .result) {
-  font-size: 0.775rem;
-}
-@container (min-width:520px) {
-  :deep(.past summary) {
-    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
-  }
-  :deep(.past summary :is(.result, time, .arrow)) {
-    grid-area: auto;
-  }
+[aria-expanded="true"].task-line {
+  border-radius: var(--panel-radius) var(--panel-radius) 0 0;
 }
 @container (max-width:360px) {
   .layers svg {
@@ -227,10 +164,6 @@ li:last-child .task-line {
   }
   .task-progress b {
     font-size: 1.32rem;
-  }
-  :deep(.past time) {
-    grid-area: 3/1/4/4;
-    text-align: left;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
