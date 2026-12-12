@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-for (const width of [320, 961, 1268, 1440, 1680]) {
+for (const width of [320, 740, 741, 961, 1268, 1440, 1680]) {
   test("machine readings and speed " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 840 });
     await page.goto("/");
@@ -13,17 +13,22 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
     const task = page.locator(".task-list");
     const layout = () =>
       page.evaluate(() =>
-        [".camera", ".task-list", ".readings", ".stack .temps"].map(
-          (selector) => {
-            const r = document.querySelector(selector)!.getBoundingClientRect();
-            return {
-              left: r.left + scrollX,
-              top: r.top + scrollY,
-              width: r.width,
-              bottom: r.bottom + scrollY,
-            };
-          },
-        ),
+        [
+          ".camera",
+          ".task-list",
+          ".readings",
+          ".temps",
+          ".temperature-card",
+          ".filament",
+        ].map((selector) => {
+          const r = document.querySelector(selector)!.getBoundingClientRect();
+          return {
+            left: r.left + scrollX,
+            top: r.top + scrollY,
+            width: r.width,
+            bottom: r.bottom + scrollY,
+          };
+        }),
       );
     await expect(task.locator(".past")).toHaveCount(3);
     await expect(camera).toBeVisible();
@@ -39,14 +44,26 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
           .map((a) => a.finished.catch(() => {})),
       ),
     );
-    const [frame, jobs, readings, temps] = await layout();
-    expect(jobs.left).toBe(frame.left);
-    expect(jobs.width).toBe(frame.width);
-    expect(jobs.top).toBeGreaterThan(frame.bottom);
-    expect(readings.top).toBeGreaterThan(temps.bottom);
-    if (width > 740)
-      expect(readings.left).toBeGreaterThan(frame.left + frame.width);
-    else expect(temps.top).toBeGreaterThan(jobs.bottom);
+    const checkLayout = async () => {
+      const [camera, jobs, readings, temps, temperatures, materials] =
+        await layout();
+      expect(temperatures.left).toBe(camera.left);
+      expect(temperatures.width).toBe(camera.width);
+      expect(materials.left).toBe(camera.left);
+      expect(materials.top).toBeGreaterThan(temperatures.bottom);
+      expect(readings.top).toBeGreaterThan(temps.bottom);
+      if (width > 740) {
+        expect(camera.left).toBeGreaterThan(jobs.left + jobs.width);
+        expect(camera.top).toBe(jobs.top);
+        expect(temperatures.top).toBeGreaterThan(camera.bottom);
+      } else {
+        expect(jobs.left).toBe(camera.left);
+        expect(jobs.width).toBe(camera.width);
+        expect(jobs.top).toBeGreaterThan(camera.bottom);
+        expect(temperatures.top).toBeGreaterThan(jobs.bottom);
+      }
+    };
+    await checkLayout();
     await expect(page.getByText("设备参数")).toHaveCount(0);
     await expect(panel).not.toContainText("Wi-Fi");
     await expect(panel).not.toContainText("硬化钢");
@@ -58,6 +75,7 @@ for (const width of [320, 961, 1268, 1440, 1680]) {
     await expect(panel.getByText(/37% RH/)).toBeVisible();
     await expect(panel).not.toContainText("喷嘴");
     await expect(panel).toContainText("辅助冷却");
+    await checkLayout();
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
   });
 }

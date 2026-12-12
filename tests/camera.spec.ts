@@ -61,6 +61,23 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
   );
   const first = await image.getAttribute("src");
   await expect(image).not.toHaveAttribute("src", first!);
+  // Changing columns must not replace the feed or close the task preview.
+  const frame = await camera.locator(".frame").elementHandle();
+  const origin = await camera.boundingBox();
+  await page.locator("button.task-line").click();
+  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  expect((await camera.boundingBox())!.y).toBe(origin!.y);
+  for (const width of [390, 1268]) {
+    await page.setViewportSize({ width, height: 850 });
+    await expect(page.locator("button.task-line")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(await frame!.evaluate((el) => el.isConnected)).toBe(true);
+    const previous = await image.getAttribute("src");
+    await expect(image).not.toHaveAttribute("src", previous!);
+    await expect(page.locator("body")).toHaveAttribute("data-starts", "2");
+  }
   await camera.getByTitle("全屏查看").click();
   await expect(page.getByRole("dialog").locator("img")).toBeVisible();
   await page.getByLabel("放大", { exact: true }).click();

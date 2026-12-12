@@ -107,9 +107,6 @@ const temperatureRows = computed(() => {
             :lights="device.readings?.lights"
             :resolution="device.readings?.resolution"
           />
-          <PrintTask :device="device" :eta="eta" />
-        </div>
-        <div class="stack">
           <section class="temperature-card" aria-label="当前 / 目标温度">
             <div class="temps">
               <div v-for="{ key, pair, spec } in temperatureRows" :key="key">
@@ -177,6 +174,7 @@ const temperatureRows = computed(() => {
             </p>
           </section>
         </div>
+        <PrintTask :device="device" :eta="eta" />
       </div>
     </div>
   </main>
@@ -312,7 +310,10 @@ const temperatureRows = computed(() => {
 .printer-workspace {
   gap: var(--gap);
 }
-.stack > section {
+.printer-workspace > .task-list {
+  grid-area: 1 / 1;
+}
+.printer-workspace section {
   border: none;
   border-radius: var(--panel-radius);
   box-shadow:
@@ -449,6 +450,22 @@ const temperatureRows = computed(() => {
   width: 0.9rem;
   height: 0.9rem;
 }
+@media (min-width: 741px) {
+  .stack {
+    gap: 0.875rem;
+  }
+  .temperature-card,
+  .filament {
+    padding-block: 0.875rem;
+  }
+  .tray {
+    padding-block: 0.45rem;
+  }
+  .support {
+    margin-top: 0.625rem;
+    padding-top: 0.5rem;
+  }
+}
 @media (max-width: 960px) {
   .head-inner .menu {
     display: flex;
@@ -459,6 +476,13 @@ const temperatureRows = computed(() => {
   }
 }
 @media (max-width: 740px) {
+  /* Interleave tasks below the same live camera without restarting the feed. */
+  .printer-workspace .stack {
+    display: contents;
+  }
+  .printer-workspace > .task-list {
+    grid-row: 2;
+  }
   .printer-page {
     --panel-radius: 1rem;
   }
@@ -524,7 +548,7 @@ const temperatureRows = computed(() => {
     --sub: var(--ink);
     --hairline: var(--sub);
   }
-  .stack > section {
+  .printer-workspace section {
     outline: 1px solid var(--ink);
   }
 }
