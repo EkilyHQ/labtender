@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "name": "Princiao Smart 2 Pro",
+  "driver": "ipp",
+  "model": "Smart 2 Pro",
+  "options": {
+    "manufacturer": "Princiao",
+    "interval": 15,
+    "jobs": true,
+    "ribbon": true
+  },
+  "panels": ["queue", "media"]
+}

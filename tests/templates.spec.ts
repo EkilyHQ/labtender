@@ -61,10 +61,10 @@ test("generic template drives a saved instance, live category and detail", async
   const saved = JSON.parse(await readFile(await file.path(), "utf8"));
   expect(Object.keys(saved).sort()).toEqual([
     "category",
+    "driver",
     "interval",
     "metrics",
     "name",
-    "profile",
     "schemaVersion",
   ]);
   expect(JSON.stringify(saved)).not.toMatch(
@@ -97,7 +97,10 @@ test("generic template drives a saved instance, live category and detail", async
   await library(page);
   await panel.getByRole("button", { name: /Room meter/ }).click();
   await panel.getByRole("button", { name: "编辑模板" }).click();
-  await expect(panel.getByLabel("连接方式")).toBeDisabled();
+  await expect(
+    panel.getByRole("radiogroup", { name: "连接方式" }),
+  ).toBeDisabled();
+  await expect(panel.getByRole("radio", { name: "Bambu LAN" })).toBeDisabled();
   await panel.getByLabel("设备分类").fill("实验区");
   page.once("dialog", (dialog) => dialog.accept());
   await panel.getByRole("button", { name: "保存模板" }).click();
@@ -130,9 +133,8 @@ test("copy a profile, export and import as a new draft with no overwrite", async
   const filename = await (await download).path();
   const file = JSON.parse(await readFile(filename, "utf8"));
   expect(file).toEqual({
-    schemaVersion: 1,
+    ...JSON.parse(await readFile("templates/bambu-a1.json", "utf8")),
     name: "Desk A1",
-    profile: "bambu-a1",
     panels: ["temperature", "materials"],
   });
   await panel.getByLabel("选择模板文件").setInputFiles({
@@ -171,7 +173,7 @@ for (const width of [320, 390, 1268]) {
         ["{", /无法读取 JSON/],
         [
           JSON.stringify({
-            schemaVersion: 2,
+            schemaVersion: 3,
             name: "Test",
             profile: "bambu-a1",
           }),
@@ -321,4 +323,165 @@ test("mobile custom category and expired links do not show other devices", async
   await page.goto("/#type/group-0123456789abcdee");
   await expect(page.getByText("该类型暂无设备")).toBeVisible();
   await expect(page.locator(".device")).toHaveCount(0);
+});
+
+const models = [
+  { key: "bambu-a1", protocol: "Bambu LAN", model: "A1", count: 1 },
+  { key: "bambu-x2d", protocol: "Bambu LAN", model: "X2D", count: 2 },
+  {
+    key: "princiao-smart-2-pro",
+    protocol: "IPP",
+    model: "Smart 2 Pro",
+    count: 3,
+  },
+  { key: "makera-cnc", protocol: "UDP 广播", model: "Makera CNC", count: 4 },
+];
+for (const { key, protocol, model, count } of models) {
+  test(
+    "build " + key + " by hand, deploy and export the exact recipe",
+    async ({ page }) => {
+      const panel = await library(page);
+      const shipped = JSON.parse(
+        await readFile("templates/" + key + ".json", "utf8"),
+      );
+      await panel
+        .locator(".item")
+        .filter({ hasText: shipped.name })
+        .first()
+        .click();
+      await panel.getByRole("button", { name: "查看 JSON" }).click();
+      expect(
+        JSON.parse(await panel.getByLabel("模板 JSON").innerText()),
+      ).toEqual(shipped);
+      await panel.getByText("协议规则", { exact: false }).first().click();
+      await expect(panel.locator("details[open] dd").first()).toBeVisible();
+      await panel.getByRole("button", { name: "新建模板" }).click();
+      await panel.getByRole("radio", { name: protocol, exact: true }).check();
+      const name = "重建模板 " + count;
+      await panel.getByLabel("模板名称").fill(name);
+      await panel.getByLabel("设备型号").fill(model);
+      // Rebuild from independent choices, with neither a preset nor an import.
+      const choose = async (k: string, v: string) => {
+        await panel.locator('[data-option="' + k + '"] select').selectOption(v);
+      };
+      if (key === "bambu-a1") {
+        await choose("camera", "tls-jpeg");
+        await choose("files", "ftps");
+        await choose("feeder", "ams-lite");
+        await choose("external", "tracked");
+        await expect(
+          panel.locator('[data-option="remaining"] select'),
+        ).toBeDisabled();
+      } else if (key === "bambu-x2d") {
+        await choose("camera", "rtsps");
+        await choose("files", "internal");
+        await choose("frame", "enclosed");
+        await choose("tools", "dual");
+        await choose("chamber", "true");
+        await choose("auxFans", "true");
+        await choose("feeder", "ams");
+        await choose("remaining", "true");
+        await choose("amsEnvironment", "true");
+      } else if (key === "princiao-smart-2-pro") {
+        await panel.getByLabel("厂商（MFG）").fill("Princiao");
+      } else {
+        await expect(panel.getByLabel("运行状态列")).toHaveValue("5");
+      }
+      await expect(panel.locator(".matches")).toContainText(shipped.name);
+      await panel.getByRole("button", { name: "保存模板" }).click();
+      await expect(panel.getByText("模板已保存")).toBeVisible();
+      const downloaded = page.waitForEvent("download");
+      await panel.getByRole("button", { name: "导出模板" }).click();
+      const file = JSON.parse(
+        await readFile(await (await downloaded).path(), "utf8"),
+      );
+      expect(file).toEqual({ ...shipped, name });
+      expect(file).not.toHaveProperty("profile");
+      await panel.getByRole("button", { name: "用此模板添加设备" }).click();
+      const d = page.getByRole("tabpanel", { name: "设备管理" });
+      await d.getByLabel("设备名称").fill("自建 " + count);
+      await d.getByLabel("IP 地址").fill("192.168.1." + (180 + count));
+      if (protocol === "Bambu LAN") {
+        await d.getByLabel("序列号").fill("SERIAL000" + count);
+        await d.getByLabel("访问码").fill("FAKE1234");
+      } else await expect(d.locator("[type=password]")).toHaveCount(0);
+      await d.getByRole("button", { name: "测试连接" }).click();
+      await expect(d.locator(".checks b").first()).toHaveText("通过");
+      await d.getByRole("button", { name: "保存配置" }).click();
+      await expect(d.getByText("已保存")).toBeVisible();
+      const entry = page.locator(".entry").filter({ hasText: "自建 " + count });
+      await entry.click();
+      await expect(
+        page.getByRole("heading", { name: "自建 " + count, exact: true }),
+      ).toBeVisible();
+      if (protocol === "Bambu LAN") {
+        await expect(page.locator(".camera")).toHaveCount(1);
+        await expect(page.locator(".filament")).toHaveCount(1);
+        await expect(page.locator(".temperature-card")).toHaveCount(1);
+        await expect(page.locator(".filament")).toContainText(
+          count === 1 ? "AMS Lite" : "AMS 1",
+        );
+        if (count === 1)
+          await expect(page.locator(".task-progress")).toContainText("68%");
+      } else if (protocol === "IPP") {
+        await expect(page.locator(".photo-tasks")).toBeVisible();
+        await expect(page.locator("main")).toContainText("300dpi");
+      } else {
+        await expect(page.locator("main")).toContainText("空闲");
+      }
+    },
+  );
+}
+
+test("visible comparison tracks hardware, panel and report mapping, including a v1 import", async ({
+  page,
+}) => {
+  const t = await library(page);
+  await t.getByRole("button", { name: "新建模板" }).click();
+  await t.getByRole("radio", { name: "Bambu LAN" }).check();
+  await t.getByLabel("模板名称").fill("核对打印机");
+  await t.getByLabel("设备型号").fill("A1");
+  await t.locator(".changes summary").click();
+  const differences = t.locator(".changes tbody");
+  await expect(differences).toContainText("FTPS · 990");
+  await expect(differences).toContainText("TLS JPEG");
+  await t
+    .locator(".starter")
+    .getByRole("button", { name: "Bambu Lab A1" })
+    .click();
+  await expect(t.getByLabel("模板名称")).toHaveValue("核对打印机");
+  await expect(t.locator(".matches")).toContainText("Bambu Lab A1");
+  await t.getByText("打印数据映射", { exact: false }).first().click();
+  const pct = t.locator('[data-binding="progress"] input');
+  await pct.fill("custom_pc");
+  await t.locator(".changes summary").click();
+  await expect(differences).toContainText("mc_percent");
+  await expect(differences).toContainText("custom_pc");
+  await pct.fill("mc_percent");
+  await expect(t.locator(".matches")).toBeVisible();
+  await t.getByRole("button", { name: "取消" }).click();
+  const old = {
+    schemaVersion: 1,
+    profile: "bambu-x2d",
+    panels: ["temperature", "materials"],
+    name: "历史模板",
+  };
+  await t.getByLabel("选择模板文件").setInputFiles({
+    name: "legacy.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(old)),
+  });
+  await expect(t.getByLabel("设备型号")).toHaveValue("X2D");
+  await expect(t.locator('[data-option="camera"] select')).toHaveValue("rtsps");
+  await expect(t.getByLabel("现场画面")).not.toBeChecked();
+  await t.locator(".changes summary").click();
+  await expect(differences.locator("tr")).toHaveCount(1);
+  await expect(differences).toContainText("隐藏");
+  await t.getByRole("button", { name: "查看 JSON" }).click();
+  const value = JSON.parse(await t.getByLabel("模板 JSON").innerText());
+  expect(value).toEqual({
+    ...JSON.parse(await readFile("templates/bambu-x2d.json", "utf8")),
+    name: "历史模板",
+    panels: old.panels,
+  });
 });

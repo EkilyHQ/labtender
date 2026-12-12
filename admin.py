@@ -20,14 +20,19 @@ from device_templates import (
     BUILTINS,
     LEGACY,
     MAX_TEMPLATES,
-    PROFILES,
     TemplateError,
+    compile_template,
     prepare,
+    same_reader,
+)
+from device_templates import (
+    identity as reader_identity,
 )
 from device_templates import (
     normalize as normalize_template,
 )
 from json_device import check_endpoint, extract
+from protocols import PROTOCOLS
 
 
 def persist(path, config):
@@ -48,9 +53,11 @@ def validate(data, existing, network, templates):
     spec = templates.get(key)
     if not spec:
         raise HTTPException(400, "设备模板不存在，请重新选择")
-    if existing and templates[existing["templateId"]]["profile"] != spec["profile"]:
+    if existing and reader_identity(
+        templates[existing["templateId"]]
+    ) != reader_identity(spec):
         raise HTTPException(400, "请使用相同连接配置的模板。更换实体设备请新增记录")
-    profile = PROFILES[spec["profile"]]
+    profile = compile_template(spec)
     if data.get("model", profile.model) != profile.model:
         raise HTTPException(400, "设备型号与模板不匹配")
     row.update(templateId=key, model=profile.model)
@@ -264,9 +271,7 @@ def management(
             devices=rows,
             version=version,
             demo=demo,
-            profiles=[
-                p.describe(key, DRIVERS[p.driver].inputs) for key, p in PROFILES.items()
-            ],
+            profiles=[p.describe(DRIVERS[p.driver].inputs) for p in PROTOCOLS.values()],
             templates=[
                 dict(id=key, builtin=key in BUILTINS, definition=spec)
                 for key, spec in templates.items()
@@ -298,7 +303,7 @@ def management(
                 if action == "preview":
                     response = {"definition": spec}
                     if "sample" in data:
-                        if spec["profile"] != "http-json" or not isinstance(
+                        if spec["driver"] != "http-json" or not isinstance(
                             data["sample"], str
                         ):
                             raise TemplateError("请提供 JSON 示例")
@@ -329,9 +334,10 @@ def management(
                         if len(custom) >= MAX_TEMPLATES:
                             raise HTTPException(409, "已达到自定义模板数量上限")
                         key = "custom-" + uuid.uuid4().hex
-                    if bound and spec["profile"] != templates[key]["profile"]:
+                    if bound and not same_reader(spec, templates[key]):
                         raise HTTPException(
-                            409, "已关联设备的模板不能更换连接方式，请先复制"
+                            409,
+                            "已关联设备的协议、型号与采集规则已锁定。请先复制，再单独测试连接",
                         )
                     if any(
                         value["name"].casefold() == spec["name"].casefold()
@@ -412,6 +418,13 @@ def management(
                     for k in ("host", "code", "certificate_sha256", "path", "port")
                 )
                 or ("path" in row and row["templateId"] != old["templateId"])
+                or (
+                    old
+                    and action in ("save", "test")
+                    and not same_reader(
+                        templates[row["templateId"]], templates[old["templateId"]]
+                    )
+                )
             )
             candidate = None
             try:
@@ -419,7 +432,7 @@ def management(
                     spec = templates.get(row.get("templateId"))
                     if not spec:
                         raise HTTPException(400, "设备模板不可用")
-                    driver = DRIVERS[PROFILES[spec["profile"]].driver]
+                    driver = DRIVERS[spec["driver"]]
                     if demo:
                         report = driver.simulate(row, spec)
                     else:

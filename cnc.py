@@ -4,12 +4,21 @@ import socket
 import threading
 import time
 
-CNC_MODEL = "Makera CNC"
+from device_templates import BUILTINS
+
+DEFAULT = BUILTINS["makera-cnc"]
+CNC_MODEL = DEFAULT["model"]
 
 
 class CNC:
-    def __init__(self, row):
-        self.info = dict(id=row["id"], name=row["name"], model=CNC_MODEL, kind="cnc")
+    def __init__(self, row, options=None):
+        self.options = options or DEFAULT["options"]
+        self.info = dict(
+            id=row["id"],
+            name=row["name"],
+            model=row.get("model", CNC_MODEL),
+            kind="cnc",
+        )
         self.host = row["host"]
         self.ending = threading.Event()
         self.worker = threading.Thread(target=self.listen, daemon=True)
@@ -26,7 +35,13 @@ class CNC:
         if source != self.host:
             return
         try:
-            name, host, port, unused, status = packet.decode("utf8").strip().split(",")
+            fields = packet.decode("utf8").strip().split(",")
+            if len(fields) != self.options["columns"]:
+                return
+            name, host, port, status = (
+                fields[self.options[k + "Column"] - 1]
+                for k in ("name", "address", "port", "status")
+            )
         except ValueError:
             return
         if (
@@ -56,7 +71,7 @@ class CNC:
 
     def snapshot(self):
         stamp, status = self.latest
-        fresh = bool(stamp and time.time() - stamp < 10)
+        fresh = bool(stamp and time.time() - stamp < self.options["timeout"])
         return self.info | dict(
             updated=stamp,
             online=fresh,

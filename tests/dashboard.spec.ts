@@ -101,9 +101,12 @@ for (const width of [320, 390, 1440]) {
     await page.getByText("保存配置").click();
     await expect(page.getByText("已保存")).toBeVisible();
     await page.reload();
-    await expect(page.getByRole("button", { name: "Lab mill" })).toBeVisible();
-    if (width <= 740)
-      await page.getByRole("button", { name: "Lab mill" }).click();
+    const saved = page
+      .getByRole("tabpanel", { name: "设备管理" })
+      .getByRole("button", { name: "Lab mill" });
+    await expect(saved).toBeVisible();
+    if (width <= 740) await saved.click();
+    else await expect(page.locator("#list-cnc")).toContainText("Lab mill");
     expect(
       await page.evaluate(() => document.body.scrollWidth),
     ).toBeLessThanOrEqual(width);

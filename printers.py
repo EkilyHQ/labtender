@@ -7,7 +7,7 @@ import time
 from threading import Lock
 
 import paho.mqtt.client as mqtt
-from device_templates import supports
+from device_templates import LEGACY_PROFILES, runtime, supports
 from camera import Camera
 from diagnostics import diagnose, merge_diagnostics
 from jobs import CurrentJob
@@ -25,6 +25,9 @@ def number(value, maximum=1000000):
 
 
 def trays(ams, external, model):
+    if supports(model, "noFeeder"):
+        ams = {"tray_now": ams.get("tray_now")}
+
     def bit(key, index):
         if key not in ams:
             return None
@@ -119,6 +122,19 @@ def normalize(data, model=None):
     )
 
 
+def mapped_report(patch, profile):
+    """Apply declared scalar bindings before merging incremental reports."""
+    if not profile.bindings:
+        return patch
+    converted = patch.copy()
+    for destination, source in profile.bindings:
+        converted.pop(destination, None)
+        if source in patch:
+            value = patch[source]
+            converted[destination] = value if type(value) in (str, float, int) else None
+    return converted
+
+
 class VerifiedClient(mqtt.Client):
     # Bambu printer certificates identify the device by serial, not its DHCP address.
     def _ssl_wrap_socket(self, sock):
@@ -132,9 +148,10 @@ class VerifiedClient(mqtt.Client):
 
 
 class Printer:
-    def __init__(self, config, ca):
+    def __init__(self, config, ca, profile=None):
         self.info = {k: config[k] for k in ("id", "name")}
         self.model = config.get("model", config["name"].split()[-1])
+        self.profile = profile or LEGACY_PROFILES[self.model]
         self.info.update(model=self.model, kind="3d")
         self.camera = Camera(self)
         self.job = CurrentJob()
@@ -204,7 +221,11 @@ class Printer:
     def receive(self, client, userdata, msg):
         try:
             patch = json.loads(msg.payload).get("print")
-            if not isinstance(patch, dict) or not patch.keys() & (
+            if not isinstance(patch, dict):
+                return
+            profile = runtime(self)
+            patch = mapped_report(patch, profile)
+            if not patch.keys() & (
                 FIELDS
                 | {
                     "gcode_state",
@@ -280,7 +301,7 @@ class Printer:
                 stamp = time.time()
                 if "gcode_state" not in previous:
                     self.events.restore_cancel(merged, stamp)
-                normalized = normalize(merged, self.model)
+                normalized = normalize(merged, profile)
                 self.data = merged
                 self.updated = stamp
                 self.events.put(self.info, normalized, merged, self.updated)
@@ -290,7 +311,7 @@ class Printer:
                     merged,
                     normalized["materials"],
                     self.updated,
-                    model=self.model,
+                    model=profile,
                 )
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
@@ -307,7 +328,7 @@ class Printer:
             )
             return (
                 self.info
-                | normalize(self.data if fresh else {}, self.model)
+                | normalize(self.data if fresh else {}, runtime(self))
                 | dict(
                     camera=getattr(getattr(self, "camera", None), "available", None),
                     online=fresh,

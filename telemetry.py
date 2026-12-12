@@ -144,8 +144,9 @@ def readings(data, model, temps):
             )
     result["nozzles"] = nozzles
 
-    ams = obj(data.get("ams"))
-    status = integer(data.get("ams_status"))
+    external_only = supports(model, "noFeeder")
+    ams = {} if external_only else obj(data.get("ams"))
+    status = None if external_only else integer(data.get("ams_status"))
     operation = (
         {0: "空闲", 1: "换料中", 2: "识别 RFID", 3: "辅助模式", 4: "校准中"}.get(
             status >> 8

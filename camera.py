@@ -6,7 +6,7 @@ import ssl
 import struct
 import time
 import subprocess
-from device_templates import profile_for_model
+from device_templates import runtime
 from stream import video_frames, decode
 from contextlib import closing, suppress
 
@@ -23,12 +23,12 @@ def frames(printer):
         cadata="".join(ssl.DER_cert_to_PEM_cert(x) for x in chain[1:])
     )
     with socket.create_connection(
-        (printer.host, 322 if profile_for_model(printer.model).stream == "fmp4" else 6000), timeout=5
+        (printer.host, 322 if runtime(printer).stream == "fmp4" else 6000), timeout=5
     ) as raw:
         with ctx.wrap_socket(raw, server_hostname=client.serial) as cam:
             if cam.getpeercert(True) != chain[0]:
                 raise ssl.SSLError("Camera identity mismatch")
-            if profile_for_model(printer.model).stream == "fmp4":
+            if runtime(printer).stream == "fmp4":
                 yield from video_frames(cam, printer)
                 return
             cam.sendall(
@@ -63,7 +63,7 @@ def jpeg_frames(cam):
 def read_frame(printer):
     with closing(frames(printer)) as source:
         data, _ = next(source)
-        return decode(data) if profile_for_model(printer.model).stream == "fmp4" else data
+        return decode(data) if runtime(printer).stream == "fmp4" else data
 
 
 async def fragmented(source, camera):
@@ -158,7 +158,7 @@ class Camera:
     async def produce(self):
         source = frames(self.printer)
         try:
-            if profile_for_model(self.printer.model).stream == "fmp4":
+            if runtime(self.printer).stream == "fmp4":
                 async for chunk, init in fragmented(source, self):
                     if init:
                         self.init = chunk

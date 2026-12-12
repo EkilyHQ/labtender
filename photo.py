@@ -1,4 +1,4 @@
-"""Read-only IPP status and job monitoring for the Princiao Smart 2 Pro."""
+"""Read-only IPP status and job monitoring with template-pinned identity."""
 
 import hashlib
 import ipaddress
@@ -10,18 +10,24 @@ import threading
 import time
 from xml.parsers.expat import ExpatError
 
-MODEL = "Smart 2 Pro"
+from device_templates import BUILTINS
+
+DEFAULT = BUILTINS["princiao-smart-2-pro"]
+MODEL = DEFAULT["model"]
 
 
-def parse(output):
+def parse(output, model=MODEL, options=None):
+    options = options or DEFAULT["options"]
     fields = dict(re.findall(r"^\s*([\w-]+) \([^)]*\) = ([^\r\n]*)", output, re.M))
     ident = fields.get("printer-device-id", "")
-    if "MFG:Princiao;" not in ident or "MDL:Smart 2 Pro;" not in ident:
+    attrs = dict(item.split(":", 1) for item in ident.split(";") if ":" in item)
+    if attrs.get("MFG") != options["manufacturer"] or attrs.get("MDL") != model:
         raise ValueError("Device model mismatch")
     level = fields.get("marker-levels", "")
     ribbon = (
         int(level)
-        if fields.get("marker-types") == "ink-ribbon"
+        if options["ribbon"]
+        and fields.get("marker-types") == "ink-ribbon"
         and level.isdigit()
         and int(level) <= 100
         else None
@@ -119,8 +125,11 @@ def query_jobs(host):
 
 
 class Photo:
-    def __init__(self, row):
-        self.info = dict(id=row["id"], name=row["name"], model=MODEL, kind="photo")
+    def __init__(self, row, options=None):
+        self.options = options or DEFAULT["options"]
+        self.info = dict(
+            id=row["id"], name=row["name"], model=row.get("model", MODEL), kind="photo"
+        )
         self.host = ipaddress.IPv4Address(row["host"])
         self.ending = threading.Event()
         self.worker = threading.Thread(target=self.poll, daemon=True)
@@ -159,35 +168,47 @@ class Photo:
                     errors="replace",
                     env={**os.environ, "LC_ALL": "C"},
                 )
-                values = parse(result.stdout)
+                values = parse(result.stdout, self.info["model"], self.options)
                 if self.ending.is_set():
                     break
-                try:
-                    jobs = query_jobs(self.host)
-                except (OSError, subprocess.SubprocessError, ValueError, KeyError,
-                        TypeError, AttributeError, OverflowError, ExpatError, plistlib.InvalidFileException):
-                    # A job query failure must not mark the whole printer offline
-                    # or turn an incomplete response into an empty queue.
-                    values["jobsError"] = True
-                else:
-                    stamp = time.time()
-                    with self.lock:
-                        self.pending_jobs = dict(
-                            device=self.info["id"], printer=self.info["name"],
-                            first=stamp, photoJobs=jobs,
-                        )
-                    live = [j for j in jobs if j["open"]]
-                    values["photoJobs"] = [
-                        {k: j[k] for k in ("task", "format", "state")} for j in live
-                    ]
+                if self.options["jobs"]:
+                    try:
+                        jobs = query_jobs(self.host)
+                    except (
+                        OSError,
+                        subprocess.SubprocessError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        AttributeError,
+                        OverflowError,
+                        ExpatError,
+                        plistlib.InvalidFileException,
+                    ):
+                        # A job query failure must not mark the whole printer offline
+                        # or turn an incomplete response into an empty queue.
+                        values["jobsError"] = True
+                    else:
+                        stamp = time.time()
+                        with self.lock:
+                            self.pending_jobs = dict(
+                                device=self.info["id"],
+                                printer=self.info["name"],
+                                first=stamp,
+                                photoJobs=jobs,
+                            )
+                        live = [j for j in jobs if j["open"]]
+                        values["photoJobs"] = [
+                            {k: j[k] for k in ("task", "format", "state")} for j in live
+                        ]
                 self.latest = (time.time(), values)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError):
                 self.latest = (self.latest[0], None)
-            self.ending.wait(15)
+            self.ending.wait(self.options["interval"])
 
     def snapshot(self):
         stamp, values = self.latest
-        fresh = bool(values and time.time() - stamp < 40)
+        fresh = bool(values and time.time() - stamp < 2 * self.options["interval"] + 10)
         return (
             self.info
             | dict(

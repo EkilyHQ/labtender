@@ -110,6 +110,8 @@ class Reports:
         raw = [
             t for u in (data.get("ams") or {}).get("ams", []) for t in u.get("tray", [])
         ]
+        if supports(model, "noFeeder"):
+            raw.clear()
         raw.extend(
             t
             for t in (data.get("vir_slot") or [data.get("vt_tray")])
@@ -167,7 +169,20 @@ class Inventory:
         for device, observations, slots in batches:
             for observation in observations:
                 r = observation.copy()
-                if not supports(device["model"], "remaining") and r.get("kind") != "ribbon":
+                if device.get("kind") == "3d" and "remainingSupported" in device:
+                    r.update(
+                        remainingSupported=device["remainingSupported"],
+                        manualExternal=device.get(
+                            "manualExternal",
+                            supports(device["model"], "manualExternal"),
+                        ),
+                    )
+                if (
+                    not device.get(
+                        "remainingSupported", supports(device["model"], "remaining")
+                    )
+                    and r.get("kind") != "ribbon"
+                ):
                     r.update(remaining=None, remainingAt=None)
                 key = r["id"]
                 old = self.rows.get(key, {})
@@ -203,7 +218,7 @@ class Inventory:
             # Old untagged X2D external presets were never physical sightings.
             # Leave the private file intact and preserve previously identified spools.
             if (
-                supports(r.get("model"), "manualExternal")
+                r.get("manualExternal", supports(r.get("model"), "manualExternal"))
                 and r.get("slot", "").startswith("外置")
                 and not r.get("identified")
                 and r.get("remainingAt") is None
@@ -211,11 +226,18 @@ class Inventory:
                 continue
             target = ribbons if r.get("kind") == "ribbon" else items
             target.append(
-                r | dict(
+                r
+                | dict(
                     loaded=k in self.loaded,
                     remainingSupported=(
                         r.get("kind") == "ribbon"
-                        or (supports(r.get("model"), "remaining") and not r.get("slot", "").startswith("外置"))
+                        or (
+                            r.get(
+                                "remainingSupported",
+                                supports(r.get("model"), "remaining"),
+                            )
+                            and not r.get("slot", "").startswith("外置")
+                        )
                     ),
                 )
             )

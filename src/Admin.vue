@@ -24,7 +24,8 @@ import TemplateLibrary from "./TemplateLibrary.vue";
 import {
   kindIcon,
   type DeviceTemplate,
-  type Profile,
+  type Protocol,
+  sameIdentity,
   type TemplateRequest,
 } from "./templates";
 type Device = {
@@ -43,10 +44,10 @@ type Device = {
   certificate_sha256?: string;
 };
 const templates = ref<DeviceTemplate[]>([]);
-const profiles = ref<Profile[]>([]);
+const profiles = ref<Protocol[]>([]);
 const template = (key: string) => templates.value.find((t) => t.id === key);
 const profile = (key: string) =>
-  profiles.value.find((p) => p.id === template(key)?.definition.profile);
+  profiles.value.find((p) => p.id === template(key)?.definition.driver);
 const blank = (templateId = templates.value[0]?.id ?? ""): Device => ({
   name: "",
   host: "",
@@ -80,17 +81,21 @@ const selectedProfile = computed(() => profile(form.value.templateId));
 const availableTemplates = computed(() => {
   const current = activeDevice.value;
   return current
-    ? templates.value.filter(
-        (t) =>
-          t.definition.profile ===
-          template(current.templateId)?.definition.profile,
+    ? templates.value.filter((t) =>
+        sameIdentity(t.definition, template(current.templateId)?.definition),
       )
     : templates.value;
 });
 const hasInput = (key: string) => selectedProfile.value?.inputs.includes(key);
 function chooseTemplate(key: string) {
   const old = form.value;
-  if (!old.id && profile(key)?.id !== profile(old.templateId)?.id) {
+  if (
+    !old.id &&
+    !sameIdentity(
+      template(key)?.definition,
+      template(old.templateId)?.definition,
+    )
+  ) {
     form.value = { ...blank(key), name: old.name, host: old.host };
   } else form.value.templateId = key;
 }

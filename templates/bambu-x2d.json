@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 2,
+  "name": "Bambu Lab X2D",
+  "driver": "bambu",
+  "model": "X2D",
+  "options": {
+    "camera": "rtsps",
+    "files": "internal",
+    "frame": "enclosed",
+    "tools": "dual",
+    "chamber": true,
+    "auxFans": true,
+    "feeder": "ams",
+    "remaining": true,
+    "amsEnvironment": true,
+    "external": "manual"
+  },
+  "bindings": {
+    "progress": "mc_percent",
+    "minutes": "mc_remaining_time",
+    "layer": "layer_num",
+    "layers": "total_layer_num",
+    "speedMode": "spd_lvl",
+    "speed": "spd_mag",
+    "nozzle": "nozzle_temper",
+    "nozzleTarget": "nozzle_target_temper",
+    "bed": "bed_temper",
+    "bedTarget": "bed_target_temper",
+    "partFan": "cooling_fan_speed",
+    "hotendFan": "heatbreak_fan_speed"
+  },
+  "panels": ["camera", "temperature", "materials"]
+}

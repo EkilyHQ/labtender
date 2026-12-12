@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cnc import CNC
-from device_templates import PROFILES, public_info
+from device_templates import compile_template, public_info
 from json_device import DEMO_DOCUMENT, JsonDevice, extract
 from photo import Photo
 from printers import Printer
@@ -31,6 +31,7 @@ async def wait_online(device):
 
 async def inspect_bambu(device, camera):
     telemetry = await wait_online(device)
+    camera = camera and device.profile.stream is not None
     if camera and telemetry:
         try:
             await device.camera.get()
@@ -60,7 +61,12 @@ async def inspect_json(device, camera):
 
 def demo_bambu(row, spec):
     ok = row.get("code") != "00000000"
-    return dict(identity=True, mqtt=ok, telemetry=ok, camera=ok)
+    return dict(
+        identity=True,
+        mqtt=ok,
+        telemetry=ok,
+        camera=ok if spec["options"]["camera"] != "none" else None,
+    )
 
 
 def demo_json(row, spec):
@@ -71,21 +77,23 @@ def demo_json(row, spec):
 DRIVERS = {
     "bambu": Driver(
         ("host", "serial", "code", "certificate_sha256"),
-        lambda row, spec, home, lan: Printer(row, home / "printer.cer"),
+        lambda row, spec, home, lan: Printer(
+            row, home / "printer.cer", compile_template(spec)
+        ),
         inspect_bambu,
         demo_bambu,
         "telemetry",
     ),
-    "princiao-ipp": Driver(
+    "ipp": Driver(
         ("host",),
-        lambda row, spec, home, lan: Photo(row),
+        lambda row, spec, home, lan: Photo(row, spec["options"]),
         inspect_ipp,
         lambda row, spec: dict(identity=True, ipp=True),
         "ipp",
     ),
-    "makera-udp": Driver(
+    "udp-status": Driver(
         ("host",),
-        lambda row, spec, home, lan: CNC(row),
+        lambda row, spec, home, lan: CNC(row, spec["options"]),
         inspect_broadcast,
         lambda row, spec: dict(broadcast=True),
         "broadcast",
@@ -107,7 +115,7 @@ def bind(device, key, definition):
 
 
 def adapter(row, definition, home, lan):
-    profile = PROFILES[definition["profile"]]
+    profile = compile_template(definition)
     if row["model"] != profile.model:
         raise ValueError("Device profile mismatch")
     device = DRIVERS[profile.driver].create(row, definition, home, lan)

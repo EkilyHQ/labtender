@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 2,
+  "name": "Bambu Lab A1",
+  "driver": "bambu",
+  "model": "A1",
+  "options": {
+    "camera": "tls-jpeg",
+    "files": "ftps",
+    "frame": "open",
+    "tools": "single",
+    "chamber": false,
+    "auxFans": false,
+    "feeder": "ams-lite",
+    "remaining": false,
+    "amsEnvironment": false,
+    "external": "tracked"
+  },
+  "bindings": {
+    "progress": "mc_percent",
+    "minutes": "mc_remaining_time",
+    "layer": "layer_num",
+    "layers": "total_layer_num",
+    "speedMode": "spd_lvl",
+    "speed": "spd_mag",
+    "nozzle": "nozzle_temper",
+    "nozzleTarget": "nozzle_target_temper",
+    "bed": "bed_temper",
+    "bedTarget": "bed_target_temper",
+    "partFan": "cooling_fan_speed",
+    "hotendFan": "heatbreak_fan_speed"
+  },
+  "panels": ["camera", "temperature", "materials"]
+}

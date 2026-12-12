@@ -21,10 +21,17 @@ from admin import persist
 import print_history
 from branding import DEFAULT
 from materials import Inventory, record, ribbon_batch
-from printers import normalize, Printer
+from printers import mapped_report, normalize, Printer
 from json_device import DEMO_DOCUMENT, extract
 from device_adapters import adapter
-from device_templates import BUILTINS, LEGACY, prepare, public_info, profile_for_model
+from device_templates import (
+    BUILTINS,
+    LEGACY,
+    prepare,
+    public_info,
+    runtime,
+    compile_template,
+)
 from photo import MODEL
 from cnc import CNC_MODEL
 
@@ -136,6 +143,7 @@ def metrics():
 
 def fixtures():
     result = []
+    reports = []
     for index, model in enumerate(("A1", "X2D")):
         patch = dict(
             gcode_state="RUNNING" if not index else "IDLE",
@@ -202,6 +210,7 @@ def fixtures():
                 )
             ],
         )
+        reports.append(patch)
         result.append(
             dict(
                 id=model.lower(),
@@ -250,21 +259,45 @@ def fixtures():
     for device in result:
         key = LEGACY[device["model"]]
         device.update(public_info(key, BUILTINS[key]))
-    # The four built-in demos stay fixed. New JSON devices can exercise the
-    # full workflow offline, using the same synthetic document as the editor.
+    # User-created devices in the sandbox exercise the same readers and display
+    # metadata as the four fixed fixtures. No network activity or private files.
     for row in config.get("devices", []):
         key = row.get("templateId")
-        spec = config.get("templates", {}).get(key)
-        if not row.get("enabled") or not spec or spec["profile"] != "http-json":
+        spec = config.get("templates", {}).get(key) or BUILTINS.get(key)
+        if not row.get("enabled") or not spec:
             continue
-        metrics = extract(DEMO_DOCUMENT, spec["metrics"])
-        online = any(m["value"] is not None for m in metrics)
-        result.append(public_info(key, spec) | dict(
-            id=row["id"], name=row["name"], metrics=metrics, online=online,
-            connection="live" if online else "offline",
-            updated=time.time() if online else None, state="ONLINE" if online else "UNKNOWN",
-            errors=[] if online else ["未匹配到有效字段"],
-        ))
+        view = public_info(key, spec)
+        state = dict(errors=[], online=True, connection="live", updated=time.time())
+        if view["kind"] == "generic":
+            metrics = extract(DEMO_DOCUMENT, spec["metrics"])
+            online = any(m["value"] is not None for m in metrics)
+            state.update(
+                metrics=metrics,
+                online=online,
+                connection="live" if online else "offline",
+                updated=time.time() if online else None,
+                state="ONLINE" if online else "UNKNOWN",
+                errors=[] if online else ["未匹配到有效字段"],
+            )
+        elif view["kind"] == "3d":
+            profile = compile_template(spec)
+            packet = reports[int("dual" in profile.features)]
+            state.update(normalize(mapped_report(packet, profile), profile))
+            if state.get("task") and profile.files:
+                state["jobId"] = "sample"
+        elif view["kind"] == "photo":
+            state.update(
+                state="IDLE",
+                photoJobs=[],
+                queue=0,
+                accepting=True,
+                media="na_index-4x6_4x6in",
+                ribbon=80 if spec["options"]["ribbon"] else None,
+                resolution="300dpi",
+            )
+        else:
+            state.update(state="Idle")
+        result.append(view | state | dict(id=row["id"], name=row["name"]))
     return result
 
 
@@ -278,12 +311,14 @@ def read_materials(devices, sources=None):
                 entries = []
                 for i, item in enumerate(row["materials"]):
                     source = dict(
-                        tray_uuid=f"ab{pos}{i:013}",
+                        tray_uuid=(
+                            f"ab{pos}{i:013}" if pos < 2 else row["id"][:28] + f"{i:04}"
+                        ),
                         tray_sub_brands=(
                             "PLA Translucent" if pos and not i else "PLA Basic"
                         ),
                     )
-                    level = None if pos == 0 else [63, 39, 12, 0][i]
+                    level = [63, 39, 12, 0][i] if row["remainingSupported"] else None
                     entries.append(
                         record(
                             row["id"],
@@ -333,14 +368,14 @@ async def collect():
             devices[0]["jobId"] = "sample"
         else:
             for printer, row in zip(sources, devices):
-                if isinstance(printer, Printer):
+                if isinstance(printer, Printer) and runtime(printer).files:
                     printer.job.observe(printer, row)
             events = print_history.collect(printers)
             if events or history.error:
                 await asyncio.to_thread(history.record, events)
             if not history.error:
                 for printer in printers:
-                    if isinstance(printer, Printer):
+                    if isinstance(printer, Printer) and runtime(printer).files:
                         printer.job.preserve(printer, history)
         read_materials(devices, sources)
         if inventory.due():
@@ -464,7 +499,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.16.0",
+    version="0.17.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -533,7 +568,7 @@ async def live(device_id: str, request: Request):
         (p for p in printers if p.info["id"] == device_id and isinstance(p, Printer)),
         None,
     )
-    if not p:
+    if not p or not runtime(p).stream:
         raise HTTPException(404)
     stopping = getattr(app.state, "stopping", lambda: False)
 
@@ -552,7 +587,7 @@ async def live(device_id: str, request: Request):
     # WebKit handles multipart/x-mixed-replace internally, hiding the frame
     # bytes from fetch(). Keep the native MJPEG representation for other clients.
     mime = "multipart/x-mixed-replace; boundary=frame"
-    if profile_for_model(p.model).stream == "fmp4":
+    if runtime(p).stream == "fmp4":
         mime = "video/mp4"
     elif request.headers.get("accept") == "application/octet-stream":
         mime = "application/octet-stream"
@@ -566,7 +601,7 @@ async def live(device_id: str, request: Request):
 @app.get("/api/v1/devices/{device_id}/snapshot")
 async def snapshot(device_id: str, manual: bool = False):
     p = next((p for p in printers if p.info["id"] == device_id), None)
-    if not isinstance(p, Printer):
+    if not isinstance(p, Printer) or not runtime(p).stream:
         raise HTTPException(404)
     if not p.snapshot()["online"]:
         raise HTTPException(503, "设备离线或遥测过期")
@@ -586,7 +621,14 @@ async def snapshot(device_id: str, manual: bool = False):
 async def job(device_id: str, job_id: str, part: str = "info"):
     if part not in {"cover", "top", "paths", "info"}:
         raise HTTPException(404)
-    if demo and device_id == "a1" and job_id == "sample":
+    if (
+        demo
+        and job_id == "sample"
+        and any(
+            row["id"] == device_id and row.get("jobId") == job_id
+            for row in sample["devices"]
+        )
+    ):
         if part == "info":
             return dict(
                 filename="Gridfinity.gcode.3mf",
@@ -614,7 +656,7 @@ async def job(device_id: str, job_id: str, part: str = "info"):
         (p for p in printers if isinstance(p, Printer) and p.info["id"] == device_id),
         None,
     )
-    if printer is None:
+    if printer is None or not runtime(printer).files:
         raise HTTPException(404)
     cache = printer.job
     try:

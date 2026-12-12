@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi import HTTPException
@@ -17,14 +17,15 @@ import device_templates as lib
 from admin import management, validate
 from device_adapters import DRIVERS, adapter, bind
 from json_device import MAX_BODY, JsonDevice, check_endpoint, extract, fetch_document
+from protocols import PROTOCOLS
 
 LAN = "192.168.8.0/24"
 URL = "http://127.0.0.1:8081"
 HEADERS = {"origin": URL, "x-labtender": "manage"}
 SPEC = {
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "name": "Lab meter",
-    "profile": "http-json",
+    "driver": "http-json",
     "category": "环境监测",
     "interval": 15,
     "metrics": [
@@ -79,7 +80,7 @@ class TemplateTests(unittest.TestCase):
             cfg["devices"][0],
             A1 | dict(enabled=True, model="A1", templateId="bambu-a1"),
         )
-        self.assertEqual(set(DRIVERS), {p.driver for p in lib.PROFILES.values()})
+        self.assertEqual(set(DRIVERS), {p.driver for p in PROTOCOLS.values()})
         for definition in templates.values():
             self.assertEqual(
                 lib.normalize(json.loads(json.dumps(definition))), definition
@@ -112,7 +113,7 @@ class TemplateTests(unittest.TestCase):
             [],
             None,
             SPEC | {"schemaVersion": True},
-            SPEC | {"schemaVersion": 2},
+            SPEC | {"schemaVersion": 3},
             SPEC | {"name": "\0"},
             SPEC | {"host": "192.168.8.1"},
             SPEC | {"code": "private"},
@@ -361,7 +362,7 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(r.json()["metrics"][1]["value"], False)
         self.assertNotIn("private", r.text)
         self.assertEqual(self.get(), before)
-        for spec in (SPEC | {"code": "secret"}, SPEC | {"schemaVersion": 2}):
+        for spec in (SPEC | {"code": "secret"}, SPEC | {"schemaVersion": 3}):
             r = self.post("templates/preview", definition=spec)
             self.assertEqual(r.status_code, 400)
             self.assertNotIn("secret", r.text)
@@ -434,6 +435,63 @@ class ManagementTests(unittest.TestCase):
             self.post("save", id="printer", templateId="bambu-a1").status_code, 200
         )
         self.assertEqual(self.post("templates/remove", id=key).status_code, 200)
+
+    def test_rebinding_a_live_printer_reuses_equivalent_reader_and_checks_changes(self):
+        # Keep the same running connection and identity when only metadata changes.
+        old = self.cfg["devices"][0]
+        old["enabled"] = True
+        base = lib.BUILTINS["bambu-a1"]
+        running = SimpleNamespace(
+            info=dict(id=old["id"], name=old["name"])
+            | lib.public_info("bambu-a1", base),
+            snapshot=lambda: dict(online=True),
+            stop=Mock(),
+        )
+        self.live.append(running)
+        copied = base | dict(name="Independent A1")
+        key = self.save(copied)
+        with patch("admin.adapter") as open_device:
+            r = self.post("save", id=old["id"], templateId=key)
+            self.assertEqual(r.status_code, 200, r.text)
+            open_device.assert_not_called()
+        self.assertEqual(running.info["templateId"], key)
+        self.assertEqual(self.cfg["devices"], [old | dict(templateId=key)])
+        self.assertEqual(
+            lib.prepare(json.loads((self.home / "config.json").read_text()))[key],
+            copied,
+        )
+
+        # In-use hardware rules cannot be edited underneath an active client.
+        changed = copied | dict(
+            name="Alternate field",
+            bindings=base["bindings"] | dict(progress="other_pct"),
+        )
+        self.assertEqual(
+            self.post("templates/save", id=key, definition=changed).status_code, 409
+        )
+        different = self.save(changed)
+        before = (self.home / "config.json").read_bytes()
+        candidate = SimpleNamespace(
+            client=SimpleNamespace(verified=True),
+            connected=True,
+            start=Mock(),
+            stop=Mock(),
+            profile=lib.compile_template(changed),
+        )
+        with (
+            patch("admin.adapter", return_value=candidate) as open_device,
+            patch("device_adapters.wait_online", new=AsyncMock(return_value=False)),
+        ):
+            response = self.post("save", id=old["id"], templateId=different)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(open_device.call_args.args[1], changed)
+        candidate.start.assert_called_once()
+        candidate.stop.assert_called_once()
+        running.stop.assert_not_called()
+        self.assertIs(self.live[0], running)
+        self.assertEqual(running.info["templateId"], key)
+        self.assertEqual(self.cfg["devices"], [old | dict(templateId=key)])
+        self.assertEqual((self.home / "config.json").read_bytes(), before)
 
     def test_live_shared_mapping_survives_restart_without_saving_samples(self):
         key = self.save(SPEC)

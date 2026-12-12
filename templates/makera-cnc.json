@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 2,
+  "name": "Makera CNC",
+  "driver": "udp-status",
+  "model": "Makera CNC",
+  "options": {
+    "columns": 5,
+    "nameColumn": 1,
+    "addressColumn": 2,
+    "portColumn": 3,
+    "statusColumn": 5,
+    "timeout": 10
+  },
+  "panels": []
+}
