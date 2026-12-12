@@ -1,0 +1,162 @@
+"""Read-only Bambu LAN adapter. Never return raw MQTT payloads."""
+import hashlib
+import json
+import ssl
+import time
+from threading import Lock
+
+import paho.mqtt.client as mqtt
+
+
+def number(value, maximum=1000000):
+    try:
+        n = float(value)
+        return round(n, 1) if 0 <= n <= maximum else None
+    except (TypeError, ValueError):
+        return None
+
+
+def trays(ams, external):
+    result = []
+    for unit in ams.get("ams") or []:
+        uid = int(unit["id"])
+        for tray in unit.get("tray") or []:
+            slot = int(tray["id"])
+            result.append(material(tray, f"AMS {uid + 1} · {slot + 1}",
+                                   str(ams.get("tray_now")) == str(uid * 4 + slot)))
+    for index, tray in enumerate(external):
+        if tray and (tray.get("tray_type") or tray.get("tray_info_idx")):
+            result.append(material(tray, f"外置 {index + 1}",
+                                   str(ams.get("tray_now")) == "254" and str(tray.get("id",254)) == "254"))
+    return result
+
+
+def material(tray, label, active):
+    return dict(label=label, active=active, type=tray.get("tray_type") or None,
+                color=tray.get("tray_color") if tray.get("tray_color") != "00000000" else None,
+                remaining=number(tray.get("remain"), 100) if not label.startswith("外置") else None)
+
+
+def normalize(data, model=None):
+    temps = {}
+    for key in ("nozzle", "bed", "chamber"):
+        actual = number(data.get(key + "_temper"), 500)
+        target = number(data.get(key + "_target_temper"), 500)
+        if actual is not None or target is not None:
+            temps[key] = [actual, target]
+    chamber = data.get("device", {}).get("ctc", {}).get("info", {}).get("temp")
+    if "chamber" not in temps and isinstance(chamber, int) and chamber >= 0:
+        actual = number(chamber & 0xffff, 150)
+        if actual is not None:
+            temps["chamber"] = [actual, number(chamber >> 16, 150) if chamber >> 16 else None]
+    if model == "A1":
+        temps.pop("chamber", None)
+    errors = []
+    if data.get("print_error") not in (None, 0, "0"):
+        errors.append(f"打印错误 0x{int(data['print_error']):08X}")
+    for item in data.get("hms") or []:
+        errors.append(f"HMS {int(item['attr']):08X}-{int(item['code']):08X}")
+    state = data.get("gcode_state", "UNKNOWN")
+    if state == "FAILED":
+        errors.insert(0, "打印失败，请检查打印机")
+    return dict(state=state, task=data.get("subtask_name") or data.get("gcode_file"),
+                progress=number(data.get("mc_percent"), 100),
+                layer=number(data.get("layer_num")), layers=number(data.get("total_layer_num")),
+                minutes=number(data.get("mc_remaining_time")), temperatures=temps, errors=errors,
+                materials=trays(data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")]))
+
+
+class VerifiedClient(mqtt.Client):
+    # Bambu printer certificates identify the device by serial, not its DHCP address.
+    def _ssl_wrap_socket(self, sock):
+        tls = self.context.wrap_socket(sock, server_hostname=self.serial)
+        if self.pin and hashlib.sha256(tls.getpeercert(True)).hexdigest() != self.pin:
+            tls.close()
+            raise ssl.SSLError("Unexpected printer certificate")
+        return tls
+
+
+class Printer:
+    def __init__(self, config, ca):
+        self.info = {k: config[k] for k in ("id", "name")}
+        self.model = config.get("model", config["name"].split()[-1])
+        self.host = config["host"]
+        self.lock = Lock()
+        self.data = {}
+        self.updated = self.requested = 0
+        self.connected = False
+        c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2)
+        c.serial = config["serial"]
+        c.context = ssl.create_default_context(cafile=str(ca))
+        c.pin = config.get("certificate_sha256")
+        if c.pin:
+            # Older printer CAs omit keyUsage. Keep CA and serial checks and
+            # additionally require an independently verified leaf fingerprint.
+            c.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        c.tls_set_context(c.context)
+        c.username_pw_set("bblp", config["code"])
+        c.reconnect_delay_set(2, 60)
+        c.on_connect = self.connect
+        c.on_disconnect = self.disconnect
+        c.on_message = self.receive
+        c.on_subscribe = self.subscribed
+
+    def start(self):
+        self.client.connect_async(self.host, 8883, 30)
+        self.client.loop_start()
+
+    def stop(self):
+        self.client.disconnect()
+        self.client.loop_stop()
+
+    def connect(self, client, userdata, flags, reason, properties):
+        if not reason.is_failure:
+            client.subscribe(f"device/{client.serial}/report")
+
+    def disconnect(self, *args):
+        with self.lock:
+            self.connected = False
+
+    def subscribed(self, client, userdata, mid, reasons, props):
+        if not any(r.is_failure for r in reasons):
+            with self.lock:
+                self.data = {}
+                self.connected = True
+                self.refresh()
+
+    def refresh(self):
+        self.requested = time.time()
+        self.client.publish(f"device/{self.client.serial}/request",
+                            json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}))
+
+    def receive(self, client, userdata, msg):
+        try:
+            patch = json.loads(msg.payload).get("print")
+            if not isinstance(patch, dict) or not patch.keys() & {
+                "gcode_state", "ams", "mc_percent", "nozzle_temper", "bed_temper",
+                "hms", "print_error", "layer_num", "mc_remaining_time", "vir_slot"
+            }:
+                return
+            with self.lock:
+                previous = self.data
+                if patch.get("subtask_name") and patch["subtask_name"] != previous.get("subtask_name"):
+                    previous = {k:v for k,v in previous.items() if k not in
+                                ("mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "gcode_file")}
+                merged = previous | patch
+                if "ams" in patch:
+                    merged["ams"] = (self.data.get("ams") or {}) | patch["ams"]
+                normalize(merged)
+                self.data = merged
+                self.updated = time.time()
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return
+
+    def snapshot(self):
+        with self.lock:
+            now = time.time()
+            if self.connected and now - self.requested > 60:
+                self.refresh()
+            fresh = self.connected and now - self.updated < 45 and "gcode_state" in self.data
+            return self.info | normalize(self.data if fresh else {}, self.model) | dict(
+                online=fresh, updated=self.updated or None,
+                connection="live" if fresh else "stale" if self.connected else "offline")

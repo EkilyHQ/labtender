@@ -1,0 +1,23 @@
+{
+  "interface": "eth0",
+  "lan": "192.168.1.0/24",
+  "hosts": ["lab.local", "lab"],
+  "devices": [
+    {
+      "model": "A1",
+      "id": "a1",
+      "name": "Bambu Lab A1",
+      "host": "192.168.1.101",
+      "serial": "REPLACE_SERIAL_A",
+      "code": "REPLACE_CODE_A"
+    },
+    {
+      "model": "X2D",
+      "id": "x2d",
+      "name": "Bambu Lab X2D",
+      "host": "192.168.1.102",
+      "serial": "REPLACE_SERIAL_B",
+      "code": "REPLACE_CODE_B"
+    }
+  ]
+}
