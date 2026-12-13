@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .client import Dashboard, JobError
+from .client import Endpoint, JobError
 from .files import allowed_root
 
 
@@ -11,7 +11,7 @@ def connection_path():
     return Path.home() / ".local/share/labtender-mcp/connection.json"
 
 
-def save_connection(api: Dashboard, mode, roots):
+def save_connection(api: Endpoint, mode, roots):
     # The connection is local to this user, outside the plugin cache.
     target = connection_path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -49,7 +49,7 @@ def read_connection():
         roots = [allowed_root(r) for r in value["roots"]]
         if value["roots"] != [str(r) for r in roots]:
             raise ValueError
-        return Dashboard(value["url"]), value["mode"], roots
+        return Endpoint(value["url"]), value["mode"], roots
     except (ValueError, OSError):
         raise JobError("请运行 configure_labtender 连接看板") from None
 
@@ -93,9 +93,11 @@ def selection(answer):
     url = url.strip()
     if url.endswith("/#settings"):
         url = url[: -len("#settings")]
+    if url.rstrip("/").endswith("/mcp"):
+        url = url.rstrip("/")[:-4]
     if "://" not in url:
         url = "http://" + url.rstrip("/") + (":8080" if ":" not in url else "")
-    return Dashboard(url), MODES[name]
+    return Endpoint(url), MODES[name]
 
 
 def plugin_roots(mode):

@@ -27,7 +27,7 @@ npm test
 
 ## Raspberry Pi 部署
 
-在开发机构建前端，将 `dist/`、`templates/`、根目录所有 Python 模块、`requirements.txt`、`deploy/` 复制到 Pi 的 `~/.local/share/labtender/`。在 Pi 上执行以下步骤。为设备保留稳定的局域网地址。接入 Bambu 打印机时，确认其支持局域网 MQTT。
+在开发机构建前端，将 `dist/`、`templates/`、`agent_mcp/`、根目录所有 Python 模块、`requirements.txt`、`deploy/` 复制到 Pi 的 `~/.local/share/labtender/`。在 Pi 上执行以下步骤。为设备保留稳定的局域网地址。接入 Bambu 打印机时，确认其支持局域网 MQTT。
 
 ```sh
 cd ~/.local/share/labtender
@@ -185,13 +185,15 @@ Pi 使用已验证的打印机身份和现有访问码。A1 从隐式 FTPS 读�
 
 ## 智能体
 
-在 Codex 桌面端的插件来源中添加 GitHub 仓库 `EkilyHQ/labtender`，安装「Ekily Lab → Labtender」，然后运行「设置」。填写看板地址并选择权限即可。详见 [插件安装与权限](plugins/labtender/README.md)。本机安装不需要额外的 Pi 端口。
+在 Codex 桌面端的插件来源中添加 GitHub 仓库 `EkilyHQ/labtender`，安装「Ekily Lab → Labtender」，然后运行「设置」。填写看板地址并选择权限即可。详见 [插件安装与权限](plugins/labtender/README.md)。插件负责 Skill、连接配置和本机上传。MCP 服务运行在看板上，复用看板端口。
 
-在看板的「设置 → 智能体」里可以复制地址，或为 Codex CLI 和 Claude Code 下载[独立 MCP 服务](labtender-mcp/README.md)。默认只读。排队和开印需要看板已支持相应接口且当前网络已获管理权限。每次开印都要在客户端另行确认。
+在「设置 → 智能体」里可复制只读直连命令，或为 Codex CLI、Claude Code 下载本机上传工具。Streamable HTTP 地址为 `http://lab.local:8080/mcp`，请替换为实际看板地址。仅限可信局域网。排队和开印沿用看板管理权限，每次开印都须本人在客户端单独确认。升级 0.3.0 插件前先更新看板和依赖。详见 [MCP 部署与连接](labtender-mcp/README.md)。
+
+开启局域网管理也会开放任务预检、排队和打印接口。局域网内有管理权限的其他用户可以独立发起打印，插件里的权限选择只约束当前客户端。请仅在受信网络使用，并核对切片来源。上传照片会将原文件传至看板，由看板完成排版。
 
 ## 只读 API
 
-能访问看板的 Codex 环境可以直接用 HTTP 查询数据，例如 `curl -fsS http://lab.local:8080/api/v1/overview`。请将 lab.local 替换为已配置的主机名或 Pi 地址。目前没有内置 MCP 服务。
+能访问看板的 Codex 环境可以直接用 HTTP 查询数据，例如 `curl -fsS http://lab.local:8080/api/v1/overview`。请将 lab.local 替换为已配置的主机名或 Pi 地址。
 
 | GET | 响应 |
 | --- | --- |

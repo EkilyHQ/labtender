@@ -1,0 +1,692 @@
+"""Review and dispatch one immutable, device-bound plate, from history or an upload."""
+
+import asyncio
+import base64
+import io
+import zlib
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+import time
+import zipfile
+from dataclasses import dataclass
+from xml.etree import ElementTree as ET
+
+from fastapi import HTTPException, Request
+
+import jobs
+import new_jobs
+import photo_print
+from filament_catalog import MATERIAL_NAMES
+from photo import Photo
+from device_templates import runtime, supports
+from materials import color_fields, short_code
+from print_history import ACTIVE, QueueConflict
+from printers import Printer, normalize
+from telemetry import flags, integer, numeric
+
+EXPIRED = "设备、耗材或任务状态已变化，请重新检查"
+HOLD = "刚提交过打印请求，请先核对打印机，2 分钟内无法再次提交"
+BAD_SLICE = "无法核对切片的机型、盘号或耗材，请重新切片"
+PLATES = {
+    "Textured PEI Plate": "纹理 PEI 打印板",
+    "Smooth PEI Plate": "光面 PEI 打印板",
+    "High Temp Plate": "高温打印板",
+    "Cool Plate": "低温打印板",
+    "Engineering Plate": "工程打印板",
+    "Cool Plate SuperTack": "低温增粘打印板",
+}
+
+
+def capable(printer):
+    if not isinstance(printer, Printer):
+        return False
+    profile = runtime(printer)
+    return profile.files in ("ftps", "internal") and not supports(profile, "noFeeder")
+
+
+def matches_model(profile, plan):
+    return plan["model"].removeprefix("Bambu Lab ") == profile.model.removeprefix("Bambu Lab ")
+
+
+def valid_filename(profile, obj):
+    return profile.files != "internal" or bool(re.fullmatch(
+        r"[\w-][\w.-]{0,199}\.gcode\.3mf", obj.info["filename"]
+    ))
+
+
+def color_info(profile, value, code=None):
+    if not isinstance(value, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", value):
+        return dict(color=None)
+    rgba = value.lstrip("#").upper()
+    if rgba[6:] == "00":
+        return dict(color=None)
+    official = color_fields(dict(profile=profile, color=rgba[:6], colorCode=code))
+    return dict(color=rgba[:6], colorName=official.get("colorName"))
+
+
+def slice_plan(obj, *, uploaded=False):
+    """Use the archived plate's filament IDs, never the display order or current slot."""
+    plate = obj.info["plate"]
+    if type(plate) is not int or not 1 <= plate <= 9999 or obj.info["size"] > jobs.LIMIT:
+        raise ValueError
+    with zipfile.ZipFile(obj.buf) as z:
+        names = z.namelist()
+        if len(set(names)) != len(names) or not 0 < z.getinfo(obj.path).file_size <= 256 * 1024**2:
+            raise ValueError
+        raw = jobs.member(z, "Metadata/slice_info.config", 524288)
+        if b"<!" in raw:
+            raise ValueError
+        project = json.loads(jobs.member(z, "Metadata/project_settings.config", 2 * 1024**2))
+        # Verify the exact plate against the slicer's checksum as well as the archive SHA-256.
+        expected = jobs.member(z, obj.path + ".md5", 128).decode("ascii").strip().lower()
+        with z.open(obj.path) as gcode:
+            md5 = hashlib.md5(usedforsecurity=False)
+            header = gcode.read(256 * 1024)
+            md5.update(header)
+            while chunk := gcode.read(256 * 1024):
+                md5.update(chunk)
+        if md5.hexdigest() != expected:
+            raise ValueError
+    plates = []
+    for element in ET.fromstring(raw).findall(".//plate"):
+        fields = {m.get("key"): m.get("value") for m in element.findall("metadata")}
+        if fields.get("index") == str(plate):
+            plates.append((element, fields))
+    element, fields = plates[0]
+    if len(plates) != 1 or fields.get("outside", "false").lower() != "false":
+        raise ValueError
+    model = project["printer_model"]
+    bed = project["curr_bed_type"]
+    if not all(isinstance(s, str) and 0 < len(s.strip()) <= 80 for s in (model, bed)):
+        raise ValueError
+    diameters = [numeric(v, 0.1, 2) for v in fields["nozzle_diameters"].split(",")]
+    if (len(diameters) not in (1, 2) or None in diameters
+            or diameters != [numeric(v, 0.1, 2) for v in project["nozzle_diameter"]]):
+        raise ValueError
+    types = project["filament_type"]
+    if not isinstance(types, list) or not 1 <= len(types) <= 32:
+        raise ValueError
+    dual = len(diameters) == 2
+    physical = [int(v) for v in project["physical_extruder_map"]] if dual else [0]
+    if sorted(physical) != list(range(len(diameters))):
+        raise ValueError
+    maps = fields.get("filament_maps", "").split()
+    # The tool IDs in the plate start at one; MQTT addresses physical extruders.
+    nozzles = {tool: diameters[i] for i, tool in enumerate(physical)}
+    used = {}
+    for item in element.findall("filament"):
+        index = int(item.get("id")) - 1
+        kind = item.get("type", "").strip().upper()
+        if not 0 <= index < len(types) or index in used or not 0 < len(kind) <= 32:
+            raise ValueError
+        if types[index].strip().upper() != kind:
+            raise ValueError
+        logical = int(maps[index]) - 1 if dual else 0
+        if not 0 <= logical < len(physical):
+            raise ValueError
+        tool = physical[logical]
+        if (item.get("nozzle_diameter") is not None
+                and numeric(item.get("nozzle_diameter"), 0.1, 2) != nozzles[tool]):
+            raise ValueError
+        grams = numeric(item.get("used_g"), 0, 100000)
+        if grams is None:
+            raise ValueError
+        if grams == 0 and numeric(item.get("used_m"), 0, 100000) == 0:
+            continue
+        profile = item.get("tray_info_idx", "")
+        if uploaded and not re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", item.get("color", "")):
+            raise ValueError
+        used[index] = dict(index=index, type=kind, profile=profile, tool=tool,
+                           materialName=MATERIAL_NAMES.get(profile, kind),
+                           grams=grams, **color_info(profile, item.get("color")))
+    if not used or len(used) > 16:
+        raise ValueError
+    if uploaded:
+        new_jobs.check_metadata(project, fields, used, header)
+    return dict(model=model, bed=PLATES.get(bed, bed), nozzles=nozzles,
+                count=len(types), filaments=[used[i] for i in sorted(used)])
+
+
+def load_slice(history, record, device, entry=None, document=None, plate=None):
+    try:
+        if document is not None:
+            if plate not in document.plates:
+                raise HTTPException(400, "请选择文件中已切片的打印盘")
+            obj = jobs.Archive(io.BytesIO(document.data), document.name, plate)
+        elif record is None:
+            obj = history.queued_upload(device, entry)
+        else:
+            obj = history.archived(record, device=device)
+        return obj, slice_plan(obj, uploaded=record is None)
+    except (KeyError, IndexError):
+        raise HTTPException(409, BAD_SLICE) from None
+    except LookupError:
+        raise HTTPException(404, "找不到这台设备已结束的归档任务") from None
+    except sqlite3.Error:
+        raise HTTPException(503, "无法读取打印记录，请稍后再试") from None
+    except (ValueError, TypeError, AttributeError, OSError, RuntimeError, OverflowError,
+            EOFError, zlib.error, ET.ParseError, zipfile.BadZipFile):
+        raise HTTPException(409, BAD_SLICE) from None
+
+
+def supplies(data, profile):
+    """Normal AMS slots plus the X2D's explicitly configured external holders."""
+    dual = supports(profile, "dual")
+    ams = data.get("ams") or {}
+    present = flags(ams.get("tray_exist_bits"))
+    reading = flags(ams.get("tray_reading_bits", "0"))
+    slots, identities = {}, []
+
+    def add(slot, label, tray, tool):
+        kind = (tray.get("tray_type") or "").strip().upper()
+        if not kind or len(kind) > 32 or tool not in (0, 1):
+            return
+        if slot in slots:
+            raise ValueError
+        code = tray.get("tray_info_idx") or ""
+        info = color_info(code, tray.get("tray_color"), short_code(code, tray.get("tray_id_name")))
+        slots[slot] = dict(id=slot, label=label, type=kind, profile=code, tool=tool, **info)
+        # Do not retain or return a spool's private identifiers.
+        identities.append((slot, tray.get("tag_uid"), tray.get("tray_uuid"), tray.get("tray_color")))
+
+    for unit in ams.get("ams") or []:
+        uid = integer(unit.get("id"), 3)
+        if uid is None or present is None or reading is None:
+            continue
+        tool = 0
+        if dual:
+            info = flags(unit.get("info"))
+            if info is None:
+                continue
+            tool = (info >> 8) & 15
+        for tray in unit.get("tray") or []:
+            pos = integer(tray.get("id"), 3)
+            if pos is None:
+                continue
+            slot = uid * 4 + pos
+            if not present & (1 << slot) or reading & (1 << slot):
+                continue
+            kind = "AMS Lite" if supports(profile, "amsLite") else "AMS"
+            add(slot, f"{kind} {uid + 1} · {pos + 1}", tray, tool)
+    if dual:
+        for tray in data.get("vir_slot") or []:
+            slot = integer(tray.get("id"), 255)
+            if slot in (254, 255):
+                add(slot, f"外置 {slot - 253}", tray, 255 - slot)
+    stamp = hashlib.sha256(json.dumps([slots, identities], sort_keys=True).encode()).digest()
+    return slots, stamp
+
+
+def inspect_locked(printer, plan):
+    """Caller holds the printer lock, including across the final check and publish."""
+    data = printer.data
+    profile = runtime(printer)
+    reasons = []
+    now = time.time()
+    fresh = (printer.connected and printer.client.verified
+             and 0 <= now - printer.updated < 45
+             and 0 <= now - printer.state_updated < 45 and "gcode_state" in data)
+    if not fresh:
+        reasons.append("打印机离线或状态已过期，请连接后重新检查")
+        data = {}
+    snapshot = normalize(data, profile)
+    readings = snapshot["readings"]
+    dual = supports(profile, "dual")
+    if not matches_model(profile, plan):
+        reasons.append("切片机型与打印机不符，请重新切片")
+    if fresh:
+        if snapshot["state"] in ACTIVE:
+            reasons.append("打印机正在执行任务，暂时无法立即开印")
+        elif snapshot["state"] not in {"IDLE", "FINISH", "CANCELLED"} or snapshot["errors"]:
+            reasons.append("请先在打印机上处理异常并确认设备已空闲")
+        if data.get("upgrade_state", {}).get("status") not in (None, "IDLE", "SUCCESS"):
+            reasons.append("请确认打印机已完成固件更新")
+        if (integer(data.get("ams_status", 0)) is None
+                or int(data.get("ams_status", 0)) >> 8 not in (0, 3)
+                or readings.get("rfid") == "读取中"):
+            reasons.append("供料系统正忙，请稍后重新检查")
+        if profile.files == "ftps" and data.get("sdcard") is not True:
+            reasons.append("未检测到打印机存储卡，请检查后再试")
+        current = {n["index"] if dual else 0: n["diameter"] for n in readings["nozzles"]}
+        if (len(current) != len(readings["nozzles"]) or set(current) != set(plan["nozzles"])
+                or None in current.values() or len(current) != (2 if dual else 1)):
+            reasons.append("无法核对所有喷嘴的直径，请检查设备和切片设置")
+        else:
+            for tool, required in plan["nozzles"].items():
+                if current[tool] != required:
+                    label = f"喷嘴 {tool + 1}" if dual else "喷嘴"
+                    reasons.append(f"{label}当前为 {current[tool]:g} mm，切片需要 {required:g} mm，请更换喷嘴或重新切片")
+    slots, spool_stamp = supplies(data, profile)
+    rows, taken = [], set()
+    for item in plan["filaments"]:
+        choices = [s for s in slots.values() if s["type"] == item["type"] and s["tool"] == item["tool"]]
+        if fresh and not choices:
+            tool = f"喷嘴 {item['tool'] + 1} " if dual else ""
+            reasons.append(f"{tool}未找到可用的 {item['type']} 耗材")
+        # A different color always requires a deliberate choice.
+        match = next((s["id"] for s in choices
+                      if item["color"] and s["color"] == item["color"] and s["id"] not in taken
+                      and (not item["profile"] or s["profile"] == item["profile"])), None)
+        if match is not None:
+            taken.add(match)
+        rows.append(item | dict(choices=choices, suggested=match))
+    stamp = (printer.job_generation, printer.host, printer.client.serial, printer.info["name"],
+             profile, spool_stamp, tuple((n["index"], n["material"], n["diameter"])
+                                         for n in readings["nozzles"]))
+    return rows, list(dict.fromkeys(reasons)), stamp
+
+
+def inspect(printer, plan):
+    try:
+        return inspect_locked(printer, plan)
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        raise HTTPException(409, "设备上报不完整，无法核对喷嘴和耗材") from None
+
+
+def transfer(printer, obj, *, uploaded=False):
+    if runtime(printer).files == "internal":
+        if uploaded:
+            try:
+                name = jobs.upload_internal(printer, obj)
+            except Exception:
+                raise HTTPException(502, "机内上传或回读校验失败，未启动打印。请检查连接、权限和存储空间") from None
+            return name, "file:///userdata/model/history/" + name
+        # Historical reprints still require the byte-identical original.
+        name = obj.info["filename"]
+        try:
+            copy = jobs.fetch(printer, name, obj.info["plate"])
+            if copy.info["sha256"] != obj.info["sha256"]:
+                raise ValueError
+        except Exception:
+            raise HTTPException(409, "机内原文件缺失或与归档不符，未启动打印。可下载原文件后使用切片软件发送") from None
+        # A history start references the on-machine path, not the transient upload cache.
+        return name, "file:///userdata/model/history/" + name
+    try:
+        name = jobs.upload_copy(printer, obj)
+    except Exception:
+        raise HTTPException(502, "传输或回读校验失败，未启动打印。请检查连接和存储卡") from None
+    return name, "file:///sdcard/" + name
+
+
+def command_for(plan, slots, path, name, url, sequence):
+    flat = [-1] * plan["count"]
+    mapping = [dict(ams_id=255, slot_id=255) for _ in flat]
+    for item, slot in zip(plan["filaments"], slots, strict=True):
+        pos = item["index"]
+        if slot in (254, 255):
+            mapping[pos] = dict(ams_id=slot, slot_id=0)
+        else:
+            flat[pos] = slot
+            mapping[pos] = dict(ams_id=slot // 4, slot_id=slot % 4)
+    return dict(
+        sequence_id=sequence, command="project_file", param=path, url=url,
+        file=name, md5="", subtask_name=name.removesuffix(".gcode.3mf"),
+        profile_id="0", project_id="0", subtask_id="0", task_id="0",
+        bed_type="auto", bed_leveling=True, flow_cali=True, vibration_cali=True,
+        layer_inspect=True, timelapse=False, use_ams=any(x >= 0 for x in flat),
+        ams_mapping=flat, ams_mapping2=mapping,
+    )
+
+
+@dataclass(frozen=True)
+class Ticket:
+    record: int | None
+    printer: Printer
+    digest: str
+    plate: int
+    filename: str
+    stamp: tuple
+    expires: float
+    entry: int | None = None
+    upload: str | None = None
+
+
+class Reprints:
+    """Queue entries carry no authority to start. Each launch needs a fresh ticket."""
+
+    def __init__(self, history, printers, lock):
+        self.history = history
+        self.printers = printers
+        self.lock = lock
+        self.tickets = {}
+        self.uploads = new_jobs.Uploads()
+        self.busy = set()
+        self.readers = asyncio.Semaphore(2)
+
+    def device(self, device):
+        if self.lock.locked() or device in self.busy:
+            raise HTTPException(409, "正在处理另一项操作，请稍后重新检查")
+        printer = next((p for p in self.printers if p.info["id"] == device), None)
+        if printer is None:
+            raise HTTPException(404, "找不到目标设备")
+        return printer
+
+    def check_device(self, device):
+        if not self.history or self.history.error:
+            raise HTTPException(503, "历史记录暂不可用")
+        printer = self.device(device)
+        if not capable(printer):
+            raise HTTPException(404, "当前设备不支持打印任务")
+        return printer
+
+    @staticmethod
+    def queueable(p, obj, plan):
+        profile = runtime(p)
+        return matches_model(profile, plan) and valid_filename(profile, obj)
+
+    async def read_plate(self, printer, record, entry, upload, plate):
+        doc = self.uploads.get(upload, printer) if upload else None
+        return await asyncio.to_thread(load_slice, self.history, record, printer.info["id"],
+                                       entry, doc, plate)
+
+    async def edit_queue(self, device, revision, *, record=None, entry=None, position=None,
+                         upload=None, plate=None):
+        printer = self.check_device(device)
+        add = None
+        if record is not None or upload:
+            async with self.readers:
+                obj, plan = await self.read_plate(printer, record, None, upload, plate)
+            if not self.queueable(printer, obj, plan):
+                raise HTTPException(409, "归档文件与设备不匹配，无法加入队列")
+            seconds = obj.info.get("seconds")
+            task = obj.info["filename"].removesuffix(".gcode.3mf")
+            if upload:
+                task = task.removesuffix("-" + obj.info["sha256"][:8])
+            add = dict(record=record, task=task,
+                       plate=obj.info["plate"], seconds=seconds if seconds and seconds > 0 else None)
+        if self.check_device(device) is not printer:
+            raise HTTPException(409, EXPIRED)
+        async with self.lock:
+            if upload:
+                self.uploads.get(upload, printer)
+            result = await asyncio.to_thread(self.history.edit_queue, device, revision, add=add,
+                                             entry=entry, position=position, upload=obj if upload else None)
+            if upload:
+                self.uploads.remove(upload)
+            return result
+
+    async def prepare(self, device, record=None, entry=None, upload=None, plate=None):
+        p = self.check_device(device)
+        async with self.readers:
+            if entry is not None:
+                await asyncio.to_thread(self.history.check_first, device, entry, record)
+            obj, plan = await self.read_plate(p, record, entry, upload, plate)
+            pending = await asyncio.to_thread(self.history.reprint_pending, device)
+        if self.check_device(device) is not p:
+            raise HTTPException(409, EXPIRED)
+        with p.lock:
+            rows, reasons, stamp = inspect(p, plan)
+        if pending:
+            reasons.append(HOLD)
+        if not valid_filename(runtime(p), obj):
+            reasons.append("机内文件名无法安全识别，请下载原文件后使用切片软件发送")
+        token = None
+        if upload:
+            self.uploads.get(upload, p)
+            self.tickets = {k: v for k, v in self.tickets.items() if v.upload != upload}
+        if not reasons:
+            now = time.monotonic()
+            self.tickets = {k: v for k, v in self.tickets.items() if v.expires > now}
+            if len(self.tickets) >= 64:
+                self.tickets.pop(next(iter(self.tickets)))
+            token = secrets.token_urlsafe(32)
+            self.tickets[token] = Ticket(record, p, obj.info["sha256"], obj.info["plate"],
+                                         obj.info["filename"], stamp, now + 180, entry, upload)
+        image = None
+        if record is None and obj.cover:
+            image = "data:image/png;base64," + base64.b64encode(obj.cover).decode("ascii")
+        return dict(token=token, reasons=reasons, printer=p.info["name"], bed=plan["bed"],
+                    model=plan["model"], image=image,
+                    canQueue=entry is None and self.queueable(p, obj, plan),
+                    nozzles=[v for _, v in sorted(plan["nozzles"].items())],
+                    filename=obj.info["filename"], plate=obj.info["plate"], cover=obj.info["cover"],
+                    seconds=obj.info.get("seconds"), grams=obj.info.get("grams"),
+                    storage=runtime(p).files, filaments=rows)
+
+    def recheck(self, ticket, device, plan, slots):
+        p = ticket.printer
+        if (time.monotonic() >= ticket.expires or p not in self.printers
+                or p.info["id"] != device or self.history.error):
+            raise HTTPException(409, EXPIRED)
+        rows, reasons, stamp = inspect(p, plan)
+        if reasons or stamp != ticket.stamp:
+            raise HTTPException(409, EXPIRED)
+        if len(slots) != len(rows) or any(
+            slot not in {c["id"] for c in row["choices"]} for row, slot in zip(rows, slots)
+        ):
+            raise HTTPException(409, "所选耗材与切片材质或喷嘴不符，请重新选择")
+
+    async def start(self, token, slots):
+        ticket = self.tickets.pop(token, None)
+        if not ticket or time.monotonic() >= ticket.expires:
+            raise HTTPException(409, "确认已失效，请重新检查")
+        p = ticket.printer
+        device = p.info["id"]
+        if self.check_device(device) is not p:
+            raise HTTPException(409, EXPIRED)
+        self.busy.add(device)
+        # Invalidate other tabs' confirmations before the first await.
+        self.tickets = {k: v for k, v in self.tickets.items() if v.printer is not p}
+        try:
+            if ticket.entry is not None:
+                await asyncio.to_thread(self.history.check_first, device, ticket.entry, ticket.record)
+            async with self.readers:
+                obj, plan = await self.read_plate(p, ticket.record, ticket.entry, ticket.upload,
+                                                  ticket.plate)
+            if (obj.info["sha256"] != ticket.digest or obj.info["plate"] != ticket.plate
+                    or obj.info["filename"] != ticket.filename):
+                raise HTTPException(409, EXPIRED)
+            if await asyncio.to_thread(self.history.reprint_pending, device):
+                raise HTTPException(409, HOLD)
+            with p.lock:
+                self.recheck(ticket, device, plan, slots)
+            name, url = await asyncio.to_thread(transfer, p, obj, uploaded=ticket.record is None)
+            await self.refresh_if_needed(ticket, device, plan, slots)
+            if self.lock.locked():
+                raise HTTPException(409, EXPIRED)
+            async with self.lock:
+                with p.lock:
+                    self.recheck(ticket, device, plan, slots)
+                sequence = str(secrets.randbelow(900000000) + 100000000)
+                command = command_for(plan, slots, obj.path, name, url, sequence)
+                receipt = dict(sequence=sequence, status="sent")
+                if not await asyncio.to_thread(self.history.reserve_reprint, device,
+                                               ticket.entry, ticket.record):
+                    raise HTTPException(409, HOLD)
+                try:
+                    with p.lock:
+                        self.recheck(ticket, device, plan, slots)
+                        if time.time() - p.state_updated >= 5:
+                            raise HTTPException(409, EXPIRED)
+                        if ticket.upload:
+                            self.uploads.remove(ticket.upload)
+                        if ticket.record is None:
+                            p.job.remember_upload(obj, name)
+                        p.dispatch = receipt
+                        try:
+                            sent = p.client.publish(f"device/{p.client.serial}/request",
+                                                    json.dumps({"print": command}), qos=0, retain=False)
+                            sent_ok = sent.rc == 0
+                        except Exception:
+                            sent_ok = False
+                except HTTPException:
+                    if ticket.entry is not None:
+                        await asyncio.to_thread(self.history.resolve_reprint, device,
+                                                ticket.entry, "rejected")
+                    raise
+            status = await self.observe(p, receipt, command["subtask_name"]) if sent_ok else "uncertain"
+            if ticket.record is None and status == "rejected":
+                p.job.submitted = None
+            result = dict(status=status)
+            if ticket.entry is not None:
+                try:
+                    result["queue"] = await asyncio.to_thread(self.history.resolve_reprint, device,
+                                                              ticket.entry, status)
+                except sqlite3.Error:
+                    # Never report "not started" after publishing.
+                    result["queueError"] = True
+            return result
+        finally:
+            self.busy.discard(device)
+
+    async def refresh_if_needed(self, ticket, device, plan, slots):
+        # Long transfers must not rely on a pre-upload idle report. Only request
+        # fresh telemetry, never retry the start command.
+        p = ticket.printer
+        with p.lock:
+            self.recheck(ticket, device, plan, slots)
+            if time.time() - p.state_updated < 3:
+                return
+            requested = time.time()
+            try:
+                p.refresh()
+            except (RuntimeError, OSError):
+                raise HTTPException(409, EXPIRED) from None
+        for _ in range(50):
+            await asyncio.sleep(0.2)
+            with p.lock:
+                if p.state_updated >= requested:
+                    return
+                if not p.connected:
+                    break
+        raise HTTPException(409, "未收到最新设备状态，未启动打印，请重新检查")
+
+    @staticmethod
+    async def observe(p, receipt, task):
+        for _ in range(40):
+            with p.lock:
+                if receipt["status"] == "rejected":
+                    return "rejected"
+                if p.data.get("subtask_name") == task and p.data.get("gcode_state") in ACTIVE:
+                    return "started"
+                if receipt["status"] == "accepted":
+                    return "accepted"
+                if not p.connected:
+                    break
+            await asyncio.sleep(0.2)
+        return "uncertain"
+
+
+def register(admin, printers, history, lock, demo):
+    service = Reprints(history, printers, lock)
+
+    async def body(req, *shapes):
+        if demo:
+            raise HTTPException(403, "模拟模式不发送打印任务")
+        raw = bytearray()
+        async for block in req.stream():
+            if len(raw) + len(block) > 2048:
+                raise HTTPException(413, "请求过大")
+            raw.extend(block)
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict) or data.keys() not in shapes:
+            raise HTTPException(400, "打印请求格式有误")
+        return data
+
+    def valid_id(n):
+        return type(n) is int and 0 < n < 2**63
+
+    def valid_upload(data):
+        return (isinstance(data.get("upload"), str) and 0 < len(data["upload"]) <= 64
+                and valid_id(data.get("plate")) and data["plate"] <= 9999)
+
+    @admin.post("/manage/jobs/upload")
+    async def upload(req: Request, device: str, media: str = ""):
+        if demo:
+            raise HTTPException(403, "模拟模式不接收文件")
+        printer = service.device(device)
+        photo = isinstance(printer, Photo)
+        if not photo:
+            service.check_device(device)
+        if service.readers.locked():
+            raise HTTPException(409, "正在读取其他文件，请稍后再试")
+        async with service.readers:
+            raw = await new_jobs.read_upload(req, photo_print.LIMIT if photo else jobs.LIMIT)
+            if photo:
+                doc = await asyncio.to_thread(photo_print.prepare, printer, raw, media)
+                info = dict(media=doc.media)
+            else:
+                doc, model = await asyncio.to_thread(new_jobs.inspect_file, printer, raw,
+                                                     req.headers.get("x-labtender-filename", ""))
+                info = dict(model=model, plates=doc.plates)
+            if service.device(device) is not printer:
+                raise HTTPException(409, EXPIRED)
+            return dict(upload=service.uploads.put(doc), **info)
+
+    @admin.post("/manage/jobs/discard")
+    async def discard(req: Request):
+        data = await body(req, {"upload"})
+        if not isinstance(data["upload"], str):
+            raise HTTPException(400, "文件编号无效")
+        service.uploads.remove(data["upload"])
+        return {"ok": True}
+
+    @admin.post("/manage/jobs/photo/start", status_code=202)
+    async def print_photo(req: Request):
+        data = await body(req, {"device", "upload", "confirmed"})
+        device, key = data["device"], data["upload"]
+        if (data["confirmed"] is not True or not isinstance(device, str) or not isinstance(key, str)):
+            raise HTTPException(400, "请先确认照片和相纸")
+        printer = service.device(device)
+        if not isinstance(printer, Photo):
+            raise HTTPException(404, "请选择照片打印机")
+        doc = service.uploads.get(key, printer)
+        service.uploads.remove(key)
+        async with lock:
+            if printer not in printers:
+                raise HTTPException(409, EXPIRED)
+            return await asyncio.to_thread(photo_print.start, doc)
+
+    @admin.post("/manage/reprint/queue")
+    async def edit_queue(req: Request):
+        base = {"device", "revision"}
+        data = await body(req, base | {"record"}, base | {"entry"}, base | {"entry", "position"},
+                          base | {"upload", "plate"})
+        if (not isinstance(data["device"], str) or type(data["revision"]) is not int
+                or not 0 <= data["revision"] < 2**63 - 1
+                or not (valid_id(data.get("record", data.get("entry"))) or valid_upload(data))
+                or ("position" in data and type(data["position"]) is not int)):
+            raise HTTPException(400, "队列请求格式有误")
+        try:
+            return await service.edit_queue(**data)
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "无法更新打印队列") from None
+
+    @admin.post("/manage/reprint/prepare")
+    async def prepare(req: Request):
+        data = await body(req, {"device", "record"}, {"device", "record", "entry"},
+                          {"device", "upload", "plate"})
+        if (not isinstance(data["device"], str)
+                or not (valid_id(data.get("record")) or valid_upload(data)
+                        or ("entry" in data and data["record"] is None))
+                or ("entry" in data and not valid_id(data["entry"]))):
+            raise HTTPException(400, "请选择有效的切片任务")
+        try:
+            return await service.prepare(**data)
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "无法核对打印记录，请稍后再试") from None
+
+    @admin.post("/manage/reprint/start", status_code=202)
+    async def start(req: Request):
+        data = await body(req, {"token", "slots", "confirmed"})
+        slots = data["slots"]
+        if (data["confirmed"] is not True or not isinstance(data["token"], str)
+                or not isinstance(slots, list) or not 1 <= len(slots) <= 16
+                or any(type(n) is not int or not 0 <= n <= 255 for n in slots)):
+            raise HTTPException(400, "请确认打印板已清空、耗材槽位正确")
+        try:
+            return await service.start(data["token"], slots)
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "无法写入打印记录，未启动打印") from None

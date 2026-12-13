@@ -1,4 +1,4 @@
-"""Read-only IPP status and job monitoring with template-pinned identity."""
+"""IPP status and job monitoring with template-pinned identity."""
 
 import hashlib
 import ipaddress
@@ -8,12 +8,24 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from xml.parsers.expat import ExpatError
 
 from device_templates import BUILTINS
 
 DEFAULT = BUILTINS["princiao-smart-2-pro"]
 MODEL = DEFAULT["model"]
+
+
+def printer_uuid(value):
+    """Canonicalize the IPP URI and DNS-SD TXT forms without accepting placeholders."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower().removeprefix("urn:uuid:")
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32}", value):
+        return None
+    key = uuid.UUID(value)
+    return str(key) if key.int not in (0, 2**128 - 1) else None
 
 
 def parse(output, model=MODEL, options=None):
@@ -131,6 +143,9 @@ class Photo:
             id=row["id"], name=row["name"], model=row.get("model", MODEL), kind="photo"
         )
         self.host = ipaddress.IPv4Address(row["host"])
+        self.ipp_uuid = printer_uuid(row.get("ipp_uuid"))
+        if "ipp_uuid" in row and not self.ipp_uuid:
+            raise ValueError("Invalid saved printer UUID")
         self.ending = threading.Event()
         self.worker = threading.Thread(target=self.poll, daemon=True)
         self.latest = (None, None)
@@ -149,26 +164,37 @@ class Photo:
         self.ending.set()
         self.worker.join(timeout=8)
 
+    def read_status(self):
+        result = subprocess.run(
+            [
+                "/usr/bin/ipptool",
+                "-T",
+                "5",
+                "-tv",
+                f"ipp://{self.host}:631/ipp/print",
+                "/usr/share/cups/ipptool/get-printer-attributes.test",
+            ],
+            capture_output=True,
+            timeout=7,
+            check=True,
+            encoding="utf8",
+            errors="replace",
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        values = parse(result.stdout, self.info["model"], self.options)
+        # Check the pinned identity on every poll, even at the old IP.
+        # Never request a different unit's job history after a DHCP change.
+        ids = re.findall(r"^\s*printer-uuid \(uri\) = ([^\r\n]*)", result.stdout, re.M)
+        uid = printer_uuid(ids[0]) if len(ids) == 1 else None
+        if self.ipp_uuid and self.ipp_uuid != uid:
+            raise ValueError("Printer UUID mismatch")
+        return values, uid, result.stdout
+
     def poll(self):
         while not self.ending.is_set():
             try:
-                result = subprocess.run(
-                    [
-                        "/usr/bin/ipptool",
-                        "-T",
-                        "5",
-                        "-tv",
-                        f"ipp://{self.host}:631/ipp/print",
-                        "/usr/share/cups/ipptool/get-printer-attributes.test",
-                    ],
-                    capture_output=True,
-                    timeout=7,
-                    check=True,
-                    encoding="utf8",
-                    errors="replace",
-                    env={**os.environ, "LC_ALL": "C"},
-                )
-                values = parse(result.stdout, self.info["model"], self.options)
+                values, uid, _ = self.read_status()
+                self.ipp_uuid = uid
                 if self.ending.is_set():
                     break
                 if self.options["jobs"]:

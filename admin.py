@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import nodes
+import reprint
 from branding import DEFAULT, changed
 from device_adapters import DRIVERS, adapter, bind
 from device_templates import (
@@ -139,6 +140,7 @@ def management(
     dashboard_access=None,
     identity=None,
     directory=None,
+    history=None,
 ):
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = asyncio.Lock()
@@ -159,7 +161,9 @@ def management(
         if req.method != "GET" and (
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
-            or req.headers.get("content-type") != "application/json"
+            or req.headers.get("content-type") != (
+                "application/octet-stream" if req.url.path == "/manage/jobs/upload" else "application/json"
+            )
         ):
             return Response(status_code=403)
         res = await call_next(req)
@@ -365,6 +369,8 @@ def management(
                 raise HTTPException(400, "模板或示例 JSON 格式有误") from None
             except OSError:
                 raise HTTPException(503, "无法保存，原模板已保留") from None
+
+    reprint.register(admin, printers, history, lock, demo)
 
     @admin.post("/manage/light", status_code=202)
     async def chamber_light(req: Request):

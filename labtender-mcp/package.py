@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-MODULES = ("__init__", "__main__", "client", "connection", "files", "jobs", "schemas", "server", "stdio")
+MODULES = ("__init__", "__main__", "client", "connection", "files", "bridge", "stdio")
 
 # Only these non-Python files may enter the package. In particular, no local
 # dashboard address, device data, credentials, test workspaces or plugin cache.

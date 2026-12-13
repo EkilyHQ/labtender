@@ -1,3 +1,3 @@
-"""Local Labtender MCP integration. Importing this package never contacts a device."""
+"""Labtender connection and upload bridge. Importing this package never contacts a device."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

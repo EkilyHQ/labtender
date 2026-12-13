@@ -1,0 +1,173 @@
+"""Short-lived uploads. Unconfirmed documents stay in this collector's memory."""
+import asyncio
+import hashlib
+import io
+import json
+import re
+import secrets
+import stat
+import time
+import zipfile
+import zlib
+from dataclasses import dataclass
+from urllib.parse import unquote
+from xml.etree import ElementTree as ET
+
+from fastapi import HTTPException
+
+import jobs
+from device_templates import runtime, supports
+
+BAD_UPLOAD = "无法核对切片，请从切片软件导出已切片的 3MF 文件"
+STALE = "文件已过期或设备已变化，请重新选择文件"
+LIMIT = 64 * 1024**2
+TTL = 600
+
+
+async def read_upload(req, limit):
+    size = req.headers.get("content-length")
+    if size is not None and (not size.isdecimal() or len(size) > 10 or int(size) > limit):
+        raise HTTPException(413, f"文件不能超过 {limit // 1024**2} MiB")
+    buf = bytearray()
+    try:
+        async with asyncio.timeout(60):
+            async for chunk in req.stream():
+                if len(buf) + len(chunk) > limit:
+                    raise HTTPException(413, f"文件不能超过 {limit // 1024**2} MiB")
+                buf.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "上传超时，请重新选择文件") from None
+    if not buf:
+        raise HTTPException(400, "文件为空")
+    return bytes(buf)
+
+
+@dataclass(frozen=True)
+class Document:
+    printer: object
+    data: bytes
+    name: str
+    plates: tuple = ()
+    media: str = ""
+    identity: tuple = ()
+
+
+class Uploads:
+    def __init__(self):
+        self.items = {}
+
+    def put(self, document):
+        if (len(self.items) >= 8 or len(document.data) +
+                sum(len(doc.data) for doc, _ in self.items.values()) > LIMIT):
+            raise HTTPException(409, "暂存空间已满，请关闭其他上传窗口或稍后再试")
+        key = secrets.token_urlsafe(32)
+        self.items[key] = (document, time.monotonic() + TTL)
+        asyncio.get_running_loop().call_later(TTL, self.remove, key)
+        return key
+
+    def get(self, key, printer):
+        item = self.items.get(key)
+        if not item or item[0].printer is not printer or time.monotonic() >= item[1]:
+            raise HTTPException(409, STALE)
+        return item[0]
+
+    def remove(self, key):
+        self.items.pop(key, None)
+
+
+def inspect_file(printer, data, filename):
+    """Index only complete plate names. Never extract the uploaded ZIP to disk."""
+    try:
+        stem = unquote(filename, errors="strict").strip()
+        if not re.fullmatch(r".+\.3mf", stem, re.I):
+            raise HTTPException(400, "请选择已切片的 .3mf 文件")
+        jobs.filename(stem)
+        stem = re.sub(r"(?:\.gcode)?\.3mf$", "", stem, flags=re.I)
+        digest = hashlib.sha256(data).hexdigest()[:8]
+        stem = re.sub(r"-" + digest + r"$", "", stem, flags=re.I)
+        stem = re.sub(r"[^\w.-]+", "_", stem).strip(".-")[:100] or "Print"
+        name = f"{stem}-{digest}.gcode.3mf"
+        if not data.startswith(b"PK\x03\x04"):
+            raise ValueError
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            members = z.infolist()
+            if (len(members) > 2048 or sum(m.file_size for m in members) > 512 * 1024**2
+                    or len({m.filename.casefold() for m in members}) != len(members)):
+                raise ValueError
+            for m in members:
+                if (m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                        or m.flag_bits & 1 or stat.S_ISLNK(m.external_attr >> 16)
+                        or m.orig_filename != m.filename or len(m.filename) > 512
+                        or "\\" in m.filename or ":" in m.filename or not m.filename.isprintable()
+                        or any(part in ("", ".", "..") for part in m.filename.rstrip("/").split("/"))):
+                    raise ValueError
+            plates = sorted(int(match[1]) for path in z.namelist()
+                            if (match := re.fullmatch(r"Metadata/plate_([1-9]\d{0,3})\.gcode", path))
+                            and path + ".md5" in z.NameToInfo)
+            if not plates:
+                raise HTTPException(400, "没有找到已切片并带校验码的打印盘，请先切片并导出 G-code 3MF")
+            if len(plates) > 64:
+                raise ValueError
+            xml = jobs.member(z, "Metadata/slice_info.config", 524288).decode("utf-8-sig")
+            if "<!" in xml or "\0" in xml:
+                raise ValueError
+            ET.fromstring(xml)
+            project = json.loads(jobs.member(z, "Metadata/project_settings.config", 2 * 1024**2))
+            model = project["printer_model"]
+            if not isinstance(model, str) or not 0 < len(model) <= 80 or not model.isprintable():
+                raise ValueError
+        profile = runtime(printer)
+        if model.removeprefix("Bambu Lab ") != profile.model.removeprefix("Bambu Lab "):
+            raise HTTPException(409, f"此文件为 {model} 切片，当前设备为 {profile.model}。请切换设备或重新切片")
+        if len(project["nozzle_diameter"]) != (2 if supports(profile, "dual") else 1):
+            raise HTTPException(409, "切片喷嘴数量与目标机型不符")
+        return Document(printer, data, name, tuple(plates)), model
+    except HTTPException:
+        raise
+    except (LookupError, ArithmeticError, AttributeError, TypeError, RuntimeError, ValueError,
+            OSError, EOFError, zlib.error, ET.ParseError, zipfile.BadZipFile):
+        raise HTTPException(400, BAD_UPLOAD) from None
+
+
+def check_metadata(project, fields, used, header):
+    """Reject conflicting slicer settings, including in the selected G-code header."""
+    values = {}
+    for key, value in re.findall(
+        rb"^;[ \t]+(\w+)[ \t]*=[ \t]*([^\r\n]*)", header, re.M
+    ):
+        key = key.decode("ascii")
+        if key not in {"printer_model", "curr_bed_type", "filament_type", "filament_ids",
+                       "filament_colour", "nozzle_diameter", "physical_extruder_map", "filament_map"}:
+            continue
+        value = value.decode().strip()
+        if values.setdefault(key, value) != value:
+            raise ValueError
+    for key in ("printer_model", "curr_bed_type"):
+        if key in values and values[key] != project[key]:
+            raise ValueError
+    for key in ("nozzle_diameter", "physical_extruder_map"):
+        if key in values and [float(v) for v in values[key].split(",")] != [
+            float(v) for v in project[key]
+        ]:
+            raise ValueError
+    for index, item in used.items():
+        if not item["profile"] or len(item["profile"]) > 64:
+            raise ValueError
+        for key in ("filament_type", "filament_ids", "filament_colour"):
+            source = project.get(key)
+            if not isinstance(source, list):
+                raise ValueError
+            required = source[index].strip().upper()
+            if key in values and values[key].split(";")[index].strip().upper() != required:
+                raise ValueError
+            if key == "filament_ids" and required != item["profile"].upper():
+                raise ValueError
+            if key == "filament_colour" and (
+                not re.fullmatch(r"#[A-F0-9]{6}(?:[A-F0-9]{2})?", required)
+                or (item["color"] and required[1:7] != item["color"])
+            ):
+                raise ValueError
+        if "filament_map" in values:
+            tool = int(values["filament_map"].split(",")[index])
+            if tool != int(fields["filament_maps"].split()[index]):
+                raise ValueError

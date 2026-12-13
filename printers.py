@@ -1,4 +1,4 @@
-"""Bambu LAN monitoring and explicit chamber light control. Never return raw MQTT payloads."""
+"""Bambu LAN monitoring and explicit management actions. Never return raw MQTT payloads."""
 
 import hashlib
 import json
@@ -10,9 +10,10 @@ import paho.mqtt.client as mqtt
 from device_templates import LEGACY_PROFILES, runtime, supports
 from camera import Camera
 from diagnostics import diagnose, merge_diagnostics
+from filament_catalog import MATERIAL_NAMES
 from jobs import CurrentJob
 from print_history import Events, identifier
-from materials import Reports
+from materials import Reports, color_fields, tray_color
 from telemetry import FIELDS, readings
 
 
@@ -24,7 +25,43 @@ def number(value, maximum=1000000):
         return None
 
 
-def trays(ams, external, model):
+def nozzle_sources(extruder):
+    # snow encodes current unit and slot, unlike star (the next source).
+    sources = {}
+    for tool in extruder.get("info") or []:
+        index, source = tool.get("id"), tool.get("snow")
+        if type(index) is not int or index not in (0, 1) or type(source) is not int:
+            continue
+        if not 0 <= source <= 0xFFFF:
+            continue
+        unit, slot = divmod(source, 256)
+        if slot > 3 or (unit >= 254 and slot != 0):
+            continue
+        # A configured external spool alone does not establish a feed.
+        sensor = tool.get("info")
+        if type(sensor) is int and not sensor & 2:
+            continue
+        key = (unit, slot)
+        sources[key] = index + 1 if key not in sources else None
+    return sources
+
+
+def trays(ams, external, model, extruder=None):
+    extruder = (extruder or {}) if supports(model, "dual") else {}
+    sources = nozzle_sources(extruder)
+    # An explicit unloaded report overrides a stale global tray_now too.
+    reported = any(type(t.get("snow")) is int and t.get("id") in (0, 1)
+                   for t in extruder.get("info") or [])
+    state = extruder.get("state")
+    selected = 1 + ((state >> 8) & 1) if type(state) is int and state >= 0 else None
+
+    def assign(item, unit, slot):
+        nozzle = sources.get((unit, slot))
+        if item["status"] == "loaded" and nozzle:
+            item["nozzle"] = nozzle
+        if reported and selected:
+            item["active"] = item.get("nozzle") == selected
+
     if supports(model, "noFeeder"):
         ams = {"tray_now": ams.get("tray_now")}
 
@@ -48,24 +85,30 @@ def trays(ams, external, model):
                 item.update(status="reading", type=None, color=None, remaining=None)
             elif present is False and not active:
                 item.update(status="empty", type=None, color=None, remaining=None)
+            if not item["type"]:
+                item.pop("colorName", None)
+                item.pop("materialName", None)
             if not supports(model, "remaining") or not bit("tray_is_bbl_bits", index) or not item["type"]:
                 item["remaining"] = None
+            assign(item, uid, slot)
             result.append(item)
     for index, tray in enumerate(external):
         if tray and (tray.get("tray_type") or tray.get("tray_info_idx")):
-            result.append(
-                material(
-                    tray,
-                    f"外置 {index + 1}",
-                    str(ams.get("tray_now")) == "254"
-                    and str(tray.get("id", 254)) == "254",
-                )
+            item = material(
+                tray,
+                f"外置 {index + 1}",
+                str(ams.get("tray_now")) == "254"
+                and str(tray.get("id", 254)) == "254",
             )
+            unit = str(tray.get("id"))
+            if unit in ("254", "255"):
+                assign(item, int(unit), 0)
+            result.append(item)
     return result
 
 
 def material(tray, label, active):
-    return dict(
+    item = dict(
         label=label,
         status="loaded" if tray.get("tray_type") else "unknown",
         active=active,
@@ -75,6 +118,15 @@ def material(tray, label, active):
             number(tray.get("remain"), 100) if not label.startswith("外置") else None
         ),
     )
+    if item["type"]:
+        fields = tray_color(tray, item)
+        profile = fields["profile"]
+        if isinstance(profile, str) and profile.upper() in MATERIAL_NAMES:
+            item["materialName"] = MATERIAL_NAMES[profile.upper()]
+        name = color_fields(fields).get("colorName")
+        if name:
+            item["colorName"] = name
+    return item
 
 
 def normalize(data, model=None):
@@ -117,7 +169,8 @@ def normalize(data, model=None):
         minutes=number(data.get("mc_remaining_time")),
         temperatures=temps,
         materials=trays(
-            data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")], model
+            data.get("ams") or {}, data.get("vir_slot") or [data.get("vt_tray")], model,
+            data.get("device", {}).get("extruder"),
         ),
     )
 
@@ -162,7 +215,8 @@ class Printer:
         self.ca, self.code = ca, config["code"]
         self.lock = Lock()
         self.data = {}
-        self.updated = self.requested = 0
+        self.updated = self.requested = self.state_updated = 0
+        self.dispatch = None
         self.connected = False
         c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2)
         c.verified = False
@@ -201,6 +255,7 @@ class Printer:
         if not any(r.is_failure for r in reasons):
             with self.lock:
                 self.data = {}
+                self.state_updated = 0
                 self.cancel_until = 0
                 self.job_generation = getattr(self, "job_generation", 0) + 1
                 if not hasattr(self, "reports"):
@@ -249,12 +304,25 @@ class Printer:
             patch = json.loads(msg.payload).get("print")
             if not isinstance(patch, dict):
                 return
+            if patch.get("command") == "project_file":
+                # A command reply can echo the job name even when rejected.
+                # Only status reports should update the active job or history.
+                with self.lock:
+                    receipt = getattr(self, "dispatch", None)
+                    if receipt and str(patch.get("sequence_id")) == receipt["sequence"]:
+                        result = str(patch.get("result", "")).lower()
+                        if result in ("fail", "failed", "error", "invalid", "denied", "rejected"):
+                            receipt["status"] = "rejected"
+                        elif result in ("success", "ok") and receipt["status"] == "sent":
+                            receipt["status"] = "accepted"
+                return
             profile = runtime(self)
             patch = mapped_report(patch, profile)
             if not patch.keys() & (
                 FIELDS
                 | {
                     "gcode_state",
+                    "sdcard",
                     "ams",
                     "mc_percent",
                     "nozzle_temper",
@@ -300,6 +368,8 @@ class Printer:
                             "layer_num",
                             "total_layer_num",
                             "gcode_file",
+                            "print_type",
+                            "plate_idx",
                             "subtask_name",
                             "task_id",
                             "subtask_id",
@@ -330,6 +400,8 @@ class Printer:
                 normalized = normalize(merged, profile)
                 self.data = merged
                 self.updated = stamp
+                if "gcode_state" in patch:
+                    self.state_updated = stamp
                 self.events.put(self.info, normalized, merged, self.updated)
                 self.reports.update(
                     self.info["id"],

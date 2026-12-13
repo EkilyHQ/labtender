@@ -1,4 +1,4 @@
-"""Private print log. Store observations, never camera frames or executable files."""
+"""Private print log, original slices and per-device dispatch timestamps."""
 
 import hashlib
 import io
@@ -36,6 +36,10 @@ def merge_pause(prior, current):
     if pause["reason"] == "requested" and prior["reason"]:
         pause["reason"] = prior["reason"]
     return pause
+
+
+class QueueConflict(Exception):
+    """The operator must see the latest order before changing it."""
 
 
 class Events:
@@ -155,6 +159,14 @@ class History:
              CREATE TABLE IF NOT EXISTS print_files (
                 print_id INTEGER PRIMARY KEY REFERENCES prints(id),
                 sha TEXT NOT NULL REFERENCES slice_files(sha));
+             CREATE TABLE IF NOT EXISTS print_queues (
+                device TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS queued_uploads (
+                device TEXT NOT NULL, entry INTEGER NOT NULL, filename TEXT NOT NULL,
+                plate INTEGER NOT NULL, sha TEXT NOT NULL, content BLOB NOT NULL,
+                PRIMARY KEY (device,entry));
+             CREATE TABLE IF NOT EXISTS reprint_sends (
+                device TEXT PRIMARY KEY, sent REAL NOT NULL);
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
             """)
             # The one-open-task constraint applies only to 3D printers.
@@ -340,6 +352,29 @@ class History:
             ).fetchone()
             return tuple(row) if row else None
 
+    def current_archive(self, device, data, task, plate, layers):
+        # Only the open run is eligible. Some A1 LAN jobs have no task ID,
+        # but carry the verified SHA-256 prefix in their transfer filename.
+        with self.lock:
+            row = self.connection().execute(
+                """SELECT p.id,p.identity,p.layers,f.sha FROM prints p
+                   JOIN print_files f ON f.print_id=p.id
+                   WHERE p.device=? AND p.task=? AND p.open=1 AND p.format IS NULL""",
+                (device, task),
+            ).fetchone()
+        if not row or (layers and row["layers"] and layers != row["layers"]):
+            return None
+        uid = identifier(data)
+        if uid or row["identity"]:
+            if uid != row["identity"]:
+                return None
+        elif not filename(task).lower().endswith("-" + row["sha"][:8] + ".gcode.3mf"):
+            return None
+        obj = self.archived(row["id"])
+        if plate is not None and obj.info["plate"] != plate:
+            return None
+        return obj
+
     def attach(self, record, device, obj):
         # Never re-resolve a job by name after a transfer: reprints can have identical names.
         meta = {k: obj.info[k] for k in ("filename", "plate", "grams", "seconds", "size")
@@ -347,10 +382,11 @@ class History:
         digest = obj.info["sha256"]
         with self.lock, self.connection() as db:
             row = db.execute(
-                """SELECT task,slice FROM prints WHERE id=? AND device=? AND format IS NULL""",
+                """SELECT task,slice,layers FROM prints WHERE id=? AND device=? AND format IS NULL""",
                 (record, device),
             ).fetchone()
-            if not row or filename(row["task"]) != meta["filename"]:
+            if not row or (filename(row["task"]) != meta["filename"]
+                           and obj.local_match != (row["task"], row["layers"])):
                 raise ValueError("Wrong print")
             previous = json.loads(row["slice"] or "{}")
             if any(meta.get(k) != v for k, v in previous.items() if v is not None):
@@ -360,12 +396,128 @@ class History:
             db.execute("INSERT INTO print_files VALUES(?,?)", (record, digest))
             db.execute("UPDATE prints SET slice=? WHERE id=?", (json.dumps(meta), record))
 
-    def archived(self, record):
+    def print_queues(self, devices):
+        """A small ordered plan per printer. No slice blobs or launch permissions."""
+        if not devices:
+            return {}
+        names = ",".join("?" for _ in devices)
+        with self.lock:
+            rows = self.connection().execute(
+                f"SELECT * FROM print_queues WHERE device IN ({names})", tuple(devices)
+            ).fetchall()
+        return {r["device"]: dict(revision=r["revision"], items=json.loads(r["items"]))
+                for r in rows}
+
+    @staticmethod
+    def _queue(db, device):
+        row = db.execute("SELECT revision,items FROM print_queues WHERE device=?", (device,)).fetchone()
+        return (row[0], json.loads(row[1])) if row else (0, [])
+
+    @staticmethod
+    def _save_queue(db, device, revision, items):
+        db.execute("INSERT OR REPLACE INTO print_queues VALUES(?,?,?)",
+                   (device, revision + 1, json.dumps(items, ensure_ascii=False)))
+        return dict(revision=revision + 1, items=items)
+
+    def queued_upload(self, device, entry):
+        with self.lock:
+            row = self.connection().execute(
+                "SELECT * FROM queued_uploads WHERE device=? AND entry=?", (device, entry)
+            ).fetchone()
+        if not row:
+            raise QueueConflict("排队文件已失效，请重新上传")
+        obj = Archive(io.BytesIO(row["content"]), row["filename"], row["plate"])
+        if obj.info["sha256"] != row["sha"]:
+            raise QueueConflict("排队文件校验失败，请移除后重新上传")
+        return obj
+
+    def edit_queue(self, device, revision, *, add=None, entry=None, position=None, upload=None):
+        with self.lock, self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current, items = self._queue(db, device)
+            if current != revision:
+                raise QueueConflict("队列已更新，请核对后重试")
+            if add is not None:
+                if len(items) >= 100:
+                    raise QueueConflict("每台打印机最多可排 100 项任务")
+                if upload is not None:
+                    size = db.execute("SELECT coalesce(sum(length(content)),0) FROM queued_uploads").fetchone()[0]
+                    if size + upload.info["size"] > 256 * 1024**2:
+                        raise QueueConflict("排队文件已达 256 MiB 上限，请先移除不需要的任务")
+                    with upload.buf.getbuffer() as content:
+                        db.execute("INSERT INTO queued_uploads VALUES(?,?,?,?,?,?)",
+                                   (device, current + 1, upload.info["filename"], upload.info["plate"],
+                                    upload.info["sha256"], content))
+                items.append(dict(id=current + 1, **add))
+            else:
+                i = next((i for i, item in enumerate(items) if item["id"] == entry), None)
+                if i is None or (position is not None and not 0 <= position < len(items)):
+                    raise QueueConflict("队列位置已变化，请核对后重试")
+                item = items.pop(i)
+                if position is not None:
+                    items.insert(position, item)
+                else:
+                    db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+            return self._save_queue(db, device, current, items)
+
+    @staticmethod
+    def _require_first(items, entry, record):
+        if (not items or items[0]["id"] != entry or items[0]["record"] != record
+                or items[0].get("review")):
+            raise QueueConflict("队首任务已变化或需核对，请查看打印队列")
+
+    def check_first(self, device, entry, record):
+        with self.lock:
+            _, items = self._queue(self.connection(), device)
+            self._require_first(items, entry, record)
+
+    def resolve_reprint(self, device, entry, status):
+        with self.lock, self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            revision, items = self._queue(db, device)
+            # A lost reply or restart must never turn a possible send into another start.
+            if status == "uncertain" or not items or items[0]["id"] != entry:
+                return dict(revision=revision, items=items)
+            if status in ("accepted", "started"):
+                items.pop(0)
+                db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+            else:
+                items[0].pop("review", None)
+            return self._save_queue(db, device, revision, items)
+
+    def reserve_reprint(self, device, entry=None, record=None):
+        """One process-independent hold per machine, including uncertain sends."""
+        now = time.time()
+        with self.lock, self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if entry is not None:
+                revision, items = self._queue(db, device)
+                self._require_first(items, entry, record)
+            reserved = db.execute(
+                """INSERT INTO reprint_sends(device,sent) VALUES(?,?)
+                   ON CONFLICT(device) DO UPDATE SET sent=excluded.sent
+                   WHERE reprint_sends.sent<=?""", (device, now, now - 120),
+            ).rowcount == 1
+            if reserved and entry is not None:
+                items[0]["review"] = True
+                self._save_queue(db, device, revision, items)
+            return reserved
+
+    def reprint_pending(self, device):
+        with self.lock:
+            return self.connection().execute(
+                "SELECT 1 FROM reprint_sends WHERE device=? AND sent>?",
+                (device, time.time() - 120),
+            ).fetchone() is not None
+
+    def archived(self, record, *, device=None):
         with self.lock:
             row = self.connection().execute(
                 """SELECT p.slice,f.sha,f.content FROM prints p
                    JOIN print_files a ON p.id=a.print_id JOIN slice_files f ON f.sha=a.sha
-                   WHERE p.id=? AND p.format IS NULL""", (record,),
+                   WHERE p.id=? AND p.format IS NULL
+                     AND (? IS NULL OR (p.device=? AND p.open=0))""",
+                (record, device, device),
             ).fetchone()
         if not row:
             raise LookupError

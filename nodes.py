@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import re
 import socket
 import uuid
 from pathlib import Path
@@ -74,7 +75,8 @@ def describe(
     *,
     demo,
     private,
-    online
+    online,
+    port=8080,
 ):
     devices = sample["devices"]
     enabled = len(devices)
@@ -126,4 +128,9 @@ def describe(
                 else [ip for ip, iface in addresses.items() if iface == "tailscale0"]
             ),
         )
+        name = node["network"]["hostname"].lower().removesuffix(".local")
+        hostname = f"{name}.local"
+        if (not demo and node["network"]["lan"] and hostname in config.get("hosts", [])
+                and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name)):
+            node["network"]["dashboardUrl"] = f"http://{hostname}:{port}/"
     return node

@@ -4,7 +4,7 @@ import os
 import socket
 import uvicorn
 
-from app import app, config, demo, printers, home, can_manage, identity, directory
+from app import app, config, demo, printers, home, can_manage, identity, directory, history
 from admin import management
 
 
@@ -24,7 +24,12 @@ def main():
         dashboard_access=can_manage,
         identity=identity,
         directory=directory,
+        history=history,
     )
+
+    app.state.dashboard_port = public
+
+    app.state.management = admin
 
     async def route(scope, receive, send):
         is_admin = scope["type"] == "http" and (

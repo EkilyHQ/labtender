@@ -3,11 +3,10 @@
 import json
 import runpy
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,9 +47,7 @@ class PackageTests(unittest.TestCase):
                     "client",
                     "connection",
                     "files",
-                    "jobs",
-                    "schemas",
-                    "server",
+                    "bridge",
                     "stdio",
                 )
             )
@@ -74,10 +71,19 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(stdio["labtender"]["type"], "stdio")
             self.assertIn(base + stdio["labtender"]["args"][0].removeprefix("./"), files)
             self.assertIn(b"launch.py", read(base + "launch.sh"))
-            self.assertIn(b"Service(plugin=True)", read(base + "launch.py"))
+            self.assertIn(b"Bridge(plugin=True)", read(base + "launch.py"))
             self.assertEqual(
                 codex["onboardingSkill"], portable["extensions"]["com.openai"]["onboardingSkill"]
             )
             self.assertIn(b"configure_labtender", read(base + "skills/setup/SKILL.md"))
+            self.assertEqual(pyproject["project"]["dependencies"], [])
             for module in (name for name in allowed if name.startswith("labtender_mcp/")):
                 self.assertEqual(read(module), read(base + module))
+                for forbidden in [
+                    b"/manage/",
+                    b"/api/v1/",
+                    b"from PIL",
+                    b"import agent_mcp",
+                    b"class Jobs",
+                ]:
+                    self.assertNotIn(forbidden, read(module))

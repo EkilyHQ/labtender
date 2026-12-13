@@ -6,15 +6,13 @@ import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
-from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 from unittest.mock import patch
 
 from labtender_mcp import __version__
-from labtender_mcp.client import Dashboard, JobError
+from labtender_mcp.bridge import Bridge
+from labtender_mcp.client import Endpoint, JobError
 from labtender_mcp.connection import current, save_connection, selection
-from labtender_mcp.server import Service
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from test_stdio import MockBoard
@@ -23,31 +21,13 @@ PLUGIN = Path(__file__).resolve().parents[2] / "plugins" / "labtender"
 BOOT = {"configure_labtender", "list_devices"}
 
 
-class Board(MockBoard):
-    def do_GET(self):
-        self.server.reads.append(self.path)
-        if self.path == "/api/v1/access":
-            return self.send({"manage": self.server.manage})
-        if self.path == "/api/v1/overview" and self.server.broken:
-            return self.send({"timestamp": 0, "devices": "not a list"})
-        super().do_GET()
-
-
 class PluginTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.config = self.home / ".local/share/labtender-mcp/connection.json"
         self.root = self.home / "Labtender"
-        self.board = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Board))
-        self.board.posts = []
-        self.board.reads = []
-        self.board.manage = True
-        self.board.broken = False
-        thread = Thread(target=self.board.serve_forever, args=(0.02,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(self.board.shutdown)
-        self.url = f"http://127.0.0.1:{self.board.server_port}"
+        self.board = self.enterContext(MockBoard())
+        self.url = self.board.url
         self.choice = {"url": self.url + "/#settings", "permission": "只读"}
         self.forms = []
 
@@ -172,14 +152,15 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_change_in_another_session_revokes_pending_print(self):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
-        api = Dashboard(self.url)
+        api = Endpoint(self.url)
         save_connection(api, "print", [])
-        service = Service(plugin=True)
+        service = Bridge(plugin=True)
+        self.addAsyncCleanup(service.close)
         prepared = await service.call("prepare_job", {"device": "p", "record": 7}, self.answer)
 
         async def approve(message, schema):
             save_connection(api, "read", [])
-            self.assertNotIn("start_job", {t["name"] for t in service.tools()})
+            self.assertNotIn("start_job", {t["name"] for t in await service.tools(busy=True)})
             return {"cleared": True, "materials": True}
 
         data = {"plan_id": prepared["structuredContent"]["plan_id"], "slots": [0]}
@@ -205,7 +186,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     def test_private_config_and_symlink_replacement(self):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         self.root.mkdir()
-        save_connection(Dashboard(self.url), "queue", [self.root])
+        save_connection(Endpoint(self.url), "queue", [self.root])
         self.assertEqual(current()[1], "queue")
         self.config.chmod(0o644)
         self.assertIsNone(current())
@@ -220,5 +201,6 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             ("lab.local:9876", "http://lab.local:9876"),
             ("192.168.1.5", "http://192.168.1.5:8080"),
             (self.url + "/#settings", self.url),
+            (self.url + "/mcp", self.url),
         ]:
             self.assertEqual(selection({"url": name, "permission": "只读"})[0].url, url)

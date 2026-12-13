@@ -49,6 +49,17 @@ test("setup uses the trusted local name and generates only opted-in options", as
     await page.evaluate(() => sessionStorage.getItem("clipboard")),
   ).toEqual("EkilyHQ/labtender");
   await panel.getByRole("radio", { name: "Codex CLI" }).check();
+  await expect(panel.getByRole("link", { name: "下载安装包" })).toHaveCount(0);
+  await expect(panel.locator("code").first()).toHaveText(
+    "codex mcp add labtender --url http://test-lab.local:8080/mcp",
+  );
+  await expect(panel).not.toContainText("pip install");
+  await panel.getByRole("radio", { name: "Claude Code" }).check();
+  await expect(panel.locator("code").first()).toHaveText(
+    "claude mcp add --scope user --transport http labtender http://test-lab.local:8080/mcp",
+  );
+  await panel.getByRole("radio", { name: "Codex CLI" }).check();
+  await panel.getByRole("radio", { name: "可排队" }).check();
   await expect(panel.getByRole("link", { name: "下载安装包" })).toHaveAttribute(
     "href",
     "/assets/labtender-mcp.zip",
@@ -63,9 +74,9 @@ test("setup uses the trusted local name and generates only opted-in options", as
   await expect(command).toContainText("codex mcp add labtender --");
   await expect(command).not.toContainText("--save-for-plugin");
   await expect(command).toContainText(
-    "--url http://test-lab.local:8080 --mode read",
+    "--url http://test-lab.local:8080 --mode queue",
   );
-  await expect(command).not.toContainText("--root");
+  await expect(command).toContainText('--root "$HOME/Labtender"');
   await panel.getByRole("radio", { name: "Claude Code" }).check();
   await panel.getByRole("radio", { name: "可排队" }).check();
   await expect(command).toContainText(
@@ -114,7 +125,10 @@ test("private and embedded setup never include commands from a malformed node", 
     await expect(cmd).not.toContainText("INJECT");
     await page.getByRole("radio", { name: "Codex CLI" }).check();
     await expect(cmd).not.toContainText("INJECT");
-    await expect(cmd).toContainText("--mode read");
+    await expect(page.locator("#panel-4 code").first()).toContainText("/mcp");
+    await expect(page.locator("#panel-4 code").first()).not.toContainText(
+      "INJECT",
+    );
     const response = await page.request.get(
       new URL("/assets/labtender-mcp.zip", page.url()).href,
     );

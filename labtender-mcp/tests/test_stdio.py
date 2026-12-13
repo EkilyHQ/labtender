@@ -4,19 +4,24 @@ import base64
 import hashlib
 import io
 import json
+import socket
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from contextlib import asynccontextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
 
+import uvicorn
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from PIL import Image
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, Response
+
+from agent_mcp.gateway import Gateway
 
 
 def picture(fmt="PNG"):
@@ -25,24 +30,54 @@ def picture(fmt="PNG"):
     return buf.getvalue()
 
 
-class MockBoard(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+class MockBoard:
+    """Real Streamable HTTP and in-process API calls with simulated hardware."""
 
-    def send(self, data):
-        if isinstance(data, bytes):
-            content = data
-        else:
-            content = json.dumps(data).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "image/jpeg" if isinstance(data, bytes) else "application/json")
-        self.send_header("X-Captured-At", "1234")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        self.wfile.write(content)
+    def __init__(self, demo=False):
+        self.reads = []
+        self.posts = []
+        self.manage = True
+        self.broken = False
+        self.demo = demo
+        self.app = Starlette(lifespan=self.run)
+        self.app.state.management = Starlette()
+        self.app.state.management.router.add_route("/manage/{path:path}", self.post, methods=["POST"])
+        self.app.router.add_route("/api/{path:path}", self.get)
+        self.gateway = Gateway(self.app, lambda r: self.manage, self.demo)
 
-    def do_GET(self):
-        path = urlsplit(self.path).path
+    @asynccontextmanager
+    async def run(self, app):
+        async with self.gateway.run():
+            yield
+
+    def __enter__(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        self.server_port = sock.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.server_port}"
+        self.server = uvicorn.Server(
+            uvicorn.Config(
+                self.app, log_level="error", proxy_headers=False, ws="none", timeout_graceful_shutdown=1
+            )
+        )
+        self.thread = Thread(target=self.server.run, kwargs={"sockets": [sock]}, daemon=True)
+        self.thread.start()
+        for _ in range(300):
+            if self.server.started:
+                return self
+            time.sleep(0.01)
+        raise RuntimeError("Mock dashboard startup failed")
+
+    def __exit__(self, *exc):
+        self.server.should_exit = True
+        self.thread.join(3)
+        assert not self.thread.is_alive()
+
+    async def get(self, request):
+        path = request.url.path
+        self.reads.append(path)
+        if path == "/api/v1/overview" and self.broken:
+            return JSONResponse({"timestamp": 0, "devices": "not a list"})
         printer = {
             "id": "p",
             "name": "Studio A1",
@@ -58,7 +93,7 @@ class MockBoard(BaseHTTPRequestHandler):
         photo = {"id": "photo", "name": "Photo", "kind": "photo", "media": "na_index-4x6_4x6in"}
         data = {
             "/api/v1/overview": {"devices": [printer, photo], "timestamp": 1234},
-            "/api/v1/access": {"manage": True},
+            "/api/v1/access": {"manage": self.manage},
             "/api/v1/devices/p": printer,
             "/api/v1/devices/photo": photo,
             "/api/v1/devices/p/snapshot": picture("JPEG"),
@@ -67,28 +102,29 @@ class MockBoard(BaseHTTPRequestHandler):
             "/api/v1/print-history/7/archive/cover": picture(),
         }
         if path not in data:
-            self.send_error(404)
-        else:
-            self.send(data[path])
+            return Response(status_code=404)
+        if isinstance(data[path], bytes):
+            return Response(data[path], media_type="image/jpeg", headers={"X-Captured-At": "1234"})
+        return JSONResponse(data[path])
 
-    def do_POST(self):
-        path = urlsplit(self.path).path
+    async def post(self, request):
+        path = request.url.path
         if (
-            self.headers.get("origin") != "http://" + self.headers["host"]
-            or self.headers.get("x-labtender") != "manage"
+            not self.manage
+            or request.headers.get("origin") != self.url
+            or request.headers.get("x-labtender") != "manage"
         ):
-            return self.send_error(403)
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+            return Response(status_code=403)
+        body = await request.body()
         if path == "/manage/jobs/upload":
-            assert self.headers["Content-Type"] == "application/octet-stream"
-            self.server.posts.append((path, body))
-            if "device=photo" in self.path:
-                self.send({"upload": "private-photo", "media": "na_index-4x6_4x6in"})
+            assert request.headers["Content-Type"] == "application/octet-stream"
+            self.posts.append((path, body))
+            if request.query_params.get("device") == "photo":
+                return JSONResponse({"upload": "private-photo", "media": "na_index-4x6_4x6in"})
             else:
-                self.send({"upload": "private-upload", "plates": [1, 2], "model": "A1"})
-            return
+                return JSONResponse({"upload": "private-upload", "plates": [1, 2], "model": "A1"})
         data = json.loads(body)
-        self.server.posts.append((path, data))
+        self.posts.append((path, data))
         if path == "/manage/reprint/prepare":
             info = {
                 "model": "A1",
@@ -116,17 +152,17 @@ class MockBoard(BaseHTTPRequestHandler):
             }
             if "upload" in data:
                 info["image"] = "data:image/png;base64," + base64.b64encode(picture()).decode()
-            self.send(info)
+            return JSONResponse(info)
         elif path == "/manage/reprint/queue":
-            self.send({"revision": 4, "items": [{"id": 43}]})
+            return JSONResponse({"revision": 4, "items": [{"id": 43}]})
         elif path == "/manage/jobs/photo/start":
-            self.send({"status": "accepted", "job": 19})
+            return JSONResponse({"status": "accepted", "job": 19})
         elif path == "/manage/reprint/start":
-            self.send({"status": "accepted"})
+            return JSONResponse({"status": "accepted"})
         elif path == "/manage/jobs/discard":
-            self.send({"ok": True})
+            return JSONResponse({"ok": True})
         else:
-            self.send_error(404)
+            return Response(status_code=404)
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
@@ -137,15 +173,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             z.writestr("Metadata/plate_2.gcode", ";mock")
         self.photo = self.root / "one.png"
         self.photo.write_bytes(picture())
-        self.board = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), MockBoard))
-        self.board.posts = []
+        self.board = self.enterContext(MockBoard())
         self.posts = self.board.posts
         self.forms = []
         self.decision = "accept"
-        thread = Thread(target=self.board.serve_forever, args=(0.02,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(self.board.shutdown)
 
     async def answer(self, context, params):
         self.assertLessEqual(set(params.requestedSchema), {"$schema", "type", "properties", "required"})

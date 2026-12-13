@@ -91,3 +91,41 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("attachment", response.headers["content-disposition"])
             self.assertEqual(client.get(url + "/other").status_code, 404)
             self.assertEqual(client.get(url.replace("/1/", "/2/")).status_code, 404)
+
+    async def test_restart_and_concurrent_preview_use_open_archive(self):
+        from print_history import identifier
+        self.printer.data["task_id"] = "run"
+        self.db.db.execute("UPDATE prints SET identity=?", (identifier(self.printer.data),))
+        self.db.attach(1, "a", self.obj)
+        self.db.db.close()
+        self.db = History(self.path)
+        job = CurrentJob()
+        job.observe(self.printer, self.printer.snapshot())
+        with patch("jobs.fetch") as fetch:
+            job.preserve(self.printer, self.db)
+            results = await asyncio.gather(job.saving, job.load(self.printer, job.token),
+                                           job.load(self.printer, job.token, True))
+            self.assertIs(results[1], results[2])
+            self.assertEqual(results[1].info, self.obj.info)
+            self.assertTrue(job.path_data)
+            fetch.assert_not_called()
+        for data, plate, layers in [({}, 1, 10), ({"task_id":"new"}, 1, 10),
+                                    (self.printer.data, 2, 10), (self.printer.data, 1, 11)]:
+            self.assertIsNone(self.db.current_archive("a", data, "测试", plate, layers))
+
+    async def test_no_uid_requires_digest_and_corruption_falls_back(self):
+        name = "A1-" + self.obj.info["sha256"][:8]
+        self.db.db.execute("UPDATE prints SET task=?,identity=NULL", (name,))
+        self.db.attach(1, "a", Archive(self.raw, name + ".gcode.3mf", 1))
+        self.assertEqual(self.db.current_archive("a", {}, name, 1, 10).cover, self.obj.cover)
+        self.db.db.execute("UPDATE slice_files SET content=x'00'")
+        self.event.update(task=name, identity=None)
+        self.printer.data.update(subtask_name=name)
+        self.job.observe(self.printer, self.printer.snapshot())
+        with patch("jobs.fetch", return_value=self.obj) as fetch:
+            self.job.preserve(self.printer, self.db)
+            await self.job.saving
+            await self.job.load(self.printer, self.job.token)
+            fetch.assert_called_once()
+        self.db.record([self.event | dict(state="FINISH"), self.event | dict(seen=4)])
+        self.assertIsNone(self.db.current_archive("a", {}, name, 1, 10))

@@ -29,6 +29,66 @@ def batch(model, at, level, tag="abcd123456781234", slot=0, reading=False, known
 
 
 class Materials(unittest.TestCase):
+    def test_dual_nozzles_follow_current_unit_slot_and_selected_tool(self):
+        tools = dict(state=33042, info=[
+            dict(id=1, snow=3, star=1, info=1102),
+            dict(id=0, snow=0xFF00, info=1534),
+        ])
+        data = dict(device=dict(extruder=tools), vir_slot=[dict(id="255", tray_type="PLA")],
+                    ams=dict(tray_now="0", ams=[dict(id=0, tray=[
+                        dict(id=0, tray_type="PLA"), dict(id=3, tray_type="PLA")])]))
+
+        def slots(model="X2D"):
+            return [(t.get("nozzle"), t["active"]) for t in normalize(data, model)["materials"]]
+
+        self.assertEqual(slots(), [(None, False), (2, True), (1, False)])
+        tools["state"] = 2
+        self.assertEqual(slots(), [(None, False), (2, False), (1, True)])
+        self.assertEqual(slots("A1"), [(None, True), (None, False), (None, False)])
+        tools["info"][1]["info"] = 0
+        self.assertEqual(slots()[-1], (None, False))
+        tools["info"][0]["snow"] = 0xFEFF
+        self.assertEqual(slots(), [(None, False)] * 3)
+        tools["info"][0]["snow"] = 0x103
+        data["ams"]["ams"][0]["id"] = 1
+        self.assertEqual(slots()[1], (2, False))
+
+    def test_live_slot_names(self):
+        tray = dict(tray_type="PLA", tray_info_idx="GFA00", tray_color="8E9089FF")
+        ams = dict(ams=[dict(id=0, tray=[dict(tray, id=i, tray_id_name="A00-W1") for i in range(3)])],
+                   tray_reading_bits="2", tray_exist_bits="3")
+        slots = normalize(dict(ams=ams, vt_tray=tray), "X2D")["materials"]
+        self.assertEqual([s.get("colorName") for s in slots], ["玉石白", None, None, "灰色"])
+        self.assertNotIn("tray_id_name", slots[0])
+        self.assertEqual([s.get("materialName") for s in slots], ["PLA Basic", None, None, "PLA Basic"])
+
+    def test_official_support_and_manual_tray(self):
+        support = dict(tray_type="PLA-S", tray_info_idx="GFS05", tray_id_name="S05-C0",
+                       tray_sub_brands="Support for PLA", tray_color="00000000")
+        manual = dict(tray_type="PLA", tray_color="F98C36FF")
+        a, b = normalize(dict(vir_slot=[support, manual]), "X2D")["materials"]
+        self.assertEqual((a["materialName"], a["colorName"]), ("Support for PLA/PETG", "半透明"))
+        self.assertEqual(a["type"], "PLA-S")
+        self.assertNotIn("materialName", b)
+        self.assertNotIn("colorName", b)
+
+    def test_cached_remaining_follows_identified_spool_only(self):
+        inv = Inventory(None)
+        slot = "AMS Lite 1 · 1"
+        inv.collect([batch("X2D", 10, 0)])
+        transfer = batch("A1", 20, 100)
+        inv.collect([transfer])
+        key = transfer[2][slot]
+        self.assertEqual(inv.cached_remaining("A1", key, slot), 0)
+        self.assertIsNone(inv.cached_remaining("X2D", key, slot))
+        replacement = batch("A1", 30, 100, tag="12345678")
+        inv.collect([replacement])
+        self.assertIsNone(inv.cached_remaining("A1", key, slot))
+        self.assertIsNone(inv.cached_remaining("A1", replacement[2][slot], slot))
+        untagged = batch("X2D", 40, 70, tag="")
+        inv.collect([untagged])
+        self.assertIsNone(inv.cached_remaining("X2D", untagged[2]["AMS 1 · 1"], "AMS 1 · 1"))
+
     def test_transfer_and_persistence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "inventory.json"

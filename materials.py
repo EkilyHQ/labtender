@@ -9,15 +9,48 @@ import tempfile
 import time
 
 from device_templates import supports
+from filament_catalog import COLORS
+
+
+# Old inventories discarded alpha and all but the first swatch. Only
+# unambiguous single colors are eligible for the fallback.
+RGB_CODES = {}
+for (profile, code), (_, _, colors) in COLORS.items():
+    key = (profile, colors[0][:6])
+    RGB_CODES[key] = code if len(colors) == 1 and key not in RGB_CODES else None
+
+
+def short_code(profile, tray_name):
+    if not isinstance(tray_name, str) or not tray_name:
+        return None
+    match = re.fullmatch(r"([A-Z0-9]{3})-([A-Z0-9]{2,3})", tray_name.upper())
+    if match and "GF" + match[1] == profile:
+        return match[2]
+    return ""  # Conflicting or malformed label. Never guess from its RGB.
+
+
+def color_fields(row):
+    profile = row.get("profile")
+    if not isinstance(profile, str):
+        return {}
+    profile = profile.upper()
+    code = row.get("colorCode")
+    source = "tray_id_name"
+    if code is None:
+        source = "rgb"
+        code = RGB_CODES.get((profile, row.get("color")))
+    entry = COLORS.get((profile, code))
+    if not entry:
+        return {}
+    number, name, _ = entry
+    return dict(colorNumber=number, colorName=name, colorSource=source)
 
 
 def digest(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
 
 
-def record(device, tray, item, stamp):
-    if item["status"] != "loaded" or not item.get("type"):
-        return None
+def tray_color(tray, item):
     color = item.get("color") or ""
     if (
         not isinstance(color, str)
@@ -28,6 +61,14 @@ def record(device, tray, item, stamp):
     else:
         color = color[:6].upper()
     profile = tray.get("tray_info_idx") or None
+    return dict(color=color, profile=profile, colorCode=short_code(profile, tray.get("tray_id_name")))
+
+
+def record(device, tray, item, stamp):
+    if item["status"] != "loaded" or not item.get("type"):
+        return None
+    fields = tray_color(tray, item)
+    profile, color = fields["profile"], fields["color"]
     name = tray.get("tray_sub_brands") or item["type"]
     key = None
     for field in ("tray_uuid", "tag_uid"):
@@ -45,8 +86,7 @@ def record(device, tray, item, stamp):
         identified=bool(key),
         name=name,
         type=item["type"],
-        color=color,
-        profile=profile,
+        **fields,
         slot=slot,
         deviceId=device,
         lastSeen=stamp,
@@ -83,6 +123,12 @@ def ribbon_batch(device):
 
 def combine(old, new):
     result = new.copy()
+    if (
+        new.get("identified") and new.get("colorCode") is None
+        and old.get("colorCode") and old.get("profile") == new.get("profile")
+        and old.get("color") == new.get("color")
+    ):
+        result["colorCode"] = old["colorCode"]
     result["firstSeen"] = min(
         old.get("firstSeen", new["lastSeen"]), new.get("firstSeen", new["lastSeen"])
     )
@@ -212,6 +258,14 @@ class Inventory:
             if (r["id"], r["deviceId"], r["slot"]) in locations
         }
 
+    def cached_remaining(self, device_id, key, slot):
+        row = self.rows.get(key)
+        if (key in self.loaded and row and row.get("identified")
+                and row["deviceId"] == device_id and row["slot"] == slot
+                and row.get("remainingAt") is not None):
+            return row.get("remaining")
+        return None
+
     def response(self):
         items, ribbons = [], []
         for k, r in self.rows.items():
@@ -227,6 +281,7 @@ class Inventory:
             target = ribbons if r.get("kind") == "ribbon" else items
             target.append(
                 r
+                | ({} if r.get("kind") == "ribbon" else color_fields(r))
                 | dict(
                     loaded=k in self.loaded,
                     remainingSupported=(

@@ -1,4 +1,4 @@
-"""Read only the current job over the authenticated printer's own file service."""
+"""Authenticated slice transfers, history previews and current job observation."""
 
 import asyncio
 import secrets
@@ -15,6 +15,7 @@ import ssl
 import struct
 import time
 import zipfile
+from contextlib import contextmanager
 from xml.etree import ElementTree as ET
 
 from device_templates import runtime
@@ -70,7 +71,8 @@ class Files(ftplib.FTP_TLS):
         return self.conn.wrap(raw, self.sock.session), size
 
 
-def external(conn, code, name):
+@contextmanager
+def external_session(conn, code):
     ftp = Files(context=conn.ctx, timeout=8)
     ftp.conn = conn
     ftp.host = conn.host
@@ -82,6 +84,13 @@ def external(conn, code, name):
         ftp.login("bblp", code)
         ftp.prot_p()
         ftp.voidcmd("TYPE I")
+        yield ftp
+    finally:
+        ftp.close()
+
+
+def external(conn, code, name):
+    with external_session(conn, code) as ftp:
         buf = io.BytesIO()
         with ftp.transfercmd("RETR /" + name) as channel:
             while chunk := channel.recv(65536):
@@ -91,12 +100,53 @@ def external(conn, code, name):
                 buf.write(chunk)
         ftp.voidresp()
         return buf
-    finally:
-        ftp.close()
+
+
+def copy_name(obj):
+    digest = obj.info["sha256"]
+    stem = obj.info["filename"].removesuffix(".gcode.3mf")
+    stem = re.sub(r"[^a-zA-Z0-9_-]", "_", re.sub(r"(?:-R[a-f0-9]{12})?-[a-fA-F0-9]{8}$", "", stem))
+    return f"{stem[:40] or 'Print'}-R{secrets.token_hex(6)}-{digest[:8]}.gcode.3mf"
+
+
+def upload_copy(printer, obj):
+    """Write a new card file only, then verify all bytes via the pinned FTPS service."""
+    name = copy_name(obj)
+    digest = obj.info["sha256"]
+    data = obj.buf.getbuffer()
+    if not 0 < len(data) <= LIMIT:
+        raise ValueError
+    conn = Connection(printer)
+    with external_session(conn, printer.code) as ftp:
+        with ftp.transfercmd("STOR /" + name) as channel:
+            for offset in range(0, len(data), 65536):
+                conn.check()
+                channel.sendall(data[offset:offset + 65536])
+        ftp.voidresp()
+    conn.check()
+    copy = external(conn, printer.code, name)
+    if hashlib.sha256(copy.getbuffer()).hexdigest() != digest:
+        raise ValueError("Stored slice verification failed")
+    return name
+
+
+def upload_internal(printer, obj):
+    """Upload under a fresh basename, then read the exact history entry back."""
+    name = copy_name(obj)
+    conn = Connection(printer)
+    with conn.open(6000) as sock:
+        client = Internal(conn, sock)
+        client.login(printer.code)
+        with obj.buf.getbuffer() as content:
+            client.upload(name, content)
+        copy = client.download(name)
+        if hashlib.sha256(copy.getbuffer()).hexdigest() != obj.info["sha256"]:
+            raise ValueError("Stored slice verification failed")
+    return name
 
 
 class Internal:
-    """X2D local file browser. Only model listing and downloads are supported."""
+    """X2D authenticated file transfer."""
 
     def __init__(self, conn, sock):
         self.conn = conn
@@ -113,9 +163,11 @@ class Internal:
             buf.extend(part)
         return bytes(buf)
 
-    def send(self, body, channel=2):
+    def send(self, body, channel=2, *, chunk=None):
         if channel == 2:
             body = json.dumps(body, separators=(",", ":")).encode()
+        if chunk is not None:
+            body += b"\n\n" + bytes(chunk)
         self.sock.sendall(
             struct.pack(
                 "<4I", len(body), 0x0100013F + (channel << 16), next(self.seq), 0
@@ -163,17 +215,64 @@ class Internal:
                 return
         raise ValueError("Incomplete response")
 
-    def download(self, name):
-        path = "/userdata/model/history/" + name
-        size = None
+    def upload(self, name, data):
+        if not 0 < len(data) <= LIMIT or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}\.gcode\.3mf", name):
+            raise ValueError("Invalid model")
+        key = next(self.seq)
+
+        def response(cmd, result):
+            frame = json.loads(self.receive())
+            if (frame["sequence"] != key or frame["cmdtype"] != cmd
+                    or frame["result"] != result):
+                raise ValueError("Storage refused request")
+            return frame.get("reply")
+
+        self.send(dict(mtype=12289, cmdtype=7, sequence=key,
+                       req=dict(api_version=3, peer="studio", peer_t=3)))
+        caps = response(7, 0)
+        if "emmc" not in caps["upload_storage"] or caps["allow_internal_model_download"] is not True:
+            raise ValueError("Cannot verify uploads")
+        key = next(self.seq)
+        header = dict(mtype=12289, cmdtype=5, sequence=key)
+        self.send(dict(header, req=dict(type="model", storage="emmc", path=name, total=len(data))))
+        # Result 19 would overwrite an existing file. Only accept a new session.
+        reply = response(5, 1)
+        kib = reply["chunk_size"]
+        if reply["offset"] != 0 or type(kib) is not int or not 1 <= kib <= 1024:
+            raise ValueError("Invalid transfer window")
+        size = kib * 1024
+        # One request sequence and one final reply for the entire chunk stream.
+        for i, offset in enumerate(range(0, len(data), size)):
+            self.conn.check()
+            chunk = data[offset:offset + size]
+            req = dict(frag_id=i, offset=offset, size=len(chunk))
+            if offset + len(chunk) == len(data):
+                req["file_md5"] = hashlib.md5(data, usedforsecurity=False).hexdigest()
+            self.send(dict(header, req=req), chunk=chunk)
+        response(5, 0)
+
+    def listing(self):
+        files = {}
         for page, _ in self.request(
             1, notify="DETAIL", type="model", storage="internal", api_version=2
         ):
             for item in page["file_lists"]:
-                if item["name"] == name and item["path"] == path:
-                    size = int(item["size"])
-        if not size or not 0 < size <= LIMIT:
+                name = item["name"]
+                if item["path"] != "/userdata/model/history/" + name:
+                    continue
+                if name.lower().endswith(".3mf"):
+                    if name in files:
+                        raise ValueError("Duplicate history path")
+                    files[name] = int(item["size"])
+        return files
+
+    def download(self, name, files=None):
+        if filename(name) != name:
+            raise ValueError("Invalid history filename")
+        size = (self.listing() if files is None else files).get(name, 0)
+        if not 0 < size <= LIMIT:
             raise ValueError("Missing or oversized job")
+        path = "/userdata/model/history/" + name
         buf = io.BytesIO()
         for reply, chunk in self.request(4, path=path, offset=0):
             if (
@@ -186,8 +285,59 @@ class Internal:
             raise ValueError("Incomplete file")
         return buf
 
+    def resolve_local(self, task, plate, layers, model, files):
+        # A title is not a file identifier. Never choose the newest/first variant,
+        # or infer uniqueness from a partial directory scan.
+        if (not plate or not layers or len(files) > 64
+                or any(not 0 < size <= LIMIT for size in files.values())
+                or sum(files.values()) > 64 * 1024**2):
+            raise ValueError("Incomplete local history")
+        match = None
+        for name in files:
+            buf = self.download(name, files)
+            if not matches_local(buf, task, plate, layers, model):
+                continue
+            obj = Archive(buf, name, plate)
+            if match and match.info["sha256"] != obj.info["sha256"]:
+                raise ValueError("Ambiguous local print")
+            match = obj
+        if not match or self.listing() != files:
+            raise ValueError("Local history missing or changed")
+        match.local_match = (task, layers)
+        return match
 
-def fetch(printer, task, plate):
+
+def matches_local(buf, task, plate, layers, model):
+    with zipfile.ZipFile(buf) as z:
+        if len(set(z.namelist())) != len(z.namelist()):
+            raise ValueError("Duplicate archive member")
+        raw = member(z, "3D/3dmodel.model", 4 * 1024**2)
+        if b"<!" in raw or b"\x00" in raw:
+            raise ValueError("Invalid model XML")
+        titles = [m.text for m in ET.fromstring(raw).findall("{*}metadata")
+                  if m.get("name") == "Title"]
+        if titles != [task]:
+            return False
+        path = f"Metadata/plate_{plate}.gcode"
+        if path not in z.namelist():
+            return False
+        project = json.loads(member(z, "Metadata/project_settings.config", 2 * 1024**2))
+        if project["printer_model"].removeprefix("Bambu Lab ") != model.removeprefix("Bambu Lab "):
+            return False
+        with z.open(path) as stream:
+            header = stream.read(8192)
+        count = re.search(rb"(?m)^; total layer number: (\d+)[ \t]*\r?$", header)
+        if not count:
+            raise ValueError("Missing layer count")
+        if int(count[1]) != layers:
+            return False
+        checksum = member(z, path + ".md5", 128).decode("ascii").strip().lower()
+        if hashlib.md5(member(z, path, 32 * 1024**2), usedforsecurity=False).hexdigest() != checksum:
+            raise ValueError("Invalid plate checksum")
+        return True
+
+
+def fetch(printer, task, plate, local_layers=None):
     name = filename(task)
     conn = Connection(printer)
     protocol = runtime(printer).files
@@ -197,7 +347,13 @@ def fetch(printer, task, plate):
         with conn.open(6000) as sock:
             client = Internal(conn, sock)
             client.login(printer.code)
-            buf = client.download(name)
+            if local_layers:
+                files = client.listing()
+                if name not in files:
+                    return client.resolve_local(task, plate, local_layers, runtime(printer).model, files)
+                buf = client.download(name, files)
+            else:
+                buf = client.download(name)
     else:
         raise ValueError
     return Archive(buf, name, plate)
@@ -249,6 +405,8 @@ def metadata(z, plate):
 
 
 class Archive:
+    local_match = None
+
     def __init__(self, buf, name, plate):
         self.buf = buf
         digest = hashlib.sha256(buf.getbuffer()).hexdigest()
@@ -327,6 +485,7 @@ class CurrentJob:
     """One in-memory job per printer. A stale worker never replaces a newer job."""
 
     def __init__(self):
+        self.history = None
         self.saved_token = None
         self.saving = None
         self.save_retry = 0
@@ -336,17 +495,29 @@ class CurrentJob:
         self.archive = None
         self.path_data = None
         self.retry_at = 0
+        self.submitted = None
+
+    def remember_upload(self, obj, name):
+        # A unique, read-back-verified copy already exists on the collector.
+        # Only use it if the printer actually reports this exact generated name.
+        if not name.endswith("-" + obj.info["sha256"][:8] + ".gcode.3mf"):
+            return
+        obj.info["filename"] = name
+        self.submitted = (time.monotonic() + 120, obj)
 
     def observe(self, printer, row):
         key = None
         if (
             row["online"]
             and row["state"] in {"PREPARE", "RUNNING", "PAUSE"}
+            and not row.get("calibration")
             and row.get("task")
         ):
             with printer.lock:
                 file = printer.data.get("gcode_file") or ""
                 generation = printer.job_generation
+                local = printer.data.get("print_type") == "local"
+                index = str(printer.data.get("plate_idx"))
                 if row["task"] != (printer.data.get("subtask_name") or file):
                     return
             match = (
@@ -355,17 +526,30 @@ class CurrentJob:
                 else None
             )
             if isinstance(row["task"], str):
-                key = (row["task"], int(match[1]) if match else None, generation)
+                plate = int(match[1]) if match else None
+                if local and plate is None and re.fullmatch(r"[1-9][0-9]{0,3}", index):
+                    plate = int(index)
+                layers = row.get("layers") if local and plate else None
+                key = (row["task"], plate, generation, layers)
         if key != self.identity:
             self.save_retry = 0
             self.identity = key
             self.token = secrets.token_hex(12) if key else None
             self.archive = self.path_data = None
             self.retry_at = 0
+        if self.submitted:
+            until, obj = self.submitted
+            if time.monotonic() >= until:
+                self.submitted = None
+            elif key and key[0] in (obj.info["filename"], obj.info["filename"].removesuffix(".gcode.3mf")):
+                if key[1] in (None, obj.info["plate"]):
+                    self.archive = obj
+                self.submitted = None
         if self.token:
             row["jobId"] = self.token
 
     def preserve(self, printer, history):
+        self.history = history
         if (not self.token or self.saved_token == self.token
                 or time.monotonic() < max(self.retry_at, self.save_retry)
                 or (self.saving and not self.saving.done())):
@@ -425,7 +609,28 @@ class CurrentJob:
                 if self.current(printer, key):
                     self.path_data = data
             else:
-                obj = await asyncio.to_thread(fetch, printer, *self.identity[:2])
+                task, plate, _, layers = self.identity
+                obj = None
+                if self.history is not None:
+                    with printer.lock:
+                        data = printer.data.copy()
+                    try:
+                        obj = await asyncio.to_thread(
+                            self.history.current_archive, printer.info["id"], data,
+                            task, plate, printer.snapshot().get("layers"),
+                        )
+                    except Exception as exc:
+                        logging.getLogger("uvicorn.error").warning(
+                            "Preview archive unavailable: %s", type(exc).__name__
+                        )
+                if not self.current(printer, key):
+                    return
+                if obj is None:
+                    obj = await asyncio.to_thread(fetch, printer, task, plate, layers)
+                else:
+                    logging.getLogger("uvicorn.error").info(
+                        "Printer preview %s: restored from local archive", printer.model
+                    )
                 if self.current(printer, key):
                     self.archive = obj
         except Exception as exc:
@@ -433,4 +638,4 @@ class CurrentJob:
                 logging.getLogger("uvicorn.error").warning(
                     "Printer preview %s: %s", printer.model, type(exc).__name__
                 )
-                self.retry_at = time.monotonic() + 30
+                self.retry_at = time.monotonic() + (180 if self.identity[3] else 30)

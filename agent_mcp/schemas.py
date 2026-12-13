@@ -2,7 +2,7 @@
 
 import re
 
-from .client import JobError
+from .api import JobError
 
 DEVICE = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"}
 PLAN = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{24}$"}
@@ -21,19 +21,15 @@ def tool(description, properties=None, required=(), *, effect="read"):
         },
         "annotations": {
             "readOnlyHint": effect == "read",
-            "destructiveHint": effect in ("print", "setup"),
+            "destructiveHint": effect == "print",
             "idempotentHint": effect == "read",
-            "openWorldHint": effect in ("setup", "print"),
+            "openWorldHint": effect == "print",
         },
     }
 
 
 TOOLS = {
-    "configure_labtender": tool(
-        "由用户在 Codex 表单里连接或切换看板、选择权限。无需参数，不能代用户填写。仅做只读连接验证并保存本机设置。",
-        effect="setup",
-    ),
-    "list_devices": tool("查询设备及 ID、在线和排队状态、当前权限。未连接时给出设置提示。不打开相机。"),
+    "list_devices": tool("查询设备及 ID、在线和排队状态、当前权限。不打开相机。"),
     "get_device_status": tool(
         "查询设备状态、采样时间、告警、温度、供料及模板读数。", {"device": DEVICE}, ("device",)
     ),
@@ -58,12 +54,12 @@ TOOLS = {
         "仅按用户明确要求获取一张 3D 打印机现场图。画面可能含私人信息。", {"device": DEVICE}, ("device",)
     ),
     "prepare_job": tool(
-        "上传预检，不开印。绝对文件路径 file_path、历史 record、队首 entry 三选一。"
+        "上传预检，不开印。已上传文件 upload_id、历史 record、队首 entry 三选一。"
         "已切片的多盘 3MF 指定 plate，照片可选 contain 留白或 cover 裁切。展示预览和逐项供料，tool 从 0 计。"
         "无原色时让用户选择同材质槽位。plan_id 仅本次连接短期有效。",
         {
             "device": DEVICE,
-            "file_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "upload_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{32}$"},
             "record": RECORD,
             "entry": RECORD,
             "plate": {"type": "integer", "minimum": 1, "maximum": 9999},
@@ -91,12 +87,8 @@ TOOLS = {
 }
 
 
-def permitted(name, mode, plugin):
+def permitted(name, mode):
     effect = TOOLS[name]["annotations"]
-    if name == "configure_labtender":
-        return plugin
-    if mode is None:
-        return name == "list_devices"
     if effect["readOnlyHint"]:
         return True
     return mode == "print" or (mode == "queue" and name != "start_job")

@@ -1,4 +1,4 @@
-"""Small MCP stdio transport for the plugin's tools and form requests.
+"""Small MCP stdio transport for the Pi bridge and client forms.
 
 Keep the transport independent of the user's Python environment. Exercise it
 against the official MCP SDK and the Codex app server before publishing.
@@ -10,8 +10,8 @@ import secrets
 import sys
 
 from . import __version__
+from .bridge import INSTRUCTIONS
 from .client import JobError
-from .server import INSTRUCTIONS
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE = 1024 * 1024
@@ -38,6 +38,7 @@ class Session:
         self.service = service
         self.version = None
         self.forms = False
+        self.listed = None
         self.running = {}
         self.pending = {}
         self.lock = asyncio.Lock()
@@ -73,8 +74,12 @@ class Session:
                 result = await self.service.call(
                     name, params.get("arguments", {}), self.ask if self.forms else None
                 )
-                if name == "configure_labtender" and result["structuredContent"]["status"] == "connected":
-                    send(method="notifications/tools/list_changed")
+                if name in ("configure_labtender", "list_devices") and self.listed is not None:
+                    # A first tools/list may have happened while the Pi was offline.
+                    tools = await self.service.tools(self.forms, busy=True)
+                    if self.listed != {tool["name"] for tool in tools}:
+                        self.listed = None
+                        send(method="notifications/tools/list_changed")
                 send(id=key, result=result)
         except JobError as exc:
             send(id=key, result=failure(str(exc)))
@@ -82,7 +87,7 @@ class Session:
             # Never put credentials, raw server bodies or local paths on stdout.
             send(id=key, result=failure("无法确认操作结果，请只读核对看板状态，勿自动重试"))
 
-    def dispatch(self, data):
+    async def dispatch(self, data):
         if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
             return error(None, -32600, "Invalid request")
         key, method, params = data.get("id"), data.get("method"), data.get("params", {})
@@ -118,7 +123,7 @@ class Session:
                 id=key,
                 result={
                     "protocolVersion": self.version,
-                    "capabilities": {"tools": {"listChanged": self.service.plugin}},
+                    "capabilities": {"tools": {"listChanged": True}},
                     "serverInfo": {"name": "labtender-mcp", "version": __version__},
                     "instructions": INSTRUCTIONS,
                 },
@@ -126,7 +131,12 @@ class Session:
         if not self.version:
             return error(key, -32002, "Not initialized")
         if method == "tools/list":
-            return send(id=key, result={"tools": self.service.tools()})
+            try:
+                tools = await self.service.tools(self.forms, self.lock.locked())
+                self.listed = {tool["name"] for tool in tools}
+                return send(id=key, result={"tools": tools})
+            except Exception:
+                return error(key, -32603, "无法获取看板工具，请核对连接")
         if method == "tools/call":
             if key in self.running or len(self.running) >= 32:
                 return error(key, -32600, "Duplicate or too many requests")
@@ -137,7 +147,7 @@ class Session:
         error(key, -32601, "Method not found")
 
     async def serve(self):
-        # Files are read by the server; JSON requests carry only paths and IDs.
+        # File bytes stay out of stdio requests.
         while True:
             line = await asyncio.to_thread(sys.stdin.buffer.readline, MAX_LINE + 1)
             if not line or len(line) > MAX_LINE:
@@ -147,9 +157,12 @@ class Session:
             except (ValueError, RecursionError):
                 error(None, -32700, "Parse error")
                 continue
-            self.dispatch(data)
-        for task in self.running.values():
+            await self.dispatch(data)
+        tasks = list(self.running.values())
+        for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.service.close()
 
 
 def run(service):

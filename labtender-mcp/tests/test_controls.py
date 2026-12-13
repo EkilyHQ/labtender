@@ -11,16 +11,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 from labtender_mcp import connection as cli
-from labtender_mcp.client import (
-    Dashboard,
-    JobError,
-    Rejected,
-    dashboard_url,
-    device_path,
-)
-from labtender_mcp.files import MAX_BYTES, allowed_root, read_file, render_photo
-from labtender_mcp.jobs import Jobs, Plan
+from labtender_mcp.client import Endpoint, dashboard_url
+from labtender_mcp.client import JobError as LocalError
+from labtender_mcp.files import MAX_BYTES, allowed_root, read_file
 from PIL import Image
+from starlette.requests import Request
+
+from agent_mcp.api import Dashboard, JobError, Rejected, device_path
+from agent_mcp.jobs import Jobs, Plan
+from agent_mcp.uploads import render_photo
 
 
 class InputTests(unittest.TestCase):
@@ -45,7 +44,7 @@ class InputTests(unittest.TestCase):
             "http://127.0.0.1#x",
             "http://127.1",
         ]:
-            with self.subTest(url=url), self.assertRaises(JobError):
+            with self.subTest(url=url), self.assertRaises(LocalError):
                 dashboard_url(url)
         self.assertEqual(dashboard_url("http://Desk.local:8010/"), "http://desk.local:8010")
         for addr in ("127.0.0.1", "localhost", "192.168.7.10", "172.16.0.1", "10.0.0.2", "100.64.0.1"):
@@ -56,7 +55,7 @@ class InputTests(unittest.TestCase):
 
     def test_file_boundary(self):
         for p in (Path("/"), Path.home(), self.root / "missing"):
-            with self.assertRaises(JobError):
+            with self.assertRaises(LocalError):
                 allowed_root(str(p))
         roots = (allowed_root(str(self.root)),)
         actual = self.home / "out.png"
@@ -79,19 +78,19 @@ class InputTests(unittest.TestCase):
             self.root / "x.txt",
             self.root / "large.png",
         ]:
-            with self.subTest(path=path), self.assertRaises(JobError):
-                read_file(str(path), roots, "photo")
+            with self.subTest(path=path), self.assertRaises(LocalError):
+                read_file(str(path), roots)
         if hasattr(os, "mkfifo"):
             fifo = self.root / "fifo.jpg"
             os.mkfifo(fifo)
-            with self.assertRaises(JobError):
-                read_file(str(fifo), roots, "photo")
+            with self.assertRaises(LocalError):
+                read_file(str(fifo), roots)
         invalid = self.root / "broken.3mf"
         invalid.write_bytes(b"PK\x03\x04not-valid")
-        with self.assertRaises(JobError):
-            read_file(str(invalid), roots, "3d")
-        with self.assertRaises(JobError):
-            read_file(str(actual), (), "photo")
+        with self.assertRaises(LocalError):
+            read_file(str(invalid), roots)
+        with self.assertRaises(LocalError):
+            read_file(str(actual), ())
 
     def test_photo_transparency_fit_and_orientation(self):
         def photo(mode="RGB", size=(60, 60), color="red"):
@@ -120,9 +119,9 @@ class InputTests(unittest.TestCase):
     def test_plugin_connection_is_private_and_validated(self):
         path = self.home / "config/connection.json"
         with patch.object(cli, "connection_path", return_value=path):
-            with self.assertRaises(JobError):
+            with self.assertRaises(LocalError):
                 cli.read_connection()
-            cli.save_connection(Dashboard("http://lab.local:8080"), "queue", [self.root])
+            cli.save_connection(Endpoint("http://lab.local:8080"), "queue", [self.root])
             self.assertEqual(path.stat().st_mode & 0o077, 0)
             api, mode, roots = cli.read_connection()
             self.assertEqual((api.url, mode, roots), ("http://lab.local:8080", "queue", [self.root]))
@@ -135,7 +134,7 @@ class InputTests(unittest.TestCase):
                 {"mode": True},
             ]:
                 path.write_text(json.dumps(clean | override))
-                with self.assertRaises(JobError):
+                with self.assertRaises(LocalError):
                     cli.read_connection()
 
 
@@ -149,7 +148,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             "printQueue": {"revision": 2, "items": []},
         }
         self.api.get.return_value = {"manage": True}
-        self.jobs = Jobs(self.api, (), "print")
+        self.jobs = Jobs(self.api, "print")
         self.plan = Plan(
             {"device": "p", "record": 4},
             {
@@ -170,7 +169,18 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.jobs.plans["one"] = self.plan
 
     async def test_transport_never_follows_redirect_or_retries(self):
-        api = Dashboard("http://host.local")
+        api = Dashboard(
+            None,
+            None,
+            Request(
+                {
+                    "type": "http",
+                    "server": ("127.0.0.1", 8080),
+                    "client": ("127.0.0.1", 5001),
+                    "headers": [(b"host", b"host.local")],
+                }
+            ),
+        )
         api.exchange = AsyncMock(return_value=(307, b"", None))
         with self.assertRaises(JobError):
             await api.post("reprint/start", token="private")
@@ -190,7 +200,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(JobError):
             await self.jobs.prepare("p", record=4, entry=5)
         with self.assertRaises(JobError):
-            await Jobs(self.api, (), "read").prepare("p", record=4)
+            await Jobs(self.api, "read").prepare("p", record=4)
 
     async def test_expiry_before_and_during_confirmation(self):
         async def stale(message, photo):

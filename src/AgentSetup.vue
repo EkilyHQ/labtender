@@ -38,21 +38,19 @@ const install = [
   '"$HOME/.local/share/labtender-mcp/bin/python" -m pip install --upgrade "$HOME/Downloads/labtender-mcp.zip"',
 ].join(" &&\n");
 const register = computed(() => {
-  const cmd =
-    (client.value === "Codex CLI"
-      ? "codex mcp add labtender -- "
-      : "claude mcp add --scope user --transport stdio labtender -- ") + binary;
-  const files = mode.value !== "read";
+  const codex = client.value === "Codex CLI";
+  if (mode.value === "read") {
+    const command = codex
+      ? "codex mcp add labtender --url"
+      : "claude mcp add --scope user --transport http labtender";
+    return `${command} ${base.value}/mcp`;
+  }
+  const command = codex
+    ? "codex mcp add labtender --"
+    : "claude mcp add --scope user --transport stdio labtender --";
   return (
-    (files ? 'mkdir -p "$HOME/Labtender" &&\n' : "") +
-    [
-      cmd,
-      "--url",
-      base.value,
-      "--mode",
-      mode.value,
-      ...(files ? ['--root "$HOME/Labtender"'] : []),
-    ].join(" ")
+    'mkdir -p "$HOME/Labtender" &&\n' +
+    `${command} ${binary} --url ${base.value} --mode ${mode.value} --root "$HOME/Labtender"`
   );
 });
 onMounted(async () => {
@@ -92,8 +90,8 @@ onUnmounted(() => controller.abort());
         <p>
           {{
             plugin
-              ? "在 Codex 桌面端安装插件，连接这台看板。"
-              : "在运行智能体的电脑上安装本地 MCP 服务。"
+              ? "MCP 在看板上运行。插件负责连接和本机文件上传。"
+              : "查询可直连，上传文件需本机工具。"
           }}
         </p>
       </div>
@@ -147,23 +145,7 @@ onUnmounted(() => controller.abort());
     </ol>
     <ol v-else>
       <li>
-        <div class="download">
-          <h3>安装本地服务</h3>
-          <a
-            href="/assets/labtender-mcp.zip"
-            class="primary"
-            download="labtender-mcp.zip"
-            ><Download aria-hidden="true" />下载安装包</a
-          >
-        </div>
-        <p>
-          在 macOS 或 Linux 上准备 Python 3.11 或更高版本。将 ZIP
-          存入下载文件夹，在终端运行以下命令。
-        </p>
-        <SetupCommand :text="install" label="安装命令" />
-      </li>
-      <li>
-        <h3>连接智能体</h3>
+        <h3>选择权限</h3>
         <div class="choices">
           <div role="radiogroup" aria-label="工具权限" class="switcher">
             <label
@@ -185,6 +167,25 @@ onUnmounted(() => controller.abort());
             modes.find((m) => m.id === mode)?.note
           }}
         </p>
+      </li>
+      <li v-if="mode !== 'read'">
+        <div class="download">
+          <h3>安装本机上传工具</h3>
+          <a
+            href="/assets/labtender-mcp.zip"
+            class="primary"
+            download="labtender-mcp.zip"
+            ><Download aria-hidden="true" />下载安装包</a
+          >
+        </div>
+        <p>
+          在智能体所在的 Mac 或 Linux 电脑上使用 Python 3.11 或更高版本。将 ZIP
+          存入下载文件夹，在终端运行以下命令。
+        </p>
+        <SetupCommand :text="install" label="安装命令" />
+      </li>
+      <li>
+        <h3>连接看板</h3>
         <p v-if="loading" role="status">正在读取看板网址…</p>
         <SetupCommand v-else :text="register" label="连接命令" />
         <p v-if="mode !== 'read'" class="hint">

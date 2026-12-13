@@ -17,8 +17,10 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import nodes
+from agent_mcp.gateway import Gateway
 from admin import persist
 import print_history
+import reprint
 from branding import DEFAULT
 from materials import Inventory, record, ribbon_batch
 from printers import mapped_report, normalize, Printer
@@ -303,10 +305,12 @@ def fixtures():
 
 def read_materials(devices, sources=None):
     batches = []
+    missing = []
     for pos, row in enumerate(devices):
         if row["kind"] == "photo":
             batches.append(ribbon_batch(row))
         elif row["kind"] == "3d":
+            same_snapshot = True
             if demo:
                 entries = []
                 for i, item in enumerate(row["materials"]):
@@ -351,8 +355,20 @@ def read_materials(devices, sources=None):
                 printer = sources[pos]
                 with printer.lock:
                     entries, slots = printer.reports.drain(row["online"])
+                    # A new report may have replaced the spool since snapshot().
+                    same_snapshot = printer.updated == row["updated"]
             batches.append((row, entries, slots))
+            if not same_snapshot:
+                continue
+            for item in row["materials"]:
+                key = slots.get(item["label"])
+                if key and item["status"] == "loaded" and item["remaining"] is None:
+                    missing.append((row["id"], key, item))
     inventory.collect(batches)
+    for device_id, key, item in missing:
+        level = inventory.cached_remaining(device_id, key, item["label"])
+        if level is not None:
+            item["cachedRemaining"] = level
 
 
 async def collect():
@@ -364,11 +380,13 @@ async def collect():
             next_check = time.monotonic() + 10
         sources = list(printers)
         devices = fixtures() if demo else [p.snapshot() for p in sources]
+        read_materials(devices, sources)
         if demo:
             devices[0]["jobId"] = "sample"
         else:
             for printer, row in zip(sources, devices):
                 if isinstance(printer, Printer) and runtime(printer).files:
+                    row["canReprint"] = reprint.capable(printer)
                     printer.job.observe(printer, row)
             events = print_history.collect(printers)
             if events or history.error:
@@ -377,7 +395,15 @@ async def collect():
                 for printer in printers:
                     if isinstance(printer, Printer) and runtime(printer).files:
                         printer.job.preserve(printer, history)
-        read_materials(devices, sources)
+            queued = [d for d in devices if d.get("canReprint")]
+            if queued:
+                try:
+                    plans = await asyncio.to_thread(history.print_queues, [d["id"] for d in queued])
+                    for d in queued:
+                        d["printQueue"] = plans.get(d["id"], dict(revision=0, items=[]))
+                except (sqlite3.Error, ValueError):
+                    for d in queued:
+                        d["queueError"] = True
         if inventory.due():
             await asyncio.to_thread(inventory.flush)
         system = (
@@ -485,7 +511,8 @@ async def lifespan(app):
             if task.done():
                 task.result()
             await asyncio.sleep(0.05)
-        yield
+        async with mcp.run():
+            yield
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
@@ -771,6 +798,7 @@ def directory(private=False):
             demo=demo,
             private=private,
             online=healthy(),
+            port=getattr(app.state, "dashboard_port", 8080),
         )
     ]
 
@@ -816,4 +844,5 @@ async def private_page():
     raise HTTPException(404)
 
 
+mcp = Gateway(app, can_manage, demo)
 app.mount("/", StaticFiles(directory="dist", html=True, check_dir=False), name="ui")

@@ -1,4 +1,4 @@
-"""Local, one-use plans. The Pi remains authoritative for all printer decisions."""
+"""Short-lived one-use print plans owned by one MCP session on the collector."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ import secrets
 import time
 import unicodedata
 from dataclasses import dataclass
-from pathlib import Path
 
-from .client import Dashboard, JobError, Rejected
-from .files import read_file, render_photo
+from .api import Dashboard, JobError, Rejected
+from .uploads import Upload, render_photo
 
 
 def _label(value):
@@ -68,7 +67,7 @@ class Plan:
                 f"第 {info['plate']} 盘 · {_label(info['bed'])} · "
                 + " / ".join(f"{n:g} mm" for n in info["nozzles"])
             )
-            for row, slot in zip(rows, slots):
+            for row, slot in zip(rows, slots, strict=True):
                 choice = next((c for c in row["choices"] if c["id"] == slot), None)
                 if choice is None:
                     raise JobError("所选槽位与切片材质或喷嘴不符，请重新核对")
@@ -87,9 +86,8 @@ class Plan:
 
 
 class Jobs:
-    def __init__(self, api: Dashboard, roots: tuple[Path, ...], mode: str):
+    def __init__(self, api: Dashboard, mode: str):
         self.api = api
-        self.roots = roots
         self.mode = mode
         self.plans: dict[str, Plan] = {}
         self.lock = asyncio.Lock()
@@ -103,12 +101,14 @@ class Jobs:
                 return False
         return True
 
-    async def prepare(self, device, file_path=None, record=None, entry=None, plate=None, fit="contain"):
+    async def prepare(
+        self, device, upload: Upload | None = None, record=None, entry=None, plate=None, fit="contain"
+    ):
         if self.mode not in ("queue", "print"):
             raise JobError("只读模式不可提交任务")
-        if sum(x is not None for x in (file_path, record, entry)) != 1:
-            raise JobError("请只提供文件路径、历史编号或队首编号中的一个")
-        if plate is not None and not file_path:
+        if sum(x is not None for x in (upload, record, entry)) != 1:
+            raise JobError("请只提供上传编号、历史编号或队首编号中的一个")
+        if plate is not None and not upload:
             raise JobError("历史和队首记录已绑定盘号")
         async with self.lock:
             for key, plan in list(self.plans.items()):
@@ -123,8 +123,8 @@ class Jobs:
                 raise JobError("此设备不支持新建打印任务")
             if (await self.api.get("access")).get("manage") is not True:
                 raise JobError("当前连接仅可读，请在受信网络核对看板管理权限")
-            if d["kind"] == "photo" and (not file_path or plate is not None):
-                raise JobError("照片任务只支持单张本地图片")
+            if d["kind"] == "photo" and (not upload or plate is not None):
+                raise JobError("照片任务只支持单张图片")
             if d["kind"] == "3d" and fit != "contain":
                 raise JobError("fit 仅用于照片")
             queue = d.get("printQueue") or {}
@@ -132,10 +132,10 @@ class Jobs:
             image = digest = None
             started = time.monotonic()
             try:
-                if file_path is not None:
-                    name, data, digest = await asyncio.to_thread(
-                        read_file, file_path, self.roots, d["kind"]
-                    )
+                if upload is not None:
+                    if upload.device != device or upload.kind != d["kind"]:
+                        raise JobError("上传的文件类型或目标设备与当前设备不符")
+                    name, data, digest = upload.name, upload.content, upload.digest
                     if d["kind"] == "photo":
                         media = d.get("media")
                         image = await asyncio.to_thread(render_photo, data, media, fit)

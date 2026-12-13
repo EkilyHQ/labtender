@@ -6,10 +6,10 @@ from pathlib import Path
 
 def launch():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from labtender_mcp.server import Service
+    from labtender_mcp.bridge import Bridge
     from labtender_mcp.stdio import run
 
-    run(Service(plugin=True))
+    run(Bridge(plugin=True))
 
 
 if __name__ == "__main__":

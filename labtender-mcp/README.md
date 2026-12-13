@@ -1,37 +1,48 @@
-# labtender-mcp
+# Labtender MCP
 
-在运行智能体的电脑上启动本地 stdio 服务，连接同一个受信局域网内的 Labtender 看板。Pi 继续负责设备连接、文件检查、排队和发送。客户端无需保存打印机访问码，不会增加面向局域网的 MCP 端口。
+看板在现有端口的 `/mcp` 提供 Streamable HTTP 服务。设备查询、工具定义、预检、照片排版、打印计划、队列和开印请求都在看板进程内执行。客户端无需保存打印机访问码。
+
+## 升级看板
+
+先将 `agent_mcp/`、根目录 Python 文件、`requirements.txt` 及构建后的 `dist/` 一并部署。用看板的 Python 3.13 虚拟环境执行 `venv/bin/pip install -r requirements.txt` 并重启看板服务。无需新增监听端口。升级到 0.3.0 的插件需要这个服务。旧看板请先升级，原有看板地址和权限设置可继续使用。升级前结束待确认的操作，重启后重新预检。
 
 ## Codex 桌面端
 
 在插件来源中添加 GitHub 仓库 `EkilyHQ/labtender`，从「Ekily Lab」安装 Labtender。安装后运行「设置」或在会话里说「请用 Labtender 配置看板连接」。在表单里填写地址、选择权限即可，不需要执行下面的命令。详见 [插件说明](../plugins/labtender/README.md)。
 
-## 独立 MCP 安装
+插件中的本地连接工具通过 stdio 和客户端交互，自动连接所选看板的 `/mcp`，转交工具清单、调用、结果和确认表单。仅当需要上传时才读取用户指定的本机文件。可排队或可开印时，默认目录是 `~/Labtender`。
 
-Codex CLI 和 Claude Code 可以直接注册此服务。同一客户端只用一种连接方式。打开看板「设置 → 智能体」，选客户端和权限后复制命令。在 macOS 或 Linux 上准备 Python 3.11 或更高版本。首次安装依赖需要网络。请确认看板来源可信，将下载的 ZIP 保存在下载目录，不要解压。
+## 只读直连
+
+支持 Streamable HTTP 的客户端可以直接使用 `http://lab.local:8080/mcp`，无需插件或本地安装包。请将示例地址换成看板的 .local 名称或内网 IPv4 地址。同一客户端只注册一次 Labtender。
 
 ```sh
-python3 -m venv "$HOME/.local/share/labtender-mcp" &&
+# Codex CLI
+codex mcp add labtender --url http://lab.local:8080/mcp
+
+# Claude Code
+claude mcp add --scope user --transport http labtender http://lab.local:8080/mcp
+```
+
+## 带本机上传的命令行连接
+
+在看板「设置 → 智能体」选择客户端和权限后复制命令。在 Mac 或 Linux 电脑上准备 Python 3.11 或更高版本，将可信看板提供的 ZIP 保存在下载目录。以下示例给 Codex CLI 配置排队权限，给 Claude Code 配置可开印权限。已注册的用户可只更新本机连接工具，保留原命令。
+
+```sh
+python3 -m venv "$HOME/.local/share/labtender-mcp"
 "$HOME/.local/share/labtender-mcp/bin/python" -m pip install --upgrade "$HOME/Downloads/labtender-mcp.zip"
+mkdir -p "$HOME/Labtender"
+
+codex mcp add labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode queue --root "$HOME/Labtender"
+claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode print --root "$HOME/Labtender"
 ```
 
-下面用 `http://lab.local:8080` 举例。换成当前看板的 .local 网址或内网 IPv4 地址。只连接受信网络中的 HTTP 看板。不支持公网站点、代理转发、重定向或带凭据的 URL。
+## 权限和传输
 
-### 直接连接 MCP
-
-未使用插件的 [Codex CLI](https://developers.openai.com/codex/mcp/) 可直接注册。
-
-```sh
-codex mcp add labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode read
-```
-
-[Claude Code](https://code.claude.com/docs/en/mcp) 使用用户级配置。
-
-```sh
-claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode read
-```
-
-直连从启动参数读取权限。需要修改时，先用 `codex mcp remove labtender` 或 `claude mcp remove --scope user labtender` 移除对应的直连配置，再用新命令注册。只想停用插件时，在插件页禁用或卸载即可。
+- 沿用看板的受信网络、主机名和局域网管理策略，模拟看板仅可读。仅用于可信局域网。当前 HTTP 连接无传输加密，也不提供用户登录。不要公开端口或通过反向代理绕过网络检查。
+- 直连默认只读。连接工具在每次请求中附带 `X-Labtender-Mode`，可选 `read`、`queue`、`print`。这是该客户端的权限上限。已拥有局域网管理权限的其他客户端仍可独立选择自己的权限。模式、来源或地址改变需重新连接。
+- 看板使用 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。每个会话有独立的计划和暂存。会话空闲 15 分钟后失效，查询可重连，写操作不会自动重试。开印使用 [MCP 表单](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)，模型参数不能代替用户确认。只连接能将表单交给本人审核的客户端。
+- 本机连接工具把 `prepare_job` 的 `file_path` 换成一次性的 `upload_id`。它用当前 MCP 会话向 `POST /mcp/uploads` 发送二进制文件，带 `Mcp-Session-Id`、模式、`X-Labtender-Device`、百分号编码的 `X-Labtender-Filename`（仅文件名）、`X-Labtender-Sha256`、`Content-Type: application/octet-stream` 和文件长度。上传编号绑定当前设备及会话，60 秒有效。看板不接受电脑路径。仅需历史或队首任务时无需上传。
 
 ## 验证与使用
 
@@ -56,6 +67,6 @@ claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/l
 在仓库根目录执行 `python3 labtender-mcp/package.py` 生成 `dist/assets/labtender-mcp.zip`。在装有看板依赖的独立测试环境中运行以下命令。测试使用本机模拟设备和临时数据库，不连接真实打印机。
 
 ```sh
-python -m pip install -c requirements.txt dist/assets/labtender-mcp.zip "mcp>=1.26,<2"
+python -m pip install -r requirements.txt dist/assets/labtender-mcp.zip
 python -m unittest discover -s labtender-mcp/tests
 ```

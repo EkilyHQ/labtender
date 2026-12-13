@@ -1,19 +1,23 @@
-"""One configured dashboard per server. No generic HTTP, shell or printer tool."""
+"""Small, dependency-free Streamable HTTP client for the configured Pi only."""
 
 import asyncio
 import http.client
 import ipaddress
 import json
 import re
-from urllib.parse import quote, urlencode, urlsplit
+import secrets
+from contextlib import asynccontextmanager
+from urllib.parse import quote, urlsplit
+
+from . import __version__
 
 
 class JobError(ValueError):
-    """User-facing message without upload/confirmation tokens or HTTP internals."""
+    """A safe error for the client; never forward HTTP bodies or file paths."""
 
 
-class Rejected(JobError):
-    """An explicit refusal before submitting the physical operation."""
+class Expired(JobError):
+    pass
 
 
 def dashboard_url(url: str) -> str:
@@ -52,105 +56,199 @@ def dashboard_url(url: str) -> str:
     return f"http://{host}" + (f":{port}" if port and port != 80 else "")
 
 
-def device_path(device: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", device):
-        raise JobError("请选择 list_devices 返回的设备 ID")
-    return "/api/v1/devices/" + device
-
-
+VERSION = "2025-11-25"
 MAX_REPLY = 8 * 1024**2
 
 
-class Dashboard:
-    def __init__(self, url: str):
-        self.url = dashboard_url(url)
+def messages(response):
+    # The SDK replies either with JSON or with a finite SSE stream tied
+    # to the POST. Never reconnect an interrupted stream automatically.
+    mime = response.getheader("content-type", "").split(";")[0]
+    if mime == "application/json":
+        raw = response.read(MAX_REPLY + 1)
+        if len(raw) <= MAX_REPLY:
+            yield json.loads(raw)
+        return
+    if mime != "text/event-stream":
+        raise JobError("看板没有返回 MCP 响应，请更新 Labtender 后重试")
+    remaining = MAX_REPLY
+    data = []
+    while remaining > 0:
+        line = response.readline(remaining + 1)
+        if not line:
+            return
+        remaining -= len(line)
+        line = line.rstrip(b"\r\n")
+        if not line and data:
+            yield json.loads(b"\n".join(data))
+            data.clear()
+        elif line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+    raise JobError("MCP 响应过大，请缩小查询范围")
 
-    def _exchange(self, method, path, *, params=None, content=None, headers=None, **options):
-        # One direct HTTP connection. Do not follow redirects or consult proxy settings.
+
+class Endpoint:
+    """A single client connection. No local device APIs or print decisions."""
+
+    def __init__(self, url):
+        self.url = dashboard_url(url)
+        self.sid = None
+        self.mode = "read"
+        self.catalog = {}
+
+    @asynccontextmanager
+    async def http(self, body=None, *, upload=None, timeout=45):
         target = urlsplit(self.url)
-        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=5)
-        headers = dict(headers or {})
-        if params:
-            path += "?" + urlencode(params)
-        if "json" in options:
+        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=4)
+        headers = {
+            "Origin": self.url,
+            "X-Labtender-Mode": self.mode,
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.sid:
+            headers.update({"Mcp-Session-Id": self.sid, "MCP-Protocol-Version": VERSION})
+        path = "/mcp"
+        if upload:
+            path += "/uploads"
+            headers.update(upload)
+        elif body is not None:
             headers["Content-Type"] = "application/json"
-            content = json.dumps(options["json"], ensure_ascii=False).encode()
-        try:
+            body = json.dumps(body, allow_nan=False, separators=(",", ":")).encode()
+
+        def open_response():
             conn.connect()
-            conn.sock.settimeout(175 if path.endswith("/start") else 45)
-            conn.request(method, path, body=content, headers=headers)
-            with conn.getresponse() as response:
-                return response.status, response.read(MAX_REPLY + 1), response.getheader("x-captured-at")
+            conn.sock.settimeout(timeout)
+            conn.request("POST" if body is not None else "DELETE", path, body=body, headers=headers)
+            return conn.getresponse()
+
+        try:
+            with await asyncio.to_thread(open_response) as response:
+                status = response.status
+                if status == 404 and self.sid:
+                    self.sid = None
+                    self.catalog.clear()
+                    raise Expired("看板会话已结束，请重新预检，勿自动重发")
+                if status == 403:
+                    raise JobError("看板拒绝了连接，请核对受信网络和管理权限，或改用只读")
+                if status in (404, 405):
+                    raise JobError("此看板尚未提供 /mcp 服务，请核对地址并升级看板")
+                if status == 409 and upload:
+                    raise JobError("看板还有待处理的上传，请稍后再试")
+                if status not in (200, 202, 204):
+                    raise JobError(f"看板 MCP 请求失败（HTTP {status}）")
+                yield response
+        except JobError:
+            raise
+        except (http.client.HTTPException, OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise JobError("未收到有效的看板 MCP 响应，请检查网络和看板版本") from None
         finally:
             conn.close()
 
-    async def exchange(self, method, path, **kwargs):
-        return await asyncio.to_thread(self._exchange, method, path, **kwargs)
+    async def notify(self, **data):
+        async with self.http({"jsonrpc": "2.0", **data}, timeout=8) as response:
+            if response.status != 202:
+                raise JobError("看板未确认 MCP 消息")
 
-    async def request(self, method, path, *, image=False, **kwargs):
-        try:
-            status, body, stamp = await self.exchange(method, path, **kwargs)
-            if len(body) > MAX_REPLY:
-                raise JobError("看板响应过大，请缩小查询范围")
-            if status == 403:
-                raise Rejected("当前连接无权执行此操作，请检查看板地址、受信网络和管理权限")
-            if not 200 <= status < 300:
-                detail = ""
-                if status in (400, 404, 408, 409, 413, 422, 503):
-                    try:
-                        data = json.loads(body)
-                        if isinstance(data, dict) and isinstance(data.get("detail"), str):
-                            detail = data["detail"][:240]
-                    except ValueError:
-                        pass
-                message = detail or f"看板返回 HTTP {status}"
-                if status in (400, 404, 409, 413, 422):
-                    raise Rejected(message)
-                raise JobError(message)
-            if image:
-                return body, stamp
-            data = json.loads(body)
-            if not isinstance(data, dict):
-                raise JobError("看板返回的数据格式不正确")
-            return data
-        except JobError:
-            raise
-        except (http.client.HTTPException, ValueError, OSError):
-            raise JobError("无法确认看板响应，请核对本机网络与看板地址") from None
+    async def rpc(self, method, params, *, ask=None, timeout=45):
+        key = secrets.token_hex(12)
+        body = {"jsonrpc": "2.0", "id": key, "method": method, "params": params}
+        async with self.http(body, timeout=timeout) as response:
+            if method == "initialize":
+                sid = response.getheader("Mcp-Session-Id", "")
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{16,128}", sid):
+                    raise JobError("无效的 Labtender MCP 会话")
+                self.sid = sid
+            events = messages(response)
+            while True:
+                message = await asyncio.to_thread(next, events, None)
+                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+                    break
+                if "method" in message:
+                    if "id" not in message:
+                        continue
+                    if (
+                        not ask
+                        or message["method"] != "elicitation/create"
+                        or type(message["id"]) not in (int, str)
+                    ):
+                        raise JobError("看板发出了不支持的交互请求，已停止")
+                    answer = await ask(message["params"])
+                    ask = None
+                    await self.notify(id=message["id"], result=answer)
+                elif (
+                    message.get("id") == key
+                    and "error" not in message
+                    and isinstance(message.get("result"), dict)
+                ):
+                    return message["result"]
+                else:
+                    break
+        raise JobError("看板 MCP 响应不完整，请核对看板状态")
 
-    async def get(self, path, **params):
-        return await self.request("GET", "/api/v1/" + path, params=params)
-
-    async def device(self, device):
-        data = await self.request("GET", device_path(device))
-        if not isinstance(data, dict) or data.get("id") != device:
-            raise JobError("设备已变化，请重新获取设备列表")
-        return data
-
-    async def post(self, endpoint, **data):
-        return await self.request(
-            "POST",
-            "/manage/" + endpoint,
-            json=data,
-            headers={
-                "Origin": self.url,
-                "X-Labtender": "manage",
+    async def connect(self, mode, forms):
+        # A lost initialize/initialized response can leave a partial handshake.
+        if self.sid:
+            await self.close()
+        self.mode = mode
+        hello = await self.rpc(
+            "initialize",
+            {
+                "protocolVersion": VERSION,
+                "clientInfo": {"name": "labtender-bridge", "version": __version__},
+                "capabilities": {"elicitation": {"form": {}}} if forms else {},
             },
+            timeout=7,
         )
+        if (
+            hello.get("protocolVersion") != VERSION
+            or hello.get("serverInfo", {}).get("name") != "labtender-mcp"
+        ):
+            raise JobError("该地址不是兼容的 Labtender MCP 服务")
+        await self.notify(method="notifications/initialized")
+        await self.discover()
 
-    async def upload(self, device, filename, data, media=None):
-        params = {"device": device}
-        if media:
-            params["media"] = media
-        return await self.request(
-            "POST",
-            "/manage/jobs/upload",
-            params=params,
-            content=data,
-            headers={
-                "Origin": self.url,
-                "X-Labtender": "manage",
-                "Content-Type": "application/octet-stream",
-                "X-Labtender-Filename": quote(filename, safe=""),
-            },
-        )
+    async def discover(self):
+        result = await self.rpc("tools/list", {}, timeout=7)
+        tools = result.get("tools", [])
+        if not isinstance(tools, list) or len(tools) > 100:
+            raise JobError("看板工具列表无效")
+        catalog = {}
+        for spec in tools:
+            name = spec.get("name")
+            if not isinstance(name, str) or name == "configure_labtender" or name in catalog:
+                raise JobError("看板工具名称无效")
+            hints = spec.get("annotations", {})
+            if self.mode == "read" and hints.get("readOnlyHint") is not True:
+                raise JobError("看板工具权限与本机选择不符")
+            if self.mode != "print" and (name == "start_job" or hints.get("destructiveHint")):
+                raise JobError("看板工具权限与本机选择不符")
+            catalog[name] = spec
+        if "list_devices" not in catalog:
+            raise JobError("看板缺少 Labtender 工具")
+        self.catalog = catalog
+
+    async def upload(self, device, name, data, digest):
+        if self.mode == "read" or not self.sid:
+            raise JobError("当前连接不允许上传")
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "X-Labtender-Device": device,
+            "X-Labtender-Filename": quote(name, safe=""),
+            "X-Labtender-Sha256": digest,
+        }
+        async with self.http(data, upload=headers, timeout=60) as response:
+            reply = json.loads(await asyncio.to_thread(response.read, 1024))
+            key = reply["upload_id"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32}", key):
+                raise JobError("看板返回的上传编号无效")
+            return key
+
+    async def close(self):
+        if self.sid:
+            try:
+                async with self.http(timeout=2):
+                    pass
+            except JobError:
+                pass
+        self.sid = None
+        self.catalog.clear()
