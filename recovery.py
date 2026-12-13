@@ -178,6 +178,7 @@ class AddressRecovery:
     async def reconnect(self, address, offline, live, moves):
         # A probe uses the regular pinned driver. Never open a camera or issue controls.
         probes = {}
+        retired = []
 
         async def verify(key, host):
             row = offline[key]
@@ -233,7 +234,9 @@ class AddressRecovery:
                     old = live[key]
                     self.devices[self.devices.index(old)] = probes.pop(key)
                     self.status.pop(key, None)
-                    asyncio.create_task(asyncio.to_thread(old.stop))
+                    retired.append(old)
         finally:
-            await asyncio.gather(*(asyncio.to_thread(p.stop) for p in probes.values()),
+            # Drain old clients and unused probes outside the management lock.
+            # A detached task can be cancelled before it even reaches the executor.
+            await asyncio.gather(*(asyncio.to_thread(p.stop) for p in (*retired, *probes.values())),
                                  return_exceptions=True)

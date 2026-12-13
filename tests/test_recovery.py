@@ -184,11 +184,17 @@ class RecoveryTests(unittest.TestCase):
         original[0].events.terminal = dict(state="CANCELLED")
         before = self.records()
         build.side_effect = lambda row, *_: Device(row, online=True)
-        self.step({a["serial"]: {NEW}, b["serial"]: {OLD}})
+        self.recovery.announcements.read.return_value = {a["serial"]: {NEW}, b["serial"]: {OLD}}
+
+        async def swap():
+            await self.recovery.step()
+            # Check before asyncio.run shuts down the loop and cancels pending work.
+            for device in original:
+                device.stop.assert_called_once()
+
+        asyncio.run(swap())
         self.assertEqual([p.host for p in self.live], [NEW, OLD])
         self.assertEqual(self.live[0].events.terminal, original[0].events.terminal)
-        for p in original:
-            p.stop.assert_called_once()
         rows = json.loads(self.path.read_text())["devices"]
         self.assertEqual(rows, [a | dict(host=NEW, previous_host=OLD),
                                 b | dict(host=OLD, previous_host=NEW)])
