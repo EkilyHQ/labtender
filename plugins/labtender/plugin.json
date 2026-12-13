@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "labtender",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "连接本地 Labtender 看板，查看设备和耗材，预检切片、管理打印队列并确认开印。",
   "author": {
     "name": "Ekily"

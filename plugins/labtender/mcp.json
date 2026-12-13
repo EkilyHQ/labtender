@@ -3,11 +3,11 @@
   "mcpServers": {
     "labtender": {
       "type": "stdio",
-      "command": "/bin/sh",
+      "command": "sh",
       "args": [
         "./launch.sh"
       ],
-      "cwd": "."
+      "cwd": "./"
     }
   }
 }

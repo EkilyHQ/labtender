@@ -69,6 +69,11 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(stdio, json.loads(read(base + ".mcp.json"))["mcpServers"])
             self.assertEqual(set(stdio), {"labtender"})
             self.assertEqual(stdio["labtender"]["type"], "stdio")
+            # Portable manifests reject absolute executables and bare "." as cwd.
+            # A direct stdio launch alone does not exercise Codex's manifest loader.
+            self.assertEqual(stdio["labtender"]["command"], "sh")
+            self.assertEqual(stdio["labtender"]["cwd"], "./")
+            self.assertEqual(stdio["labtender"]["args"], ["./launch.sh"])
             self.assertIn(base + stdio["labtender"]["args"][0].removeprefix("./"), files)
             self.assertIn(b"launch.py", read(base + "launch.sh"))
             self.assertIn(b"Bridge(plugin=True)", read(base + "launch.py"))

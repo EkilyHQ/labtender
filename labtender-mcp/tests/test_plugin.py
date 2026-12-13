@@ -44,10 +44,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         if not python.exists():
             python.parent.mkdir(parents=True)
             python.symlink_to(sys.prefix, target_is_directory=True)
+        server = json.loads((PLUGIN / "mcp.json").read_text())["mcpServers"]["labtender"]
         params = StdioServerParameters(
-            command="/bin/sh",
-            args=["./launch.sh"],
-            cwd=PLUGIN,
+            command=server["command"],
+            args=server["args"],
+            cwd=PLUGIN / server["cwd"],
             env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(self.home)},
         )
         async with (
