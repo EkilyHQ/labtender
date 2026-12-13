@@ -17,5 +17,9 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: python -m unittest discover -s tests
+      - name: Check local MCP package and simulated print requests
+        run: |
+          pip install -c requirements.txt dist/assets/labtender-mcp.zip "mcp>=1.26,<2"
+          python -m unittest discover -s labtender-mcp/tests
       - run: npx playwright install --with-deps chromium
       - run: npm test

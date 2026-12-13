@@ -24,6 +24,11 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await appearance.press("Home");
   await expect(page.getByLabel("设备名称")).toHaveValue("未保存的设备");
   await devices.press("End");
+  const agent = page.getByRole("tab", { name: "智能体" });
+  await expect(agent).toBeFocused();
+  await expect(page.getByRole("tabpanel", { name: "智能体" })).toBeVisible();
+  await agent.press("ArrowLeft");
+  await expect(appearance).toBeFocused();
   await expect(title).toHaveValue("未保存的外观");
   await expect(page.locator("#panel-3")).toHaveCSS(
     "animation-name",
@@ -35,7 +40,11 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
       .setAttribute("data-test-stable", "true");
   });
   // The CNC heartbeat still changes while the settings draft is open.
-  const hint = page.locator("#list-cnc .entry-hint");
+  // Other tests add a second mill while this settings panel is open.
+  const hint = page
+    .locator("#list-cnc")
+    .getByRole("button", { name: /^Makera CNC/ })
+    .locator(".entry-hint");
   await expect(hint).toContainText("上报");
   const stamp = await hint.innerText();
   await expect(hint).not.toHaveText(stamp, { timeout: 7000 });

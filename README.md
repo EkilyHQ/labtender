@@ -183,6 +183,12 @@ Pi 使用已验证的打印机身份和现有访问码。A1 从隐式 FTPS 读�
 
 切片包上限 24 MiB，逐层路径要求解压后的单盘 G-code 不超过 32 MiB。多盘任务必须能识别当前盘。文件不可用、过大、匹配失败或格式不支持时保留状态和现场画面。首次下载和生成路径可能需要数秒，失败后等待 30 秒再试。
 
+## 智能体
+
+在 Codex 桌面端的插件来源中添加 GitHub 仓库 `EkilyHQ/labtender`，安装「Ekily Lab → Labtender」，然后运行「设置」。填写看板地址并选择权限即可。详见 [插件安装与权限](plugins/labtender/README.md)。本机安装不需要额外的 Pi 端口。
+
+在看板的「设置 → 智能体」里可以复制地址，或为 Codex CLI 和 Claude Code 下载[独立 MCP 服务](labtender-mcp/README.md)。默认只读。排队和开印需要看板已支持相应接口且当前网络已获管理权限。每次开印都要在客户端另行确认。
+
 ## 只读 API
 
 能访问看板的 Codex 环境可以直接用 HTTP 查询数据，例如 `curl -fsS http://lab.local:8080/api/v1/overview`。请将 lab.local 替换为已配置的主机名或 Pi 地址。目前没有内置 MCP 服务。

@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Palette,
   MonitorCog,
+  Bot,
   ArrowLeft,
   Layers,
   Camera,
@@ -20,6 +21,7 @@ import {
 import "./style.css";
 import "./settings.css";
 import NodePanel from "./NodePanel.vue";
+import AgentSetup from "./AgentSetup.vue";
 import BrandEditor from "./BrandEditor.vue";
 import TemplateLibrary from "./TemplateLibrary.vue";
 import {
@@ -66,7 +68,7 @@ const list = ref<Device[]>([]),
   demo = ref(false);
 const library = ref<InstanceType<typeof TemplateLibrary>>();
 const tab = ref(0);
-const tabs = ["设备管理", "设备模板", "节点管理", "看板外观"];
+const tabs = ["设备管理", "设备模板", "节点管理", "看板外观", "智能体"];
 function changeTab(index: number) {
   tab.value = index;
   document.getElementById("tab-" + index)?.focus();
@@ -292,9 +294,9 @@ onUnmounted(() => clearInterval(timer));
           :tabindex="tab === index ? 0 : -1"
           @click="tab = index"
         >
-          <component :is="[MonitorCog, Layers, Server, Palette][index]" />{{
-            title
-          }}
+          <component
+            :is="[MonitorCog, Layers, Server, Palette, Bot][index]"
+          />{{ title }}
         </button>
       </div>
       <div
@@ -562,6 +564,14 @@ onUnmounted(() => clearInterval(timer));
         <ThemePicker />
         <BrandEditor />
       </div>
+      <div
+        v-show="tab === 4"
+        role="tabpanel"
+        id="panel-4"
+        aria-labelledby="tab-4"
+      >
+        <AgentSetup v-if="tab === 4" :embedded="embedded" :demo="demo" />
+      </div>
     </div>
   </div>
 </template>
@@ -590,7 +600,7 @@ button {
   min-height: 36px;
 }
 .tabs {
-  --tab-width: min(112px, 25%);
+  --tab-width: min(112px, calc((100% - 4 * var(--tab-gap)) / 5));
   --tab-gap: 0px;
   display: flex;
   gap: var(--tab-gap);
@@ -830,16 +840,26 @@ select {
 }
 @media (min-width: 560px) {
   .tabs {
+    --tab-gap: 6px;
+  }
+}
+@media (min-width: 700px) and (max-width: 740px), (min-width: 960px) {
+  .tabs {
     --tab-gap: 24px;
   }
 }
-@media (max-width: 430px) {
+@media (max-width: 559px) {
   .tabs button {
     font-size: 13px;
     gap: 3px;
   }
   .tabs svg {
     display: none;
+  }
+}
+@media (max-width: 359px) {
+  .tabs button {
+    font-size: 12px;
   }
 }
 @media (max-width: 740px) {

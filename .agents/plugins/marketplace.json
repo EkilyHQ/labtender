@@ -1,0 +1,20 @@
+{
+  "name": "ekily-lab",
+  "interface": {
+    "displayName": "Ekily Lab"
+  },
+  "plugins": [
+    {
+      "name": "labtender",
+      "source": {
+        "source": "local",
+        "path": "./plugins/labtender"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

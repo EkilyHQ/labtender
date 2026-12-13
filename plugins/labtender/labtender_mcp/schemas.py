@@ -1,0 +1,133 @@
+"""Tool contracts and the small set of JSON Schema constraints used here."""
+
+import re
+
+from .client import JobError
+
+DEVICE = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"}
+PLAN = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{24}$"}
+RECORD = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+SLOTS = {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": 0, "maximum": 255}}
+
+
+def tool(description, properties=None, required=(), *, effect="read"):
+    return {
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties or {},
+            "required": list(required),
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": effect == "read",
+            "destructiveHint": effect in ("print", "setup"),
+            "idempotentHint": effect == "read",
+            "openWorldHint": effect in ("setup", "print"),
+        },
+    }
+
+
+TOOLS = {
+    "configure_labtender": tool(
+        "由用户在 Codex 表单里连接或切换看板、选择权限。无需参数，不能代用户填写。仅做只读连接验证并保存本机设置。",
+        effect="setup",
+    ),
+    "list_devices": tool("查询设备及 ID、在线和排队状态、当前权限。未连接时给出设置提示。不打开相机。"),
+    "get_device_status": tool(
+        "查询设备状态、采样时间、告警、温度、供料及模板读数。", {"device": DEVICE}, ("device",)
+    ),
+    "get_materials": tool(
+        "指定设备查询当前槽位或色带。省略时查询耗材库，历史余量不能替代现场核对。", {"device": DEVICE}
+    ),
+    "get_job_status": tool(
+        "查看当前任务和队列，按完整任务名核对。运行或结束均不代表实物验收通过。",
+        {"device": DEVICE, "expected_task": {"type": "string", "maxLength": 512}},
+        ("device",),
+    ),
+    "get_print_history": tool(
+        "按设备 ID、名称或编号之前的范围查询任务历史。仅已归档的 3D 任务可重打。",
+        {
+            "device": DEVICE,
+            "query": {"type": "string", "maxLength": 128},
+            "before": RECORD,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+        },
+    ),
+    "get_snapshot": tool(
+        "仅按用户明确要求获取一张 3D 打印机现场图。画面可能含私人信息。", {"device": DEVICE}, ("device",)
+    ),
+    "prepare_job": tool(
+        "上传预检，不开印。绝对文件路径 file_path、历史 record、队首 entry 三选一。"
+        "已切片的多盘 3MF 指定 plate，照片可选 contain 留白或 cover 裁切。展示预览和逐项供料，tool 从 0 计。"
+        "无原色时让用户选择同材质槽位。plan_id 仅本次连接短期有效。",
+        {
+            "device": DEVICE,
+            "file_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "record": RECORD,
+            "entry": RECORD,
+            "plate": {"type": "integer", "minimum": 1, "maximum": 9999},
+            "fit": {"type": "string", "enum": ["contain", "cover"], "default": "contain"},
+        },
+        ("device",),
+        effect="queue",
+    ),
+    "discard_job": tool(
+        "放弃预检，释放临时上传，不更改队列或当前任务。", {"plan_id": PLAN}, ("plan_id",), effect="queue"
+    ),
+    "enqueue_job": tool(
+        "仅按用户要求将预检过的 3D 任务加入看板队尾，不会开印或自动连打。",
+        {"plan_id": PLAN},
+        ("plan_id",),
+        effect="queue",
+    ),
+    "start_job": tool(
+        "实际打印一盘或一张。必须获用户明确授权并完成独立确认表单。"
+        "3D 按 filaments 顺序指定 slots 中每个 choices.id，照片省略。回执不明禁止重发。",
+        {"plan_id": PLAN, "slots": SLOTS},
+        ("plan_id",),
+        effect="print",
+    ),
+}
+
+
+def permitted(name, mode, plugin):
+    effect = TOOLS[name]["annotations"]
+    if name == "configure_labtender":
+        return plugin
+    if mode is None:
+        return name == "list_devices"
+    if effect["readOnlyHint"]:
+        return True
+    return mode == "print" or (mode == "queue" and name != "start_job")
+
+
+def matches(value, spec):
+    if spec["type"] == "integer":
+        return type(value) is int and spec["minimum"] <= value <= spec["maximum"]
+    if spec["type"] == "array":
+        return (
+            isinstance(value, list)
+            and len(value) <= spec["maxItems"]
+            and all(matches(v, spec["items"]) for v in value)
+        )
+    return (
+        spec["type"] == "string"
+        and isinstance(value, str)
+        and spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", 4096)
+        and ("enum" not in spec or value in spec["enum"])
+        and ("pattern" not in spec or re.fullmatch(spec["pattern"], value) is not None)
+    )
+
+
+def validate(name, arguments):
+    if not isinstance(name, str) or name not in TOOLS:
+        raise JobError("未知的 Labtender 工具")
+    schema = TOOLS[name]["inputSchema"]
+    if (
+        not isinstance(arguments, dict)
+        or not set(schema["required"]) <= arguments.keys()
+        or not arguments.keys() <= schema["properties"].keys()
+        or not all(matches(v, schema["properties"][k]) for k, v in arguments.items())
+    ):
+        raise JobError(f"{name} 的参数与工具定义不符，请重新核对")

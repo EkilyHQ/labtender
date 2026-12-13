@@ -1,0 +1,35 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "labtender",
+  "version": "0.2.0",
+  "description": "连接本地 Labtender 看板，查看设备和耗材，预检切片、管理打印队列并确认开印。",
+  "author": {
+    "name": "Ekily"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/EkilyHQ/labtender",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "Labtender",
+        "shortDescription": "查看工作室设备，核对材料并安排打印",
+        "longDescription": "连接局域网内的 Labtender 看板，查询打印机、耗材、进度和历史。按需启用切片预检、排队和照片打印。每次开印均要求本人确认。",
+        "developerName": "Ekily",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "brandColor": "#2858D9",
+        "composerIcon": "./assets/mark.svg",
+        "logo": "./assets/mark.svg",
+        "defaultPrompt": [
+          "列出工作室的设备和当前任务。",
+          "查看 3D 打印机的耗材和槽位。",
+          "帮我查看打印队列，不要发送任务。"
+        ]
+      }
+    }
+  }
+}
