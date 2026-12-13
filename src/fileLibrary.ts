@@ -74,6 +74,17 @@ export const materialTitle = (f: SliceFilament) =>
   ]
     .filter(Boolean)
     .join(" · ");
+export function temperature(label: string, normal?: number, first?: number) {
+  if (first != null && first !== normal)
+    return (
+      label +
+      "首层 " +
+      first +
+      "°C" +
+      (normal != null ? "，其余 " + normal + "°C" : "")
+    );
+  return normal != null ? (label ? label + " " : "") + normal + "°C" : "";
+}
 export function nozzleTitle(n: NozzleSpec) {
   return [n.diameter != null ? n.diameter + " mm" : null, n.material]
     .filter(Boolean)

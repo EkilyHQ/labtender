@@ -763,7 +763,7 @@ PREVIEW_PARTS = {"info", "cover", "top", "paths"}
 
 def saved_preview(obj, part):
     if part == "info":
-        return obj.info
+        return history.preview_info(obj)
     if part == "paths":
         return Response(history.paths.read(obj), media_type="text/plain",
                         headers={"Content-Encoding": "gzip"})

@@ -691,7 +691,17 @@ test("forecast and queued bars open their own live details without changing the 
     (r) => {
       requests.push(new URL(r.request().url()).pathname);
       return r.fulfill({
-        json: { filename: "底座.3mf", plate: 1, size: 400, cover: false },
+        json: {
+          filename: "底座.3mf",
+          plate: 1,
+          size: 400,
+          cover: false,
+          slice: {
+            nozzles: [{ diameter: 0.2 }],
+            bed: "纹理 PEI 打印板",
+            filaments: [{ id: 1, bedTemperature: 65 }],
+          },
+        },
       });
     },
   );
@@ -700,6 +710,8 @@ test("forecast and queued bars open their own live details without changing the 
   await queued.first().press("Enter");
   await expect(modal).toHaveAccessibleName("排队任务详情 · 队列文件");
   await expect(modal).toContainText("底座.3mf");
+  await expect(modal.locator(".facts")).toContainText("0.2 mm");
+  await expect(modal.locator(".facts")).toContainText("65°C");
   await update({ printQueue: { revision: 13, items: plan.slice().reverse() } });
   await expect(modal).toContainText("第 2 / 2 项");
   await expect(modal).toHaveAccessibleName("排队任务详情 · 队列文件");
@@ -707,6 +719,8 @@ test("forecast and queued bars open their own live details without changing the 
   await queued.first().click();
   await expect(modal).toHaveAccessibleName("排队任务详情 · 历史重打");
   await expect(modal).toContainText("底座.3mf");
+  // Plate 1 metadata cannot describe the reprint queued for plate 2.
+  await expect(modal.locator(".facts")).not.toContainText("65°C");
   expect(requests).toEqual([
     "/api/v1/devices/a1/queue/85",
     "/api/v1/print-history/5/archive",

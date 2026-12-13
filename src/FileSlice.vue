@@ -6,10 +6,15 @@ import {
   Spool,
   CircleAlert,
 } from "lucide-vue-next";
-import { type SliceInfo, type SliceFilament, nozzleTitle } from "./fileLibrary";
+import {
+  type SliceInfo,
+  type SliceFilament,
+  nozzleTitle,
+  temperature,
+} from "./fileLibrary";
 import { colorName } from "./filamentColors";
 import { duration } from "./devices";
-const props = defineProps<{ info: SliceInfo }>();
+const props = defineProps<{ info: SliceInfo; embedded?: boolean }>();
 const patterns: Record<string, string> = {
   grid: "网格",
   gyroid: "螺旋体",
@@ -97,21 +102,10 @@ function material(f: SliceFilament) {
     f.colorName && f.color ? "#" + f.color : "",
   );
 }
-function temperature(label: string, normal?: number, first?: number) {
-  if (first != null && first !== normal)
-    return (
-      label +
-      "首层 " +
-      first +
-      "°C" +
-      (normal != null ? "，其余 " + normal + "°C" : "")
-    );
-  return normal != null ? label + " " + normal + "°C" : "";
-}
 </script>
 <template>
   <div class="slice" role="region" aria-label="切片参数">
-    <h3><SlidersHorizontal aria-hidden="true" />切片参数</h3>
+    <h3 v-if="!embedded"><SlidersHorizontal aria-hidden="true" />切片参数</h3>
     <dl class="grid" v-if="specs.length">
       <div v-for="([k, v], index) in specs" :key="index">
         <dt>{{ k }}</dt>
@@ -223,6 +217,9 @@ h3 span {
   align-items: baseline;
   gap: 8px;
   min-width: 0;
+}
+.grid:first-child {
+  margin-top: 0;
 }
 .wide {
   grid-column: 1/-1;

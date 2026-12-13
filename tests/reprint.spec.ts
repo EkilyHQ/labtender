@@ -154,7 +154,9 @@ async function viewArchive(page: Page, manage = true, demo = false) {
   await fixture(page, manage, demo);
   const first = page.locator(".past").first();
   await first.locator(".history-line").click();
-  await first.getByAltText("归档切片预览").waitFor();
+  await first
+    .getByAltText("归档切片预览")
+    .evaluate((image: HTMLImageElement) => image.decode());
   return first.getByRole("button", { name: "重新打印" });
 }
 
@@ -486,6 +488,60 @@ test("another window changing the head invalidates the open confirmation", async
   expect(sends).toBe(0);
 });
 
+test("queued reprints show the selected plate's settings, independent of live readings", async ({
+  page,
+}) => {
+  await fixture(page, false);
+  const slice = {
+    model: "Bambu Lab A1",
+    bed: "纹理 PEI 打印板",
+    nozzles: [{ number: 1, material: "不锈钢", diameter: 0.2 }],
+    layers: 96,
+    layerHeight: 0.1,
+    walls: 4,
+    filaments: [
+      {
+        id: 1,
+        type: "PLA",
+        color: "00AE42",
+        colorName: "拓竹绿",
+        materialName: "PLA Basic",
+        nozzle: 1,
+        nozzleTemperature: 220,
+        firstNozzleTemperature: 220,
+        bedTemperature: 65,
+        firstBedTemperature: 65,
+      },
+    ],
+  };
+  await page.route("**/print-history/49/archive", (r) =>
+    r.fulfill({
+      json: { filename, plate: 1, size: 100, slice },
+    }),
+  );
+  await page.evaluate(() => {
+    const { testData, testEvents } = window as any;
+    testData.devices[0].printQueue = {
+      revision: 1,
+      items: [{ id: 1, record: 49, task: "队列切片", plate: 1, seconds: 3412 }],
+    };
+    testData.timestamp++;
+    testEvents.onmessage({ data: JSON.stringify(testData) });
+  });
+  await page.locator(".queue-item").click();
+  const dialog = page.getByRole("dialog");
+  const facts = dialog.locator(".facts");
+  await expect(facts).toContainText("0.2 mm · 不锈钢");
+  await expect(facts).toContainText("纹理 PEI 打印板");
+  await expect(facts).toContainText("220°C");
+  await expect(facts).toContainText("65°C");
+  await expect(dialog.getByText("拓竹绿")).not.toBeVisible();
+  await dialog.getByText("切片明细", { exact: false }).first().click();
+  await expect(dialog.getByText("拓竹绿")).toBeInViewport();
+  await expect(dialog.getByText("墙层数")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "开始打印" })).toHaveCount(0);
+});
+
 test("queue details follow the chosen entry even if another client reorders or removes it", async ({
   page,
 }) => {
@@ -533,6 +589,37 @@ test("queue details follow the chosen entry even if another client reorders or r
     const response = await r.fetch({
       url: new URL("/api/v1/devices/a1/job/sample" + part, page.url()).href,
     });
+    if (!part)
+      return r.fulfill({
+        json: {
+          ...(await response.json()),
+          plate: 2,
+          slice: {
+            nozzles: [
+              { diameter: 0.4, material: "硬化钢" },
+              { diameter: 0.6, material: "硬化钢" },
+            ],
+            filaments: [
+              {
+                id: 1,
+                type: "PLA",
+                nozzle: 1,
+                nozzleTemperature: 220,
+                bedTemperature: 55,
+                firstBedTemperature: 60,
+              },
+              {
+                id: 2,
+                type: "PLA-S",
+                nozzle: 2,
+                nozzleTemperature: 210,
+                bedTemperature: 55,
+                firstBedTemperature: 60,
+              },
+            ],
+          },
+        },
+      });
     return r.fulfill({ response });
   });
   await update(2, [archive, upload]);
@@ -544,6 +631,7 @@ test("queue details follow the chosen entry even if another client reorders or r
   await page.keyboard.press("Enter");
   await expect(dialog).toHaveAccessibleName(/排队任务详情.*归档样例/);
   await expect(dialog).toContainText("历史重打");
+  await expect(dialog.locator(".settings")).toHaveCount(0);
   await expect(dialog.getByAltText("排队切片预览")).toHaveAttribute(
     "src",
     /print-history\/49\/archive\/cover$/,
@@ -557,6 +645,15 @@ test("queue details follow the chosen entry even if another client reorders or r
   await dialog.getByText("重试").click();
   await expect(dialog).toContainText("本地上传");
   await expect(dialog).toContainText("第 2 盘");
+  await expect(dialog.locator(".facts")).toContainText("0.4 / 0.6 mm · 硬化钢");
+  await expect(dialog.locator(".facts")).toContainText("见耗材明细");
+  await expect(dialog.locator(".facts")).toContainText("首层 60°C，其余 55°C");
+  await expect(dialog.locator(".facts")).toContainText("未记录");
+  expect(
+    await dialog
+      .locator(".body")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
   await expect(dialog.getByAltText("排队切片预览")).toHaveAttribute(
     "src",
     /devices\/a1\/queue\/2\/cover$/,

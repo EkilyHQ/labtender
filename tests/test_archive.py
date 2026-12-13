@@ -133,6 +133,32 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get(url + "/other").status_code, 404)
             self.assertEqual(client.get(url.replace("/1/", "/2/")).status_code, 404)
 
+    def test_saved_previews_share_only_the_chosen_plates_public_settings(self):
+        import io
+        os.environ["LABTENDER_DEMO"] = "1"
+        import app
+        from slice_info import read_slices
+        from test_slice_info import support_plate
+
+        obj = Archive(io.BytesIO(support_plate()), "测试.gcode.3mf", 2)
+        self.db.attach(1, "a", obj)
+        self.db.record([self.event | dict(state="FINISH")])
+        self.db.edit_queue("a", 0, add=dict(task="测试", plate=2, record=None), upload=obj)
+        with patch.object(app, "history", self.db), TestClient(
+            app.app, base_url="http://localhost", client=("127.0.0.1", 8888)
+        ) as client, patch.object(app, "devices", return_value=[{"id": "a", "canReprint": True}]), \
+                patch("print_history.read_slices", wraps=read_slices) as decode:
+            upload = client.get("/api/v1/devices/a/queue/1").json()
+            history = client.get("/api/v1/print-history/1/archive").json()
+            self.assertEqual(upload["slice"], history["slice"])
+            self.assertEqual(upload["slice"], self.db.files({})[0]["slices"][2])
+            self.assertEqual(upload["slice"]["bed"], "纹理 PEI 打印板")
+            self.assertEqual(upload["slice"]["nozzles"][0]["diameter"], 0.4)
+            self.assertEqual(upload["slice"]["filaments"][0]["bedTemperature"], 55)
+            self.assertNotIn("PRIVATE_", str(upload))
+            self.assertNotIn("slice", obj.info)
+            decode.assert_called_once()
+
     def test_preview_queued_upload_by_device_and_entry_without_dispatch(self):
         os.environ["LABTENDER_DEMO"] = "1"
         import app

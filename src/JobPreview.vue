@@ -16,6 +16,7 @@ import {
   Minimize,
 } from "lucide-vue-next";
 import { cachedPlot, plotKey, savePlot, type Plot } from "./toolpathCache";
+import type { SliceInfo } from "./fileLibrary";
 const props = defineProps<{
   base: string;
   layer: number | null;
@@ -27,6 +28,7 @@ const label = computed(() =>
   props.queued ? "排队切片" : props.archived ? "归档切片" : "当前切片",
 );
 type Info = {
+  slice?: SliceInfo;
   sha256?: string;
   pathVersion?: number;
   filename: string;
@@ -40,6 +42,7 @@ type Info = {
   seconds?: number;
   filaments?: { type: string; grams: number; color?: string | null }[];
 };
+const emit = defineEmits<{ loaded: [info: Info] }>();
 const info = ref<Info>();
 const mode = ref("cover"),
   error = ref(""),
@@ -74,7 +77,9 @@ async function load() {
     const r = await fetch(props.base, { signal });
     if (!r.ok) throw Error();
     const data: Info = await r.json();
+    if (signal.aborted) return;
     info.value = data;
+    emit("loaded", data);
     if (data.cover === false && data.top) mode.value = "top";
   } catch {
     if (!signal.aborted) error.value = label.value + "暂不可用";

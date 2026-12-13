@@ -572,6 +572,19 @@ class History:
             raise ValueError("Corrupt archive")
         return obj
 
+    def preview_info(self, obj):
+        """Only the verified plate being previewed, sharing the file library's summaries."""
+        info = obj.info
+        if not 0 < info["size"] <= LIMIT:
+            return info
+        sha, plate = info["sha256"], info["plate"]
+        with self.spec_lock:
+            specs = self.slice_specs.setdefault(sha, {})
+            if plate not in specs:
+                specs[plate] = read_slices(obj.buf.getvalue(), [plate]).get(plate, {})
+            spec = specs[plate]
+        return info | {"slice": spec} if spec else info
+
     def _describe_files(self, files):
         # Read each immutable source once on the first visit. Keep only small,
         # per-plate summaries. Never hold the history lock while opening a ZIP.
