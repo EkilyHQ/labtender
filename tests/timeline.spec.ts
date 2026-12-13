@@ -545,10 +545,19 @@ test("a horizontal touch swipe pans the timeline on a narrow screen", async ({
         touchPoints: [{ x: box.x + 10 + i * box.width * 0.092, y: box.y + 13 }],
       });
     }
+    // A tap during a native fling may only stop scrolling. Wait for the
+    // actual end of this gesture before checking the separate button action.
+    const swipe = await chart.locator(".time-scroll").evaluateHandle((el) => ({
+      settled: new Promise<void>((resolve) =>
+        el.addEventListener("scrollend", () => resolve(), { once: true }),
+      ),
+    }));
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchEnd",
       touchPoints: [],
     });
+    await swipe.evaluate(({ settled }) => settled);
+    await swipe.dispose();
     await expect(chart.locator(".today")).toHaveClass(/away/);
     await expect(chart.locator(".axis b")).toHaveCount(0);
     await expect(chart.locator(".tip")).toHaveCount(0);
