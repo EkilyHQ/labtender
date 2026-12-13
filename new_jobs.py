@@ -16,6 +16,7 @@ from xml.etree import ElementTree as ET
 from fastapi import HTTPException
 
 import jobs
+from slice_info import describe_plates
 from device_templates import runtime, supports
 
 BAD_UPLOAD = "无法核对切片，请从切片软件导出已切片的 3MF 文件"
@@ -50,6 +51,9 @@ class Document:
     plates: tuple = ()
     media: str = ""
     identity: tuple = ()
+    sha256: str = ""
+    upload_info: dict | None = None
+    slices: dict | None = None
 
 
 class Uploads:
@@ -71,19 +75,31 @@ class Uploads:
             raise HTTPException(409, STALE)
         return item[0]
 
+    def staged_files(self):
+        """Metadata only for validated 3MFs. Never return tickets, photos or bytes."""
+        now = time.monotonic()
+        return [
+            dict(sha256=doc.sha256, size=len(doc.data), device=doc.printer.info["id"],
+                 printer=doc.printer.info["name"], filename=doc.name, plates=doc.plates, slices=doc.slices,
+                 expires=time.time() + expires - now, **doc.upload_info)
+            for doc, expires in self.items.values()
+            if expires > now and doc.plates and doc.upload_info
+        ]
+
     def remove(self, key):
         self.items.pop(key, None)
 
 
-def inspect_file(printer, data, filename):
+def inspect_file(printer, data, filename, *, source="web"):
     """Index only complete plate names. Never extract the uploaded ZIP to disk."""
     try:
         stem = unquote(filename, errors="strict").strip()
         if not re.fullmatch(r".+\.3mf", stem, re.I):
             raise HTTPException(400, "请选择已切片的 .3mf 文件")
-        jobs.filename(stem)
+        original = jobs.filename(stem)
         stem = re.sub(r"(?:\.gcode)?\.3mf$", "", stem, flags=re.I)
-        digest = hashlib.sha256(data).hexdigest()[:8]
+        sha = hashlib.sha256(data).hexdigest()
+        digest = sha[:8]
         stem = re.sub(r"-" + digest + r"$", "", stem, flags=re.I)
         stem = re.sub(r"[^\w.-]+", "_", stem).strip(".-")[:100] or "Print"
         name = f"{stem}-{digest}.gcode.3mf"
@@ -111,17 +127,20 @@ def inspect_file(printer, data, filename):
             xml = jobs.member(z, "Metadata/slice_info.config", 524288).decode("utf-8-sig")
             if "<!" in xml or "\0" in xml:
                 raise ValueError
-            ET.fromstring(xml)
+            root = ET.fromstring(xml)
             project = json.loads(jobs.member(z, "Metadata/project_settings.config", 2 * 1024**2))
             model = project["printer_model"]
             if not isinstance(model, str) or not 0 < len(model) <= 80 or not model.isprintable():
                 raise ValueError
+            slices = describe_plates(z, plates, project, root)
         profile = runtime(printer)
         if model.removeprefix("Bambu Lab ") != profile.model.removeprefix("Bambu Lab "):
             raise HTTPException(409, f"此文件为 {model} 切片，当前设备为 {profile.model}。请切换设备或重新切片")
         if len(project["nozzle_diameter"]) != (2 if supports(profile, "dual") else 1):
             raise HTTPException(409, "切片喷嘴数量与目标机型不符")
-        return Document(printer, data, name, tuple(plates)), model
+        info = dict(source=source, original=original, uploaded=time.time())
+        return Document(printer, data, name, tuple(plates), sha256=sha, upload_info=info,
+                        slices=slices), model
     except HTTPException:
         raise
     except (LookupError, ArithmeticError, AttributeError, TypeError, RuntimeError, ValueError,

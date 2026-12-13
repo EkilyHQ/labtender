@@ -5,6 +5,7 @@ import json
 import plistlib
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -20,7 +21,7 @@ import reprint
 from admin import management
 from photo import Photo
 from print_history import History, QueueConflict
-from test_reprint import archive, fake_printer
+from test_reprint import archive, fake_printer, cleared_body
 
 
 def sliced(dual=False, *, override=None, corrupt=False, header="", extra=None):
@@ -152,14 +153,14 @@ class UploadAPI(unittest.TestCase):
         self.assertEqual(plan["filaments"][0]["materialName"], "PLA Basic")
         self.assertNotIn("PRIVATE", str(plan))
         self.ftps.assert_not_called()
-        send = dict(token=plan["token"], slots=[0,2], confirmed=True)
+        send = cleared_body(self.post, plan["token"], [0, 2])
         self.assertEqual(self.post(self.start, send | {"confirmed":False}).status_code,400)
         self.assertEqual(self.post(self.start, send | {"slots":[0,1]}).status_code,409)
-        send["token"] = self.post(self.prepare, doc).json()["token"]
+        send = cleared_body(self.post, self.post(self.prepare, doc).json()["token"], [0, 2])
         self.p.data["ams"]["ams"][0]["tray"][0]["tray_uuid"]="REPLACED"
         self.assertEqual(self.post(self.start, send).status_code,409)
         self.ftps.assert_not_called()
-        send["token"] = self.post(self.prepare, doc).json()["token"]
+        send = cleared_body(self.post, self.post(self.prepare, doc).json()["token"], [0, 2])
         self.assertEqual(self.post(self.start, send).json()["status"], "accepted")
         self.assertEqual(self.post(self.start, send).status_code,409)
         self.assertEqual(self.post(self.prepare, doc).status_code,409)
@@ -171,8 +172,9 @@ class UploadAPI(unittest.TestCase):
     def test_discard_or_expiration_prevents_dispatch(self):
         doc=self.document()
         plan=self.post(self.prepare,doc).json()
+        request = cleared_body(self.post, plan["token"], [0, 2])
         self.assertEqual(self.post("/manage/jobs/discard", {"upload":doc["upload"]}).status_code,200)
-        self.assertEqual(self.post(self.start,dict(token=plan["token"],slots=[0,2],confirmed=True)).status_code,409)
+        self.assertEqual(self.post(self.start, request).status_code,409)
         with patch.object(new_jobs,"TTL",0):
             doc=self.document()
             self.assertEqual(self.post(self.prepare,doc).status_code,409)
@@ -203,7 +205,7 @@ class UploadAPI(unittest.TestCase):
         self.assertEqual(self.post(self.prepare,head|{"record":1}).status_code,409)
         plan=self.post(self.prepare,head).json()
         self.assertTrue(plan["token"])
-        sent=self.post(self.start,dict(token=plan["token"],slots=[0,255],confirmed=True))
+        sent=self.post(self.start,cleared_body(self.post, plan["token"], [0, 255]))
         self.assertEqual(sent.json()["queue"]["items"],[])
         self.assertRaises(QueueConflict,restored.queued_upload,"dual",1)
         self.internal.assert_called_once()
@@ -264,9 +266,16 @@ class UploadAPI(unittest.TestCase):
         self.assertIn("喷嘴 1", " ".join(plan["reasons"]))
         self.other.data["device"]["nozzle"]["info"][0]["diameter"] = 0.4
         plan = self.post(self.prepare, doc).json()
-        self.internal.side_effect = ValueError
-        body = dict(token=plan["token"], slots=[0, 255], confirmed=True)
-        self.assertEqual(self.post(self.start, body).status_code, 502)
+        self.internal.side_effect = jobs.TransferError("verify", "mismatch")
+        body = cleared_body(self.post, plan["token"], [0, 255])
+        result = self.post(self.start, body)
+        self.assertEqual(result.status_code, 502)
+        data = result.json()
+        self.assertEqual((data["code"], data["stage"], data["reason"]),
+                         ("transfer_failed", "verify", "mismatch"))
+        self.assertIs(data["sent"], False)
+        self.assertIn("未发送开印指令", data["detail"])
+        self.assertGreater(self.internal.call_args.kwargs["deadline"], time.monotonic())
         self.other.client.publish.assert_not_called()
 
     def test_select_one_of_two_complete_plates(self):
@@ -286,20 +295,20 @@ class UploadAPI(unittest.TestCase):
         tokens = []
         for plate in info["plates"]:
             plan = self.post(self.prepare, request | {"plate":plate}).json()
-            tokens.append(plan["token"])
+            tokens.append(cleared_body(self.post, plan["token"], [0, 2]))
             self.assertEqual(plan["plate"], plate)
             self.assertTrue(plan["token"])
-        first = dict(token=tokens[0], slots=[0, 2], confirmed=True)
+        first = tokens[0]
         self.assertEqual(self.post(self.start, first).status_code, 409)
         self.ftps.assert_not_called()
 
     def test_reuse_verified_copy_only_after_exact_device_report(self):
         doc = self.document()
-        def transferred(p, obj):
+        def transferred(p, obj, *, deadline):
             return jobs.copy_name(obj)
         self.ftps.side_effect = transferred
         plan = self.post(self.prepare, doc).json()
-        result = self.post(self.start, dict(token=plan["token"], slots=[0, 2], confirmed=True))
+        result = self.post(self.start, cleared_body(self.post, plan["token"], [0, 2]))
         self.assertEqual(result.status_code, 202, result.text)
         task = json.loads(self.p.client.publish.call_args.args[1])["print"]["subtask_name"]
         self.assertIsNone(self.p.job.archive)

@@ -18,6 +18,8 @@ CATALOG = (
     "plugins/labtender/launch.sh",
     "plugins/labtender/launch.py",
     "plugins/labtender/skills/setup/SKILL.md",
+    "plugins/labtender/skills/deploy/SKILL.md",
+    "plugins/labtender/skills/deploy/scripts/fetch.py",
     "plugins/labtender/README.md",
     "plugins/labtender/pyproject.toml",
     *(f"plugins/labtender/labtender_mcp/{name}.py" for name in MODULES),

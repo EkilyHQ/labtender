@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Activity, Clock3, Layers3, Timer, Unplug } from "lucide-vue-next";
+import {
+  Activity,
+  TriangleAlert,
+  Clock3,
+  Layers3,
+  Timer,
+  Unplug,
+} from "lucide-vue-next";
 import CncArt from "./CncArt.vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import JobThumbnail from "./JobThumbnail.vue";
@@ -10,6 +17,7 @@ import PrinterArt from "./PrinterArt.vue";
 import {
   active,
   type Device,
+  cameraWarning,
   deviceMessages,
   deviceTone,
   jobUrl,
@@ -20,6 +28,14 @@ import {
 } from "./devices";
 
 const props = defineProps<{ device: Device; eta: string }>();
+const warning = computed(() =>
+  props.device.kind === "3d"
+    ? deviceMessages(props.device).find(cameraWarning)
+    : undefined,
+);
+const message = computed(() =>
+  deviceMessages(props.device).find((m) => m !== warning.value),
+);
 const category = computed(() => {
   const p = props.device;
   if (p.kind === "generic") return p.categoryLabel;
@@ -43,6 +59,7 @@ const subtitle = computed(() => {
       p.message && !["Ready", "Printing"].includes(p.message) ? p.message : "";
     return [message, availability, p.resolution].filter(Boolean).join(" · ");
   }
+  if (p.calibration && p.state !== "IDLE") return "自动校准";
   return p.state === "IDLE" ? "" : p.task || "任务名未知";
 });
 </script>
@@ -60,6 +77,16 @@ const subtitle = computed(() => {
       <div class="identity">
         <div class="row">
           <DeviceBadge :device="device" />
+          <span
+            v-if="warning"
+            class="camera-warning"
+            :title="warning"
+            role="img"
+            :aria-label="warning"
+            ><TriangleAlert :size="14" aria-hidden="true" /><span
+              >告警</span
+            ></span
+          >
           <span class="kind">{{ category }}</span>
         </div>
         <h2>{{ device.name }}</h2>
@@ -82,8 +109,8 @@ const subtitle = computed(() => {
         <PrinterArt v-else :open-frame="device.openFrame" />
       </div>
     </div>
-    <div v-if="deviceMessages(device).length" class="error">
-      {{ deviceMessages(device)[0] }}
+    <div v-if="message" class="error">
+      {{ message }}
     </div>
     <MetricList
       v-if="device.kind === 'generic'"
@@ -122,7 +149,7 @@ const subtitle = computed(() => {
           title="打印速度模式与倍率"
           >{{ speed(device) }}</span
         >
-        <span class="layers"
+        <span v-if="!device.calibration" class="layers"
           ><Layers3 aria-hidden="true" />{{ device.layer ?? "—" }} /
           {{ device.layers ?? "—" }} 层</span
         >
@@ -175,6 +202,30 @@ const subtitle = computed(() => {
   gap: 10px;
   flex-wrap: wrap;
   row-gap: 4px;
+}
+.identity .row:has(.camera-warning) {
+  flex-wrap: nowrap;
+}
+.camera-warning {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  background: var(--amber);
+  color: var(--alert);
+  border-radius: var(--panel-radius);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 570;
+}
+@container (max-width: 355px) {
+  .camera-warning span {
+    display: none;
+  }
+  .camera-warning {
+    align-self: stretch;
+    padding: 0 6px;
+  }
 }
 .kind {
   color: var(--sub);

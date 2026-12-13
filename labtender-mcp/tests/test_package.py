@@ -81,6 +81,8 @@ class PackageTests(unittest.TestCase):
                 codex["onboardingSkill"], portable["extensions"]["com.openai"]["onboardingSkill"]
             )
             self.assertIn(b"configure_labtender", read(base + "skills/setup/SKILL.md"))
+            self.assertIn(base + "skills/deploy/SKILL.md", files)
+            self.assertIn(base + "skills/deploy/scripts/fetch.py", files)
             self.assertEqual(pyproject["project"]["dependencies"], [])
             for module in (name for name in allowed if name.startswith("labtender_mcp/")):
                 self.assertEqual(read(module), read(base + module))

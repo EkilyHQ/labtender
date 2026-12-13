@@ -108,13 +108,14 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
     "腔体",
   ]);
   const toolbar = page.locator(".camera-toolbar");
-  await expect(toolbar).toContainText("机内灯 关");
+  await expect(toolbar).not.toContainText("机内灯");
+  await expect(toolbar.locator("h3 + .camera-meta")).toHaveText("1080p");
   await expect(toolbar).not.toContainText("工作灯");
   await expect(page.getByRole("switch", { name: "机内灯" })).toBeVisible();
   await expect(toolbar).toContainText("1080p");
   // Allow for wider system fonts in the 285px desktop column.
   await page.addStyleTag({
-    content: ".camera-meta span { letter-spacing: 0.045em; }",
+    content: ".camera-meta { letter-spacing: 0.045em; }",
   });
   for (const width of [1268, 961, 700, 390, 320]) {
     await page.setViewportSize({ width, height: 820 });
@@ -125,26 +126,22 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
       const frame = rect(".frame"),
         bar = rect(".camera-toolbar"),
         icon = rect(".camera-toolbar .icon");
-      const items = Array.from(
-        camera.querySelectorAll(".camera-meta span"),
-        (el) => el.getBoundingClientRect(),
-      );
+      const title = rect("h3"),
+        badge = rect(".camera-meta");
       return {
         overlay: Math.abs(bar.top - frame.top) < 1 && bar.bottom < frame.bottom,
-        clear: items.every(
-          (item) =>
-            item.left >= frame.left &&
-            item.right < icon.left &&
-            item.bottom <= bar.bottom,
-        ),
-        lines: new Set(items.map((item) => Math.round(item.top))).size,
+        clear: badge.left > title.right && badge.right < icon.left,
+        aligned:
+          Math.abs(
+            title.top + title.height / 2 - badge.top - badge.height / 2,
+          ) < 1,
         overflow: camera.scrollWidth > camera.clientWidth,
       };
     });
     expect(bounds, "Camera overlay at viewport width " + width).toEqual({
       overlay: true,
       clear: true,
-      lines: 1,
+      aligned: true,
       overflow: false,
     });
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);

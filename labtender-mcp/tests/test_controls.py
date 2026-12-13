@@ -222,7 +222,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             return True
 
-        self.api.post.return_value = {"status": "started"}
+        self.api.post.side_effect = [{"check": "check-1"}, {"status": "started"}]
         task = asyncio.create_task(self.jobs.start("one", [0], approve))
         await asyncio.wait_for(first.wait(), timeout=1)
         with self.assertRaises(JobError):
@@ -230,8 +230,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(JobError):
             await self.jobs.start("one", [0], approve)
         self.assertEqual((await task)["status"], "started")
-        self.api.post.assert_awaited_once_with(
-            "reprint/start", token="hidden-key", slots=[0], confirmed=True
+        self.assertEqual(self.api.post.await_count, 2)
+        self.api.post.assert_awaited_with(
+            "reprint/start", token="hidden-key", slots=[0], check="check-1", cleared=True, confirmed=True
         )
 
     async def test_refused_upload_releases_file_once(self):
@@ -243,13 +244,13 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.api.post.assert_awaited_with("jobs/discard", upload="temporary")
 
     async def test_uncertain_receipt_preserves_queue_review(self):
-        self.api.post.return_value = {"status": "uncertain", "queueError": True, "token": "private"}
+        self.api.post.side_effect = [{"check": "check-1"}, {"status": "uncertain", "queueError": True, "token": "private"}]
         result = await self.jobs.start("one", [0], AsyncMock(return_value=True))
         self.assertEqual(result["status"], "uncertain")
         self.assertTrue(result["queueError"])
         self.assertIn("勿重发", result["detail"])
         self.assertNotIn("token", result)
-        self.assertEqual(self.api.post.await_count, 1)
+        self.assertEqual(self.api.post.await_count, 2)
 
     async def test_conflict_and_unknown_reply_are_terminal(self):
         confirm = AsyncMock(return_value=True)
@@ -258,16 +259,16 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             (JobError("响应超时"), "uncertain"),
         ):
             self.jobs.plans["one"] = self.plan
-            self.api.post.side_effect = error
+            self.api.post.side_effect = [{"check": "check-1"}, error]
             result = await self.jobs.start("one", [0], confirm)
             self.assertEqual(result["status"], expected)
             with self.assertRaises(JobError):
                 await self.jobs.start("one", [0], confirm)
-        self.assertEqual(self.api.post.await_count, 2)
+        self.assertEqual(self.api.post.await_count, 4)
         self.jobs.plans["two"] = self.plan
         self.api.post.side_effect = Rejected("队列已更新")
         with self.assertRaisesRegex(JobError, "勿自动重试"):
             await self.jobs.enqueue("two")
         with self.assertRaises(JobError):
             await self.jobs.enqueue("two")
-        self.assertEqual(self.api.post.await_count, 3)
+        self.assertEqual(self.api.post.await_count, 5)

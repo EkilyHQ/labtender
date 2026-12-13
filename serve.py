@@ -27,6 +27,7 @@ def main():
         history=history,
     )
 
+    app.state.recovery = admin.state.recovery
     app.state.dashboard_port = public
 
     app.state.management = admin

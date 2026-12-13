@@ -25,6 +25,8 @@
   --button: #275bdb;
   --button-hover: #1c4abe;
   --button-ink: #fff;
+  --queue-ink: #6542ae;
+  --queue-soft: #efe9fc;
   --rail-bg: #12203b;
   --grid-dot: #91aada80;
   --panel-radius: 18px;
@@ -73,6 +75,8 @@
   --button: #a3c0ff;
   --button-hover: #b8d0ff;
   --button-ink: #102858;
+  --queue-ink: #ccb3ff;
+  --queue-soft: #382c55;
   --rail-bg: #101b2e;
   --grid-dot: #7895cd8a;
   --elevation: 0 2px 8px #0001;
@@ -176,6 +180,22 @@ header {
   flex-wrap: wrap;
   gap: 14px;
 }
+.photo-identity {
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+@media (max-width: 740px) {
+  .title .photo-identity h1 {
+    font-size: 1.15rem;
+    width: 100%;
+  }
+  .photo-identity .badge {
+    background: transparent;
+    padding: 0;
+  }
+}
 h1,
 h2,
 h3 {
@@ -263,6 +283,9 @@ em,
   color: var(--alert);
 }
 
+.device-group .grid {
+  padding: 4px 3px 16px;
+}
 .grid,
 .workspace {
   display: grid;
@@ -337,7 +360,7 @@ small {
   padding: 10px 13px;
   border-radius: 10px;
 }
-[data-tone="fault"] .error,
+[data-tone="fault"] .error:not([data-tone="warning"]),
 .error[data-tone="fault"] {
   background: var(--danger-soft);
   color: var(--danger);

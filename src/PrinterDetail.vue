@@ -3,20 +3,23 @@ import { computed } from "vue";
 import {
   ChevronLeft,
   Menu,
-  Info,
   Box,
   Heater,
   Thermometer,
   Spool,
 } from "lucide-vue-next";
 import DeviceBadge from "./DeviceBadge.vue";
-import LightTile from "./LightTile.vue";
+import NewJobButton from "./NewJobButton.vue";
+import PrinterSwitch from "./PrinterSwitch.vue";
+import PrinterSpeed from "./PrinterSpeed.vue";
 import Camera from "./Camera.vue";
 import PrinterReadings from "./PrinterReadings.vue";
 import PrintTask from "./PrintTask.vue";
 import {
   type Device,
+  type PrintQueue,
   deviceMessages,
+  cameraWarning,
   deviceTone,
   status,
   temps,
@@ -30,7 +33,7 @@ const props = defineProps<{
   eta: string;
   backLabel: string;
 }>();
-defineEmits<{ back: [] }>();
+defineEmits<{ back: []; queue: [device: string, queue: PrintQueue] }>();
 function nozzleSpec(device: Device, key: string) {
   if (!device.online || !["nozzle", "tool0", "tool1"].includes(key)) return "";
   const nozzle = device.readings?.nozzles.find((n) =>
@@ -44,6 +47,18 @@ function nozzleSpec(device: Device, key: string) {
     .filter(Boolean)
     .join(" ");
 }
+const light = computed(() =>
+  props.device.panels.includes("camera")
+    ? props.device.readings?.lights?.chamber_light
+    : undefined,
+);
+const speedMode = computed(() => {
+  const d = props.device;
+  return d.online && d.state === "RUNNING" && !d.calibration && d.jobId
+    ? d.readings?.speed?.mode
+    : null;
+});
+const sound = computed(() => props.device.readings?.promptSound);
 const temperatureRows = computed(() => {
   const device = props.device;
   const order = ["tool0", "tool1", "nozzle", "bed", "chamber"];
@@ -75,6 +90,12 @@ const temperatureRows = computed(() => {
           <DeviceBadge :device="device" />
           <small v-if="demo">模拟数据</small>
         </div>
+        <NewJobButton
+          v-if="manage && !demo && device.canReprint"
+          :key="device.id"
+          :device="device"
+          @queue="$emit('queue', device.id, $event)"
+        />
       </div>
     </header>
     <div class="content" :key="device.id">
@@ -82,7 +103,7 @@ const temperatureRows = computed(() => {
         v-for="err in deviceMessages(device)"
         :key="err"
         class="error device-alert"
-        :data-tone="deviceTone(device)"
+        :data-tone="cameraWarning(err) ? 'warning' : deviceTone(device)"
         role="alert"
       >
         {{ err }}
@@ -107,20 +128,39 @@ const temperatureRows = computed(() => {
             :open-frame="device.openFrame"
             :online="device.online"
             :demo="demo"
-            :lights="device.readings?.lights"
             :resolution="device.readings?.resolution"
           />
-          <LightTile
-            v-if="
-              manage &&
-              device.panels.includes('camera') &&
-              device.readings?.lights?.chamber_light
-            "
-            :id="device.id"
-            :mode="device.readings.lights.chamber_light"
-            :online="device.online"
-            :demo="demo"
-          />
+          <div
+            v-if="manage && (light || sound != null || speedMode)"
+            class="printer-controls"
+          >
+            <PrinterSwitch
+              v-if="light"
+              control="light"
+              :id="device.id"
+              :name="device.name"
+              :mode="light"
+              :online="device.online"
+              :demo="demo"
+            />
+            <PrinterSwitch
+              v-if="sound != null"
+              control="sound"
+              :id="device.id"
+              :name="device.name"
+              :mode="sound ? '开' : '关'"
+              :online="device.online"
+              :demo="demo"
+            />
+            <PrinterSpeed
+              v-if="speedMode && device.jobId"
+              :key="device.id + ':' + device.jobId"
+              :id="device.id"
+              :job-id="device.jobId"
+              :mode="speedMode"
+              :demo="demo"
+            />
+          </div>
           <section
             v-if="device.panels.includes('temperature')"
             class="temperature-card"
@@ -168,31 +208,46 @@ const temperatureRows = computed(() => {
                 aria-hidden="true"
               />
               <div class="material">
-                <b>{{ t.type || trayText[t.status] }}</b>
+                <template v-if="t.type && (t.colorName || t.color)">
+                  <b>{{ t.colorName || "#" + t.color?.slice(0, 6) }}</b>
+                  <span class="kind"> · {{ t.materialName || t.type }}</span>
+                </template>
+                <b v-else>{{
+                  t.materialName || t.type || trayText[t.status]
+                }}</b>
                 <div>
                   {{ t.label
                   }}{{
                     device.manualExternal && t.label.startsWith("外置")
-                      ? " · 手动配置"
+                      ? " · 手动"
                       : ""
                   }}
+                  <small v-if="t.nozzle" :class="{ standby: !t.active }">
+                    喷嘴 {{ t.nozzle }}{{ t.active ? " · 使用中" : "" }}
+                  </small>
+                  <small v-else-if="t.active">使用中</small>
                 </div>
               </div>
-              <small v-if="t.active">使用中</small>
-              <em v-if="device.remainingSupported" class="push">{{
-                t.status === "empty"
-                  ? "—"
-                  : t.remaining == null
-                    ? "余量未知"
-                    : "约 " + t.remaining + "%"
-              }}</em>
+              <em class="push">
+                <template v-if="t.status === 'empty'">—</template>
+                <template v-else-if="t.remaining != null"
+                  >约 {{ t.remaining }}%</template
+                >
+                <template v-else-if="t.cachedRemaining != null"
+                  >上次约 {{ t.cachedRemaining }}%</template
+                >
+                <template v-else>未知</template>
+              </em>
             </div>
-            <p class="support" v-if="!device.remainingSupported">
-              <Info />此设备不支持余量读取
-            </p>
           </section>
         </div>
-        <PrintTask :device="device" :eta="eta" />
+        <PrintTask
+          :key="device.id"
+          @queue="$emit('queue', device.id, $event)"
+          :device="device"
+          :eta="eta"
+          :can-reprint="manage && !demo && !!device.canReprint"
+        />
       </div>
     </div>
   </main>
@@ -295,6 +350,16 @@ const temperatureRows = computed(() => {
 .device-alert {
   margin: 0 0 var(--gap);
   overflow-wrap: anywhere;
+}
+.printer-controls {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.printer-controls > .switch-tile:only-child {
+  grid-column: 1 / -1;
+  width: min(100%, max(184px, calc(50% - 6px)));
 }
 .printer-workspace {
   gap: var(--gap);
@@ -402,10 +467,17 @@ const temperatureRows = computed(() => {
     0 0 0 6px #ffffff1a;
 }
 .tray small {
+  white-space: nowrap;
   border-radius: 2rem;
   margin: 0;
-  padding: 0.15rem 0.5rem;
+  padding: 0 0.5rem;
+  line-height: 1.25rem;
   font-size: 0.72rem;
+}
+.tray small.standby {
+  background: var(--bg);
+  color: var(--sub);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 .material {
   min-width: 0;
@@ -415,29 +487,22 @@ const temperatureRows = computed(() => {
   font-weight: 600;
   line-height: 1.3;
 }
+.material .kind,
 .material div,
-.tray em,
-.support {
+.tray em {
   font-size: 0.775rem;
   color: var(--sub);
 }
 .material div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-height: 1.35rem;
   margin-top: 0.1rem;
 }
 .tray em {
   white-space: nowrap;
-}
-.support {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  margin: 1.1rem 0 0;
-  border-top: 1px solid var(--hairline);
-  padding-top: 0.86rem;
-}
-.support svg {
-  width: 0.9rem;
-  height: 0.9rem;
 }
 @media (min-width: 741px) {
   .stack {
@@ -449,10 +514,6 @@ const temperatureRows = computed(() => {
   }
   .tray {
     padding-block: 0.45rem;
-  }
-  .support {
-    margin-top: 0.625rem;
-    padding-top: 0.5rem;
   }
 }
 @media (max-width: 960px) {
@@ -472,7 +533,10 @@ const temperatureRows = computed(() => {
   .printer-workspace:not(.no-camera) > .task-list {
     grid-row: 2;
   }
-  .printer-workspace:has(.light-tile) > .task-list {
+  .printer-workspace.no-camera:has(.printer-controls) > .task-list {
+    grid-row: 2;
+  }
+  .printer-workspace:not(.no-camera):has(.printer-controls) > .task-list {
     grid-row: 3;
   }
   .printer-page {

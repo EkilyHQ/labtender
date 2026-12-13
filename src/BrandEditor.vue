@@ -23,7 +23,9 @@ watch(
   },
   { flush: "sync" },
 );
+const emit = defineEmits<{ name: [value: string] }>();
 function apply(brand: Brand) {
+  emit("name", brand.name);
   saved.value = brand;
   name.value = brand.name;
   logo.value = brand.logo;

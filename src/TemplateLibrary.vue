@@ -789,7 +789,6 @@ button:disabled {
 .item[aria-pressed="true"]:hover {
   background: var(--accent-soft);
   color: var(--accent);
-  box-shadow: inset 3px 0 var(--accent);
 }
 .item-text {
   display: grid;

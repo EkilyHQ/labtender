@@ -69,15 +69,16 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
   expect((await camera.boundingBox())!.y).toBe(origin!.y);
   for (const width of [390, 1268]) {
     await page.setViewportSize({ width, height: 850 });
-    await expect(page.locator("button.task-line")).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    await expect(
+      page.getByRole("dialog", { name: /当前任务详情/ }),
+    ).toBeVisible();
     expect(await frame!.evaluate((el) => el.isConnected)).toBe(true);
     const previous = await image.getAttribute("src");
     await expect(image).not.toHaveAttribute("src", previous!);
     await expect(page.locator("body")).toHaveAttribute("data-starts", "2");
   }
+  await page.keyboard.press("Escape");
+  await expect(page.locator("button.task-line")).toBeFocused();
   await camera.getByTitle("全屏查看").click();
   await expect(page.getByRole("dialog").locator("img")).toBeVisible();
   await page.getByLabel("放大", { exact: true }).click();

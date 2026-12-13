@@ -5,6 +5,8 @@ description: Use when connecting a local Labtender dashboard or checking devices
 
 # Labtender
 
+用户要求部署或维护看板服务器时按同插件的 `deploy` 操作。已有看板的客户端配置由 `setup` 完成。
+
 ## 首次连接
 
 使用已注册的 Labtender MCP 工具，客户端可能会给工具名加前缀。先调用 `list_devices`。若返回 `not_configured`，或用户明确要求修改连接，调用无参数的 `configure_labtender`，由用户在客户端表单中确认地址和权限。取消或失败时停止。首次设置按同一插件的 setup 技能执行。工具不可用时请用户检查插件是否启用，再打开新会话。不要自行扫描网络、改权限、编辑本地配置或寻找打印机凭据。

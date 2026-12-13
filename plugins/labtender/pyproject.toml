@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "labtender-mcp"
-version = "0.3.1"
+version = "0.4.0"
 description = "Local file and configuration bridge to the Labtender MCP server"
 readme = "README.md"
 requires-python = ">=3.11"

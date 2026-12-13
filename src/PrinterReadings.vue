@@ -22,6 +22,7 @@ export type Readings = {
     humidity: number | null;
   }[];
   lights: { chamber_light?: string; work_light?: string };
+  promptSound?: boolean;
   printerRecording?: boolean;
   timelapse?: boolean;
   resolution?: string;

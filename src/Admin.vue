@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, onUnmounted, nextTick, computed, watch } from "vue";
-defineProps<{ embedded?: boolean }>();
 import { dark } from "./theme";
 import ThemePicker from "./ThemePicker.vue";
 import {
@@ -16,12 +15,16 @@ import {
   Trash2,
   Power,
   LoaderCircle,
+  RefreshCw,
+  Radio,
+  Pencil,
   ChevronRight,
 } from "lucide-vue-next";
 import "./style.css";
 import "./settings.css";
 import NodePanel from "./NodePanel.vue";
 import AgentSetup from "./AgentSetup.vue";
+import BedSamples from "./BedSamples.vue";
 import BrandEditor from "./BrandEditor.vue";
 import TemplateLibrary from "./TemplateLibrary.vue";
 import {
@@ -31,7 +34,32 @@ import {
   sameIdentity,
   type TemplateRequest,
 } from "./templates";
+const props = defineProps<{ embedded?: boolean }>();
+const dashboardName = ref("");
+function updateName(name: string) {
+  if (props.embedded) return;
+  dashboardName.value = name;
+  document.title = name + " · 设备管理";
+}
+const addressStates = {
+  checking: "正在核验新地址上的设备身份…",
+  failed: "新地址未通过验证，保留原地址，稍后重试。",
+  conflict: "发现同名设备或地址冲突，请核对设备的 IP。",
+  unavailable: "暂时无法发现设备，可以手动填写 IP。",
+  saveError: "新地址保存失败，保留原地址，稍后重试。",
+};
+const addressModes = {
+  auto: { icon: RefreshCw, label: "自动跟随 IP" },
+  confirm: { icon: Radio, label: "换 IP 需确认" },
+  manual: { icon: Pencil, label: "手动设置 IP" },
+};
 type Device = {
+  address?: {
+    mode: keyof typeof addressModes;
+    previous?: string;
+    suggested?: string;
+    status?: keyof typeof addressStates;
+  };
   id?: string;
   name: string;
   host: string;
@@ -43,6 +71,7 @@ type Device = {
   code?: string;
   online?: boolean;
   camera?: boolean | null;
+  saveBedPhotos?: boolean;
   pinned?: boolean;
   certificate_sha256?: string;
 };
@@ -74,11 +103,15 @@ function changeTab(index: number) {
   document.getElementById("tab-" + index)?.focus();
 }
 const editing = ref(false);
+const viewingSamples = ref(false);
 const pending = ref("");
 const firstField = ref<HTMLInputElement>();
 const back = ref<HTMLButtonElement>();
 const activeDevice = computed(() =>
   list.value.find((d) => d.id === form.value.id),
+);
+const address = computed(() =>
+  activeDevice.value?.enabled ? activeDevice.value.address : undefined,
 );
 const selectedProfile = computed(() => profile(form.value.templateId));
 const availableTemplates = computed(() => {
@@ -153,19 +186,35 @@ watch(
   { deep: true, flush: "sync" },
 );
 let version = "";
+let editVersion = "";
+let requestId = 0;
 function select(d?: Device) {
   form.value = d ? { ...d } : blank();
   message.value = error.value = "";
   checks.value = {};
 }
 async function load(initial = false) {
+  const request = ++requestId;
   const r = await fetch("/manage/devices");
   if (!r.ok) throw Error("无法读取设备列表");
   const v = await r.json();
-  if (!initial && version && version !== v.version) {
+  if (request !== requestId || (!initial && busy.value)) return;
+  if (
+    !initial &&
+    version &&
+    version !== v.version &&
+    (!editVersion || editVersion !== v.editVersion)
+  ) {
     error.value = "配置已在其他窗口修改，请刷新页面";
     return;
   }
+  // A background move may update this device while its other fields are being edited.
+  const old = activeDevice.value;
+  const next = old && v.devices.find((d: Device) => d.id === old.id);
+  if (old && next && old.host !== next.host && form.value.host === old.host) {
+    form.value.host = next.host;
+  }
+  editVersion = v.editVersion;
   profiles.value = v.profiles;
   templates.value = v.templates;
   list.value = v.devices;
@@ -199,6 +248,9 @@ function devicePayload() {
     id: d.id,
     name: d.name,
     templateId: d.templateId,
+    ...(hasInput("serial") && !demo.value
+      ? { saveBedPhotos: !!d.saveBedPhotos }
+      : {}),
     version,
     ...values,
   };
@@ -208,7 +260,10 @@ async function action(a: string) {
   if (
     a === "remove" &&
     !confirm(
-      "从 Labtender 移除 " + form.value.name + "？这会删除本机保存的连接配置。",
+      "从 Labtender 移除 " +
+        form.value.name +
+        "？这会删除本机保存的连接配置" +
+        (hasInput("serial") ? "和该设备的清床照片及标注。" : "。"),
     )
   )
     return;
@@ -223,7 +278,15 @@ async function action(a: string) {
       body: JSON.stringify(
         a === "test" || a === "save"
           ? devicePayload()
-          : { id: form.value.id, version },
+          : a === "confirm-address"
+            ? { id: form.value.id, version, host: address.value?.suggested }
+            : {
+                id: form.value.id,
+                version,
+                ...(a === "remove" && hasInput("serial")
+                  ? { eraseBedPhotos: true }
+                  : {}),
+              },
       ),
     });
     const v = await r.json();
@@ -236,7 +299,8 @@ async function action(a: string) {
       return;
     }
     await load(true);
-    select(list.value.find((d) => d.id === v.id) ?? list.value[0]);
+    if (a !== "confirm-address")
+      select(list.value.find((d) => d.id === v.id) ?? list.value[0]);
     if (a === "remove") closeEditor();
     message.value = (
       {
@@ -244,6 +308,7 @@ async function action(a: string) {
         enable: "已启用",
         disable: "已停用",
         save: "已保存",
+        "confirm-address": "设备地址已更新",
       } as Record<string, string>
     )[a];
   } catch (e) {
@@ -269,7 +334,7 @@ onUnmounted(() => clearInterval(timer));
     :class="embedded ? 'inline-management' : ['shell', 'management', { dark }]"
   >
     <header v-if="!embedded" class="row">
-      <Server />Labtender <small v-if="demo">模拟数据</small
+      <Server />{{ dashboardName }} <small v-if="demo">模拟数据</small
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
     <div :class="{ content: !embedded }">
@@ -342,7 +407,13 @@ onUnmounted(() => clearInterval(timer));
                     !d.enabled ? 'neutral' : d.online ? 'ready' : 'offline'
                   "
                   ><i />{{
-                    !d.enabled ? "停用" : d.online ? "在线" : "离线"
+                    !d.enabled
+                      ? "停用"
+                      : d.online
+                        ? "在线"
+                        : d.address?.suggested
+                          ? "待确认"
+                          : "离线"
                   }}</span
                 >
                 <ChevronRight class="arrow" />
@@ -421,14 +492,63 @@ onUnmounted(() => clearInterval(timer));
                   <p v-else-if="profiles.length" class="wide error">
                     设备模板不可用，请检查本地模板配置。
                   </p>
-                  <h3 class="wide connection-heading">连接信息</h3>
+                  <div class="wide connection-heading">
+                    <h3>连接信息</h3>
+                    <span v-if="address" class="address-mode">
+                      <component :is="addressModes[address.mode].icon" />
+                      {{ addressModes[address.mode].label }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="
+                      address?.suggested && form.host === activeDevice?.host
+                    "
+                    class="wide address-offer"
+                    role="status"
+                  >
+                    <div>
+                      <b>发现同名设备 · {{ address.suggested }}</b>
+                      <p>请核对设备上的 IP，确认后仅更新地址。</p>
+                    </div>
+                    <button
+                      type="button"
+                      class="primary"
+                      @click="action('confirm-address')"
+                    >
+                      <LoaderCircle
+                        v-if="pending === 'confirm-address'"
+                        class="spin"
+                      />
+                      {{
+                        pending === "confirm-address" ? "正在验证" : "确认切换"
+                      }}
+                    </button>
+                  </div>
+                  <p
+                    v-else-if="address?.status"
+                    role="status"
+                    class="wide address-note"
+                    :class="{ error: address.status !== 'checking' }"
+                  >
+                    {{ addressStates[address.status] }}
+                  </p>
                   <label
                     :class="{ wide: !hasInput('serial') && !hasInput('port') }"
                     >IP 地址<input
                       v-model.trim="form.host"
                       required
                       placeholder="192.168.1.100"
-                  /></label>
+                    /><small
+                      v-if="
+                        address?.previous &&
+                        form.host === activeDevice?.host &&
+                        !address.suggested
+                      "
+                      class="last-address"
+                      aria-hidden="true"
+                      >上次地址 {{ address.previous }}</small
+                    ></label
+                  >
                   <template v-if="hasInput('serial')"
                     ><label
                       >序列号<input
@@ -478,6 +598,41 @@ onUnmounted(() => clearInterval(timer));
                     </p>
                   </template>
                 </div>
+                <div class="bed-setting" v-if="hasInput('serial') && !demo">
+                  <div class="bed-row">
+                    <button
+                      type="button"
+                      role="switch"
+                      :aria-checked="!!form.saveBedPhotos"
+                      aria-label="保存清床照片"
+                      @click="form.saveBedPhotos = !form.saveBedPhotos"
+                    >
+                      <span class="toggle" aria-hidden="true"></span>
+                      保存清床照片
+                    </button>
+                    <button
+                      type="button"
+                      v-if="form.id"
+                      class="inspect"
+                      @click="viewingSamples = true"
+                    >
+                      查看标注<ChevronRight />
+                    </button>
+                  </div>
+                  <p>
+                    开启后，核对打印板和手动拍照可留存照片。打印到第 3
+                    层，以及完成、取消或失败后约 15 秒、3 分钟和 15
+                    分钟也会自动拍照。照片仅存本机，管理员可查看和标注。关闭后保留已有照片。
+                  </p>
+                  <p
+                    v-if="
+                      !!form.saveBedPhotos !== !!activeDevice?.saveBedPhotos
+                    "
+                    class="pending"
+                  >
+                    保存配置后生效
+                  </p>
+                </div>
                 <div
                   v-if="Object.keys(checks).length"
                   role="status"
@@ -526,6 +681,20 @@ onUnmounted(() => clearInterval(timer));
                 </div>
               </fieldset>
             </form>
+            <BedSamples
+              v-if="viewingSamples && activeDevice?.id"
+              :key="activeDevice.id"
+              :device="activeDevice.id"
+              :name="activeDevice.name"
+              :can-capture="
+                !!(
+                  activeDevice.enabled &&
+                  activeDevice.saveBedPhotos &&
+                  form.saveBedPhotos
+                )
+              "
+              @close="viewingSamples = false"
+            />
           </div>
         </div>
         <p v-if="error" role="alert" class="error">{{ error }}</p>
@@ -562,7 +731,7 @@ onUnmounted(() => clearInterval(timer));
         aria-labelledby="tab-3"
       >
         <ThemePicker />
-        <BrandEditor />
+        <BrandEditor @name="updateName" />
       </div>
       <div
         v-show="tab === 4"
@@ -670,7 +839,6 @@ h2 {
 }
 .choice[aria-pressed="true"] {
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 var(--accent);
 }
 .choice svg {
   color: var(--sub);
@@ -725,11 +893,56 @@ details {
   font-size: 13px;
   font-weight: 500;
 }
+.connection-heading,
+.address-offer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
 .connection-heading {
   border-top: 1px solid var(--line);
   padding-top: 18px;
+}
+.connection-heading h3 {
+  margin: 0;
   font-size: 15px;
   letter-spacing: 0;
+}
+.address-mode,
+.last-address {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 450;
+}
+.address-mode svg {
+  width: 14px;
+  height: 14px;
+}
+.last-address {
+  margin-top: 6px;
+}
+.address-offer {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+}
+.address-offer b {
+  font-size: 14px;
+  font-weight: 600;
+}
+.address-offer p,
+.address-note {
+  font-size: 13px;
+  color: var(--sub);
+}
+.address-offer button {
+  margin-inline-start: auto;
+  white-space: nowrap;
 }
 .wide {
   grid-column: 1/-1;
@@ -779,6 +992,62 @@ select {
   padding: 9px 11px;
   height: 42px;
   font-size: 14px;
+}
+.bed-setting {
+  border-top: 1px solid var(--line);
+  margin-bottom: 18px;
+  padding-top: 12px;
+}
+.bed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.bed-row [role="switch"] {
+  color: var(--ink);
+  font-weight: 600;
+  gap: 9px;
+}
+.toggle {
+  display: flex;
+  align-items: center;
+  width: 36px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 20px;
+  background: var(--sub);
+}
+.toggle::after {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--card);
+}
+[aria-checked="true"] .toggle {
+  background: var(--button);
+}
+[aria-checked="true"] .toggle::after {
+  transform: translateX(14px);
+  background: var(--button-ink);
+}
+.bed-row .inspect {
+  gap: 2px;
+  font-size: 13px;
+}
+.bed-row .inspect svg {
+  width: 15px;
+}
+.bed-setting p {
+  color: var(--sub);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 4px 0 0;
+}
+.bed-setting .pending {
+  color: var(--accent);
 }
 .actions {
   justify-content: flex-end;

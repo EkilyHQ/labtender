@@ -1,12 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
-import {
-  Lightbulb,
-  LightbulbOff,
-  Expand,
-  CameraOff,
-  Video,
-} from "lucide-vue-next";
+import { Expand, CameraOff, Video } from "lucide-vue-next";
 import CameraViewer from "./CameraViewer.vue";
 import PrinterArt from "./PrinterArt.vue";
 import { pictures, videoStream } from "./live";
@@ -17,7 +11,6 @@ const props = defineProps<{
   stream?: "mjpeg" | "fmp4";
   openFrame?: boolean;
   resolution?: string;
-  lights?: { chamber_light?: string };
 }>();
 const src = ref(""),
   ready = ref(false),
@@ -135,22 +128,15 @@ function enlarge(event: MouseEvent) {
   <section class="camera">
     <div class="camera-toolbar">
       <h3><Video />现场画面</h3>
+      <span
+        v-if="online && resolution"
+        class="camera-meta"
+        title="相机上报分辨率"
+        >{{ resolution }}</span
+      >
       <span v-if="demo">示意图</span>
-      <div class="camera-meta push" v-if="online">
-        <span
-          v-if="lights?.chamber_light"
-          :class="{ lit: lights.chamber_light !== '关' }"
-        >
-          <LightbulbOff v-if="lights.chamber_light === '关'" /><Lightbulb
-            v-else
-          />
-          机内灯 {{ lights.chamber_light }}
-        </span>
-        <span v-if="resolution" title="相机上报分辨率">{{ resolution }}</span>
-      </div>
       <button
         class="icon"
-        :class="{ push: !online }"
         title="全屏查看"
         :disabled="!ready && !demo"
         @click="enlarge"
@@ -219,8 +205,6 @@ function enlarge(event: MouseEvent) {
   background: #0c1421;
 }
 .camera-toolbar,
-.camera-meta,
-.camera-meta span,
 h3,
 .frame span {
   display: flex;
@@ -245,20 +229,15 @@ h3 {
   letter-spacing: 0;
 }
 .camera-meta {
-  gap: 0.88rem;
-  flex-wrap: wrap;
-}
-.camera-meta span {
-  gap: 0.28rem;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #fff;
   white-space: nowrap;
-}
-.camera-meta svg {
-  width: 0.92rem;
-  height: 0.92rem;
-}
-.lit svg {
-  color: #ffda7c;
-  fill: #ffda7c55;
+  border-radius: 6px;
+  background: #ffffff21;
+  box-shadow: inset 0 0 0 1px #ffffff50;
 }
 .camera-toolbar .icon {
   color: white;
@@ -266,13 +245,10 @@ h3 {
   border-radius: 50%;
   width: 2.25rem;
   height: 2.25rem;
-  margin-inline-start: 0.28rem;
+  margin-inline-start: auto;
   background: #ffffff20;
   box-shadow: inset 0 0 0 1px #ffffff30;
   backdrop-filter: blur(16px);
-}
-.camera-toolbar .icon.push {
-  margin-left: auto;
 }
 .camera-toolbar .icon:hover {
   background: #ffffff40;
@@ -322,22 +298,12 @@ h3 {
 }
 @container (max-width:470px) {
   .camera-toolbar {
-    display: grid;
-    grid-template-columns: auto 1fr auto;
     padding: 0.65rem 0.92rem 1.85rem;
     gap: 0.22rem 0.45rem;
   }
   .camera-toolbar .icon {
-    grid-area: 1/3/3/4;
-    margin-left: auto;
     width: 2.35rem;
     height: 2.35rem;
-  }
-  .camera-meta:not(:empty) {
-    grid-area: 2/1/3/3;
-    width: 100%;
-    gap: 0.4rem 0.8rem;
-    font-size: 0.72rem;
   }
   .frame > svg {
     top: 18%;
@@ -347,9 +313,6 @@ h3 {
 @container (max-width: 320px) {
   .camera-toolbar {
     padding-inline: 0.6875rem;
-  }
-  .camera-meta:not(:empty) {
-    column-gap: 0.4rem;
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {

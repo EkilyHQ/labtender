@@ -1,0 +1,219 @@
+<script setup lang="ts">
+import {
+  Archive,
+  FileImage,
+  ScanLine,
+  Download,
+  Printer,
+} from "lucide-vue-next";
+import TaskDialog from "./TaskDialog.vue";
+import JobPreview from "./JobPreview.vue";
+import { cameraWarning, pauseLabel } from "./devices";
+import { archiveUrl, date, title, outcome, type Entry } from "./taskDetails";
+const props = defineProps<{
+  r: Entry;
+  deviceName: string;
+  photo?: boolean;
+  canReprint?: boolean;
+}>();
+defineEmits<{ close: []; reprint: [record: number] }>();
+function facts(r: Entry) {
+  const result: [string, string][] = [
+    [props.photo ? "创建或首次记录" : "首次记录", date(r.first)],
+    [r.ended ? "结束上报" : "最近记录", date(r.ended ?? r.seen)],
+  ];
+  if (props.photo) result.push(["文件格式", r.format || "未上报"]);
+  else if (!r.calibration)
+    result.push([
+      "最后层数",
+      (r.layer ?? "—") + " / " + (r.layers ?? "—") + " 层",
+    ]);
+  if (r.slice && !r.archived) {
+    result.push([
+      "切片文件",
+      r.slice.filename + " · 第 " + r.slice.plate + " 盘",
+    ]);
+    if (r.slice.grams != null)
+      result.push(["切片预计用量", r.slice.grams + " g"]);
+  }
+  return result;
+}
+</script>
+<template>
+  <TaskDialog
+    :kind="r.open ? '当前任务' : '历史任务'"
+    :device="deviceName"
+    :title="title(r)"
+    :state="outcome(r)"
+    :icon="photo ? FileImage : r.calibration ? ScanLine : undefined"
+    :tone="
+      r.state === 'FINISH'
+        ? 'ready'
+        : r.state === 'FAILED'
+          ? 'fault'
+          : 'neutral'
+    "
+    :facts="facts(r)"
+    @close="$emit('close')"
+  >
+    <div class="more" v-if="r.lastPause || r.errors?.length">
+      <div
+        v-if="r.lastPause"
+        class="last-pause"
+        :title="r.lastPause.code ?? undefined"
+      >
+        最近暂停<b>{{ date(r.lastPause.at) }}</b>
+        <b
+          >{{
+            r.lastPause.reason && r.lastPause.reason !== "requested"
+              ? pauseLabel(r.lastPause.reason)
+              : "暂停"
+          }}<template v-if="r.lastPause.layer != null">
+            · 第 {{ r.lastPause.layer }} 层</template
+          ></b
+        >
+      </div>
+      <p
+        v-for="msg in r.errors"
+        :key="msg"
+        class="error"
+        :data-tone="cameraWarning(msg) ? 'warning' : undefined"
+      >
+        {{ msg }}
+      </p>
+    </div>
+    <div v-if="r.archived" class="archive">
+      <JobPreview archived :base="archiveUrl(r.id)" :layer="r.layer">
+        <template #archive="{ filename }">
+          <div class="archive-bar">
+            <span class="archive-name" title="切片已归档">
+              <Archive aria-label="切片已归档" />
+              <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
+            </span>
+            <a
+              :href="archiveUrl(r.id) + '/download'"
+              :download="r.slice?.filename || filename"
+            >
+              <Download />下载原文件
+            </a>
+            <button
+              v-if="canReprint && !photo && !r.open"
+              class="reprint"
+              aria-haspopup="dialog"
+              @click="$emit('reprint', r.id)"
+            >
+              <Printer />重新打印
+            </button>
+          </div>
+        </template>
+      </JobPreview>
+    </div>
+  </TaskDialog>
+</template>
+<style scoped>
+.more b,
+.archive-name b {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.more {
+  font-size: 13px;
+  color: var(--sub);
+}
+.last-pause {
+  margin-top: 14px;
+  display: flex;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+.last-pause b {
+  color: var(--ink);
+}
+.more p {
+  margin: 12px 0 0;
+}
+.archive {
+  margin-top: 16px;
+  border-top: 1px solid var(--hairline);
+}
+.archive-bar,
+.archive-name,
+.archive-bar a {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8125rem;
+}
+.archive-bar {
+  padding-top: 0.55rem;
+  justify-content: space-between;
+}
+.archive-name {
+  min-width: 0;
+  flex: 1;
+}
+.archive-name b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.reprint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 0.375rem;
+  min-height: 2.25rem;
+  padding-inline: 0.75rem;
+  margin-left: 0.4rem;
+  font-weight: 600;
+  border-radius: 10px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.reprint:hover {
+  background: color-mix(in srgb, var(--accent) 9%, var(--accent-soft));
+}
+@container (max-width: 485px) {
+  .archive-bar:has(.reprint) {
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .archive-bar:has(.reprint) .archive-name {
+    flex: 1 0 100%;
+  }
+  .archive-bar:has(.reprint) a {
+    margin-left: auto;
+    min-height: 2.625rem;
+  }
+  .reprint {
+    min-height: 2.625rem;
+  }
+}
+.archive-name svg {
+  color: var(--sub);
+}
+.archive-bar a {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-weight: 550;
+  text-decoration: none;
+  min-height: 2rem;
+}
+.archive-bar a:hover {
+  text-decoration: underline;
+}
+.archive-bar svg {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+@container (max-width: 370px) {
+  .archive-bar {
+    flex-wrap: wrap;
+    gap: 0;
+  }
+  .archive-bar a {
+    margin-left: auto;
+  }
+}
+</style>

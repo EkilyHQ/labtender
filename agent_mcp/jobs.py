@@ -10,7 +10,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 
-from .api import Dashboard, JobError, Rejected
+from .api import Dashboard, JobError, Rejected, TransferRejected
 from .uploads import Upload, render_photo
 
 
@@ -79,9 +79,10 @@ class Plan:
                     f"喷嘴 {row['tool'] + 1} · {_label(row.get('materialName') or row['type'])}"
                     f" · {_label(requested)} → {_label(choice['label'])} · {_label(current)}{profile}{change}"
                 )
-            lines.append(
-                "请现场确认打印板已清空并装好，核对板型、喷嘴和上述每个供料位置。确认后机器将开印。"
-            )
+            lines.append(info.get("bedGuidance", "请现场确认打印板已清空并装好，核对板型、喷嘴和供料位置。")
+                         + "确认后机器将开印。")
+            if info.get("saveBedPhotos"):
+                lines.append("已开启清床照片留存。确认后将在看板本机拍摄一张，等待人工标注。")
         return "\n".join(lines)
 
 
@@ -189,6 +190,8 @@ class Jobs:
                     "printer",
                     "model",
                     "bed",
+                    "bedGuidance",
+                    "saveBedPhotos",
                     "nozzles",
                     "filename",
                     "plate",
@@ -263,16 +266,27 @@ class Jobs:
                 return {"status": "cancelled", "sent": False}
             if plan.expires <= time.monotonic():
                 raise JobError("确认期间预检已过期，请重新核对")
+            if not plan.photo:
+                # No camera request on prepare, queue, cancellation or a missing form.
+                bed = await self.api.post("reprint/bed", token=plan.details["token"])
+                if not isinstance(bed.get("check"), str) or not bed["check"]:
+                    raise JobError("未拿到本次打印板核对结果，没有发送")
+                if plan.expires <= time.monotonic():
+                    raise JobError("打印板核对期间预检已过期，请重新核对")
             submitted = True
             if plan.photo:
                 response = await self.api.post("jobs/photo/start", **plan.source, confirmed=True)
             else:
                 response = await self.api.post(
-                    "reprint/start", token=plan.details["token"], slots=slots, confirmed=True
+                    "reprint/start", token=plan.details["token"], slots=slots,
+                    check=bed["check"], cleared=True, confirmed=True
                 )
         except Rejected as exc:
             submitted = False
-            return {"status": "rejected", "device": plan.source["device"], "detail": str(exc)}
+            result = {"status": "rejected", "device": plan.source["device"], "detail": str(exc)}
+            if isinstance(exc, TransferRejected):
+                result.update(sent=False, stage=exc.stage, reason=exc.reason)
+            return result
         except JobError as exc:
             if not submitted:
                 raise
@@ -286,7 +300,7 @@ class Jobs:
                 await self.release(plan.source)
         if not isinstance(response, dict):
             response = {}
-        result = {k: response[k] for k in ("status", "job", "queue", "queueError") if k in response}
+        result = {k: response[k] for k in ("status", "job", "queue", "queueError", "sampleSaved", "sampleWarning") if k in response}
         if result.get("status") not in ("started", "accepted", "rejected"):
             result.update(status="uncertain", detail="未确认打印机回执，请只读核对任务，勿重发")
         return result | {

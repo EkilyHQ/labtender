@@ -231,3 +231,37 @@ class DiagnosticsTests(TestCase):
         self.send(print_error=0x0300400C)
         self.send(gcode_state="RUNNING")
         self.assertEqual(self.send(gcode_state="FAILED")["state"], "FAILED")
+
+
+class CalibrationTests(TestCase):
+    def test_calibration_alerts_and_prior_history(self):
+        from diagnostics import decode_history
+        from jobs import CurrentJob
+
+        task = 'auto_cali_for_user_param.gcode'
+        codes = ['HMS 03001100-00020001', 'HMS 03001000-00020001']
+        data = dict(subtask_name=task, gcode_state='RUNNING', mc_percent=77,
+                    stg_cur=0, spd_mag=100, total_layer_num=0,
+                    hms=[dict(attr=a, code=0x20001) for a in (0x03001100, 0x03001000)])
+        current = normalize(data, 'X2D')
+        self.assertTrue(current['calibration'])
+        self.assertEqual(current['state'], 'RUNNING')
+        self.assertNotIn('speed', current['readings'])
+        self.assertNotIn('phase', current['readings'])
+        self.assertEqual(current['progress'], 77)
+        self.assertEqual(current['errors'], [
+            f'{axis} 轴共振频率偏低，同步带可能松动 · {code}'
+            for axis, code in zip('YX', codes)
+        ])
+        current['online'] = True
+        CurrentJob().observe(None, current)
+        self.assertNotIn('jobId', current)
+        old = dict(task=task, state='FINISH', errors=codes)
+        decode_history(old)
+        self.assertTrue(old['calibration'])
+        self.assertEqual(old['errors'], current['errors'])
+        self.assertEqual(old['state'], 'FINISH')
+        self.assertEqual(old['task'], task)
+        self.assertTrue(normalize(dict(gcode_file='/sys/auto_cali_for_user.gcode'))['calibration'])
+        for name in [None, task + '.3mf', 'my_' + task, 'plate_1.gcode']:
+            self.assertFalse(normalize(dict(data, subtask_name=name))['calibration'])

@@ -1,3 +1,4 @@
+import { MAX_COORDINATES } from "./toolpathCache";
 // A display approximation of positive extrusion moves, never machine input.
 self.onmessage = ({ data }: MessageEvent<string>) => {
   let x = 0,
@@ -8,25 +9,40 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
     relativeE = true,
     index = -1;
   const layers: number[] = [];
-  const positions: number[] = [];
+  let positions = new Float32Array(65536),
+    used = 0;
+  const tooLarge = new Error("too large");
   let minX = Infinity,
     minY = Infinity,
     maxX = -Infinity,
     maxY = -Infinity;
   function point(a: number, b: number) {
-    positions.push(a, b, z);
+    if (used + 3 > positions.length) {
+      if (used + 3 > MAX_COORDINATES) throw tooLarge;
+      const grown = new Float32Array(
+        Math.min(MAX_COORDINATES, positions.length * 2),
+      );
+      grown.set(positions);
+      positions = grown;
+    }
+    positions[used++] = a;
+    positions[used++] = b;
+    positions[used++] = z;
     minX = Math.min(a, minX);
     minY = Math.min(b, minY);
     maxX = Math.max(a, maxX);
     maxY = Math.max(b, maxY);
-    if (positions.length > 3600000) throw Error();
   }
   try {
-    for (const line of data.split("\n")) {
+    // Don't retain a second array of every line in a multi-MB plate.
+    for (let start = 0; start < data.length;) {
+      const end = data.indexOf("\n", start);
+      const line = data.slice(start, end < 0 ? data.length : end);
+      start = end < 0 ? data.length : end + 1;
       if (!line) continue;
       if (line === "L") {
         index++;
-        layers.push(positions.length);
+        layers.push(used);
         continue;
       }
       if (line[0] === "Z") {
@@ -108,14 +124,14 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
       x = nx;
       y = ny;
     }
-    if (!layers.length || !positions.length) throw Error();
-    const points = new Float32Array(positions);
+    if (!layers.length || !used) throw Error();
+    const points = positions.slice(0, used);
     layers.push(points.length);
     self.postMessage(
       { points, layers, minX, minY, maxX, maxY },
       { transfer: [points.buffer] },
     );
-  } catch {
-    self.postMessage(null);
+  } catch (error) {
+    self.postMessage(error === tooLarge ? "too-large" : null);
   }
 };

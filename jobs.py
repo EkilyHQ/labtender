@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from xml.etree import ElementTree as ET
 
 from device_templates import runtime
+from path_cache import VERSION as PATH_VERSION
 
 LIMIT = 24 * 1024**2
 
@@ -36,8 +37,40 @@ def filename(task):
     return task if task.lower().endswith(".3mf") else task + ".gcode.3mf"
 
 
+class TransferDeadline(TimeoutError):
+    """The caller's absolute deadline expired while the connection was still active."""
+
+
+class TransferError(ValueError):
+    """A local failure before publish. Never pass a device's raw reply to the UI."""
+
+    def __init__(self, stage, reason):
+        super().__init__(stage, reason)
+        self.stage, self.reason = stage, reason
+
+
+@contextmanager
+def transfer_stage(stage):
+    try:
+        yield
+    except TransferError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, TransferDeadline):
+            reason = "expired"
+        elif isinstance(exc, TimeoutError):
+            reason = "timeout"
+        elif isinstance(exc, ssl.SSLError):
+            reason = "tls"
+        elif isinstance(exc, ftplib.error_perm):
+            reason = "refused"
+        else:
+            reason = "failed"
+        raise TransferError(stage, reason) from None
+
+
 class Connection:
-    def __init__(self, printer):
+    def __init__(self, printer, *, deadline=None):
         self.host = printer.host
         self.serial = printer.client.serial
         chain = printer.client.chain
@@ -47,11 +80,13 @@ class Connection:
         self.ctx.load_verify_locations(
             cadata="".join(ssl.DER_cert_to_PEM_cert(c) for c in chain[1:])
         )
-        self.until = time.monotonic() + 60
+        # Ordinary preview reads have a 60 s limit. A confirmed dispatch shares
+        # the original, non-renewable bed check deadline across both directions.
+        self.until = time.monotonic() + 60 if deadline is None else deadline
 
     def check(self):
-        if time.monotonic() > self.until:
-            raise TimeoutError
+        if time.monotonic() >= self.until:
+            raise TransferDeadline
 
     def wrap(self, raw, session=None):
         tls = self.ctx.wrap_socket(raw, server_hostname=self.serial, session=session)
@@ -61,6 +96,7 @@ class Connection:
         return tls
 
     def open(self, port):
+        self.check()
         return self.wrap(socket.create_connection((self.host, port), timeout=8))
 
 
@@ -109,39 +145,47 @@ def copy_name(obj):
     return f"{stem[:40] or 'Print'}-R{secrets.token_hex(6)}-{digest[:8]}.gcode.3mf"
 
 
-def upload_copy(printer, obj):
+def verify_copy(conn, copy, digest):
+    conn.check()
+    if hashlib.sha256(copy.getbuffer()).hexdigest() != digest:
+        raise TransferError("verify", "mismatch")
+    conn.check()
+
+
+def upload_copy(printer, obj, *, deadline=None):
     """Write a new card file only, then verify all bytes via the pinned FTPS service."""
     name = copy_name(obj)
-    digest = obj.info["sha256"]
-    data = obj.buf.getbuffer()
-    if not 0 < len(data) <= LIMIT:
-        raise ValueError
-    conn = Connection(printer)
-    with external_session(conn, printer.code) as ftp:
-        with ftp.transfercmd("STOR /" + name) as channel:
-            for offset in range(0, len(data), 65536):
+    with transfer_stage("upload"):
+        conn = Connection(printer, deadline=deadline)
+        with obj.buf.getbuffer() as data:
+            if not 0 < len(data) <= LIMIT:
+                raise ValueError
+            with external_session(conn, printer.code) as ftp:
                 conn.check()
-                channel.sendall(data[offset:offset + 65536])
-        ftp.voidresp()
-    conn.check()
-    copy = external(conn, printer.code, name)
-    if hashlib.sha256(copy.getbuffer()).hexdigest() != digest:
-        raise ValueError("Stored slice verification failed")
+                with ftp.transfercmd("STOR /" + name) as channel:
+                    for offset in range(0, len(data), 65536):
+                        conn.check()
+                        channel.sendall(data[offset:offset + 65536])
+                ftp.voidresp()
+    with transfer_stage("readback"):
+        conn.check()
+        verify_copy(conn, external(conn, printer.code, name), obj.info["sha256"])
     return name
 
 
-def upload_internal(printer, obj):
+def upload_internal(printer, obj, *, deadline=None):
     """Upload under a fresh basename, then read the exact history entry back."""
     name = copy_name(obj)
-    conn = Connection(printer)
-    with conn.open(6000) as sock:
-        client = Internal(conn, sock)
-        client.login(printer.code)
-        with obj.buf.getbuffer() as content:
-            client.upload(name, content)
-        copy = client.download(name)
-        if hashlib.sha256(copy.getbuffer()).hexdigest() != obj.info["sha256"]:
-            raise ValueError("Stored slice verification failed")
+    with transfer_stage("upload"):
+        conn = Connection(printer, deadline=deadline)
+        with conn.open(6000) as sock:
+            client = Internal(conn, sock)
+            client.login(printer.code)
+            with obj.buf.getbuffer() as content:
+                client.upload(name, content)
+            with transfer_stage("readback"):
+                conn.check()
+                verify_copy(conn, client.download(name), obj.info["sha256"])
     return name
 
 
@@ -388,6 +432,10 @@ def metadata(z, plate):
         if str(plate) != fields.get("index", str(plate) if len(plates) == 1 else ""):
             continue
         return dict(
+            pauseLayers=sorted({
+                int(layer) for pause in element.findall("pause_list/pause")
+                if re.fullmatch(r"[0-9]{1,7}", layer := pause.get("layer", "")) and int(layer) > 0
+            }),
             seconds=int(fields.get("prediction") or 0) or None,
             grams=float(fields.get("weight") or 0) or None,
             filaments=[
@@ -406,6 +454,7 @@ def metadata(z, plate):
 
 class Archive:
     local_match = None
+    upload_info = None
 
     def __init__(self, buf, name, plate):
         self.buf = buf
@@ -444,6 +493,7 @@ class Archive:
                 filename=name,
                 plate=plate,
                 sha256=digest,
+                pathVersion=PATH_VERSION,
                 size=buf.getbuffer().nbytes,
                 cover=bool(self.cover),
                 top=bool(self.top),
@@ -605,7 +655,11 @@ class CurrentJob:
             return
         try:
             if self.archive:
-                data = await asyncio.to_thread(self.archive.paths)
+                archive = self.archive
+                if self.history is None:
+                    data = await asyncio.to_thread(archive.paths)
+                else:
+                    data = await asyncio.to_thread(self.history.paths.read, archive)
                 if self.current(printer, key):
                     self.path_data = data
             else:

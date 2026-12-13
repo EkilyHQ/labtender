@@ -21,6 +21,10 @@ FIELDS = {
     "ams_status",
     "ipcam",
     "lights_report",
+    "home_flag",
+    "fun",
+    "cfg",
+    "support_prompt_sound",
     "upgrade_state",
     "care",
 }
@@ -87,6 +91,24 @@ def obj(x):
 
 def objects(x):
     return [v for v in x if isinstance(v, dict)] if isinstance(x, list) else []
+
+
+def prompt_sound(data):
+    """Bambu Studio DevPrintOptionsParser: newer flags override home_flag."""
+    home = data.get("home_flag")
+    supported = enabled = None
+    if type(home) is int and -(1 << 31) <= home < (1 << 32):
+        supported = bool(home & (1 << 18))
+        enabled = bool(home & (1 << 17))
+    if "fun" in data:
+        fun = flags(data["fun"]) if isinstance(data["fun"], str) else None
+        supported = fun is not None and bool(fun & (1 << 8))
+    if "cfg" in data:
+        cfg = flags(data["cfg"]) if isinstance(data["cfg"], str) else None
+        enabled = None if cfg is None else bool(cfg & (1 << 22))
+    if "support_prompt_sound" in data:
+        supported = data["support_prompt_sound"] is True
+    return enabled if supported else None
 
 
 def readings(data, model, temps):
@@ -187,6 +209,9 @@ def readings(data, model, temps):
         ):
             lights[key] = {"on": "开", "off": "关", "flashing": "闪烁"}[item["mode"]]
     result["lights"] = lights
+    sound = prompt_sound(data)
+    if sound is not None:
+        result["promptSound"] = sound
     camera = obj(data.get("ipcam"))
     for field, name in [
         ("ipcam_record", "printerRecording"),

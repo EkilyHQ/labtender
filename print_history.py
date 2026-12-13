@@ -9,7 +9,9 @@ import time
 from collections import deque
 from threading import Lock
 
-from jobs import Archive, filename
+from path_cache import PathCache
+from jobs import Archive, LIMIT, filename
+from slice_info import read_slices
 from telemetry import integer
 from diagnostics import CANCEL, FAILED, decode_history, number_code
 
@@ -139,6 +141,10 @@ class History:
         self.path = path
         self.db = None
         self.lock = Lock()
+        self.paths = PathCache(path)
+        self.previews = deque(maxlen=32)
+        self.spec_lock = Lock()
+        self.slice_specs = {}
         self.pending = deque(maxlen=512)
         self.error = False
         self.retry = 0
@@ -165,6 +171,13 @@ class History:
                 device TEXT NOT NULL, entry INTEGER NOT NULL, filename TEXT NOT NULL,
                 plate INTEGER NOT NULL, sha TEXT NOT NULL, content BLOB NOT NULL,
                 PRIMARY KEY (device,entry));
+             CREATE TABLE IF NOT EXISTS queued_file_info (
+                device TEXT NOT NULL, entry INTEGER NOT NULL, info TEXT NOT NULL,
+                PRIMARY KEY (device,entry));
+             CREATE TRIGGER IF NOT EXISTS remove_queued_info AFTER DELETE ON queued_uploads
+                BEGIN
+                    DELETE FROM queued_file_info WHERE device=OLD.device AND entry=OLD.entry;
+                END;
              CREATE TABLE IF NOT EXISTS reprint_sends (
                 device TEXT PRIMARY KEY, sent REAL NOT NULL);
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
@@ -183,6 +196,10 @@ class History:
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS photo_identity
                     ON prints(device,identity) WHERE format IS NOT NULL""")
             self.db = db
+            if self.paths.path and not self.previews:
+                # Recover recent work if the service stopped before its idle tick.
+                self.previews.extend((row[0], None) for row in db.execute(
+                    "SELECT print_id FROM print_files ORDER BY print_id DESC LIMIT 4"))
         return self.db
 
     def last_cancellation(self, device):
@@ -380,6 +397,8 @@ class History:
         meta = {k: obj.info[k] for k in ("filename", "plate", "grams", "seconds", "size")
                 if k in obj.info}
         digest = obj.info["sha256"]
+        if obj.upload_info:
+            meta["uploadInfo"] = obj.upload_info
         with self.lock, self.connection() as db:
             row = db.execute(
                 """SELECT task,slice,layers FROM prints WHERE id=? AND device=? AND format IS NULL""",
@@ -395,6 +414,23 @@ class History:
                        (digest, obj.buf.getbuffer()))
             db.execute("INSERT INTO print_files VALUES(?,?)", (record, digest))
             db.execute("UPDATE prints SET slice=? WHERE id=?", (json.dumps(meta), record))
+
+        if obj.info["paths"]:
+            self.previews.append((record, None))
+
+    def warm_next(self):
+        # Keep only IDs between ticks. Re-open and verify outside the write transaction.
+        if not self.previews or self.paths.build.locked():
+            return
+        record, device = self.previews.popleft()
+        try:
+            obj = self.archived(record) if device is None else self.queued_upload(device, record)
+            if obj.info["paths"]:
+                self.paths.read(obj)
+        except (LookupError, QueueConflict):
+            pass  # Removed from the queue before its turn.
+        except Exception as exc:
+            logging.getLogger("uvicorn.error").warning("Preview skipped: %s", type(exc).__name__)
 
     def print_queues(self, devices):
         """A small ordered plan per printer. No slice blobs or launch permissions."""
@@ -422,13 +458,16 @@ class History:
     def queued_upload(self, device, entry):
         with self.lock:
             row = self.connection().execute(
-                "SELECT * FROM queued_uploads WHERE device=? AND entry=?", (device, entry)
+                """SELECT q.*,s.info FROM queued_uploads q LEFT JOIN queued_file_info s
+                   USING(device,entry) WHERE device=? AND entry=?""", (device, entry)
             ).fetchone()
         if not row:
             raise QueueConflict("排队文件已失效，请重新上传")
         obj = Archive(io.BytesIO(row["content"]), row["filename"], row["plate"])
         if obj.info["sha256"] != row["sha"]:
             raise QueueConflict("排队文件校验失败，请移除后重新上传")
+        if row["info"]:
+            obj.upload_info = json.loads(row["info"])
         return obj
 
     def edit_queue(self, device, revision, *, add=None, entry=None, position=None, upload=None):
@@ -448,6 +487,9 @@ class History:
                         db.execute("INSERT INTO queued_uploads VALUES(?,?,?,?,?,?)",
                                    (device, current + 1, upload.info["filename"], upload.info["plate"],
                                     upload.info["sha256"], content))
+                    if upload.upload_info:
+                        db.execute("INSERT INTO queued_file_info VALUES(?,?,?)",
+                                   (device, current + 1, json.dumps(upload.upload_info)))
                 items.append(dict(id=current + 1, **add))
             else:
                 i = next((i for i, item in enumerate(items) if item["id"] == entry), None)
@@ -458,7 +500,10 @@ class History:
                     items.insert(position, item)
                 else:
                     db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
-            return self._save_queue(db, device, current, items)
+            result = self._save_queue(db, device, current, items)
+        if add is not None and upload is not None and upload.info["paths"]:
+            self.previews.append((current + 1, device))
+        return result
 
     @staticmethod
     def _require_first(items, entry, record):
@@ -527,15 +572,145 @@ class History:
             raise ValueError("Corrupt archive")
         return obj
 
-    def page(self, online, device="", query="", before=0, limit=20):
+    def _describe_files(self, files):
+        # Read each immutable source once on the first visit. Keep only small,
+        # per-plate summaries. Never hold the history lock while opening a ZIP.
+        with self.spec_lock:
+            cached = {}
+            for sha, item in files.items():
+                plates = {u["plate"] for u in item["uses"] if u["kind"] != "staged"}
+                if not plates or not 0 < item["size"] <= LIMIT:
+                    continue
+                specs = self.slice_specs.get(sha, {})
+                missing = plates.difference(specs)
+                if missing:
+                    with self.lock:
+                        row = self.connection().execute(
+                            """SELECT content FROM slice_files WHERE sha=?
+                               UNION ALL SELECT content FROM queued_uploads WHERE sha=? LIMIT 1""",
+                            (sha, sha),
+                        ).fetchone()
+                    if not row:
+                        continue
+                    fresh = {}
+                    if hashlib.sha256(row["content"]).hexdigest() == sha:
+                        fresh = read_slices(row["content"], missing)
+                    del row
+                    specs = {**specs, **{n: fresh.get(n, {}) for n in missing}}
+                cached[sha] = {n: specs[n] for n in plates}
+                item.setdefault("slices", {}).update(cached[sha])
+            self.slice_specs = cached
+
+    def files(self, device_names, staged=()):
+        """Index only backed print files. Keep BLOBs and credentials out of the listing."""
         with self.lock:
             db = self.connection()
-            result = db.execute(
-                """SELECT *,EXISTS(SELECT 1 FROM print_files WHERE print_id=prints.id) AS archived FROM prints WHERE (?='' OR device=?) AND
-                (?=0 OR id<?) AND instr(lower(task || ' ' || printer),lower(?))>0
-                ORDER BY id DESC LIMIT ?""",
-                (device, device, before, before, query, limit + 1),
+            archives = db.execute("""
+                SELECT p.id,p.device,p.printer,p.task,p.first,p.slice,p.open,f.sha,length(f.content) size
+                FROM print_files a JOIN prints p ON p.id=a.print_id
+                JOIN slice_files f ON f.sha=a.sha
+                WHERE p.format IS NULL ORDER BY p.id DESC""").fetchall()
+            queued = db.execute("""
+                SELECT q.device,q.entry,q.filename,q.plate,q.sha,length(q.content) size,s.info
+                FROM queued_uploads q LEFT JOIN queued_file_info s USING(device,entry)""").fetchall()
+            plans = db.execute("SELECT device,items FROM print_queues").fetchall()
+
+        files, records = {}, {}
+
+        def add(sha, size, ref):
+            item = files.setdefault(sha, dict(sha256=sha, size=size, uses=[]))
+            item["uses"].append(ref)
+
+        for row in archives:
+            meta = json.loads(row["slice"])
+            ref = dict(kind="archive", record=row["id"], device=row["device"],
+                       printer=row["printer"], task=row["task"], at=row["first"],
+                       filename=meta["filename"], plate=meta["plate"], open=bool(row["open"]),
+                       **meta.get("uploadInfo", {}))
+            add(row["sha"], row["size"], ref)
+            records[row["id"]] = (row["sha"], row["size"], ref)
+
+        # Historical reprints reference an existing archive. Uploaded queue items
+        # own their data only until removed/accepted. Never match by task name.
+        uploads = {(row["device"], row["entry"]): row for row in queued}
+        for plan in plans:
+            device = plan["device"]
+            for pos, item in enumerate(json.loads(plan["items"]), 1):
+                record = item["record"]
+                ref = dict(kind="queue", device=device, record=record, task=item["task"],
+                           entry=item["id"], plate=item["plate"], position=pos)
+                if record is not None:
+                    stored = records.get(record)
+                    if not stored or stored[2]["device"] != device:
+                        continue
+                    sha, size, old = stored
+                    ref.update(filename=old["filename"], at=old["at"])
+                else:
+                    row = uploads.get((device, item["id"]))
+                    if not row:
+                        continue
+                    sha, size = row["sha"], row["size"]
+                    info = json.loads(row["info"] or "{}")
+                    ref.update(filename=row["filename"], at=info.get("uploaded"), **info)
+                ref["printer"] = device_names.get(device, device)
+                add(sha, size, ref)
+
+        for doc in staged:
+            add(doc["sha256"], doc["size"], dict(
+                kind="staged", device=doc["device"], printer=doc["printer"],
+                filename=doc["filename"], original=doc["original"], source=doc["source"],
+                at=doc["uploaded"], expires=doc["expires"], plates=doc["plates"],
+            ))
+            files[doc["sha256"]].setdefault("slices", {}).update(doc.get("slices") or {})
+        self._describe_files(files)
+        for item in files.values():
+            item["uses"].sort(key=lambda ref: ref["at"] or 0, reverse=True)
+        return sorted(files.values(), key=lambda item: item["uses"][0]["at"] or 0, reverse=True)
+
+    def timeline(self, devices, since, limit=500):
+        """Small overview projection. Include long runs even after many short jobs."""
+        if not devices:
+            return dict(items=[], more=False, error=self.error)
+        names = ",".join("?" for _ in devices)
+        with self.lock:
+            rows = self.connection().execute(
+                f"""SELECT id,device,task,state,first,seen,ended,open,errors,format
+                    FROM prints WHERE device IN ({names})
+                    AND (open=1 OR coalesce(ended,seen)>=?)
+                    AND state NOT IN ('QUEUED','HELD')
+                    ORDER BY open DESC,coalesce(ended,seen) DESC,id DESC LIMIT ?""",
+                (*devices, since, limit + 1),
             ).fetchall()
+        items = []
+        for row in rows[:limit]:
+            item = dict(row)
+            item["open"] = bool(item["open"])
+            if item.pop("format") is None:
+                # Apply the same calibration and older cancellation labels as history.
+                decoded = dict(task=item["task"], state=item["state"],
+                               errors=json.loads(item["errors"] or "[]"))
+                decode_history(decoded)
+                item["state"] = decoded["state"]
+                if decoded.get("calibration"):
+                    item["calibration"] = True
+            item.pop("errors")
+            items.append(item)
+        return dict(items=items, more=len(rows) > limit, error=self.error)
+
+    def page(self, online, device="", query="", before=0, limit=20, *, prefixes=None, record=None):
+        with self.lock:
+            db = self.connection()
+            select = """SELECT *,EXISTS(SELECT 1 FROM print_files WHERE print_id=prints.id)
+                        AS archived FROM prints WHERE """
+            if record is not None:
+                result = db.execute(select + "id=?", (record,)).fetchall()
+            else:
+                result = db.execute(
+                    select + """(?='' OR device=?) AND (?=0 OR id<?)
+                    AND instr(lower(task || ' ' || printer),lower(?))>0
+                    ORDER BY id DESC LIMIT ?""",
+                    (device, device, before, before, query, limit + 1),
+                ).fetchall()
             items = []
             for row in result[:limit]:
                 item = dict(row)
@@ -551,7 +726,7 @@ class History:
                 if pause:
                     item["lastPause"] = json.loads(pause)
                 if "format" not in item:
-                    decode_history(item)
+                    decode_history(item, (prefixes or {}).get(item["device"], ""))
                 item["slice"] = json.loads(item["slice"]) if item["slice"] else None
                 items.append(item)
             return dict(items=items, more=len(result) > limit, error=self.error)

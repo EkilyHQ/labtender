@@ -29,6 +29,20 @@ def sample():
 
 
 class FileTests(unittest.TestCase):
+    def test_pause_layers_are_plate_specific(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for plate in (1, 2):
+                z.writestr(f"Metadata/plate_{plate}.gcode", b"; CHANGE_LAYER")
+            z.writestr("Metadata/slice_info.config", """
+                <config><plate><metadata key="index" value="1"/></plate>
+                <plate><metadata key="index" value="2"/><pause_list>
+                <pause layer="28"/><pause layer="10"/><pause layer="10"/>
+                <pause/><pause layer="0"/><pause layer="x"/>
+                </pause_list></plate></config>""")
+        self.assertEqual(Archive(buf, "job.3mf", 1).info["pauseLayers"], [])
+        self.assertEqual(Archive(buf, "job.3mf", 2).info["pauseLayers"], [10, 28])
+
     def test_name_validation(self):
         for name in ("../x", "x\r\ncmd", "a\\b", "job#file", "", None):
             with self.assertRaises(ValueError):

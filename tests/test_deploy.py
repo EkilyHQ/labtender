@@ -1,0 +1,266 @@
+"""Deployment runs against temporary host directories, never the user's systemd."""
+import hashlib
+import io
+import json
+import tarfile
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import TestCase, mock
+
+from deploy import host, package
+from plugins.labtender.skills.deploy.scripts import fetch
+
+
+class ReleaseTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.out = self.root / "out"
+        self.version = json.loads((package.ROOT / "package.json").read_bytes())["version"]
+        self.name = f"labtender-{self.version}.tar.gz"
+        self.tag = "v" + self.version
+        data = b"test release"
+        self.data = data
+        self.asset = dict(name=self.name, digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                          state="uploaded", size=len(data),
+                          browser_download_url=f"https://github.com/{fetch.REPO}/releases/download/{self.tag}/{self.name}")
+        self.release = dict(tag_name=self.tag, prerelease=False, draft=False, assets=[self.asset])
+
+    def download(self, version="latest", content=None):
+        with mock.patch.object(fetch, "read", side_effect=[
+            json.dumps(self.release).encode(), self.data if content is None else content
+        ]):
+            return fetch.fetch(version, self.out)
+
+    def test_stable_download_verifies_and_never_overwrites(self):
+        receipt = self.download(self.tag)
+        self.assertEqual(receipt["version"], self.version)
+        self.assertEqual(receipt["tag"], self.tag)
+        self.assertEqual(Path(receipt["file"]).read_bytes(), self.data)
+        with self.assertRaises(FileExistsError):
+            self.download()
+        self.assertEqual(list(self.out.iterdir()), [self.out / self.name])
+
+    def test_reject_release_substitution_and_corruption(self):
+        for bad in ("main", "../main", "v1.2.3-beta", "v1.2.3"):
+            with self.assertRaises(ValueError):
+                self.download(bad)
+        for flag in ("draft", "prerelease"):
+            with mock.patch.dict(self.release, {flag: True}), self.assertRaises(ValueError):
+                self.download()
+        for key, value in (("digest", None), ("size", 100), ("state", "pending"),
+                           ("browser_download_url", "https://example.invalid/wrong")):
+            with mock.patch.dict(self.asset, {key: value}), self.assertRaises(ValueError):
+                self.download()
+        with self.assertRaises(ValueError):
+            self.download(content=b"test changed")
+        self.assertFalse(self.out.exists())
+
+    def test_host_archive_is_reproducible_and_excludes_runtime_files(self):
+        if not (package.ROOT / "dist/assets/labtender-mcp.zip").exists():
+            self.skipTest("Build the frontend and packaged plugin before this integration test")
+        source = self.root / "source"
+        import shutil
+        for path in list(package.payload(package.ROOT)) + [
+            "package.json", "package-lock.json", "plugins/labtender/plugin.json",
+            "plugins/labtender/.codex-plugin/plugin.json", "plugins/labtender/skills/deploy/SKILL.md",
+            "plugins/labtender/skills/deploy/scripts/fetch.py",
+        ]:
+            (source / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(package.ROOT / path, source / path)
+        for name in ("node.json", "agent_mcp/config.json", "printer.cer", "deploy/example.json",
+                     "extra.py", "dist/private.3mf", "dist/assets/photo.jpg", "dist/assets/other.js"):
+            (source / name).write_text("private fixture")
+        sha = "a" * 40
+        checksums = package.build(source, self.out, sha)
+        self.assertEqual(checksums, package.build(source, self.out, sha))
+        with tarfile.open(self.out / self.name) as bundle:
+            for member in bundle:
+                self.assertTrue(member.isfile())
+                path = Path(member.name)
+                self.assertEqual(path.parts[0], "labtender-" + self.version)
+                self.assertNotIn("..", path.parts)
+                data = bundle.extractfile(member).read()
+                self.assertNotEqual(data, b"private fixture")
+                target = self.root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+        installed = self.root / ("labtender-" + self.version)
+        self.assertEqual(host.manifest(installed)["commit"], sha)
+        (installed / "app.py").write_text("tampered")
+        with self.assertRaises(ValueError):
+            host.manifest(installed)
+        (source / "serve.py").unlink()
+        (source / "serve.py").symlink_to(source / "extra.py")
+        with self.assertRaises(ValueError):
+            package.build(source, self.out, sha)
+
+
+class HostTests(TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.multiple(
+            host, BASE=root, RELEASES=root / "releases", DATA=root / "config",
+            UNIT=root / "labtender.service", PRIOR=root / "previous-version",
+        ))
+        self.system = self.enterContext(mock.patch.object(host, "system"))
+        self.ready = self.enterContext(mock.patch.object(host, "ready"))
+        host.DATA.mkdir()
+        (host.DATA / "config.json").write_text('{"private": true}')
+        self.db = host.DATA / "print-history.sqlite3"
+        self.db.write_bytes(b"queue before upgrade")
+        self.old = "0.19.0"
+        self.new = "0.20.0"
+        host.UNIT.write_bytes(host.unit_bytes(self.old))
+
+    def test_private_network_and_read_only_empty_defaults(self):
+        rows = [dict(ifname="eth0", flags=["UP"], addr_info=[
+            dict(family="inet", local="192.168.1.2", prefixlen=24)])]
+        net = "192.168.1.0/24"
+        config = host.initial_config("eth0", net, "printer.local", rows)
+        self.assertEqual(config["devices"], [])
+        self.assertFalse(config["lan_management"])
+        self.assertEqual(config["hosts"], ["printer.local"])
+        for interface, subnet, name in (
+            ("lo", net, None), ("eth1", net, None), ("tailscale0", net, None),
+            ("eth0", "192.168.0.0/16", None), ("eth0", net, "test.net"),
+            ("eth0", "0.0.0.0/0", None), ("eth0", "192.168.1.1/24", None),
+        ):
+            with self.assertRaises(ValueError):
+                host.initial_config(interface, subnet, name, rows)
+
+    def test_only_recognizes_stock_and_managed_units(self):
+        self.system.return_value = f"LoadState=loaded\nFragmentPath={host.UNIT}\nDropInPaths=\n"
+        self.assertEqual(host.installed(), self.old)
+        host.UNIT.write_bytes(host.unit_bytes("manual"))
+        self.assertEqual(host.installed(), "manual")
+        with mock.patch.object(host, "system", return_value=self.system.return_value + "DropInPaths=custom.conf\n"):
+            with self.assertRaises(ValueError):
+                host.installed()
+        host.UNIT.write_bytes(b"custom")
+        with self.assertRaises(ValueError):
+            host.installed()
+
+    def test_two_switches_keep_latest_queue_and_private_backups(self):
+        host.switch(self.old, self.new)
+        self.assertEqual(host.PRIOR.read_text(), self.old)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.new))
+        self.db.write_bytes(b"newer queue")
+        host.switch(self.new, self.old)
+        self.assertEqual(self.db.read_bytes(), b"newer queue")
+        self.assertEqual(host.PRIOR.read_text(), self.new)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.old))
+        copies = list((host.BASE / "backups").iterdir())
+        self.assertTrue(all(folder.stat().st_mode & 0o077 == 0 for folder in copies))
+        self.assertCountEqual([(folder / "data" / self.db.name).read_bytes() for folder in copies],
+                              [b"queue before upgrade", b"newer queue"])
+
+    def test_failed_activation_restores_only_the_previous_service(self):
+        self.ready.side_effect = [None, ValueError("failed health"), None]
+        host.PRIOR.write_text("manual")
+        with self.assertRaisesRegex(ValueError, "failed health"):
+            host.switch(self.old, self.new)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.old))
+        self.assertEqual(host.PRIOR.read_text(), "manual")
+        self.assertEqual(self.ready.call_args_list[-1], mock.call(self.old))
+        self.assertEqual(self.db.read_bytes(), b"queue before upgrade")
+
+    def test_failed_backup_does_not_replace_unit(self):
+        with mock.patch.object(host, "snapshot", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                host.switch(self.old, self.new)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.old))
+        self.assertNotIn(mock.call(self.new), self.ready.call_args_list)
+        self.system.assert_any_call("start", host.UNIT.name)
+
+    def test_broken_service_can_roll_back_without_passing_old_health(self):
+        host.switch(self.new, self.old, rollback=True)
+        self.ready.assert_called_once_with(self.old)
+
+    def test_failed_install_is_resumable_but_cannot_replace_edited_config(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(action="install", interface="eth0", lan="192.168.1.0/24",
+                               host=None, wheelhouse=None)
+        addresses = [dict(ifname="eth0", flags=["UP"], addr_info=[
+            dict(family="inet", local="192.168.1.2", prefixlen=24)])]
+        self.enterContext(mock.patch.object(host, "check_host", return_value=None))
+        self.enterContext(mock.patch.object(host, "installed", return_value=None))
+        self.enterContext(mock.patch.object(host, "prepare"))
+        self.enterContext(mock.patch.object(host.socket, "socket"))
+        self.enterContext(mock.patch.object(host.subprocess, "check_output", return_value=json.dumps(addresses)))
+        self.enterContext(mock.patch.object(host, "DATA", host.BASE / "fresh"))
+        config = host.DATA / "config.json"
+        host.UNIT.unlink()
+        self.ready.side_effect = [ValueError("could not activate"), None]
+        with self.assertRaises(ValueError):
+            host.deploy(args, dict(version=self.old))
+        self.assertFalse(host.UNIT.exists())
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        original = config.read_bytes()
+        config.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "private data"):
+            host.deploy(args, dict(version=self.old))
+        self.assertEqual(config.read_text(), "{}")
+        config.write_bytes(original)
+        host.deploy(args, dict(version=self.old))
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.old))
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse((host.BASE / ".install-pending").exists())
+
+    def test_never_adopt_manual_unit_implicitly(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(action="upgrade", adopt=False)
+        with mock.patch.object(host, "check_host", return_value="manual"):
+            with self.assertRaisesRegex(ValueError, "--adopt"):
+                host.deploy(args, dict(version=self.old))
+        self.system.assert_not_called()
+
+
+class PackagedDashboard(TestCase):
+    def test_empty_live_dashboard_from_release_serves_read_only_mcp(self):
+        import asyncio
+        import os
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        import httpx
+        from deploy.verify import verify
+        if not (package.ROOT / "dist/assets/labtender-mcp.zip").exists():
+            self.skipTest("Build the frontend and packaged plugin first")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, content in package.payload(package.ROOT).items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        config = root / ".config/labtender/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps(dict(interface="test", lan="192.168.1.0/24",
+                                          hosts=[], devices=[], lan_management=False)))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+            child = subprocess.Popen([
+                sys.executable, "-m", "uvicorn", "app:app", "--fd", str(sock.fileno()),
+                "--no-proxy-headers", "--log-level", "error",
+            ], cwd=root, env={"HOME": str(root), "PATH": os.defpath}, pass_fds=(sock.fileno(),))
+            try:
+                with httpx.Client(trust_env=False, timeout=2) as client:
+                    for _ in range(100):
+                        self.assertIsNone(child.poll(), "packaged server exited during startup")
+                        try:
+                            if client.get(url + "/healthz").is_success:
+                                break
+                        except httpx.TransportError:
+                            pass
+                        time.sleep(0.1)
+                    self.assertEqual(client.get(url + "/api/v1/access").json(), {"manage": False})
+                    self.assertEqual(client.get(url + "/api/v1/devices").json(), [])
+                version = json.loads((package.ROOT / "package.json").read_bytes())["version"]
+                asyncio.run(asyncio.wait_for(verify(url, version), 15))
+            finally:
+                child.terminate()
+                child.wait(timeout=20)

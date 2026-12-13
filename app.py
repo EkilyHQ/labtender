@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import ipaddress
 import json
 import os
@@ -22,6 +23,7 @@ from admin import persist
 import print_history
 import reprint
 from branding import DEFAULT
+from hms_catalog import family
 from materials import Inventory, record, ribbon_batch
 from printers import mapped_report, normalize, Printer
 from json_device import DEMO_DOCUMENT, extract
@@ -45,13 +47,20 @@ inventory = Inventory(None if demo else home / "materials.json")
 config = {} if demo else json.loads((home / "config.json").read_text())
 
 
+@atexit.register
+def close_history():
+    # One shared database across the dashboard and management listeners.
+    if history.db is not None:
+        history.db.close()
+
+
 def load_devices(config, home):
     templates = prepare(config)
     devices = []
     for row in config.get("devices", []):
         if row["enabled"] and row["templateId"] in templates:
             spec = templates[row["templateId"]]
-            devices.append(adapter(row, spec, home, config["lan"]))
+            devices.append(adapter(row, spec, home, config["lan"], config.get("interface")))
     return devices
 
 
@@ -159,6 +168,7 @@ def fixtures():
             heatbreak_fan_speed=12,
             ams_status=768,
             lights_report=[dict(node="chamber_light", mode="on")],
+            home_flag=0 if index else 1 << 18,
             ipcam=dict(ipcam_record="disable", timelapse="disable", resolution="1080p"),
             upgrade_state=dict(status="IDLE"),
             hms=[],
@@ -371,8 +381,14 @@ def read_materials(devices, sources=None):
             item["cachedRemaining"] = level
 
 
+def bed_sampler(dashboard):
+    admin = getattr(dashboard.state, "management", None)
+    return getattr(admin.state, "bed_sampler", None) if admin is not None else None
+
+
 async def collect():
     global local, peers, sample, last_tick, tail_state
+    sampler = bed_sampler(app)
     next_check = 0
     while True:
         if not demo and time.monotonic() >= next_check:
@@ -384,7 +400,13 @@ async def collect():
         if demo:
             devices[0]["jobId"] = "sample"
         else:
+            if sampler:
+                for device, plan in list(sampler.plans.items()):
+                    if plan.identity[0] not in sources:
+                        del sampler.plans[device]
             for printer, row in zip(sources, devices):
+                if sampler and isinstance(printer, Printer):
+                    sampler.observe(printer, row)
                 if isinstance(printer, Printer) and runtime(printer).files:
                     row["canReprint"] = reprint.capable(printer)
                     printer.job.observe(printer, row)
@@ -434,6 +456,15 @@ async def collect():
         )
         last_tick = time.monotonic()
         await asyncio.sleep(2)
+
+
+async def warm_previews():
+    while True:
+        await asyncio.sleep(5)
+        stats = sample.get("system", {})
+        if (history.previews and not history.error and stats.get("cpu", 100) < 60
+                and stats.get("memoryAvailableMB", 0) >= 128 and stats.get("diskFreeGB", 0) >= 0.6):
+            await asyncio.to_thread(history.warm_next)
 
 
 @asynccontextmanager
@@ -499,6 +530,10 @@ async def lifespan(app):
                 )
         printer.start()
     task = asyncio.create_task(collect())
+    warmer = None if demo else asyncio.create_task(warm_previews())
+    recovery = None
+    if not demo and hasattr(app.state, "recovery"):
+        recovery = asyncio.create_task(app.state.recovery.run(lambda: local))
 
     def supervise(done):
         if not done.cancelled() and done.exception():
@@ -514,9 +549,20 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if warmer:
+            warmer.cancel()
+            with suppress(asyncio.CancelledError):
+                await warmer
+        if recovery:
+            recovery.cancel()
+            with suppress(asyncio.CancelledError):
+                await recovery
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        sampler = bed_sampler(app)
+        if sampler:
+            await sampler.close()
         for printer in printers:
             printer.stop()
         inventory.flush()
@@ -526,7 +572,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.18.0",
+    version="0.19.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -568,7 +614,7 @@ async def access(request: Request):
 
 @app.get("/healthz")
 def health():
-    return {"status": "ok", "online": sum(d["online"] for d in sample["devices"])}
+    return {"status": "ok", "version": app.version, "online": sum(d["online"] for d in sample["devices"])}
 
 
 @app.get("/api/v1/overview")
@@ -712,32 +758,76 @@ async def job(device_id: str, job_id: str, part: str = "info"):
     )
 
 
+PREVIEW_PARTS = {"info", "cover", "top", "paths"}
+
+
+def saved_preview(obj, part):
+    if part == "info":
+        return obj.info
+    if part == "paths":
+        return Response(history.paths.read(obj), media_type="text/plain",
+                        headers={"Content-Encoding": "gzip"})
+    image = obj.cover if part == "cover" else obj.top
+    if not image:
+        raise LookupError
+    return Response(image, media_type="image/png",
+                    headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/v1/devices/{device_id}/queue/{entry}")
+@app.get("/api/v1/devices/{device_id}/queue/{entry}/{part}")
+def queued_preview(device_id: str, entry: int, part: str = "info"):
+    # Uploaded jobs have no history record. Only expose a verified local preview.
+    if not 0 < entry < 2**63 or part not in PREVIEW_PARTS or not detail(device_id).get("canReprint"):
+        raise HTTPException(404)
+    try:
+        return saved_preview(history.queued_upload(device_id, entry), part)
+    except (LookupError, print_history.QueueConflict):
+        raise HTTPException(404, "排队切片不可用") from None
+    except Exception:
+        raise HTTPException(503, "暂时无法读取排队切片") from None
+
+
 @app.get("/api/v1/print-history/{record}/archive")
 @app.get("/api/v1/print-history/{record}/archive/{part}")
 def archived_job(record: int, part: str = "info"):
-    if not 0 < record < 2**63 or part not in {"info", "cover", "top", "paths", "download"}:
+    if not 0 < record < 2**63 or part not in PREVIEW_PARTS | {"download"}:
         raise HTTPException(404)
     try:
         obj = history.archived(record)
-        if part == "info":
-            return obj.info
         if part == "download":
             name = quote(obj.info["filename"], safe="")
             return Response(obj.buf.getvalue(), media_type="application/octet-stream",
                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{name}",
                                      "X-Content-Type-Options": "nosniff"})
-        if part == "paths":
-            return Response(obj.paths(), media_type="text/plain",
-                            headers={"Content-Encoding": "gzip"})
-        image = obj.cover if part == "cover" else obj.top
-        if not image:
-            raise LookupError
-        return Response(image, media_type="image/png",
-                        headers={"X-Content-Type-Options": "nosniff"})
+        return saved_preview(obj, part)
     except LookupError:
         raise HTTPException(404, "没有对应的切片归档") from None
     except Exception:
         raise HTTPException(503, "暂时无法读取切片归档") from None
+
+
+@app.get("/api/v1/files")
+async def files(request: Request):
+    names = {d["id"]: d["name"] for d in sample.get("devices", [])}
+    admin = getattr(app.state, "management", None)
+    uploads = getattr(admin.state, "job_uploads", None) if admin else None
+    staged = uploads.staged_files() if uploads and can_manage(request) else ()
+    try:
+        items = await asyncio.to_thread(history.files, names, staged)
+    except (sqlite3.Error, ValueError, KeyError):
+        raise HTTPException(503, "暂时无法读取文件列表") from None
+    return dict(items=items, error=history.error) | nodes.source(identity)
+
+
+@app.get("/api/v1/print-timeline")
+async def print_timeline(days: int = Query(1, ge=1, le=7)):
+    ids = [d["id"] for d in sample.get("devices", []) if d.get("kind") in ("3d", "photo")]
+    try:
+        result = await asyncio.to_thread(history.timeline, ids, time.time() - days * 86400)
+    except sqlite3.Error:
+        raise HTTPException(503, "暂时无法读取任务时间线") from None
+    return result | nodes.source(identity)
 
 
 @app.get("/api/v1/print-history")
@@ -747,11 +837,24 @@ async def print_records(
     before: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(20, ge=1, le=100),
 ):
+    return await read_history(device=device, query=q.strip(), before=before, limit=limit)
+
+
+@app.get("/api/v1/print-history/{record}")
+async def print_record(record: int):
+    if not 0 < record < 2**63:
+        raise HTTPException(404)
+    result = await read_history(record=record)
+    if not result["items"]:
+        raise HTTPException(404, "未找到任务记录")
+    return result["items"][0]
+
+
+async def read_history(**filters):
     online = {d["id"] for d in sample["devices"] if d["online"] and not d.get("jobsError")}
     try:
-        result = await asyncio.to_thread(
-            history.page, online, device, q.strip(), before, limit
-        )
+        prefixes = {d["id"]: family(d.get("serial")) for d in config.get("devices", [])}
+        result = await asyncio.to_thread(history.page, online, prefixes=prefixes, **filters)
         for row in result["items"]:
             row.update(nodes.source(identity))
         return result

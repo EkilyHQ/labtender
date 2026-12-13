@@ -1,20 +1,29 @@
 <script setup lang="ts">
-import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
+import FoldGroup from "./FoldGroup.vue";
+import { colorName, type FilamentColor } from "./filamentColors";
 import {
+  computed,
+  nextTick,
+  ref,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+} from "vue";
+import {
+  X,
   Search,
   Spool,
-  CassetteTape,
+  Palette,
   ChevronDown,
   RefreshCw,
 } from "lucide-vue-next";
 defineProps<{ offline: boolean }>();
-type Supply = {
+type Supply = FilamentColor & {
   id: string;
   kind?: "ribbon";
   name: string;
   type: string;
   profile?: string | null;
-  color?: string | null;
   identified?: boolean;
   device: string;
   model: string;
@@ -40,9 +49,18 @@ const query = ref(""),
   error = ref(""),
   loading = ref(false),
   ready = ref(false);
+const now = ref(Date.now() / 1000);
+function age(timestamp: number) {
+  const seconds = now.value - timestamp;
+  if (seconds < 60) return "刚刚";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分钟前";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + " 小时前";
+  return Math.floor(seconds / 86400) + " 天前";
+}
 let timer: number;
 const ctrl = new AbortController();
 async function load() {
+  now.value = Date.now() / 1000;
   if (loading.value) return;
   loading.value = true;
   try {
@@ -105,9 +123,11 @@ const visible = computed(() =>
         r.name,
         r.type,
         r.profile,
+        r.colorNumber,
         r.color && "#" + r.color,
         r.model,
         r.device,
+        r.kind === "ribbon" ? "" : colorName(r),
         r.slot,
       ]
         .join(" ")
@@ -141,6 +161,29 @@ const groups = computed(() => {
       a.localeCompare(b),
   );
 });
+const modal = ref<HTMLDialogElement>();
+const selectedId = ref<string>();
+const detail = computed(() =>
+  rows.value.find((r) => r.id === selectedId.value),
+);
+function inspect(r: Supply, event: MouseEvent) {
+  (event.currentTarget as HTMLElement).focus({ preventScroll: true });
+  selectedId.value = r.id;
+  nextTick(() => {
+    if (detail.value) modal.value?.showModal();
+  });
+}
+watch(detail, (r) => {
+  if (!r) modal.value?.close();
+});
+function locationState(r: Supply) {
+  return !r.loaded ? "历史" : r.slot.startsWith("外置") ? "已配置" : "当前";
+}
+function amount(r: Supply) {
+  return r.remaining !== null && r.remainingAt
+    ? (r.kind === "ribbon" ? "" : "约 ") + r.remaining + "%"
+    : "余量未知";
+}
 </script>
 <template>
   <div class="row title">
@@ -190,129 +233,191 @@ const groups = computed(() => {
   <section class="library">
     <div v-if="!ready && !error" role="status" class="empty">正在读取耗材…</div>
     <template v-else-if="visible.length">
-      <div class="columns headings">
-        <span>耗材</span><span>最近位置</span><span>余量</span
-        ><span>最近识别</span>
-      </div>
-      <div v-for="([name, items], index) in groups" :key="name">
-        <button
-          class="toggle-group"
-          :aria-expanded="!collapsed.has(name)"
-          :aria-controls="'supplies-' + index"
-          @click="toggle(name)"
-        >
-          <ChevronDown /><b>{{ name }}</b
-          ><span
-            >{{ items.length }}
-            {{ items[0].kind === "ribbon" ? "台" : "条" }}</span
+      <FoldGroup
+        v-for="([name, items], index) in groups"
+        :key="name"
+        :panel="'supplies-' + index"
+        :name="name"
+        :count="items.length"
+        :unit="items[0].kind === 'ribbon' ? '台' : '条'"
+        :collapsed="collapsed.has(name)"
+        @toggle="toggle(name)"
+      >
+        <div class="tiles">
+          <button
+            v-for="r in items"
+            :key="r.id"
+            class="supply"
+            :class="{ ribbon: r.kind === 'ribbon' }"
+            aria-haspopup="dialog"
+            @click="inspect(r, $event)"
           >
-        </button>
-        <div
-          class="fold"
-          :id="'supplies-' + index"
-          :inert="collapsed.has(name)"
-        >
-          <div class="contents">
-            <div v-for="r in items" :key="r.id" class="columns supply">
-              <div class="material">
-                <div
-                  class="sample"
-                  :style="r.color ? { '--spool': '#' + r.color } : {}"
+            <span
+              class="sample"
+              :style="r.color ? { '--spool': '#' + r.color } : {}"
+              aria-hidden="true"
+              ><Palette v-if="r.kind === 'ribbon'" /><Spool
+                v-else-if="!r.color" /><span v-else
+            /></span>
+            <span class="identity">
+              <span class="tile-heading"
+                ><b :title="r.kind === 'ribbon' ? r.device : undefined">{{
+                  r.kind === "ribbon" ? r.device : colorName(r)
+                }}</b>
+                <em v-if="r.loaded && r.slot.startsWith('外置')">{{
+                  locationState(r)
+                }}</em>
+                <span
+                  v-if="r.remainingAt || r.lastSeen"
+                  class="age"
+                  :title="r.remainingAt ? '余量更新' : '最近识别'"
+                  >{{ age(r.remainingAt || r.lastSeen) }}</span
                 >
-                  <CassetteTape v-if="r.kind === 'ribbon'" /><Spool
-                    v-else-if="!r.color"
-                  /><span v-else />
-                </div>
-                <div>
-                  <b>{{ r.kind === "ribbon" ? "色带" : r.name }}</b>
-                  <div class="note" v-if="r.kind === 'ribbon'">
-                    {{ r.model }}
-                  </div>
-                  <div v-else class="note">
-                    {{
-                      [r.color && "#" + r.color, r.profile]
-                        .filter(Boolean)
-                        .join(" · ") || "颜色未知"
-                    }}
-                  </div>
-                </div>
-              </div>
-              <div>
-                <div class="source">
-                  <i :class="{ past: !r.loaded }" />{{ r.device }}
-                </div>
-                <div class="note">
-                  {{ r.slot }} ·
-                  {{
-                    !r.loaded
-                      ? "历史"
-                      : r.slot.startsWith("外置")
-                        ? "已配置"
-                        : "当前"
-                  }}{{ !r.kind && !r.identified ? " · 无标签" : "" }}
-                </div>
-              </div>
-              <div class="estimate">
+              </span>
+              <span class="position">
                 <template v-if="r.remaining !== null && r.remainingAt">
-                  <div class="gauge">
-                    <b
-                      >{{ r.kind === "ribbon" ? "" : "约 "
-                      }}{{ r.remaining }}%</b
-                    >
-                    <div class="track">
-                      <div :style="{ width: r.remaining + '%' }" />
-                    </div>
-                  </div>
-                  <div class="note">
-                    {{
-                      r.kind === "ribbon"
-                        ? r.loaded
-                          ? "设备上报"
-                          : "上次上报"
-                        : r.remainingAt < r.lastSeen
-                          ? "上次估算"
-                          : "更新"
-                    }}
-                    {{ time(r.remainingAt) }}
-                  </div>
-                  <div
-                    v-if="r.remainingSource && r.remainingSource !== r.device"
-                    class="note"
-                  >
-                    来自 {{ r.remainingSource }}
-                  </div>
+                  <span class="level" aria-hidden="true">
+                    <span :style="{ width: r.remaining + '%' }"></span>
+                  </span>
+                  <span class="quantity">{{ r.remaining }}%</span>
                 </template>
-                <template v-else
-                  ><span class="muted">余量未知</span>
-                  <div class="note">
-                    {{ !r.remainingSupported ? "不支持读取" : "没有可靠估算" }}
-                  </div></template
-                >
-              </div>
-              <div class="seen">
-                <span>{{ time(r.lastSeen) }}</span>
-                <div class="note">首次 {{ time(r.firstSeen) }}</div>
-              </div>
-            </div>
-          </div>
+                <template v-else>余量未知</template>
+              </span>
+            </span>
+          </button>
         </div>
-      </div></template
+      </FoldGroup></template
     >
     <div v-else-if="ready" class="empty">
       {{ rows.length ? "没有符合条件的耗材" : "尚未识别到耗材" }}
     </div>
   </section>
-  <p class="note explanation">
-    色带按设备记录，不推算相纸张数。有标签的线材按卷记录，无标签的按设备、槽位和规格归类。历史记录表示当前未识别到，余量以标注的更新时间为准。
-  </p>
+  <dialog
+    ref="modal"
+    aria-labelledby="supply-title"
+    @close="selectedId = undefined"
+    @click.self="modal?.close()"
+  >
+    <div v-if="detail" class="details">
+      <div class="row">
+        <div
+          class="sample"
+          :style="detail.color ? { '--spool': '#' + detail.color } : {}"
+          aria-hidden="true"
+        >
+          <Palette v-if="detail.kind === 'ribbon'" /><Spool
+            v-else-if="!detail.color"
+          /><span v-else />
+        </div>
+        <h2 id="supply-title">
+          {{ detail.kind === "ribbon" ? "色带" : detail.name }}
+        </h2>
+        <button
+          class="icon push"
+          aria-label="关闭耗材详情"
+          autofocus
+          @click="modal?.close()"
+        >
+          <X />
+        </button>
+      </div>
+      <dl>
+        <div>
+          <dt>最近位置</dt>
+          <dd>{{ detail.device }} · {{ locationState(detail) }}</dd>
+        </div>
+        <div v-if="detail.kind === 'ribbon'">
+          <dt>机型</dt>
+          <dd>{{ detail.model }}</dd>
+        </div>
+        <template v-else>
+          <div>
+            <dt>槽位</dt>
+            <dd>{{ detail.slot }}</dd>
+          </div>
+          <div>
+            <dt>颜色</dt>
+            <dd>
+              {{
+                detail.colorName && detail.color
+                  ? detail.colorName + " · #" + detail.color
+                  : colorName(detail)
+              }}
+            </dd>
+          </div>
+          <div v-if="detail.colorNumber">
+            <dt>官方色号</dt>
+            <dd>
+              {{ detail.colorNumber
+              }}{{ detail.colorSource === "rgb" ? " · 色值匹配" : "" }}
+            </dd>
+          </div>
+          <div v-if="detail.profile">
+            <dt>材料编号</dt>
+            <dd>{{ detail.profile }}</dd>
+          </div>
+          <div>
+            <dt>识别方式</dt>
+            <dd>
+              {{
+                detail.identified
+                  ? "标签识别"
+                  : "无标签 · 按设备、槽位和规格归类"
+              }}
+            </dd>
+          </div>
+        </template>
+        <div>
+          <dt>余量</dt>
+          <dd>{{ amount(detail) }}</dd>
+        </div>
+        <template v-if="detail.remaining !== null && detail.remainingAt">
+          <div>
+            <dt>
+              {{
+                detail.kind === "ribbon"
+                  ? detail.loaded
+                    ? "设备上报"
+                    : "上次上报"
+                  : detail.remainingAt < detail.lastSeen
+                    ? "上次估算"
+                    : "更新"
+              }}
+            </dt>
+            <dd>{{ time(detail.remainingAt) }}</dd>
+          </div>
+          <div v-if="detail.remainingSource">
+            <dt>余量来源</dt>
+            <dd>来自 {{ detail.remainingSource }}</dd>
+          </div>
+        </template>
+        <div v-else>
+          <dt>读取情况</dt>
+          <dd>
+            {{ detail.remainingSupported ? "没有可靠估算" : "不支持读取" }}
+          </dd>
+        </div>
+        <div>
+          <dt>最近识别</dt>
+          <dd>{{ time(detail.lastSeen) }}</dd>
+        </div>
+        <div>
+          <dt>首次识别</dt>
+          <dd>{{ time(detail.firstSeen) }}</dd>
+        </div>
+      </dl>
+      <p v-if="detail.kind === 'ribbon'">色带按设备记录，不推算相纸张数。</p>
+      <p v-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
+      <p v-if="offline || error" role="alert">
+        暂时无法更新，显示上次读取结果。
+      </p>
+    </div>
+  </dialog>
 </template>
 <style scoped>
 .toolbar,
 .filters,
 label,
-.material,
-.source,
-.gauge,
 .sample {
   display: flex;
   align-items: center;
@@ -370,31 +475,195 @@ input {
 }
 .library {
   padding: 0;
-  overflow: hidden;
-  container-type: inline-size;
+  background: none;
+  box-shadow: none;
+  border: 0;
+  container: inventory / inline-size;
 }
-.columns {
+.tiles {
   display: grid;
-  grid-template-columns: 1.15fr 1fr 1.2fr 1fr;
-  gap: 16px;
-  padding: 16px 22px;
-  align-items: center;
-  overflow-wrap: anywhere;
-}
-.headings {
-  font-size: 13px;
-  color: var(--sub);
-  padding-block: 14px;
-  font-weight: 580;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 204px), 1fr));
+  gap: 12px;
+  padding: 4px 3px 16px;
 }
 .supply {
-  border-top: 1px solid var(--line);
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  background: var(--card);
+  color: var(--ink);
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 19px;
+  padding: 14px 12px;
+  box-shadow: var(--elevation);
 }
 .supply:hover {
-  background: var(--panel);
+  border-color: var(--field-focus);
+  box-shadow: var(--hover-elevation);
 }
-.material {
-  gap: 12px;
+.supply:focus-visible {
+  outline-offset: 0;
+}
+.identity {
+  grid-column: 2/-1;
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.tile-heading,
+.position {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.tile-heading {
+  flex-wrap: wrap;
+}
+.age {
+  margin-left: auto;
+  padding-left: 4px;
+  color: var(--sub);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.identity b {
+  font-size: 15px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.position {
+  font-size: 12px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.ribbon .tile-heading {
+  flex-wrap: nowrap;
+}
+.ribbon .sample {
+  background: conic-gradient(
+    #fa626c,
+    #ffb734,
+    #f4e15c,
+    #37c58b,
+    #28bdec,
+    #6861ee,
+    #e76ab2,
+    #fa626c
+  );
+  color: white;
+}
+.ribbon .sample svg {
+  width: 62%;
+  height: 62%;
+  filter: drop-shadow(0 1px 2px #16244b66);
+}
+.tile-heading em {
+  font-size: 11px;
+  font-style: normal;
+  margin-left: 6px;
+  color: var(--sub);
+  background: var(--bg);
+  padding: 2px 4px;
+  border-radius: 5px;
+}
+.level {
+  flex: 1;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+.level > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.quantity {
+  width: 3.25em;
+  margin-left: 4px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  font-weight: 600;
+}
+.empty {
+  text-align: center;
+  padding: 45px 0;
+  color: var(--sub);
+}
+dialog {
+  background: var(--card);
+  color: var(--ink);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  width: min(420px, calc(100vw - 28px));
+  max-height: 90dvh;
+  box-shadow: 0 20px 70px #09173535;
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  background: #09173266;
+  backdrop-filter: blur(4px);
+}
+.details {
+  padding: clamp(16px, 4vw, 24px);
+  overflow-wrap: anywhere;
+}
+.details h2 {
+  font-size: 19px;
+  flex: 1;
+  min-width: 0;
+}
+dl {
+  margin: 16px 0 0;
+}
+dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+  border-top: 1px solid var(--hairline);
+  font-size: 14px;
+}
+dt,
+.details p {
+  color: var(--sub);
+  flex: none;
+}
+dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 500;
+}
+.details p {
+  font-size: 13px;
+  margin: 10px 0 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] {
+    animation: enter 0.18s ease-out;
+  }
+  @keyframes enter {
+    from {
+      opacity: 0;
+      transform: translateY(7px) scale(0.98);
+    }
+  }
+  .supply {
+    transition:
+      background 0.16s,
+      border-color 0.16s,
+      transform 0.16s;
+  }
+  .supply:active {
+    transform: scale(0.98);
+  }
 }
 .sample {
   width: 40px;
@@ -429,81 +698,26 @@ input {
     0 0 0 4px #0000000d,
     0 0 0 6px #ffffff1c;
 }
-.note {
-  font-size: 12px;
-  color: var(--sub);
-  margin-top: 4px;
-}
-.source {
-  gap: 7px;
-}
-.past {
-  background: var(--sub);
-}
-.gauge {
-  gap: 10px;
-}
-.gauge b {
-  font-size: 15px;
-  min-width: 62px;
-  font-weight: 630;
-}
-.track {
-  flex: 1;
-  max-width: 110px;
-  margin: 0;
-  height: 6px;
-}
-.seen {
-  font-size: 13px;
-}
-.empty {
-  text-align: center;
-  padding: 44px 12px;
-  color: var(--sub);
-}
-.explanation {
-  margin-top: 14px;
-}
-@container (max-width:880px) {
-  .columns {
-    padding: 14px 15px;
-    gap: 10px;
-    grid-template-columns: 1.2fr 1fr 1fr 1fr;
-    font-size: 13px;
+@container inventory (min-width: 346px) and (max-width: 453px) {
+  .tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
   }
-  .sample {
+  .supply {
+    padding: 11px;
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .supply .sample {
     width: 32px;
     height: 32px;
   }
-}
-@container (max-width:710px) {
-  .headings {
-    display: none;
+  .identity b {
+    font-size: 13px;
   }
-  .columns.supply {
-    grid-template-columns: 1fr 1fr;
-    align-items: start;
-    gap: 13px;
-    padding: 16px;
-  }
-  .headings + .supply {
-    border: 0;
-  }
-  .material {
-    gap: 8px;
-  }
-  .sample {
-    width: 27px;
-    height: 27px;
-  }
-  .seen > span:before {
-    content: "最近识别 ";
-    color: var(--sub);
-  }
-  .note,
-  .seen {
-    font-size: 12px;
+  .position {
+    font-size: 11px;
+    gap: 3px;
   }
 }
 @media (max-width: 600px) {
@@ -519,56 +733,6 @@ input {
     flex: 1 0 auto;
     padding: 8px 5px;
     text-align: center;
-  }
-}
-.toggle-group {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 20px;
-  cursor: pointer;
-  background: color-mix(in srgb, var(--accent-soft) 60%, var(--card));
-  color: var(--accent);
-  border-top: 1px solid var(--line);
-}
-
-.toggle-group:hover {
-  background: var(--accent-soft);
-}
-.toggle-group span {
-  font-size: 12px;
-  color: var(--sub);
-}
-.toggle-group svg {
-  width: 16px;
-  height: 16px;
-}
-.toggle-group[aria-expanded="false"] svg {
-  transform: rotate(-90deg);
-}
-.fold {
-  overflow: hidden;
-  display: grid;
-  grid-template-rows: 1fr;
-}
-.contents {
-  min-height: 0;
-}
-.fold[inert] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .fold {
-    transition:
-      grid-template-rows 240ms cubic-bezier(0.32, 0, 0.2, 1),
-      opacity 180ms,
-      visibility 240ms;
-  }
-  .toggle-group svg {
-    transition: transform 0.24s;
   }
 }
 .pickers {
@@ -624,9 +788,6 @@ select {
   }
   select {
     padding: 6px 24px 6px 8px;
-  }
-  .toggle-group {
-    padding-inline: 13px;
   }
 }
 </style>

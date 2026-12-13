@@ -9,5 +9,11 @@ artifacts/
 *.key
 config.json
 .DS_Store
-print-history.sqlite3*
+*.sqlite3*
 node.json
+
+/hms/
+/materials.json
+/connection.json
+/venv/
+/releases/

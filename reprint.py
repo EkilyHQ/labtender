@@ -6,6 +6,7 @@ import io
 import zlib
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -15,7 +16,9 @@ from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
 from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
+import bed_check
 import jobs
 import new_jobs
 import photo_print
@@ -24,20 +27,13 @@ from photo import Photo
 from device_templates import runtime, supports
 from materials import color_fields, short_code
 from print_history import ACTIVE, QueueConflict
+from slice_info import PLATES
 from printers import Printer, normalize
 from telemetry import flags, integer, numeric
 
 EXPIRED = "设备、耗材或任务状态已变化，请重新检查"
 HOLD = "刚提交过打印请求，请先核对打印机，2 分钟内无法再次提交"
 BAD_SLICE = "无法核对切片的机型、盘号或耗材，请重新切片"
-PLATES = {
-    "Textured PEI Plate": "纹理 PEI 打印板",
-    "Smooth PEI Plate": "光面 PEI 打印板",
-    "High Temp Plate": "高温打印板",
-    "Cool Plate": "低温打印板",
-    "Engineering Plate": "工程打印板",
-    "Cool Plate SuperTack": "低温增粘打印板",
-}
 
 
 def capable(printer):
@@ -156,6 +152,7 @@ def load_slice(history, record, device, entry=None, document=None, plate=None):
             if plate not in document.plates:
                 raise HTTPException(400, "请选择文件中已切片的打印盘")
             obj = jobs.Archive(io.BytesIO(document.data), document.name, plate)
+            obj.upload_info = document.upload_info
         elif record is None:
             obj = history.queued_upload(device, entry)
         else:
@@ -286,15 +283,10 @@ def inspect(printer, plan):
         raise HTTPException(409, "设备上报不完整，无法核对喷嘴和耗材") from None
 
 
-def transfer(printer, obj, *, uploaded=False):
-    if runtime(printer).files == "internal":
-        if uploaded:
-            try:
-                name = jobs.upload_internal(printer, obj)
-            except Exception:
-                raise HTTPException(502, "机内上传或回读校验失败，未启动打印。请检查连接、权限和存储空间") from None
-            return name, "file:///userdata/model/history/" + name
-        # Historical reprints still require the byte-identical original.
+def transfer(printer, obj, *, uploaded=False, deadline=None):
+    internal = runtime(printer).files == "internal"
+    if internal and not uploaded:
+        # A history start references the on-machine path, not the transient upload cache.
         name = obj.info["filename"]
         try:
             copy = jobs.fetch(printer, name, obj.info["plate"])
@@ -302,13 +294,36 @@ def transfer(printer, obj, *, uploaded=False):
                 raise ValueError
         except Exception:
             raise HTTPException(409, "机内原文件缺失或与归档不符，未启动打印。可下载原文件后使用切片软件发送") from None
-        # A history start references the on-machine path, not the transient upload cache.
-        return name, "file:///userdata/model/history/" + name
-    try:
-        name = jobs.upload_copy(printer, obj)
-    except Exception:
-        raise HTTPException(502, "传输或回读校验失败，未启动打印。请检查连接和存储卡") from None
-    return name, "file:///sdcard/" + name
+    else:
+        upload = jobs.upload_internal if internal else jobs.upload_copy
+        started = time.monotonic()
+        try:
+            name = upload(printer, obj, deadline=deadline)
+        except Exception as exc:
+            failure = exc if isinstance(exc, jobs.TransferError) else jobs.TransferError("upload", "failed")
+            logging.getLogger("uvicorn.error").warning(
+                "Print transfer stopped before publish: storage=%s stage=%s reason=%s bytes=%d seconds=%.1f",
+                "internal" if internal else "card", failure.stage, failure.reason,
+                obj.info["size"], time.monotonic() - started,
+            )
+            raise failure from None
+    return name, ("file:///userdata/model/history/" if internal else "file:///sdcard/") + name
+
+
+def transfer_response(exc):
+    stage = {"upload": "写入切片", "readback": "回读切片", "verify": "校验切片"}[exc.stage]
+    hint = {
+        "expired": f"{stage}时清床确认已过期，请重新核对打印板和耗材",
+        "timeout": f"{stage}时连接超时，请检查打印机网络",
+        "tls": f"{stage}时加密连接失败，请检查设备连接",
+        "refused": f"打印机拒绝{stage}，请检查访问权限和存储空间",
+        "mismatch": "回读的文件与原切片不一致，请检查打印机存储",
+        "failed": f"{stage}失败，请检查打印机连接和存储",
+    }[exc.reason]
+    return JSONResponse(status_code=502, content=dict(
+        code="transfer_failed", sent=False, stage=exc.stage, reason=exc.reason,
+        detail=f"未发送开印指令。{hint}。",
+    ))
 
 
 def command_for(plan, slots, path, name, url, sequence):
@@ -331,7 +346,7 @@ def command_for(plan, slots, path, name, url, sequence):
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class Ticket:
     record: int | None
     printer: Printer
@@ -340,6 +355,10 @@ class Ticket:
     filename: str
     stamp: tuple
     expires: float
+    plan: dict
+    mcp: bool
+    consent: str | None
+    check: bed_check.Check | None = None
     entry: int | None = None
     upload: str | None = None
 
@@ -347,7 +366,8 @@ class Ticket:
 class Reprints:
     """Queue entries carry no authority to start. Each launch needs a fresh ticket."""
 
-    def __init__(self, history, printers, lock):
+    def __init__(self, history, printers, lock, photos=None):
+        self.photos = photos or bed_check.Photos(None, {"devices": []})
         self.history = history
         self.printers = printers
         self.lock = lock
@@ -408,7 +428,7 @@ class Reprints:
                 self.uploads.remove(upload)
             return result
 
-    async def prepare(self, device, record=None, entry=None, upload=None, plate=None):
+    async def prepare(self, device, record=None, entry=None, upload=None, plate=None, *, mcp=False):
         p = self.check_device(device)
         async with self.readers:
             if entry is not None:
@@ -424,6 +444,7 @@ class Reprints:
         if not valid_filename(runtime(p), obj):
             reasons.append("机内文件名无法安全识别，请下载原文件后使用切片软件发送")
         token = None
+        consent = self.photos.consent(p)
         if upload:
             self.uploads.get(upload, p)
             self.tickets = {k: v for k, v in self.tickets.items() if v.upload != upload}
@@ -434,11 +455,13 @@ class Reprints:
                 self.tickets.pop(next(iter(self.tickets)))
             token = secrets.token_urlsafe(32)
             self.tickets[token] = Ticket(record, p, obj.info["sha256"], obj.info["plate"],
-                                         obj.info["filename"], stamp, now + 180, entry, upload)
+                                         obj.info["filename"], stamp, now + 180, plan, mcp, consent,
+                                         entry=entry, upload=upload)
         image = None
         if record is None and obj.cover:
             image = "data:image/png;base64," + base64.b64encode(obj.cover).decode("ascii")
-        return dict(token=token, reasons=reasons, printer=p.info["name"], bed=plan["bed"],
+        return dict(token=token, saveBedPhotos=bool(consent), bedGuidance=bed_check.GUIDANCE,
+                    reasons=reasons, printer=p.info["name"], bed=plan["bed"],
                     model=plan["model"], image=image,
                     canQueue=entry is None and self.queueable(p, obj, plan),
                     nozzles=[v for _, v in sorted(plan["nozzles"].items())],
@@ -451,22 +474,99 @@ class Reprints:
         if (time.monotonic() >= ticket.expires or p not in self.printers
                 or p.info["id"] != device or self.history.error):
             raise HTTPException(409, EXPIRED)
+        if slots is not None and (not ticket.check or time.monotonic() >= ticket.check.expires):
+            raise HTTPException(409, bed_check.EXPIRED)
         rows, reasons, stamp = inspect(p, plan)
         if reasons or stamp != ticket.stamp:
             raise HTTPException(409, EXPIRED)
+        if slots is None:
+            return
         if len(slots) != len(rows) or any(
             slot not in {c["id"] for c in row["choices"]} for row, slot in zip(rows, slots)
         ):
             raise HTTPException(409, "所选耗材与切片材质或喷嘴不符，请重新选择")
 
-    async def start(self, token, slots):
-        ticket = self.tickets.pop(token, None)
-        if not ticket or time.monotonic() >= ticket.expires:
+    def ticket(self, token, mcp):
+        ticket = self.tickets.get(token)
+        if not ticket or time.monotonic() >= ticket.expires or ticket.mcp != mcp:
             raise HTTPException(409, "确认已失效，请重新检查")
         p = ticket.printer
-        device = p.info["id"]
-        if self.check_device(device) is not p:
+        if self.check_device(p.info["id"]) is not p:
             raise HTTPException(409, EXPIRED)
+        return ticket
+
+    def saving(self, ticket):
+        return bool(ticket.consent and self.photos.consent(ticket.printer) == ticket.consent)
+
+    def forget(self, token, key):
+        ticket = self.tickets.get(token)
+        if ticket and ticket.check and ticket.check.key == key:
+            ticket.check = None
+
+    async def check_bed(self, token, mcp=False):
+        ticket = self.ticket(token, mcp)
+        p = ticket.printer
+        device = p.info["id"]
+        # Invalidate the previous image before the first await, even on a failed retake.
+        check = ticket.check = bed_check.Check(min(ticket.expires, time.monotonic() + bed_check.TTL))
+        asyncio.get_running_loop().call_at(check.expires, self.forget, token, check.key)
+        if ticket.entry is not None:
+            await asyncio.to_thread(self.history.check_first, device, ticket.entry, ticket.record)
+        if ticket.upload:
+            self.uploads.get(ticket.upload, p)
+        with p.lock:
+            self.recheck(ticket, device, ticket.plan, None)
+        if not mcp or self.saving(ticket):
+            await self.photos.capture(p, check)
+        if self.ticket(token, mcp).check is not check:
+            raise HTTPException(409, bed_check.EXPIRED)
+        with p.lock:
+            self.recheck(ticket, device, ticket.plan, None)
+        saving = self.saving(ticket)
+        result = check.describe(saving, mcp)
+        if not saving:
+            check.image = None
+        return result
+
+    async def save_sample(self, ticket, check, label):
+        if not check.image or not self.saving(ticket):
+            return {}
+        async with self.lock:
+            if not self.saving(ticket):
+                return {}
+            origin = "queue" if ticket.entry else "upload" if ticket.upload else "history"
+            try:
+                warning = await asyncio.to_thread(
+                    self.photos.add, ticket.printer.info["id"], check, label,
+                    "mcp" if ticket.mcp else "web", origin, ticket.plate, ticket.plan["bed"],
+                )
+            except (sqlite3.Error, OSError):
+                warning = bed_check.NOT_SAVED
+        return {"sampleWarning": warning} if warning else {"sampleSaved": True}
+
+    async def label_bed(self, token, key, label):
+        ticket = self.ticket(token, False)
+        check = ticket.check
+        if not check or not check.valid(key) or check.captured is None:
+            raise HTTPException(409, bed_check.EXPIRED)
+        # Negative / unclear labels never confirm a plate. An unclear view can
+        # be followed by a separate, explicit in-person confirmation without an image.
+        ticket.check = None
+        result = {}
+        if label == "uncertain":
+            manual = ticket.check = bed_check.Check(check.expires)
+            asyncio.get_running_loop().call_at(manual.expires, self.forget, token, manual.key)
+            result = manual.describe(False, False)
+        return result | await self.save_sample(ticket, check, label)
+
+    async def start(self, token, slots, check, *, mcp=False):
+        ticket = self.ticket(token, mcp)
+        inspection = ticket.check
+        if not inspection or not inspection.valid(check):
+            raise HTTPException(409, bed_check.EXPIRED)
+        self.tickets.pop(token)
+        p = ticket.printer
+        device = p.info["id"]
         self.busy.add(device)
         # Invalidate other tabs' confirmations before the first await.
         self.tickets = {k: v for k, v in self.tickets.items() if v.printer is not p}
@@ -483,7 +583,20 @@ class Reprints:
                 raise HTTPException(409, HOLD)
             with p.lock:
                 self.recheck(ticket, device, plan, slots)
-            name, url = await asyncio.to_thread(transfer, p, obj, uploaded=ticket.record is None)
+            # A native MCP form confirms the physical bed, not the contents of the photo.
+            sample = await self.save_sample(ticket, inspection, "pending" if mcp else "clear")
+            if mcp and self.saving(ticket) and not inspection.image:
+                sample["sampleWarning"] = "未取得新画面，未保存清床照片"
+            with p.lock:
+                self.recheck(ticket, device, plan, slots)
+            try:
+                name, url = await asyncio.to_thread(
+                    transfer, p, obj, uploaded=ticket.record is None,
+                    deadline=min(inspection.expires, ticket.expires),
+                )
+            except jobs.TransferError as exc:
+                # Only this phase can prove that the start command was never sent.
+                return transfer_response(exc)
             await self.refresh_if_needed(ticket, device, plan, slots)
             if self.lock.locked():
                 raise HTTPException(409, EXPIRED)
@@ -520,7 +633,7 @@ class Reprints:
             status = await self.observe(p, receipt, command["subtask_name"]) if sent_ok else "uncertain"
             if ticket.record is None and status == "rejected":
                 p.job.submitted = None
-            result = dict(status=status)
+            result = dict(status=status, **sample)
             if ticket.entry is not None:
                 try:
                     result["queue"] = await asyncio.to_thread(self.history.resolve_reprint, device,
@@ -570,8 +683,9 @@ class Reprints:
         return "uncertain"
 
 
-def register(admin, printers, history, lock, demo):
-    service = Reprints(history, printers, lock)
+def register(admin, printers, history, lock, demo, photos):
+    service = Reprints(history, printers, lock, photos)
+    admin.state.job_uploads = service.uploads
 
     async def body(req, *shapes):
         if demo:
@@ -588,6 +702,8 @@ def register(admin, printers, history, lock, demo):
         if not isinstance(data, dict) or data.keys() not in shapes:
             raise HTTPException(400, "打印请求格式有误")
         return data
+
+    bed_check.register(admin, photos, printers, lock, body)
 
     def valid_id(n):
         return type(n) is int and 0 < n < 2**63
@@ -612,8 +728,10 @@ def register(admin, printers, history, lock, demo):
                 doc = await asyncio.to_thread(photo_print.prepare, printer, raw, media)
                 info = dict(media=doc.media)
             else:
-                doc, model = await asyncio.to_thread(new_jobs.inspect_file, printer, raw,
-                                                     req.headers.get("x-labtender-filename", ""))
+                doc, model = await asyncio.to_thread(
+                    new_jobs.inspect_file, printer, raw, req.headers.get("x-labtender-filename", ""),
+                    source="mcp" if req.scope.get("labtender.mcp") else "web",
+                )
                 info = dict(model=model, plates=doc.plates)
             if service.device(device) is not printer:
                 raise HTTPException(409, EXPIRED)
@@ -670,22 +788,52 @@ def register(admin, printers, history, lock, demo):
                 or ("entry" in data and not valid_id(data["entry"]))):
             raise HTTPException(400, "请选择有效的切片任务")
         try:
-            return await service.prepare(**data)
+            return await service.prepare(**data, mcp=bool(req.scope.get("labtender.mcp")))
         except QueueConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法核对打印记录，请稍后再试") from None
 
+    @admin.post("/manage/reprint/bed")
+    async def check_bed(req: Request):
+        data = await body(req, {"token"})
+        if not isinstance(data["token"], str):
+            raise HTTPException(400, "请先核对打印任务")
+        try:
+            return await service.check_bed(data["token"], bool(req.scope.get("labtender.mcp")))
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "无法核对打印队列") from None
+
+    @admin.post("/manage/reprint/bed/discard")
+    async def discard_check(req: Request):
+        data = await body(req, {"token", "check"})
+        if not all(isinstance(v, str) for v in data.values()) or req.scope.get("labtender.mcp"):
+            raise HTTPException(400, "核对编号无效")
+        service.forget(data["token"], data["check"])
+        return {"ok": True}
+
+    @admin.post("/manage/reprint/bed/label")
+    async def label_bed(req: Request):
+        data = await body(req, {"token", "check", "label"})
+        if (not isinstance(data["token"], str) or not isinstance(data["check"], str)
+                or data["label"] not in ("occupied", "uncertain") or req.scope.get("labtender.mcp")):
+            raise HTTPException(400, "请选择本次核对的打印板状态")
+        return await service.label_bed(data["token"], data["check"], data["label"])
+
     @admin.post("/manage/reprint/start", status_code=202)
     async def start(req: Request):
-        data = await body(req, {"token", "slots", "confirmed"})
+        data = await body(req, {"token", "slots", "check", "cleared", "confirmed"})
         slots = data["slots"]
-        if (data["confirmed"] is not True or not isinstance(data["token"], str)
+        if (data["cleared"] is not True or not isinstance(data["check"], str)
+                or data["confirmed"] is not True or not isinstance(data["token"], str)
                 or not isinstance(slots, list) or not 1 <= len(slots) <= 16
                 or any(type(n) is not int or not 0 <= n <= 255 for n in slots)):
             raise HTTPException(400, "请确认打印板已清空、耗材槽位正确")
         try:
-            return await service.start(data["token"], slots)
+            return await service.start(data["token"], slots, data["check"],
+                                       mcp=bool(req.scope.get("labtender.mcp")))
         except QueueConflict as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:

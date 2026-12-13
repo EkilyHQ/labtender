@@ -16,6 +16,14 @@ class Rejected(JobError):
     """An explicit refusal before submitting the physical operation."""
 
 
+class TransferRejected(Rejected):
+    """Only for the dashboard's explicit pre-publish failure response."""
+
+    def __init__(self, stage, reason, detail):
+        super().__init__(detail)
+        self.stage, self.reason = stage, reason
+
+
 def device_path(device: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", device):
         raise JobError("请选择 list_devices 返回的设备 ID")
@@ -36,6 +44,8 @@ class Dashboard:
             # self-request would accidentally confer local management access.
             target = management if scope["path"].startswith("/manage/") else public
             scope["server"] = destination
+            # Local provenance only. Never accept an origin label from HTTP headers.
+            scope["labtender.mcp"] = True
             await target(scope, receive, send)
 
         self.transport = httpx.ASGITransport(app=route, client=tuple(request.client))
@@ -57,13 +67,20 @@ class Dashboard:
                 raise Rejected("当前连接无权执行此操作，请检查看板地址、受信网络和管理权限")
             if not 200 <= status < 300:
                 detail = ""
-                if status in (400, 404, 408, 409, 413, 422, 503):
+                if status in (400, 404, 408, 409, 413, 422, 502, 503):
                     try:
                         data = json.loads(body)
-                        if isinstance(data, dict) and isinstance(data.get("detail"), str):
-                            detail = data["detail"][:240]
                     except ValueError:
-                        pass
+                        data = None
+                    if isinstance(data, dict) and isinstance(data.get("detail"), str):
+                        if status != 502:
+                            detail = data["detail"][:240]
+                        # Never infer that no command was sent from a generic 502.
+                        elif (method == "POST" and path == "/manage/reprint/start"
+                              and data.get("code") == "transfer_failed" and data.get("sent") is False
+                              and data.get("stage") in ("upload", "readback", "verify")
+                              and data.get("reason") in ("expired", "timeout", "tls", "refused", "mismatch", "failed")):
+                            raise TransferRejected(data["stage"], data["reason"], data["detail"][:240])
                 message = detail or f"看板返回 HTTP {status}"
                 if status in (400, 404, 409, 413, 422):
                     raise Rejected(message)

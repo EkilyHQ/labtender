@@ -3,6 +3,7 @@ import { FileImage } from "lucide-vue-next";
 import PrintHistory from "./PrintHistory.vue";
 defineProps<{
   device: string;
+  deviceName: string;
   online: boolean;
   error?: boolean;
   printing: boolean;
@@ -36,6 +37,7 @@ const labels: Record<string, string> = {
       </li>
       <PrintHistory
         photo
+        :device-name="deviceName"
         :device="device"
         :active="!!jobs?.length"
         :revision="JSON.stringify([online, error, jobs])"

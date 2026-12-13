@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "labtender",
-  "version": "0.3.1",
-  "description": "连接本地 Labtender 看板，查看设备和耗材，预检切片、管理打印队列并确认开印。",
+  "version": "0.4.0",
+  "description": "部署或连接本地 Labtender 看板，查看设备和耗材，预检切片、管理打印队列并确认开印。",
   "author": {
     "name": "Ekily"
   },
@@ -13,8 +13,8 @@
       "onboardingSkill": "./skills/setup/SKILL.md",
       "interface": {
         "displayName": "Labtender",
-        "shortDescription": "查看工作室设备，核对材料并安排打印",
-        "longDescription": "连接局域网内的 Labtender 看板，查询打印机、耗材、进度和历史。按需启用切片预检、排队和照片打印。每次开印均要求本人确认。",
+        "shortDescription": "部署看板，查看工作室设备并安排打印",
+        "longDescription": "在树莓派或 Linux 主机上部署、升级和回滚看板。连接已有看板，查询打印机、耗材、进度和历史。按需启用切片预检、排队和照片打印。每次开印均要求本人确认。",
         "developerName": "Ekily",
         "category": "Productivity",
         "capabilities": [

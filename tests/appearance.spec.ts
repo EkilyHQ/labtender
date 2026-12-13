@@ -30,6 +30,8 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(mobile.locator(".mobile span")).toHaveText("测试实验室", {
     timeout: 7000,
   });
+  await expect(page).toHaveTitle("测试实验室 · 设置");
+  await expect(mobile).toHaveTitle("测试实验室 · 总览");
   await page.reload();
   await page.getByRole("tab", { name: "看板外观" }).click();
   await expect(page.locator(".brand img")).toHaveAttribute(
@@ -169,7 +171,6 @@ for (const scheme of ["light", "dark"] as const) {
       await expect(badges).toHaveText([
         "打印中",
         "手动暂停",
-        "就绪",
         "离线",
         "打印失败",
       ]);
@@ -203,3 +204,22 @@ for (const scheme of ["light", "dark"] as const) {
     },
   );
 }
+
+test("browser title tracks the displayed brand and page", async ({ page }) => {
+  await page.route("**/api/v1/branding", (r) =>
+    r.fulfill({ json: { name: "测试看板", revision: "demo", logo: null } }),
+  );
+  await page.goto("/");
+  for (const [path, title] of [
+    ["", "总览"],
+    ["materials", "耗材库"],
+    ["type/3d", "3D 打印机总览"],
+    ["a1", "Bambu Lab A1"],
+    ["settings", "设置"],
+  ]) {
+    await page.evaluate((hash) => {
+      location.hash = hash;
+    }, path);
+    await expect(page).toHaveTitle("测试看板 · " + title);
+  }
+});

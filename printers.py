@@ -9,12 +9,13 @@ from threading import Lock
 import paho.mqtt.client as mqtt
 from device_templates import LEGACY_PROFILES, runtime, supports
 from camera import Camera
-from diagnostics import diagnose, merge_diagnostics
+from diagnostics import diagnose, is_calibration, merge_diagnostics
 from filament_catalog import MATERIAL_NAMES
+from hms_catalog import family
 from jobs import CurrentJob
 from print_history import Events, identifier
 from materials import Reports, color_fields, tray_color
-from telemetry import FIELDS, readings
+from telemetry import FIELDS, MODES, integer, objects, prompt_sound, readings
 
 
 def number(value, maximum=1000000):
@@ -129,7 +130,7 @@ def material(tray, label, active):
     return item
 
 
-def normalize(data, model=None):
+def normalize(data, model=None, *, prefix=""):
     temps = {}
     for key in ("nozzle", "bed", "chamber"):
         actual = number(data.get(key + "_temper"), 500)
@@ -159,10 +160,18 @@ def normalize(data, model=None):
                     value & 65535,
                     number(value >> 16, 500),
                 ]
+    task = data.get("subtask_name") or data.get("gcode_file")
+    calibration = is_calibration(task)
+    info = readings(data, model, temps)
+    if calibration:
+        info.pop("speed", None)
+        if info.get("phase") == "打印中":
+            info.pop("phase")
     return dict(
-        **diagnose(data),
-        readings=readings(data, model, temps),
-        task=data.get("subtask_name") or data.get("gcode_file"),
+        **diagnose(data, prefix),
+        readings=info,
+        task=task,
+        calibration=calibration,
         progress=number(data.get("mc_percent"), 100),
         layer=number(data.get("layer_num")),
         layers=number(data.get("total_layer_num")),
@@ -217,6 +226,7 @@ class Printer:
         self.data = {}
         self.updated = self.requested = self.state_updated = 0
         self.dispatch = None
+        self.switch_next = {}
         self.connected = False
         c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2)
         c.verified = False
@@ -274,35 +284,77 @@ class Printer:
         )
 
     def set_chamber_light(self, on):
-        """Only a verified, live printer reporting a steady light may be switched."""
+        return self._switch("light", on)
+
+    def set_prompt_sound(self, on):
+        return self._switch("sound", on)
+
+    def _switch(self, control, on):
+        """Send one fixed command only when telemetry confirms the opposite state."""
         if type(on) is not bool:
             raise ValueError
         with self.lock:
             if not (self.connected and self.client.verified and
                     time.time() - self.updated < 45 and "gcode_state" in self.data):
                 return False
-            modes = [item.get("mode") for item in (self.data.get("lights_report") or [])
-                     if isinstance(item, dict) and item.get("node") == "chamber_light"]
-            if len(modes) != 1 or modes[0] not in ("on", "off"):
+            sequence = str(time.time_ns() % 1000000000)
+            if control == "sound":
+                current = prompt_sound(self.data)
+                if current is None or current == on:
+                    return False
+                payload = {"print": dict(sequence_id=sequence, command="print_option",
+                                         sound_enable=on)}
+            elif control == "light":
+                modes = [item.get("mode") for item in objects(self.data.get("lights_report"))
+                         if item.get("node") == "chamber_light"]
+                if modes != (["off"] if on else ["on"]):
+                    return False
+                payload = {"system": dict(
+                    sequence_id=sequence, command="ledctrl", led_node="chamber_light",
+                    led_mode="on" if on else "off", led_on_time=500, led_off_time=500,
+                    loop_times=0, interval_time=0)}
+            else:
+                raise ValueError
+            return self._send_control(control, payload)
+
+    def set_speed(self, level, job_id, previous):
+        if (type(level) is not int or level not in MODES or
+                type(previous) is not int or previous not in MODES or level == previous):
+            raise ValueError
+        with self.lock:
+            now = time.time()
+            task = self.data.get("subtask_name") or self.data.get("gcode_file")
+            if not (self.connected and self.client.verified and
+                    now - self.updated < 45 and now - self.state_updated < 45 and
+                    self.data.get("gcode_state") == "RUNNING" and
+                    task and not is_calibration(task) and job_id and job_id == self.job.token and
+                    self.job.identity and self.job.identity[0] == task and
+                    self.job.identity[2] == self.job_generation and
+                    integer(self.data.get("spd_lvl")) == previous):
                 return False
-            mode = "on" if on else "off"
-            now = time.monotonic()
-            if modes[0] == mode or now < getattr(self, "light_next", 0):
-                return False
-            command = dict(sequence_id=str(time.time_ns() % 1000000000),
-                           command="ledctrl", led_node="chamber_light", led_mode=mode,
-                           led_on_time=500, led_off_time=500, loop_times=0, interval_time=0)
-            sent = self.client.publish(f"device/{self.client.serial}/request",
-                                       json.dumps({"system": command}), qos=0, retain=False)
-            if sent.rc != mqtt.MQTT_ERR_SUCCESS:
-                return False
-            self.light_next = now + 1
-            return True
+            return self._send_control("speed", {"print": dict(
+                sequence_id=str(time.time_ns() % 1000000000), command="print_speed", param=str(level)
+            )})
+
+    def _send_control(self, control, payload):
+        """Caller holds the device lock across validation and publish."""
+        now = time.monotonic()
+        if now < self.switch_next.get(control, 0):
+            return False
+        sent = self.client.publish(f"device/{self.client.serial}/request",
+                                   json.dumps(payload), qos=0, retain=False)
+        if sent.rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        self.switch_next[control] = now + 1
+        # Ask for a fresh report on the next poll, never infer state from a send.
+        if control in ("sound", "speed"):
+            self.requested = 0
+        return True
 
     def receive(self, client, userdata, msg):
         try:
             patch = json.loads(msg.payload).get("print")
-            if not isinstance(patch, dict):
+            if not isinstance(patch, dict) or patch.get("command") in ("print_option", "print_speed"):
                 return
             if patch.get("command") == "project_file":
                 # A command reply can echo the job name even when rejected.
@@ -397,7 +449,7 @@ class Printer:
                 stamp = time.time()
                 if "gcode_state" not in previous:
                     self.events.restore_cancel(merged, stamp)
-                normalized = normalize(merged, profile)
+                normalized = normalize(merged, profile, prefix=family(self.client.serial))
                 self.data = merged
                 self.updated = stamp
                 if "gcode_state" in patch:
@@ -426,7 +478,7 @@ class Printer:
             )
             return (
                 self.info
-                | normalize(self.data if fresh else {}, runtime(self))
+                | normalize(self.data if fresh else {}, runtime(self), prefix=family(self.client.serial))
                 | dict(
                     camera=getattr(getattr(self, "camera", None), "available", None),
                     online=fresh,

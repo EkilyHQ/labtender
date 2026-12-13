@@ -1,6 +1,10 @@
 import type { Reading } from "./templates";
 import type { Readings } from "./PrinterReadings.vue";
 type Tray = {
+  cachedRemaining?: number;
+  nozzle?: number;
+  materialName?: string;
+  colorName?: string;
   status: string;
   label: string;
   type: string | null;
@@ -15,12 +19,24 @@ export const pauseLabel = (reason?: PauseReason | null) =>
     : reason === "manual"
       ? "手动暂停"
       : "已暂停";
+export type QueueItem = {
+  id: number;
+  record: number | null;
+  task: string;
+  seconds: number | null;
+  plate: number;
+  review?: boolean;
+};
+export type PrintQueue = { revision: number; items: QueueItem[] };
 export type Device = {
+  printQueue?: PrintQueue;
+  queueError?: boolean;
   pauseReason?: PauseReason;
   statusCode?: string;
   readings?: Readings;
   camera?: boolean | null;
   jobId?: string;
+  canReprint?: boolean;
   kind?: string;
   templateId: string;
   templateName: string;
@@ -49,6 +65,7 @@ export type Device = {
   connection: string;
   updated: number | null;
   task: string | null;
+  calibration?: boolean;
   progress: number | null;
   minutes: number | null;
   layer: number | null;
@@ -77,6 +94,11 @@ export const temp: Record<string, string> = {
   nozzle: "喷嘴",
   chamber: "腔体",
 };
+const calibrationLabels: Record<string, string> = {
+  RUNNING: "校准中",
+  FINISH: "校准完成",
+  FAILED: "校准失败",
+};
 export const status = (p: Device) =>
   p.online
     ? p.kind === "cnc"
@@ -89,7 +111,9 @@ export const status = (p: Device) =>
           : "空闲"
         : p.state === "PAUSE"
           ? pauseLabel(p.pauseReason)
-          : labels[p.state] || p.state
+          : (p.calibration && calibrationLabels[p.state]) ||
+            labels[p.state] ||
+            p.state
     : p.connection === "stale"
       ? "数据过期"
       : "离线";
@@ -104,6 +128,11 @@ export function speed(p: Device) {
     .filter(Boolean)
     .join(" ");
 }
+// Only the camera storage notice is advisory. Unknown HMS codes stay faults.
+export const cameraWarning = (message: string) =>
+  /(?:^| · )HMS 05000100-00030007$/.test(message);
+export const hasFaultMessage = (p: Device) =>
+  p.errors.some((message) => p.kind !== "3d" || !cameraWarning(message));
 // The status badge already states the outcome. Keep concrete causes and HMS alerts.
 export const deviceMessages = (p: Device) =>
   p.kind === "3d" && p.state === "FAILED"
@@ -111,14 +140,14 @@ export const deviceMessages = (p: Device) =>
     : p.errors;
 export const neutral = (p: Device) =>
   p.online &&
-  !p.errors.length &&
+  !hasFaultMessage(p) &&
   (!!p.pauseReason || p.state === "CANCELLED" || p.state === "CANCELED");
 export const issue = (p: Device) =>
   !p.online ||
   p.accepting === false ||
   p.state === "STOPPED" ||
   (p.state === "PAUSE" && !p.pauseReason) ||
-  p.errors.length ||
+  hasFaultMessage(p) ||
   p.state === "FAILED";
 export const time = (n: number | null) =>
   n
@@ -150,6 +179,10 @@ export function deviceTone(p: Device) {
   return "ready";
 }
 export const media = (p: Device) =>
-  p.media === "na_index-4x6_4x6in" ? "4 × 6 英寸" : p.media || "未知";
+  p.media === "na_index-4x6_4x6in"
+    ? "4 × 6 英寸"
+    : p.media === "oe_photo_3x3in"
+      ? "3 × 3 英寸"
+      : p.media || "未知";
 export const ribbon = (p: Device) =>
   p.ribbon == null ? "未知" : p.ribbon + "%";

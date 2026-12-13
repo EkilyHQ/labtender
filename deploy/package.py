@@ -1,0 +1,99 @@
+"""Build the same small Pi bundle from a clean build on CI or a release host."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import re
+import tarfile
+from pathlib import Path
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+# Keep a positive list. A running checkout may contain private data and test media.
+MODULES = """
+admin app bed_check branding camera cnc device_adapters device_templates diagnostics
+discovery filament_catalog hms_catalog jobs json_device materials new_jobs nodes
+path_cache photo photo_print print_history printers protocols recovery reprint serve
+slice_info stream telemetry
+""".split()
+MCP = "__init__ api gateway jobs schemas service uploads".split()
+TEMPLATES = "bambu-a1 bambu-x2d makera-cnc princiao-smart-2-pro".split()
+FILES = [
+    "LICENSE", "requirements.txt", "deploy/labtender.service", "deploy/host.py",
+    "deploy/verify.py", "deploy/README.md", "dist/index.html", "dist/manage.html",
+    "dist/mark.svg", "dist/sample-cover.svg", "dist/sample-top.svg",
+    "dist/assets/labtender-mcp.zip",
+    *(name + ".py" for name in MODULES),
+    *("agent_mcp/" + name + ".py" for name in MCP),
+    *("templates/" + name + ".json" for name in TEMPLATES),
+]
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def payload(root):
+    paths = list(FILES)
+    for f in (root / "dist/assets").iterdir():
+        if re.fullmatch(r"(?:index|manage|Admin|toolpath\.worker)-[\w-]{8}\.(?:css|js)", f.name):
+            paths.append("dist/assets/" + f.name)
+    files = {}
+    for name in paths:
+        path = root / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Missing or linked file: {name}")
+        files[name] = path.read_bytes()
+    for page in ("index", "manage"):
+        assets = re.findall(r'(?:src|href)="/(assets/[^"]+)"', files[f"dist/{page}.html"].decode())
+        if not assets or any("dist/" + path not in files for path in assets):
+            raise ValueError(f"Incomplete {page} assets")
+    if not any(name.startswith("dist/assets/toolpath.worker-") for name in files):
+        raise ValueError("Missing toolpath worker")
+    return files
+
+
+def build(root, dest, commit):
+    version = json.loads((root / "package.json").read_bytes())["version"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ValueError("Expected a stable package version and full Git commit")
+    files = payload(root)
+    lock = json.loads((root / "package-lock.json").read_bytes())
+    if (version != lock["version"] or version != lock["packages"][""]["version"]
+            or f'version="{version}"'.encode() not in files["app.py"]):
+        raise ValueError("Dashboard versions disagree")
+    plugin = json.loads((root / "plugins/labtender/plugin.json").read_bytes())["version"]
+    bridge = files["dist/assets/labtender-mcp.zip"]
+    with ZipFile(io.BytesIO(bridge)) as z:
+        for path in ("plugin.json", ".codex-plugin/plugin.json", "skills/deploy/SKILL.md",
+                     "skills/deploy/scripts/fetch.py"):
+            relative = "plugins/labtender/" + path
+            if z.read("labtender-mcp/catalog/" + relative) != (root / relative).read_bytes():
+                raise ValueError("Stale plugin catalog, rebuild first")
+    files["RELEASE.json"] = json.dumps(dict(
+        version=version, commit=commit, plugin=plugin,
+        files={name: sha(data) for name, data in files.items()},
+    ), sort_keys=True, indent=2).encode() + b"\n"
+    dest.mkdir(parents=True, exist_ok=True)
+    prefix = "labtender-" + version
+    archive = dest / (prefix + ".tar.gz")
+    with archive.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as gz:
+        with tarfile.open(mode="w", fileobj=gz, format=tarfile.USTAR_FORMAT) as tar:
+            for name, data in sorted(files.items()):
+                member = tarfile.TarInfo(prefix + "/" + name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+    client = dest / f"labtender-mcp-{plugin}.zip"
+    client.write_bytes(bridge)
+    checksums = "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in (archive, client))
+    (dest / "SHA256SUMS").write_text(checksums)
+    return checksums
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--output", type=Path, default=ROOT / "artifacts/release")
+    args = parser.parse_args()
+    print(build(ROOT, args.output, args.commit), end="")

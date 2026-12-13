@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, watchEffect } from "vue";
 import {
   Wifi,
   WifiHigh,
@@ -12,6 +12,7 @@ import {
   Activity,
   LoaderCircle,
   LayoutGrid,
+  FolderOpen,
   Radio,
   WifiOff,
   ListChecks,
@@ -20,24 +21,33 @@ import {
 import { Spool } from "lucide-vue-next";
 import MetricList from "./MetricList.vue";
 import { formatReading, kindIcon } from "./templates";
+import PendingPhotos from "./PendingPhotos.vue";
+import FoldGroup from "./FoldGroup.vue";
 import Materials from "./Materials.vue";
+import Files from "./Files.vue";
 import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
 import { dark } from "./theme";
 import ThemePicker from "./ThemePicker.vue";
 import CncArt from "./CncArt.vue";
 import DeviceCard from "./DeviceCard.vue";
+import TaskGantt from "./TaskGantt.vue";
+import TaskViewer from "./TaskViewer.vue";
+import type { TaskTarget } from "./taskDetails";
 import DeviceBadge from "./DeviceBadge.vue";
+import NewJobButton from "./NewJobButton.vue";
 import PhotoTasks from "./PhotoTasks.vue";
 import PrinterDetail from "./PrinterDetail.vue";
 import {
   type Device,
+  type PrintQueue,
   status,
   deviceTone,
   media,
   ribbon,
   active,
   issue,
+  hasFaultMessage,
   neutral,
   time,
 } from "./devices";
@@ -62,6 +72,13 @@ type Snapshot = {
 const data = ref<Snapshot>();
 const failure = ref(false);
 const selected = ref("");
+const task = ref<TaskTarget>();
+const taskDevice = computed(() =>
+  data.value?.devices.find((d) => d.id === task.value?.device),
+);
+watch(selected, () => {
+  task.value = undefined;
+});
 const brand = ref({
   name: "Labtender",
   logo: null as string | null,
@@ -87,8 +104,25 @@ async function syncBrand(revision: string) {
   }
 }
 let received = 0;
+function updateQueue(id: string, queue: PrintQueue) {
+  const device = data.value?.devices.find((d) => d.id === id);
+  if (device && queue.revision > (device.printQueue?.revision ?? -1))
+    device.printQueue = queue;
+}
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
+    // A snapshot taken before a management reply can arrive afterwards.
+    for (const device of v.devices) {
+      const prior = data.value?.devices.find(
+        (d) => d.id === device.id,
+      )?.printQueue;
+      if (
+        prior &&
+        device.printQueue &&
+        prior.revision > device.printQueue.revision
+      )
+        device.printQueue = prior;
+    }
     data.value = v;
     syncBrand(v.brandingRevision);
     received = Date.now();
@@ -123,6 +157,7 @@ function eta(p: Device) {
   );
 }
 const manage = ref<boolean | null>(null);
+const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
 async function permissions() {
@@ -230,15 +265,33 @@ const visibleDevices = computed(() =>
 const current = computed(() =>
   visibleDevices.value.find(
     (p) =>
+      !files.value &&
       selected.value ===
-      (category.value ? category.value.path + "/" + p.id : p.id),
+        (category.value ? category.value.path + "/" + p.id : p.id),
   ),
 );
+const overviewTitle = computed(() =>
+  category.value ? category.value.label + "总览" : "总览",
+);
+watchEffect(() => {
+  const page = settings.value
+    ? "设置"
+    : files.value
+      ? "文件"
+      : library.value
+        ? "耗材库"
+        : (current.value?.name ?? overviewTitle.value);
+  document.title = brand.value.revision
+    ? brand.value.name + " · " + page
+    : page;
+});
 function openDevice(p: Device) {
   show(
     category.value && category.value.kind === deviceGroup(p)
       ? category.value.path + "/" + p.id
-      : p.id,
+      : p.id === "files"
+        ? "type/" + deviceGroup(p) + "/" + p.id
+        : p.id,
   );
 }
 const folded = ref<Record<string, boolean>>({});
@@ -267,8 +320,30 @@ function toggleGroup(kind: string) {
   } catch {}
 }
 const overview = computed(
-  () => !category.value && !current.value && !settings.value && !library.value,
+  () =>
+    !category.value &&
+    !current.value &&
+    !settings.value &&
+    !library.value &&
+    !files.value,
 );
+const collapsedSections = ref<Record<string, boolean>>({});
+const overviewSections = computed(() => {
+  const running: Device[] = [],
+    attention: Device[] = [];
+  for (const p of visibleDevices.value) {
+    if (issue(p)) attention.push(p);
+    else if (
+      active(p) ||
+      (p.kind === "cnc" && /^(run|running|busy)$/i.test(p.state))
+    )
+      running.push(p);
+  }
+  return [
+    { id: "running", name: "进行中", items: running },
+    { id: "attention", name: "需关注", items: attention },
+  ].filter((group) => group.items.length);
+});
 function entryStatus(p: Device) {
   if (failure.value) return "未知";
   const label = status(p);
@@ -288,7 +363,7 @@ function hint(p: Device) {
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
   const finish = eta(p);
   if (finish) return finish + " 完成";
-  return p.state !== "FAILED" && p.errors.length ? "有异常" : "";
+  return p.state !== "FAILED" && hasFaultMessage(p) ? "有异常" : "";
 }
 </script>
 <template>
@@ -320,7 +395,7 @@ function hint(p: Device) {
           :aria-current="overview ? 'page' : undefined"
           @click="show()"
         >
-          <LayoutDashboard />总揽
+          <LayoutDashboard />总览
         </button>
         <button
           class="navlink"
@@ -329,6 +404,14 @@ function hint(p: Device) {
           @click="show('materials')"
         >
           <Spool />耗材库
+        </button>
+        <button
+          class="navlink"
+          :class="{ chosen: files }"
+          :aria-current="files ? 'page' : undefined"
+          @click="show('files')"
+        >
+          <FolderOpen />文件
         </button>
       </nav>
       <div v-if="data && groups.length" class="device-heading">
@@ -444,6 +527,7 @@ function hint(p: Device) {
     <PrinterDetail
       v-if="data && !failure && current?.kind === '3d'"
       :device="current"
+      @queue="updateQueue"
       :demo="data.demo"
       :manage="manage === true"
       :eta="eta(current)"
@@ -463,10 +547,10 @@ function hint(p: Device) {
         <small v-if="data?.demo">模拟数据</small>
         <button
           class="icon mobile-settings"
-          :aria-label="library ? '返回总览' : '耗材库'"
-          @click="show(library ? '' : 'materials')"
+          :aria-label="library || files ? '返回总览' : '耗材库'"
+          @click="show(library || files ? '' : 'materials')"
         >
-          <ArrowLeft v-if="library" /><Spool v-else /></button
+          <ArrowLeft v-if="library || files" /><Spool v-else /></button
         ><button
           class="icon mobile-settings"
           :aria-label="settings ? '返回总览' : '设置'"
@@ -477,6 +561,7 @@ function hint(p: Device) {
       </header>
       <div class="content" :key="selected" :class="{ overview: !selected }">
         <Materials v-if="library" :offline="failure" />
+        <Files v-else-if="files" :offline="failure" @task="task = $event" />
         <template v-else-if="settings">
           <Admin v-if="manage" embedded />
           <section v-else-if="manage === null">正在检查管理权限…</section>
@@ -507,7 +592,7 @@ function hint(p: Device) {
               >
                 <ArrowLeft />
               </button>
-              <h1>{{ category ? category.label + "总览" : "实验室总览" }}</h1>
+              <h1>{{ overviewTitle }}</h1>
               <div v-if="visibleDevices.length" class="summary">
                 <span data-tone="ready"
                   ><b
@@ -531,7 +616,7 @@ function hint(p: Device) {
                         p.state === "RUNNING",
                     ).length
                   }}</b>
-                  打印中</span
+                  工作中</span
                 ><span
                   :data-tone="
                     visibleDevices.some(issue) ? 'offline' : 'neutral'
@@ -551,7 +636,40 @@ function hint(p: Device) {
                 前往设备管理
               </button>
             </section>
-            <div class="grid">
+            <TaskGantt
+              v-if="overview"
+              :devices="visibleDevices"
+              :now="data.timestamp"
+              @select="openDevice"
+              @task="task = $event"
+            />
+            <template v-if="overview">
+              <FoldGroup
+                v-for="section in overviewSections"
+                :key="section.id"
+                class="device-group"
+                :panel="'overview-' + section.id"
+                :name="section.name"
+                :count="section.items.length"
+                unit="台"
+                :collapsed="!!collapsedSections[section.id]"
+                @toggle="
+                  collapsedSections[section.id] = !collapsedSections[section.id]
+                "
+              >
+                <div class="grid">
+                  <DeviceCard
+                    v-for="p in section.items"
+                    :key="p.id"
+                    :device="p"
+                    :eta="eta(p)"
+                    @click="openDevice(p)"
+                  />
+                </div>
+              </FoldGroup>
+              <PendingPhotos v-if="manage" :devices="visibleDevices" />
+            </template>
+            <div v-else class="grid">
               <DeviceCard
                 v-for="p in visibleDevices"
                 :key="p.id"
@@ -572,10 +690,20 @@ function hint(p: Device) {
               >
                 <ArrowLeft />
               </button>
-              <h1>{{ current.name }}</h1>
-              <DeviceBadge :device="current" /><span
-                v-if="current.kind !== 'cnc'"
-                class="push muted"
+              <div v-if="current.kind === 'photo'" class="row photo-identity">
+                <h1>{{ current.name }}</h1>
+                <DeviceBadge :device="current" />
+              </div>
+              <template v-else>
+                <h1>{{ current.name }}</h1>
+                <DeviceBadge :device="current" />
+              </template>
+              <NewJobButton
+                v-if="current.kind === 'photo' && manage && !data.demo"
+                :key="current.id"
+                :device="current"
+              />
+              <span v-if="current.kind === 'generic'" class="push muted"
                 >上次上报 {{ time(current.updated) }}</span
               >
             </div>
@@ -623,6 +751,7 @@ function hint(p: Device) {
               <PhotoTasks
                 :key="current.id"
                 :device="current.id"
+                :device-name="current.name"
                 :jobs="current.photoJobs"
                 :online="current.online"
                 :error="current.jobsError"
@@ -679,5 +808,14 @@ function hint(p: Device) {
         </template>
       </div>
     </main>
+    <TaskViewer
+      v-if="task"
+      :target="task"
+      :device="taskDevice"
+      :eta="taskDevice ? eta(taskDevice) : ''"
+      :manage="!!manage && !failure && !!data && !data.demo"
+      @queue="updateQueue"
+      @close="task = undefined"
+    />
   </div>
 </template>

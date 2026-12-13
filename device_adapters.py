@@ -93,7 +93,7 @@ DRIVERS = {
     ),
     "udp-status": Driver(
         ("host",),
-        lambda row, spec, home, lan: CNC(row, spec["options"]),
+        lambda row, spec, home, lan: CNC(row, spec["options"], lan),
         inspect_broadcast,
         lambda row, spec: dict(broadcast=True),
         "broadcast",
@@ -114,10 +114,12 @@ def bind(device, key, definition):
     device.info = device.info | public_info(key, definition)
 
 
-def adapter(row, definition, home, lan):
+def adapter(row, definition, home, lan, interface=None):
     profile = compile_template(definition)
     if row["model"] != profile.model:
         raise ValueError("Device profile mismatch")
     device = DRIVERS[profile.driver].create(row, definition, home, lan)
+    if isinstance(device, CNC):
+        device.interface = interface
     bind(device, row["templateId"], definition)
     return device

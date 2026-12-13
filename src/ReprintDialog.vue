@@ -1,0 +1,838 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  ScanLine,
+  ChevronDown,
+  Clock3,
+  FileBox,
+  LoaderCircle,
+  ListPlus,
+  Printer,
+  RefreshCw,
+  X,
+} from "lucide-vue-next";
+import JobFile from "./JobFile.vue";
+import BedReview from "./BedReview.vue";
+import { discard, maxFile, uploadFile, type Upload } from "./jobUpload";
+import { editQueue } from "./printQueue";
+import { type Device, type PrintQueue, active, duration } from "./devices";
+import { colorName, type FilamentColor } from "./filamentColors";
+
+type Choice = FilamentColor & { id: number; label: string; profile: string };
+type Filament = FilamentColor & {
+  index: number;
+  type: string;
+  tool: number;
+  grams: number;
+  materialName?: string;
+  profile: string;
+  choices: Choice[];
+  suggested: number | null;
+};
+type Preview = {
+  token: string | null;
+  canQueue?: boolean;
+  saveBedPhotos?: boolean;
+  bedGuidance?: string;
+  printer: string;
+  plate: number;
+  bed: string;
+  nozzles: number[];
+  filename: string;
+  model?: string;
+  image?: string;
+  cover: boolean;
+  grams?: number;
+  seconds?: number;
+  storage: "ftps" | "internal";
+  reasons: string[];
+  filaments: Filament[];
+};
+const receipts = {
+  started: ["打印机已开始执行任务", "可在当前任务中查看进度。"],
+  accepted: ["打印机已接收请求", "请查看当前任务，确认打印机开始工作。"],
+  rejected: ["打印机拒绝了请求", "请在打印机上检查提示和局域网控制权限。"],
+  uncertain: [
+    "尚未确认是否开印",
+    "请先查看打印机和当前任务，避免重复发送。系统不会自动重试。",
+  ],
+};
+const props = defineProps<{
+  device: Device;
+  record?: number | null;
+  entry?: number;
+}>();
+const creating = props.record === undefined;
+const file = ref<Upload>();
+const plate = ref<number>();
+const emit = defineEmits<{
+  close: [];
+  added: [queue: PrintQueue];
+  queue: [queue: PrintQueue];
+}>();
+const modal = ref<HTMLDialogElement>();
+const preview = ref<Preview | null>(null);
+const choices = ref<(number | null)[]>([]);
+const reviewing = ref(false);
+const sampleNotice = ref("");
+const phase = ref<
+  "pick" | "uploading" | "checking" | "ready" | "sending" | "done"
+>(creating ? "pick" : "checking");
+const result = ref<keyof typeof receipts>("uncertain");
+const error = ref("");
+const adding = ref(false);
+const canAdd = computed(
+  () =>
+    props.entry == null &&
+    preview.value?.canQueue &&
+    props.device.printQueue &&
+    !props.device.queueError &&
+    !error.value,
+);
+const locked = computed(() => phase.value === "sending" || adding.value);
+async function enqueue() {
+  if (!canAdd.value || locked.value || phase.value !== "ready") return;
+  adding.value = true;
+  clearTimeout(expiry);
+  try {
+    const queue = await editQueue(
+      props.device,
+      file.value
+        ? { upload: file.value.upload, plate: plate.value! }
+        : { record: props.record! },
+    );
+    file.value = undefined;
+    emit("added", queue);
+  } catch (e) {
+    error.value = (e as Error).message;
+    reviewing.value = false;
+  } finally {
+    adding.value = false;
+  }
+}
+const blocked = computed(() => !preview.value?.token || !!error.value);
+const ready = computed(
+  () =>
+    !blocked.value &&
+    phase.value === "ready" &&
+    choices.value.every((x) => x !== null),
+);
+const selected = (row: Filament, index: number) =>
+  row.choices.find((c) => c.id === choices.value[index]);
+const changed = (row: Filament, index: number) => {
+  const choice = selected(row, index);
+  return (
+    choice &&
+    (!row.color ||
+      choice.color !== row.color ||
+      (row.profile && choice.profile !== row.profile))
+  );
+};
+let expiry: number, controller: AbortController | undefined;
+async function choose(input: File) {
+  if (locked.value) return;
+  clearTimeout(expiry);
+  discard(file.value?.upload);
+  file.value = undefined;
+  plate.value = undefined;
+  preview.value = null;
+  reviewing.value = false;
+  error.value = "";
+  phase.value = "pick";
+  if (!input.size || input.size > maxFile || !/\.3mf$/i.test(input.name)) {
+    error.value = "请选择 24 MiB 以内的已切片 3MF 文件";
+    return;
+  }
+  const c = (controller = new AbortController());
+  const timer = window.setTimeout(() => c.abort(), 70000);
+  phase.value = "uploading";
+  try {
+    const data = await uploadFile(props.device.id, input, c.signal);
+    if (c.signal.aborted) {
+      discard(data.upload);
+      return;
+    }
+    file.value = data;
+    phase.value = "pick";
+    if (data.plates.length === 1) {
+      plate.value = data.plates[0];
+      await check();
+    }
+  } catch (e) {
+    error.value =
+      e instanceof Error && e.name === "Error"
+        ? e.message
+        : "上传失败，请检查网络后重新选择文件";
+    phase.value = "pick";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function close() {
+  if (!locked.value) modal.value?.close();
+}
+async function post(route: "prepare" | "start", body: unknown) {
+  const c = (controller = new AbortController());
+  const timer = window.setTimeout(
+    () => c.abort(),
+    route === "prepare" ? 15000 : 100000,
+  );
+  try {
+    const response = await fetch("/manage/reprint/" + route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+      body: JSON.stringify(body),
+      signal: c.signal,
+    });
+    if (response.status === 403) {
+      error.value = "当前连接没有打印权限";
+      return;
+    }
+    const data = await response.json();
+    if (response.ok) return data;
+    if (
+      typeof data.detail === "string" &&
+      [400, 404, 409, 502, 503].includes(response.status)
+    ) {
+      error.value = data.detail;
+      return;
+    }
+    throw Error();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function invalidate(message: string) {
+  if (phase.value !== "ready" || blocked.value) return;
+  reviewing.value = false;
+  error.value = message;
+}
+async function check() {
+  clearTimeout(expiry);
+  reviewing.value = false;
+  preview.value = null;
+  error.value = "";
+  phase.value = "checking";
+  try {
+    const plan: Preview | undefined = await post("prepare", {
+      device: props.device.id,
+      ...(file.value
+        ? { upload: file.value.upload, plate: plate.value }
+        : { record: props.record, entry: props.entry }),
+    });
+    if (plan && !controller?.signal.aborted) {
+      preview.value = plan;
+      choices.value = plan.filaments.map((row) => row.suggested);
+      if (plan.token)
+        expiry = window.setTimeout(
+          () => invalidate("确认已过期，请重新检查"),
+          175000,
+        );
+    }
+  } catch {
+    error.value = "读取切片或设备状态失败，请重新检查";
+  } finally {
+    phase.value = "ready";
+  }
+}
+async function start(check: string) {
+  if (!ready.value || !reviewing.value || !check || locked.value) return;
+  clearTimeout(expiry);
+  phase.value = "sending";
+  try {
+    const data = await post("start", {
+      token: preview.value?.token,
+      slots: choices.value,
+      check,
+      cleared: true,
+      confirmed: true,
+    });
+    if (error.value) {
+      reviewing.value = false;
+      phase.value = "ready";
+      return;
+    }
+    sampleNotice.value =
+      data?.sampleWarning ||
+      (data?.sampleSaved ? "清床照片已标注并保存在本机。" : "");
+    if (data?.queue) emit("queue", data.queue);
+    if (data?.queueError) error.value = "未能更新队列，请核对打印机和队列。";
+    if (data && Object.hasOwn(receipts, data.status))
+      result.value = data.status;
+  } catch {
+    result.value = "uncertain";
+  }
+  phase.value = "done";
+}
+watch(
+  () => props.device.printQueue?.items[0]?.id,
+  (head) => {
+    if (props.entry != null && head !== props.entry)
+      invalidate("队首任务已变化，请关闭后重新核对");
+  },
+);
+watch(
+  () =>
+    JSON.stringify([
+      props.device.online,
+      active(props.device),
+      props.device.errors,
+      props.device.name,
+      props.device.readings?.nozzles?.map((n) => [
+        n.index,
+        n.diameter,
+        n.material,
+      ]),
+      props.device.materials.map((m) => [m.label, m.type, m.status, m.color]),
+    ]),
+  () => invalidate("设备状态或耗材已变化，请重新检查"),
+);
+onMounted(() => {
+  modal.value?.showModal();
+  if (!creating) check();
+});
+onBeforeUnmount(() => {
+  clearTimeout(expiry);
+  controller?.abort();
+  if (!locked.value) discard(file.value?.upload);
+  modal.value?.close();
+});
+</script>
+
+<template>
+  <dialog
+    ref="modal"
+    aria-labelledby="print-again"
+    @cancel.prevent="close"
+    @close="emit('close')"
+    @click.self="close"
+  >
+    <div class="sheet">
+      <div class="top">
+        <h2 id="print-again">
+          {{
+            reviewing && phase === "ready"
+              ? "核对打印板"
+              : creating
+                ? "新建任务"
+                : entry
+                  ? "核对队首任务"
+                  : "重新打印"
+          }}
+        </h2>
+        <button aria-label="关闭" :disabled="locked" @click="close">
+          <X />
+        </button>
+      </div>
+      <div
+        v-if="phase === 'uploading' || phase === 'checking'"
+        class="feedback"
+        role="status"
+      >
+        <LoaderCircle class="spin" />{{
+          phase === "uploading"
+            ? "正在读取切片文件…"
+            : "正在核对切片和设备状态…"
+        }}
+      </div>
+      <div v-else-if="adding" class="feedback" role="status">
+        <LoaderCircle class="spin" />正在加入队列…
+      </div>
+      <div v-else-if="locked" class="feedback" role="status">
+        <LoaderCircle class="spin" />
+        <strong>{{
+          record != null && preview?.storage === "internal"
+            ? "正在核对机内原件并发送请求…"
+            : "正在传输、校验并发送请求…"
+        }}</strong>
+        <span>请保持页面打开，等待 {{ device.name }} 确认。</span>
+      </div>
+      <div
+        v-else-if="phase === 'done'"
+        class="feedback"
+        role="status"
+        :class="result"
+      >
+        <CheckCircle2 v-if="result === 'started' || result === 'accepted'" />
+        <AlertCircle v-else />
+        <strong>{{ receipts[result][0] }}</strong>
+        <span>{{ receipts[result][1] }}</span>
+        <span v-if="error">{{ error }}</span>
+        <span v-if="sampleNotice">{{ sampleNotice }}</span>
+      </div>
+      <BedReview
+        v-else-if="reviewing && preview?.token"
+        :token="preview.token"
+        :guidance="preview.bedGuidance"
+        :printer="preview.printer"
+        :filename="preview.filename"
+        :plate="preview.plate"
+        :bed="preview.bed"
+        :slots="preview.filaments.map((row, i) => selected(row, i)!.label)"
+        @back="reviewing = false"
+        @invalid="invalidate"
+        @start="start"
+      />
+      <div v-else class="body">
+        <template v-if="creating">
+          <div class="file-target">
+            <span><Printer />{{ device.name }}</span>
+            <JobFile v-if="file" replace @file="choose" />
+          </div>
+          <JobFile v-if="!file" @file="choose" />
+          <label class="plates" v-else-if="file.plates.length > 1">
+            选择打印盘
+            <span class="picker">
+              <select v-model="plate" @change="check">
+                <option disabled :value="undefined">请选择打印盘</option>
+                <option v-for="n in file.plates" :key="n" :value="n">
+                  第 {{ n }} 盘
+                </option>
+              </select>
+              <ChevronDown />
+            </span>
+          </label>
+          <p v-if="!file" class="help">
+            请仅使用可信来源的切片。上传后可核对机型、喷嘴和耗材，确认前不会发送到打印机。
+          </p>
+        </template>
+        <template v-if="preview">
+          <div class="file-info">
+            <div class="thumb">
+              <img
+                v-if="preview.cover"
+                :src="
+                  preview.image ||
+                  '/api/v1/print-history/' + record + '/archive/cover'
+                "
+                alt=""
+              />
+              <FileBox v-else />
+            </div>
+            <div>
+              <strong>{{
+                record == null
+                  ? preview.filename.replace(/-[0-9a-f]{8}\.gcode\.3mf$/i, "")
+                  : preview.filename.replace(/\.gcode\.3mf$/i, "")
+              }}</strong>
+              <div class="facts">
+                <span>第 {{ preview.plate }} 盘</span>
+                <span v-if="preview.grams"
+                  >{{ +preview.grams.toFixed(2) }} g</span
+                >
+                <span v-if="preview.seconds"
+                  ><Clock3 />{{
+                    duration(Math.ceil(preview.seconds / 60))
+                  }}</span
+                >
+              </div>
+            </div>
+          </div>
+          <dl>
+            <div>
+              <dt>{{ creating ? "切片机型" : "打印机" }}</dt>
+              <dd>{{ creating ? preview.model : preview.printer }}</dd>
+            </div>
+            <div>
+              <dt>打印板</dt>
+              <dd>{{ preview.bed }}</dd>
+            </div>
+            <div>
+              <dt>切片喷嘴</dt>
+              <dd>{{ preview.nozzles.join(" / ") }} mm</dd>
+            </div>
+          </dl>
+        </template>
+        <div
+          v-if="error || preview?.reasons.length"
+          class="warning"
+          role="alert"
+        >
+          <AlertCircle />
+          <div>
+            <p v-if="error">{{ error }}</p>
+            <template v-else
+              ><p v-for="reason in preview?.reasons" :key="reason">
+                {{ reason }}
+              </p></template
+            >
+          </div>
+        </div>
+        <template v-if="preview && (!blocked || (record == null && !error))">
+          <div class="headings">
+            <b>切片耗材</b><b>{{ blocked ? "当前匹配" : "打印槽位" }}</b>
+          </div>
+          <div
+            v-for="(row, index) in preview.filaments"
+            :key="row.index"
+            class="mapping"
+          >
+            <div class="original">
+              <i
+                :style="{
+                  backgroundColor: row.color ? '#' + row.color : undefined,
+                }"
+              />
+              <div>
+                <b>{{ row.materialName || row.type }} · {{ colorName(row) }}</b>
+                <small
+                  ><template v-if="preview.nozzles.length > 1"
+                    >喷嘴 {{ row.tool + 1 }} · </template
+                  >{{ +row.grams.toFixed(2) }} g</small
+                >
+              </div>
+            </div>
+            <ArrowRight />
+            <div v-if="blocked" class="match">
+              <template v-if="selected(row, index)">
+                <i
+                  :style="{
+                    backgroundColor: row.color ? '#' + row.color : undefined,
+                  }"
+                />
+                {{ selected(row, index)?.label }} ·
+                {{ colorName(selected(row, index)!) }}
+              </template>
+              <span v-else-if="row.choices.length"
+                >未匹配原色 · {{ row.choices.length }} 个同材质槽位</span
+              >
+              <span v-else>暂无可用槽位</span>
+            </div>
+            <div v-else class="picker">
+              <i
+                v-if="selected(row, index)"
+                :style="{
+                  backgroundColor: selected(row, index)?.color
+                    ? '#' + selected(row, index)?.color
+                    : undefined,
+                }"
+              />
+              <select
+                v-model="choices[index]"
+                :aria-label="row.type + ' ' + colorName(row) + ' 的打印槽位'"
+              >
+                <option disabled :value="null">
+                  {{ row.choices.length ? "请选择同材质槽位" : "无可用槽位" }}
+                </option>
+                <option
+                  v-for="slot in row.choices"
+                  :key="slot.id"
+                  :value="slot.id"
+                >
+                  {{ slot.label }} · {{ colorName(slot) }}
+                </option>
+              </select>
+              <ChevronDown />
+            </div>
+          </div>
+          <p class="note" v-if="!blocked && preview.filaments.some(changed)">
+            已选耗材与原切片不同，请核对颜色和材料规格。
+          </p>
+          <p class="note" v-else-if="!blocked && choices.includes(null)">
+            缺少原色，请手动选择同材质槽位。
+          </p>
+          <p v-if="!blocked" class="before-check">
+            核对打印板时将获取新画面。{{
+              preview.saveBedPhotos
+                ? "已开启本机照片留存。"
+                : "本次不保存照片。"
+            }}
+          </p>
+        </template>
+      </div>
+      <footer v-if="phase === 'pick'">
+        <button class="secondary" @click="close">取消</button>
+      </footer>
+      <div v-if="phase === 'ready' && !reviewing && canAdd" class="queue-note">
+        加入队列后，需手动确认清板和耗材才会开印。
+      </div>
+      <footer
+        v-if="phase === 'ready' && !reviewing"
+        :class="{ queueable: canAdd }"
+      >
+        <button class="secondary" @click="close">取消</button>
+        <button
+          v-if="canAdd"
+          class="add"
+          :class="{ primary: blocked }"
+          @click="enqueue"
+        >
+          <ListPlus />加入队列
+        </button>
+        <button
+          v-if="blocked"
+          :class="canAdd ? 'secondary retry' : 'primary'"
+          @click="check"
+        >
+          <RefreshCw />重新检查
+        </button>
+        <button
+          v-else
+          class="primary"
+          :disabled="!ready"
+          @click="reviewing = true"
+        >
+          <ScanLine />核对打印板
+        </button>
+      </footer>
+      <footer v-if="phase === 'done'">
+        <button class="primary" @click="close">知道了</button>
+      </footer>
+    </div>
+  </dialog>
+</template>
+<style scoped src="./jobDialog.css"></style>
+<style scoped>
+.file-info,
+.facts,
+.facts span,
+.original {
+  display: flex;
+  align-items: center;
+}
+.plates {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  grid-template-columns: auto minmax(0, 1fr);
+  padding-bottom: 12px;
+}
+.plates svg {
+  width: 16px;
+  height: 16px;
+  color: var(--sub);
+}
+.file-info {
+  gap: 14px;
+  padding: 4px 0 14px;
+}
+.file-info strong {
+  font-size: 16px;
+}
+.thumb {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 64px;
+  aspect-ratio: 1;
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--accent);
+  border: 1px solid var(--line);
+}
+.thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.thumb svg {
+  width: 25px;
+  height: 25px;
+}
+.facts {
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  margin-top: 3px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.facts span {
+  gap: 4px;
+}
+.facts svg {
+  width: 14px;
+  height: 14px;
+}
+dl {
+  margin: 0;
+  display: grid;
+  gap: 8px;
+  padding-block: 14px;
+  border-block: 1px solid var(--hairline);
+}
+dl div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+}
+dt,
+small {
+  color: var(--sub);
+}
+dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 550;
+}
+.headings,
+.mapping {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1.48fr);
+  align-items: center;
+  gap: 10px;
+}
+.headings {
+  margin: 16px 0 3px;
+  font-size: 13px;
+}
+.headings b:last-child {
+  grid-column: 3;
+}
+.mapping {
+  padding: 6px 0;
+  font-size: 13px;
+}
+.mapping svg {
+  width: 16px;
+  height: 16px;
+  color: var(--sub);
+}
+.match {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  color: var(--sub);
+  background: var(--panel);
+  border-radius: 9px;
+}
+.match span {
+  color: var(--alert);
+}
+.original {
+  gap: 8px;
+}
+.original b {
+  font-weight: 550;
+}
+small {
+  display: block;
+  font-size: 12px;
+}
+i {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border: 1px solid #7083a66b;
+  background: var(--bg);
+}
+.picker {
+  position: relative;
+  min-width: 0;
+}
+.picker svg,
+.picker i {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  pointer-events: none;
+}
+.picker i {
+  left: 12px;
+  right: auto;
+}
+select {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  appearance: none;
+  cursor: pointer;
+  border: 1px solid var(--field-line);
+  border-radius: 11px;
+  background: var(--panel);
+  padding: 5px 30px 5px 12px;
+  text-overflow: ellipsis;
+}
+i + select {
+  padding-left: 37px;
+}
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.note {
+  margin: 6px 0 0;
+  color: var(--alert);
+  font-size: 13px;
+}
+.before-check {
+  color: var(--sub);
+  font-size: 13px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.queue-note {
+  padding: 14px var(--pad) 0;
+  font-size: 12px;
+  color: var(--sub);
+}
+.add:not(.primary) {
+  background: var(--queue-soft);
+  color: var(--queue-ink);
+}
+.add:not(.primary):hover {
+  background: color-mix(in srgb, var(--queue-ink) 10%, var(--queue-soft));
+}
+.add.primary {
+  order: 1;
+}
+@media (max-width: 470px) {
+  .headings,
+  .mapping {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .headings b:last-child,
+  .mapping > svg {
+    display: none;
+  }
+  .original div {
+    display: flex;
+    gap: 5px 12px;
+    align-items: baseline;
+    justify-content: space-between;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+  .picker select {
+    font-size: 16px;
+  }
+  .mapping + .mapping {
+    padding-top: 10px;
+  }
+  .thumb {
+    width: 52px;
+  }
+  footer {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    padding-block: 14px max(14px, env(safe-area-inset-bottom));
+  }
+  footer.queueable {
+    display: flex;
+    gap: 6px;
+  }
+  .queueable button {
+    padding-inline: 7px;
+    gap: 4px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .queueable button:not(:first-child) {
+    flex: 1;
+  }
+  .queueable svg {
+    display: none;
+  }
+  footer button:only-child {
+    grid-column: 1/-1;
+  }
+}
+</style>

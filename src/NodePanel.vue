@@ -8,6 +8,7 @@ import {
   MemoryStick,
   MapPin,
   Network,
+  ExternalLink,
   Pencil,
   Server,
   MonitorCog,
@@ -52,7 +53,12 @@ type NodeInfo = {
     disabled: number;
   };
   tailscale: string | null;
-  network?: { hostname: string; lan: string[]; tailscale: string[] };
+  network?: {
+    hostname: string;
+    lan: string[];
+    tailscale: string[];
+    dashboardUrl?: string;
+  };
 };
 const rows = ref<NodeInfo[]>([]),
   selected = ref(""),
@@ -365,6 +371,25 @@ async function save() {
             <template v-if="manage && current.local && current.network">
               <dt>主机名</dt>
               <dd>{{ current.network.hostname }}</dd>
+              <template v-if="current.network.dashboardUrl">
+                <dt>看板网址</dt>
+                <dd>
+                  <a
+                    class="dashboard-url"
+                    :href="current.network.dashboardUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="收藏此局域网网址，节点换 IP 后仍可访问"
+                  >
+                    {{
+                      current.network.dashboardUrl.replace(
+                        /^http:\/\/|\/$/g,
+                        "",
+                      )
+                    }}<ExternalLink />
+                  </a>
+                </dd>
+              </template>
               <dt>局域网地址</dt>
               <dd>{{ current.network.lan.join("、") || "未获取" }}</dd>
               <dt>虚拟网地址</dt>
@@ -436,7 +461,6 @@ dt,
   overflow-wrap: anywhere;
 }
 .node-choice[aria-pressed="true"] {
-  box-shadow: inset 3px 0 var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -608,6 +632,20 @@ dd {
   margin: 0;
   min-width: 0;
   font-size: 13px;
+}
+.dashboard-url {
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.dashboard-url:hover {
+  text-decoration: underline;
+}
+.dashboard-url svg {
+  vertical-align: -2px;
+  width: 13px;
+  height: 13px;
+  margin-left: 5px;
 }
 .id {
   font:

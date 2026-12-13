@@ -38,6 +38,7 @@ class MockBoard:
         self.posts = []
         self.manage = True
         self.broken = False
+        self.start_error = None
         self.demo = demo
         self.app = Starlette(lifespan=self.run)
         self.app.state.management = Starlette()
@@ -157,7 +158,11 @@ class MockBoard:
             return JSONResponse({"revision": 4, "items": [{"id": 43}]})
         elif path == "/manage/jobs/photo/start":
             return JSONResponse({"status": "accepted", "job": 19})
+        elif path == "/manage/reprint/bed":
+            return JSONResponse({"check": "private-check", "expiresIn": 89, "saving": False})
         elif path == "/manage/reprint/start":
+            if self.start_error is not None:
+                return JSONResponse(self.start_error, status_code=502)
             return JSONResponse({"status": "accepted"})
         elif path == "/manage/jobs/discard":
             return JSONResponse({"ok": True})
@@ -294,10 +299,31 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("黑色", self.forms[0])
             self.assertEqual(
                 self.posts[-1],
-                ("/manage/reprint/start", {"slots": [2], "confirmed": True, "token": "private-token"}),
+                ("/manage/reprint/start", {"slots": [2], "confirmed": True, "cleared": True, "check": "private-check", "token": "private-token"}),
             )
             self.assertTrue((await self.client.call_tool("start_job", dict(slots=[2], **key))).isError)
             self.assertEqual(len(self.forms), 1)
+
+    async def test_only_explicit_pre_publish_failure_is_safe_to_report_as_unsent(self):
+        failure = dict(code="transfer_failed", sent=False, stage="readback", reason="timeout",
+                       detail="未发送开印指令。回读切片时连接超时，请检查打印机网络。")
+        async with self.connect():
+            for response in (failure, {"detail": "private-proxy"}, dict(failure, sent=True),
+                             dict(failure, reason="unknown"), dict(failure, stage="publish")):
+                self.board.start_error = response
+                plan = await self.call("prepare_job", device="p", entry=42)
+                args = {"plan_id": plan["plan_id"], "slots": [2]}
+                reply = await self.call("start_job", **args)
+                if response == failure:
+                    self.assertEqual(reply, dict(status="rejected", device="p", sent=False, stage="readback",
+                                                 reason="timeout", detail=failure["detail"]))
+                else:
+                    self.assertEqual(reply["status"], "uncertain")
+                    self.assertNotIn("sent", reply)
+                    self.assertIn("勿重发", reply["detail"])
+                self.assertTrue((await self.client.call_tool("start_job", args)).isError)
+            self.assertEqual(len(self.forms), 5)
+            self.assertEqual(sum(path == "/manage/reprint/start" for path, _ in self.posts), 5)
 
     async def test_no_client_form_never_sends(self):
         async with self.connect(forms=False):

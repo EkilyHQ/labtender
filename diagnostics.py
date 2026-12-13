@@ -3,6 +3,7 @@
 import re
 import time
 
+from hms_catalog import catalog
 from telemetry import integer
 
 # BambuStudio DeviceManager.cpp get_stage_string, resources/hms/hms_zh-cn_*.json.
@@ -59,7 +60,9 @@ PRINT_MESSAGES = {
     **{0x07008011 + (i << 16): "AMS 耗材已用尽" for i in range(8)},
     **{0x18008011 + (i << 16): "AMS HT 耗材已用尽" for i in range(8)},
 }
-HMS_MESSAGES = {
+HMS_FALLBACK = {
+    "03001000-00020001": "X 轴共振频率偏低，同步带可能松动",
+    "03001100-00020001": "Y 轴共振频率偏低，同步带可能松动",
     "03000900-00020001": "挤出电机过载，可能堵头或卡料",
     "03000900-00020002": "挤出阻力异常，可能堵头或卡料",
     "03000900-00020003": "挤出机出料异常，可能堵头或打滑",
@@ -118,8 +121,13 @@ def merge_diagnostics(previous, patch, merged, changed_job, cancel_until):
     return 0
 
 
-def hms_message(pair):
-    label = HMS_MESSAGES.get(pair)
+def hms_message(pair, prefix="", original=None):
+    table = catalog(prefix)
+    if table is None and original and not original.startswith("HMS "):
+        return original
+    label = HMS_FALLBACK.get(pair) if table is None else table.get(pair.replace("-", ""))
+    if not label and original:
+        return original
     return f"{label} · HMS {pair}" if label else f"HMS {pair}"
 
 
@@ -154,7 +162,7 @@ def interpret(state, stage, code, alerts):
     return result
 
 
-def diagnose(data):
+def diagnose(data, prefix=""):
     alerts = []
     reports = data.get("hms") or []
     if not isinstance(reports, list):
@@ -168,7 +176,7 @@ def diagnose(data):
         if attr is None or code is None or not (attr or code):
             alerts.append("设备健康提示无法识别")
         else:
-            alerts.append(hms_message(f"{attr:08X}-{code:08X}"))
+            alerts.append(hms_message(f"{attr:08X}-{code:08X}", prefix))
     return interpret(
         data.get("gcode_state", "UNKNOWN"),
         integer(data.get("stg_cur")),
@@ -177,16 +185,25 @@ def diagnose(data):
     )
 
 
-def decode_history(row):
+def is_calibration(task):
+    # Exact built-in filenames only. A similarly named sliced model is still a print.
+    return isinstance(task, str) and bool(re.fullmatch(
+        r"auto_cali_for_user(?:_param)?\.gcode", task.rsplit("/", 1)[-1], re.I
+    ))
+
+
+def decode_history(row, prefix=""):
     """Interpret old messages for display, without changing saved rows or files."""
+    if is_calibration(row.get("task")):
+        row["calibration"] = True
     other = []
     code = None
     for message in row["errors"]:
         match = re.fullmatch(r"打印错误 0x([0-9a-fA-F]{8})", message)
         if match:
             code = int(match[1], 16)
-        elif re.fullmatch(r"HMS [A-F0-9]{8}-[A-F0-9]{8}", message):
-            other.append(hms_message(message[4:]))
+        elif hms := re.fullmatch(r"(?:.* · )?HMS ([A-Fa-f0-9]{8}-[A-Fa-f0-9]{8})", message):
+            other.append(hms_message(hms[1].upper(), prefix, message))
         else:
             other.append(message)
     if code is not None:

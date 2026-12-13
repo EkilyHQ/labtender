@@ -60,10 +60,15 @@ def jpeg_frames(cam):
     raise OSError("Incomplete JPEG")
 
 
-def read_frame(printer):
+def read_sample(printer):
     with closing(frames(printer)) as source:
         data, _ = next(source)
-        return decode(data) if runtime(printer).stream == "fmp4" else data
+        received = time.time()
+        return (decode(data) if runtime(printer).stream == "fmp4" else data), received
+
+
+def read_frame(printer):
+    return read_sample(printer)[0]
 
 
 async def fragmented(source, camera):
@@ -105,7 +110,7 @@ async def fragmented(source, camera):
                 if not data:
                     break
                 if key:
-                    camera.key = data
+                    camera.received(data, video=True)
                 proc.stdin.write(data)
                 await proc.stdin.drain()
         finally:
@@ -144,6 +149,29 @@ class Camera:
         self.viewers = set()
         self.worker = None
         self.init = self.key = None
+        self.key_time = None
+        self.waiting = None
+
+    def received(self, data, *, video=False):
+        stamp = time.time()
+        if video:
+            self.key, self.key_time = data, stamp
+        else:
+            self.frame, self.timestamp = data, stamp
+        if self.waiting is not None and not self.waiting.done():
+            self.waiting.set_result((data, stamp, video))
+
+    async def fresh(self):
+        """A bed check needs a frame received after the request, never a cached still."""
+        async with self.lock:
+            if not self.worker:
+                return await asyncio.to_thread(read_sample, self.printer)
+            self.waiting = asyncio.get_running_loop().create_future()
+            try:
+                data, stamp, video = await asyncio.wait_for(self.waiting, 7)
+            finally:
+                self.waiting = None
+            return (await asyncio.to_thread(decode, data) if video else data), stamp
 
     def publish(self, chunk):
         for queue in list(self.viewers):
@@ -168,7 +196,7 @@ class Camera:
                 while True:
                     frame, _ = await asyncio.to_thread(next, source)
                     self.available = True
-                    self.frame, self.timestamp = frame, time.time()
+                    self.received(frame)
                     self.publish(
                         b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                         + str(len(frame)).encode()
@@ -182,7 +210,9 @@ class Camera:
             with suppress(ValueError):
                 source.close()
             self.publish(None)
-            self.init = self.key = self.frame = None
+            if self.waiting is not None and not self.waiting.done():
+                self.waiting.set_exception(OSError("Stream ended"))
+            self.init = self.key = self.frame = self.key_time = None
             self.worker = None
 
     async def live(self, valid):
@@ -216,10 +246,12 @@ class Camera:
                 self.attempt = time.monotonic()
                 try:
                     if self.key:
-                        self.frame = await asyncio.to_thread(decode, self.key)
+                        key, stamp = self.key, self.key_time
+                        self.frame = await asyncio.to_thread(decode, key)
+                        self.timestamp = stamp
                     elif not (self.worker and self.frame):
                         self.frame = await asyncio.to_thread(read_frame, self.printer)
-                    self.timestamp = time.time()
+                        self.timestamp = time.time()
                     self.available = True
                 except (OSError, ValueError, subprocess.SubprocessError):
                     self.available = False

@@ -3,7 +3,7 @@ for (const width of [320, 390, 1360]) {
   test("dashboard " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 840 });
     await page.goto("/");
-    await expect(page.locator(".device")).toHaveCount(4);
+    await expect(page.locator(".device")).toHaveCount(1);
     await expect(page.getByText("68%", { exact: true })).toBeVisible();
     await expect(
       page.locator(
@@ -31,9 +31,14 @@ for (const width of [320, 390, 1360]) {
     await expect(page.locator(".temperature-card .temps")).toContainText(
       "218°",
     );
-    await expect(page.getByText("此设备不支持余量读取")).toBeVisible();
+    await expect(page.getByText("此设备不支持余量读取")).toHaveCount(0);
     await expect(page.locator(".tray")).toHaveCount(4);
-    await expect(page.locator(".tray em")).toHaveCount(0);
+    await expect(page.locator(".tray em")).toHaveText([
+      "上次约 49%",
+      "未知",
+      "未知",
+      "未知",
+    ]);
     await page.getByTitle("全屏查看").click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.keyboard.press("Escape");
@@ -45,6 +50,61 @@ for (const width of [320, 390, 1360]) {
     await expect(page.locator(".task-progress")).toContainText("68%");
   });
 }
+test("overview groups live tasks and faults once and hides empty sections", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "EventSource", {
+      value: class {
+        constructor() {
+          Object.assign(window, { overviewStream: this });
+        }
+      },
+    });
+  });
+  const data = await (await page.request.get("/api/v1/overview")).json();
+  const [a, b, photo, cnc] = data.devices;
+  Object.assign(a, { state: "PREPARE" });
+  Object.assign(b, { state: "RUNNING", errors: ["设备告警"] });
+  Object.assign(cnc, { online: false });
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.goto("/");
+  const running = page.locator("#overview-running");
+  const attention = page.locator("#overview-attention");
+  await expect(running.locator(".device")).toHaveCount(1);
+  await expect(running).toContainText(a.name);
+  await expect(attention.locator(".device")).toHaveCount(2);
+  await expect(attention).toContainText(b.name);
+  await expect(attention).toContainText(cnc.name);
+  await expect(page.locator(".device-group")).toHaveCount(2);
+  await page.locator('[aria-controls="overview-running"]').click();
+  await expect(running).toHaveJSProperty("inert", true);
+  await expect(attention).toBeVisible();
+  await page.locator('[aria-controls="overview-running"]').click();
+  const update = async () => {
+    data.timestamp += 1;
+    await page.evaluate(
+      (snapshot) =>
+        (window as any).overviewStream.onmessage({
+          data: JSON.stringify(snapshot),
+        }),
+      data,
+    );
+  };
+  Object.assign(b, { errors: [], state: "FINISH" });
+  Object.assign(cnc, { online: true });
+  Object.assign(a, { state: "IDLE" });
+  Object.assign(photo, { state: "RUNNING" });
+  await update();
+  await expect(attention).toHaveCount(0);
+  await expect(running.locator(".device")).toHaveCount(1);
+  await expect(running).toContainText(photo.name);
+  photo.state = "IDLE";
+  await update();
+  await expect(page.locator(".device-group,.device")).toHaveCount(0);
+  await expect(page.locator(".gantt")).toBeVisible();
+  await expect(page.locator(".entry").first()).toBeVisible();
+});
 test("empty and failed connection", async ({ page }) => {
   await page.route("**/api/v1/events", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
@@ -66,7 +126,7 @@ test("capability-specific details", async ({ page }) => {
   await expect(page.locator(".camera")).toHaveCount(0);
   await page.goto("/#x2d");
   await expect(page.locator(".camera")).toBeVisible();
-  await expect(page.locator(".tray em").first()).toHaveText("余量未知");
+  await expect(page.locator(".tray em").first()).toHaveText("上次约 63%");
 });
 test("loopback device editor", async ({ page }) => {
   await page.goto("http://127.0.0.1:18185/");
@@ -114,9 +174,12 @@ for (const width of [320, 390, 1440]) {
     await page.getByText("移除设备").click();
     await expect(page.getByText("已移除")).toBeVisible();
     await page
-      .getByRole("button", { name: width < 960 ? "返回总览" : "总揽" })
+      .getByRole("button", {
+        name: width < 960 ? "返回总览" : "总览",
+        exact: true,
+      })
       .click();
-    await expect(page.locator(".device")).toHaveCount(4);
+    await expect(page.locator(".device")).toHaveCount(1);
   });
 }
 test("read-only settings expose health without admin controls", async ({

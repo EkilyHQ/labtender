@@ -90,7 +90,7 @@ class HTTPTests(IsolatedAsyncioTestCase):
             self.assertTrue((await writer.call_tool("start_job", dict(key, slots=[0]))).isError)
             self.assertEqual(len(self.forms), 1)
             self.assertEqual(
-                [p for p, _ in self.board.posts], ["/manage/reprint/prepare", "/manage/reprint/start"]
+                [p for p, _ in self.board.posts], ["/manage/reprint/prepare", "/manage/reprint/bed", "/manage/reprint/start"]
             )
 
     async def test_origin_mode_session_and_revalidation(self):

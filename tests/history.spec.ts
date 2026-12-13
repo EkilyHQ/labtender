@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 for (const width of [320, 1440])
   test(
-    "one expandable list of live and previous prints " + width,
+    "opening task dialogs leaves live and previous cards in place " + width,
     async ({ page }) => {
       await page.setViewportSize({ width, height: 850 });
       await page.goto("/#a1");
@@ -15,7 +15,7 @@ for (const width of [320, 1440])
       await expect(rows.nth(1)).toContainText("收纳盒底座");
       const failed = rows.nth(2);
       await expect(failed.locator(".more")).toBeHidden();
-      const summary = failed.locator("summary");
+      const summary = failed.locator(".history-line");
       await summary.hover();
       const geometry = () =>
         summary.evaluate((el) => {
@@ -36,8 +36,8 @@ for (const width of [320, 1440])
       await expect(summary).toHaveCSS("border-bottom-left-radius", corner);
       await summary.click();
       await expect(failed.locator(".more")).toContainText("打印失败");
-      await expect(failed.locator(".more")).toContainText("首次记录");
-      await expect(failed.locator(".moving")).toHaveCount(0);
+      await expect(failed.getByRole("dialog")).toContainText("首次记录");
+      await expect(failed.getByRole("dialog")).toHaveCount(1);
       expect(await geometry()).toEqual(initial);
       await expect(summary).toHaveCSS("border-top-left-radius", corner);
       const boxes = await rows.evaluateAll((nodes) =>
@@ -51,8 +51,9 @@ for (const width of [320, 1440])
       expect(
         await page.evaluate(() => document.body.scrollWidth),
       ).toBeLessThanOrEqual(width);
-      await summary.click();
-      await expect(failed.locator("details[open]")).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(summary).toBeFocused();
       expect(await geometry()).toEqual(initial);
       await page.goto("/#x2d");
       await expect(rows).toHaveCount(1);
@@ -69,7 +70,7 @@ test("history outage preserves live task and retries", async ({ page }) => {
   await expect(page.locator(".past")).toHaveCount(3);
 });
 
-test("saved slices load only for an expanded print and offer the original", async ({
+test("saved slices load only for a selected print and offer the original", async ({
   page,
 }) => {
   let reads = 0;
@@ -98,10 +99,12 @@ test("saved slices load only for an expanded print and offer the original", asyn
   });
   await page.goto("/#a1");
   await page.locator("button.task-line").click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
   const first = page.locator(".past").first();
   await expect(first).toBeVisible();
   expect(reads).toBe(0);
-  await first.locator("summary").click();
+  await first.locator(".history-line").click();
   await expect(first.getByAltText("归档切片预览")).toBeVisible();
   await first.getByRole("button", { name: "逐层路径" }).click();
   await expect(first.getByLabel("预览层")).toHaveValue("200");
@@ -110,20 +113,22 @@ test("saved slices load only for an expanded print and offer the original", asyn
   expect((await download).suggestedFilename()).toBe("收纳盒底座.gcode.3mf");
   expect(reads).toBe(1);
   const original = await first.locator("a[download]").getAttribute("href");
+  await page.keyboard.press("Escape");
+  await expect(first.locator(".history-line")).toBeFocused();
   const second = page.locator(".past").nth(1);
-  await second.locator("summary").click();
+  await second.locator(".history-line").click();
   await expect(first.locator(".job")).toHaveCount(0);
-  await expect(page.locator(".past details[open]")).toHaveCount(1);
+  await expect(page.getByRole("dialog")).toHaveCount(1);
   await expect(second.getByAltText("归档切片预览")).toBeVisible();
   await expect(second.locator("a[download]")).not.toHaveAttribute(
     "href",
     original!,
   );
-  await expect(second.locator("summary")).toBeInViewport({ ratio: 1 });
+  await expect(second.locator(".history-line")).toBeInViewport({ ratio: 1 });
   await expect
     .poll(() =>
       second
-        .locator("summary")
+        .locator(".history-line")
         .evaluate(
           (el) =>
             el.getBoundingClientRect().top >=
@@ -132,16 +137,15 @@ test("saved slices load only for an expanded print and offer the original", asyn
         ),
     )
     .toBe(true);
-  await expect(page.locator("button.task-line")).toHaveAttribute(
-    "aria-expanded",
-    "true",
-  );
+  await expect(page.locator(".task-line + dialog")).toHaveCount(0);
   expect(reads).toBe(2);
   await page.setViewportSize({ width: 320, height: 760 });
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
   await second.getByRole("button", { name: "全屏预览" }).click();
   await expect(second.locator(".job.large")).toBeVisible();
   await page.keyboard.press("Escape");
-  await second.locator("summary").press("Enter");
+  await expect(second.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(second.locator(".history-line")).toBeFocused();
   await expect(page.locator(".past .job")).toHaveCount(0);
 });

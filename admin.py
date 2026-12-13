@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import uuid
 from pathlib import Path
@@ -13,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+import bed_check
 import nodes
 import reprint
 from branding import DEFAULT, changed
@@ -35,6 +37,7 @@ from device_templates import (
 from json_device import check_endpoint, extract
 from protocols import PROTOCOLS
 from printers import Printer
+from recovery import AddressRecovery, learned
 
 
 def persist(path, config):
@@ -97,6 +100,13 @@ def validate(data, existing, network, templates):
             "[a-f0-9]{64}", row["certificate_sha256"]
         ):
             raise HTTPException(400, "证书指纹应为 64 位小写十六进制")
+        if "saveBedPhotos" in data:
+            if type(data["saveBedPhotos"]) is not bool:
+                raise HTTPException(400, "清床照片设置有误")
+            if data["saveBedPhotos"]:
+                row.setdefault("bed_photo_opt_in", uuid.uuid4().hex)
+            else:
+                row.pop("bed_photo_opt_in", None)
         if existing and row["serial"] != existing["serial"]:
             raise HTTPException(400, "更换实体设备请新增记录")
     elif profile.driver == "http-json":
@@ -144,8 +154,28 @@ def management(
 ):
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = asyncio.Lock()
-    version = uuid.uuid4().hex
+    version = edit_version = uuid.uuid4().hex
     templates = prepare(config)
+
+    def save_discovered(rows, moved):
+        nonlocal version
+        if not demo:
+            path = home / "config.json"
+            if path.exists():
+                saved = json.loads(path.read_text())
+                prepare(saved)
+                if saved != config:
+                    raise OSError("Configuration modified outside the management service")
+            persist(path, config | dict(devices=rows))
+        config["devices"] = rows
+        # An address move invalidates stale writes. Polling clients can safely
+        # rebase their form if manual configuration edits have not intervened.
+        if moved:
+            version = uuid.uuid4().hex
+
+    recovery = admin.state.recovery = AddressRecovery(
+        config, templates, printers, home, lock, save_discovered
+    )
 
     @admin.middleware("http")
     async def authorized(req: Request, call_next):
@@ -270,11 +300,15 @@ def management(
                 online=state.get("online", False),
                 camera=state.get("camera"),
                 pinned=bool(d.get("certificate_sha256")),
+                address=recovery.describe(d, state.get("online", False)),
             )
+            if d.get("serial"):
+                item["saveBedPhotos"] = bool(d.get("bed_photo_opt_in"))
             rows.append(item)
         return dict(
             devices=rows,
             version=version,
+            editVersion=edit_version,
             demo=demo,
             profiles=[p.describe(DRIVERS[p.driver].inputs) for p in PROTOCOLS.values()],
             templates=[
@@ -285,7 +319,7 @@ def management(
 
     @admin.post("/manage/templates/{action}")
     async def template_action(action: str, req: Request):
-        nonlocal version
+        nonlocal version, edit_version
         if action not in {"preview", "save", "remove"}:
             raise HTTPException(404)
         if lock.locked():
@@ -361,7 +395,7 @@ def management(
                     for device in printers:
                         if device.info.get("templateId") == key:
                             bind(device, key, spec)
-                version = uuid.uuid4().hex
+                version = edit_version = uuid.uuid4().hex
                 return {"ok": True, "id": key}
             except TemplateError as exc:
                 raise HTTPException(400, str(exc)) from None
@@ -370,36 +404,58 @@ def management(
             except OSError:
                 raise HTTPException(503, "无法保存，原模板已保留") from None
 
-    reprint.register(admin, printers, history, lock, demo)
+    photos = bed_check.Photos(None if demo else home, config)
+    admin.state.bed_sampler = bed_check.Sampler(photos, printers, lock)
+    reprint.register(admin, printers, history, lock, demo, photos)
 
-    @admin.post("/manage/light", status_code=202)
-    async def chamber_light(req: Request):
+    async def control(req: Request, label: str, send, *, speed=False):
         try:
             data = await req.json()
         except ValueError:
             raise HTTPException(400, "请求格式有误") from None
-        if (not isinstance(data, dict) or set(data) != {"id", "on"}
-                or not isinstance(data["id"], str) or type(data["on"]) is not bool):
-            raise HTTPException(400, "仅支持机内灯开关")
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+            raise HTTPException(400, "请求格式有误")
+        if speed:
+            if (set(data) != {"id", "jobId", "level", "previous"}
+                    or not isinstance(data["jobId"], str) or not data["jobId"]
+                    or any(type(data[k]) is not int or not 1 <= data[k] <= 4 for k in ("level", "previous"))):
+                raise HTTPException(400, "请选择有效的打印速度档位")
+            args = (data["level"], data["jobId"], data["previous"])
+        else:
+            if set(data) != {"id", "on"} or type(data["on"]) is not bool:
+                raise HTTPException(400, f"仅支持{label}开关")
+            args = (data["on"],)
         if lock.locked():
             raise HTTPException(409, "设备配置正在变更")
         async with lock:
             printer = next((p for p in printers if isinstance(p, Printer)
                             and p.info["id"] == data["id"]), None)
             if demo or not printer:
-                raise HTTPException(404, "当前设备不支持灯光控制")
+                raise HTTPException(404, f"当前设备不支持{label}控制")
             try:
-                sent = printer.set_chamber_light(data["on"])
+                sent = send(printer, *args)
             except (ValueError, OSError, RuntimeError):
                 sent = False
             if not sent:
-                raise HTTPException(409, "灯光状态已变化或暂不可用")
+                raise HTTPException(409, f"{label}状态已变化或暂不可用")
             return {"pending": True}
+
+    @admin.post("/manage/light", status_code=202)
+    async def chamber_light(req: Request):
+        return await control(req, "机内灯", Printer.set_chamber_light)
+
+    @admin.post("/manage/sound", status_code=202)
+    async def prompt_sound(req: Request):
+        return await control(req, "提示音", Printer.set_prompt_sound)
+
+    @admin.post("/manage/speed", status_code=202)
+    async def print_speed(req: Request):
+        return await control(req, "打印速度", Printer.set_speed, speed=True)
 
     @admin.post("/manage/{action}")
     async def change(action: str, req: Request):
-        nonlocal version
-        if action not in {"save", "test", "enable", "disable", "remove"}:
+        nonlocal version, edit_version
+        if action not in {"save", "test", "enable", "disable", "remove", "confirm-address"}:
             raise HTTPException(404)
         if lock.locked():
             raise HTTPException(409, "正在处理另一项操作，请稍后重试")
@@ -418,8 +474,17 @@ def management(
                 old = next((d for d in rows if d["id"] == data.get("id")), None)
                 if not old and (data.get("id") or action not in ("save", "test")):
                     raise HTTPException(404, "设备不存在")
-                if action in ("save", "test"):
+                previous = next((p for p in printers if old and p.info["id"] == old["id"]), None)
+                if action == "confirm-address":
+                    if (set(data) - {"version", "nodeId", "id", "host"}
+                            or not recovery.confirmed(old, data.get("host"))):
+                        raise HTTPException(409, "新地址已失效或有冲突，请等待最新广播")
+                    row = old | dict(host=data["host"], previous_host=old["host"],
+                                     broadcast_name=previous.broadcast_name or old["name"])
+                elif action in ("save", "test"):
                     row = validate(data, old, config["lan"], templates)
+                    if old and row["host"] != old["host"]:
+                        row.pop("previous_host", None)
                     if any(
                         d is not old
                         and (
@@ -441,7 +506,7 @@ def management(
                     row = old | dict(enabled=action == "enable")
             except (ValueError, KeyError, TypeError):
                 raise HTTPException(400, "设备信息不完整或格式有误") from None
-            previous = next((p for p in printers if p.info["id"] == row["id"]), None)
+            row = learned(row, previous)
             changed = (
                 not old
                 or any(
@@ -459,7 +524,7 @@ def management(
             )
             candidate = None
             try:
-                if action in ("test", "enable") or (action == "save" and changed):
+                if action in ("test", "enable", "confirm-address") or (action == "save" and changed):
                     spec = templates.get(row.get("templateId"))
                     if not spec:
                         raise HTTPException(400, "设备模板不可用")
@@ -467,7 +532,7 @@ def management(
                     if demo:
                         report = driver.simulate(row, spec)
                     else:
-                        candidate = adapter(row, spec, home, config["lan"])
+                        candidate = adapter(row, spec, home, config["lan"], config.get("interface"))
                         candidate.start()
                         report = await driver.inspect(candidate, action == "test")
                     if action == "test":
@@ -486,6 +551,14 @@ def management(
                             },
                             status_code=422,
                         )
+                    if action == "confirm-address" and not recovery.confirmed(old, row["host"]):
+                        raise HTTPException(409, "广播已过期或原设备已恢复，地址未修改")
+                    row = learned(row, candidate)
+                    if row.get("ipp_uuid") and any(
+                        other is not old and other.get("ipp_uuid") == row["ipp_uuid"]
+                        for other in rows
+                    ):
+                        raise HTTPException(409, "此打印机已在设备列表中")
                 updated = [
                     row if d is old else d
                     for d in rows
@@ -494,9 +567,18 @@ def management(
                 if not old:
                     updated.append(row)
                 if not demo:
-                    persist(home / "config.json", config | dict(devices=updated))
+                    if action == "remove" and old.get("serial"):
+                        try:
+                            await asyncio.to_thread(
+                                photos.remove_device, old["id"], data.get("eraseBedPhotos") is True,
+                                lambda: persist(home / "config.json", config | dict(devices=updated)),
+                            )
+                        except (OSError, sqlite3.Error):
+                            raise HTTPException(503, "无法一并移除清床照片和设备配置") from None
+                    else:
+                        persist(home / "config.json", config | dict(devices=updated))
                 config["devices"] = updated
-                version = uuid.uuid4().hex
+                version = edit_version = uuid.uuid4().hex
                 if previous and (candidate or not row["enabled"]):
                     printers.remove(previous)
                     asyncio.create_task(asyncio.to_thread(previous.stop))

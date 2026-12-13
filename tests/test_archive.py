@@ -33,6 +33,47 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
         self.raw = sample()
         self.obj = Archive(self.raw, "测试.gcode.3mf", 1)
 
+    async def test_preview_warmed_and_shared_after_restart(self):
+        self.db.attach(1, "a", self.obj)
+        self.db.warm_next()
+        other = History(self.path)
+        self.addCleanup(lambda: other.db and other.db.close())
+        with patch.object(Archive, "paths", side_effect=AssertionError("unexpected miss")):
+            expected = other.paths.read(other.archived(1))
+            other.edit_queue("a", 0, add=dict(task="测试", plate=1, record=None, seconds=120),
+                             upload=self.obj)
+            self.assertEqual(expected, other.paths.read(other.queued_upload("a", 1)))
+            self.job.history = other
+            self.job.archive = self.obj
+            await self.job.load(self.printer, self.job.token, True)
+            self.assertEqual(self.job.path_data, expected)
+
+    async def test_preview_concurrent_miss_corruption_and_invalidation(self):
+        from contextlib import closing
+        cache = self.db.paths
+        with patch.object(self.obj, "paths", wraps=self.obj.paths) as build:
+            results = await asyncio.gather(*(asyncio.to_thread(cache.read, self.obj) for _ in range(5)))
+            self.assertEqual(len(set(results)), 1)
+            build.assert_called_once()
+            with closing(cache.connect()) as db, db:
+                db.execute("UPDATE previews SET data=x'00'")
+            cache.read(self.obj)
+            with patch("path_cache.VERSION", 2):
+                cache.read(self.obj)
+            with patch.dict(self.obj.info, plate=2):
+                cache.read(self.obj)
+            self.assertEqual(build.call_count, 4)
+
+    def test_preview_budget_and_unavailable_storage(self):
+        cache = self.db.paths
+        with patch("path_cache.BUDGET", 4):
+            cache.store("first", b"123")
+            cache.store("second", b"456")
+            self.assertIsNone(cache.lookup("first"))
+            self.assertEqual(cache.lookup("second"), b"456")
+        with patch.object(cache, "connect", side_effect=OSError()):
+            self.assertTrue(cache.read(self.obj))
+
     async def test_background_without_viewer_and_reprint(self):
         with patch("jobs.fetch", return_value=self.obj) as fetch:
             self.job.preserve(self.printer, self.db)
@@ -91,6 +132,32 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("attachment", response.headers["content-disposition"])
             self.assertEqual(client.get(url + "/other").status_code, 404)
             self.assertEqual(client.get(url.replace("/1/", "/2/")).status_code, 404)
+
+    def test_preview_queued_upload_by_device_and_entry_without_dispatch(self):
+        os.environ["LABTENDER_DEMO"] = "1"
+        import app
+
+        item = dict(task="测试", plate=1, record=None, seconds=120)
+        queue = self.db.edit_queue("a", 0, add=item, upload=self.obj)
+        with patch.object(app, "history", self.db), TestClient(
+            app.app, base_url="http://localhost", client=("127.0.0.1", 8888)
+        ) as client, patch.object(app, "devices", return_value=[
+            {"id": "a", "canReprint": True}, {"id": "b", "canReprint": True}
+        ]):
+            url = "/api/v1/devices/a/queue/1"
+            self.assertEqual(client.get(url).json()["filename"], "测试.gcode.3mf")
+            self.assertEqual(client.get(url + "/cover").content, self.obj.cover)
+            paths = client.get(url + "/paths")
+            self.assertEqual(paths.status_code, 200)
+            self.assertNotIn(b"SECRET", paths.content)
+            for invalid in (url + "/download", url + "?part=download", url + "/top",
+                            url + "/other", url.replace("/a/", "/b/"), url + "0",
+                            url[:-1] + "0", url[:-1] + str(2**63)):
+                self.assertEqual(client.get(invalid).status_code, 404)
+            self.assertEqual(self.db.print_queues(["a"])["a"], queue)
+            self.assertFalse(self.db.reprint_pending("a"))
+            self.db.edit_queue("a", 1, entry=1)
+            self.assertEqual(client.get(url).status_code, 404)
 
     async def test_restart_and_concurrent_preview_use_open_archive(self):
         from print_history import identifier

@@ -4,7 +4,9 @@
 
 ## 升级看板
 
-先将 `agent_mcp/`、根目录 Python 文件、`requirements.txt` 及构建后的 `dist/` 一并部署。用看板的 Python 3.13 虚拟环境执行 `venv/bin/pip install -r requirements.txt` 并重启看板服务。无需新增监听端口。升级到 0.3.0 的插件需要这个服务。旧看板请先升级，原有看板地址和权限设置可继续使用。升级前结束待确认的操作，重启后重新预检。
+正式版本优先按[主机说明](../deploy/README.md)升级。插件提供专门的部署技能，客户端设置依旧只连接已有看板。以下步骤适用于手动部署。
+
+先将 `agent_mcp/`、根目录 Python 文件、`requirements.txt` 及构建后的 `dist/` 一并部署。用看板的 Python 3.13 虚拟环境执行 `venv/bin/pip install -r requirements.txt` 并重启看板服务。无需新增监听端口。0.3.x 和 0.4.x 插件需要这个服务。旧看板请先升级，原有看板地址和权限设置可继续使用。升级前结束待确认的操作，重启后重新预检。
 
 ## Codex 桌面端
 
@@ -59,6 +61,15 @@ claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/l
 3. `plan_id` 仅在本次连接内有效，有效期最多 175 秒。只预检或取消时调用 `discard_job`。排队时调用一次 `enqueue_job` 并核对位置。队首准备开印时重新预检。
 4. 只有明确获准且 `canStart` 为真时才调用 `start_job`。3D 按上述顺序提供 `slots`，照片省略。确认表单由客户端展示，3D 还需现场确认清板。未勾选、客户端不支持、超时、拒绝或校验失败时不会发送。禁止代替用户确认或改走直连。
 5. `accepted` 表示已接收，`started` 表示已启动。继续通过 `get_job_status` 和任务历史核对实际进度。回执不明或连接中断时只读核查，避免重复提交。实物质量需另行验收。
+
+3D 任务由 Labtender 统一核对打印板。开启该设备的「保存清床照片」后，确认表单会说明留存安排。只有本人确认开印后看板才尝试拍照，保存在看板本机，等待用户到「设置 → 设备管理 → 查看标注」判读。关闭留存时 MCP 不拍照。预检和入队不会触发拍照。照片不会传给 MCP 客户端，标注不授予开印权限。
+
+### 打印期间排查发送失败
+
+用 `list_devices` 和 `get_job_status` 核对连接、设备、当前任务和队列。查看上次 `start_job` 的结果和同一时间的看板日志，不要为排查而提交测试任务。可以在独立测试环境运行 `python -B -m unittest discover -s tests -p test_transfer.py`（从项目根目录），使用模拟传输验证超时和完整性校验。
+
+- `status=rejected` 且 `sent=false` 的传输错误表示开印指令未发出。通过 `stage` 和 `reason` 区分写入、回读、过期与文件不一致。排队任务仍在队首，设备上可能有文件副本。后续开印须重新预检并由本人确认。
+- `status=uncertain`、无明确原因的 HTTP 502 或中途断线时，只读核对任务和历史记录，禁止自动重发。
 
 插件提供通用操作说明。已安装的 `bambu-print-trials` 负责 Bambu 试打时的切片、材料、首层和实物核对。安装包不包含私有材料记录、设备地址或访问码。现场图、任务名和预览会进入当前智能体会话，使用前请核对客户端的数据处理设置。
 

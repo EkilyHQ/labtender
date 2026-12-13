@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("reversing task disclosure preserves the panel and scroll position", async ({
+test("task dialogs restore focus and preserve scroll position", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1268, height: 850 });
@@ -18,23 +18,25 @@ test("reversing task disclosure preserves the panel and scroll position", async 
   const initial = await page.evaluate(() => scrollY);
   await page.mouse.click(rect.x + 60, rect.y + 24);
   await expect(page.getByAltText("当前切片预览")).toBeVisible();
-  await task.evaluate(async (el) => {
-    const click = () => (el as HTMLButtonElement).click();
-    click();
-    await new Promise(requestAnimationFrame);
-    click();
-  });
-  await expect(task).toHaveAttribute("aria-expanded", "true");
-  await expect(page.locator("#job-detail .moving")).toHaveCount(0);
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toHaveAccessibleName(/当前任务详情.*Gridfinity/);
+  await expect(task).toHaveAttribute("aria-haspopup", "dialog");
   expect(reads).toBe(1);
+  await page.mouse.click(8, 8);
+  await expect(dialog).toHaveCount(0);
+  await expect(task).toBeFocused();
   expect(await page.evaluate(() => scrollY)).toBe(initial);
-  const past = page.locator(".past summary").first();
+  const past = page.locator(".history-line").first();
   await past.focus();
   await page.keyboard.press("Enter");
-  await expect(past).toHaveAttribute("aria-expanded", "true");
+  await expect(dialog).toHaveAccessibleName(/历史任务详情.*收纳盒底座/);
+  await page.keyboard.press("Escape");
+  await expect(past).toBeFocused();
   await page.keyboard.press("Space");
-  await expect(page.locator(".past details[open]")).toHaveCount(0);
+  await expect(dialog).toHaveCount(1);
+  await dialog.getByLabel("关闭").click();
+  await expect(past).toBeFocused();
+  await expect(page).toHaveURL(/#a1$/);
 });
 
 test("reopening across the first paint retains the slice viewer", async ({
@@ -47,19 +49,19 @@ test("reopening across the first paint retains the slice viewer", async ({
     await frame();
     task.click();
     await Promise.resolve(); // Vue has mounted the viewer, before the next paint.
-    const first = document.querySelector("#job-detail .job");
-    task.click();
+    const first = document.querySelector(".task-dialog .job");
+    document.querySelector<HTMLButtonElement>(".task-dialog .close")?.click();
     await frame();
     task.click();
     await frame();
     return (
-      first !== null && first === document.querySelector("#job-detail .job")
+      first !== null && first === document.querySelector(".task-dialog .job")
     );
   });
   expect(retained).toBe(true);
   await expect(page.getByAltText("当前切片预览")).toBeVisible();
-  await page.locator(".task-line").click();
-  await expect(page.locator("#job-detail .job")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".task-dialog .job")).toHaveCount(0);
 });
 
 test("viewer zoom, grab, reset and dismissal stay in the printer", async ({
@@ -117,7 +119,7 @@ test("narrow camera overlay stays interactive with reduced motion", async ({
   await page.getByLabel("设备导航").click();
   await page.locator(".entry").first().click();
   await page.locator(".task-line").click();
-  await expect(page.locator("#job-detail .moving")).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.locator(".job")).toBeVisible();
   await page.getByLabel("全屏预览").click();
   expect(

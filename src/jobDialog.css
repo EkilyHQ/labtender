@@ -1,0 +1,152 @@
+dialog {
+  width: min(calc(100vw - 28px), 510px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: none;
+  color: var(--ink);
+  background: var(--card);
+  border-radius: 22px;
+  box-shadow:
+    0 18px 70px #050f2840,
+    0 0 0 1px var(--line);
+}
+dialog::backdrop {
+  background: #09142a66;
+  backdrop-filter: blur(4px);
+}
+.sheet {
+  --pad: clamp(16px, 4vw, 24px);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 36px);
+}
+.top,
+footer,
+.warning,
+button {
+  display: flex;
+  align-items: center;
+}
+.top {
+  justify-content: space-between;
+  gap: 8px;
+  padding: 16px var(--pad) 12px;
+}
+h2 {
+  margin: 0;
+  font-size: 20px;
+}
+button {
+  justify-content: center;
+  gap: 7px;
+  font-weight: 600;
+  min-height: 42px;
+  padding: 0 18px;
+  border-radius: 12px;
+}
+.top button {
+  width: 34px;
+  min-height: 34px;
+  padding: 0;
+  color: var(--sub);
+  background: var(--bg);
+  border-radius: 50%;
+}
+.body {
+  padding: 0 var(--pad);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+p {
+  margin: 0;
+}
+p + p {
+  margin-top: 6px;
+}
+.warning {
+  align-items: start;
+  gap: 9px;
+  color: var(--alert);
+  background: var(--amber);
+  padding: 12px;
+  border-radius: 12px;
+  margin: 16px 0 2px;
+  font-size: 13px;
+}
+.warning svg {
+  margin-top: 1px;
+}
+footer {
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 18px var(--pad) 20px;
+}
+.primary {
+  background: var(--button);
+  color: var(--button-ink);
+}
+.primary:disabled {
+  opacity: 0.48;
+}
+.primary:enabled:hover {
+  background: var(--button-hover);
+}
+.secondary {
+  color: var(--sub);
+  background: var(--bg);
+}
+.secondary:hover,
+.top button:hover {
+  color: var(--ink);
+  background: var(--line);
+}
+.feedback {
+  display: grid;
+  place-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 32px var(--pad);
+  color: var(--sub);
+}
+.feedback strong {
+  color: var(--ink);
+  font-size: 17px;
+}
+.feedback svg {
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+}
+.started svg,
+.accepted svg {
+  color: var(--positive);
+}
+.uncertain svg,
+.rejected svg {
+  color: var(--alert);
+}
+
+.file-target,
+.file-target span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-target {
+  justify-content: space-between;
+  font-size: 14px;
+  color: var(--sub);
+  padding-block: 2px 14px;
+}
+.file-target svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.help {
+  font-size: 13px;
+  color: var(--sub);
+  margin-top: 12px;
+}

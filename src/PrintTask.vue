@@ -1,44 +1,78 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
-import { ChevronDown, FileBox, Layers } from "lucide-vue-next";
+import { computed, nextTick, ref, watch } from "vue";
+import { ChevronRight, FileBox, Layers, ScanLine } from "lucide-vue-next";
+import QueueList from "./QueueList.vue";
 import PrintHistory from "./PrintHistory.vue";
-import JobPreview from "./JobPreview.vue";
-import TaskDisclosure from "./TaskDisclosure.vue";
+import ReprintDialog from "./ReprintDialog.vue";
+import CurrentTaskDialog from "./CurrentTaskDialog.vue";
 import {
   type Device,
+  type PrintQueue,
   active,
   deviceTone,
   duration,
   speed,
-  jobUrl,
 } from "./devices";
-const props = defineProps<{ device: Device; eta: string }>();
-const expanded = ref(false);
+const props = defineProps<{
+  device: Device;
+  eta: string;
+  canReprint: boolean;
+}>();
+const viewing = ref(false);
+const title = computed(() =>
+  props.device.calibration ? "自动校准" : props.device.task || "暂无任务信息",
+);
+const emit = defineEmits<{ queue: [queue: PrintQueue] }>();
+const request = ref<{ record: number | null; entry?: number }>();
+const list = ref<HTMLElement>();
+async function added(queue: PrintQueue) {
+  emit("queue", queue);
+  request.value = undefined;
+  await nextTick();
+  list.value?.scrollIntoView({ block: "start" });
+}
+// The first slice identifier can arrive after the user has opened the job.
 watch(
-  () => props.device.jobId,
-  () => (expanded.value = false),
+  [
+    () => props.device.jobId,
+    () => active(props.device),
+    () => props.device.task,
+  ],
+  ([id, live, task], [previous, , name]) => {
+    if (!live || (previous && previous !== id) || (name && name !== task))
+      viewing.value = false;
+  },
 );
 </script>
 <template>
-  <div class="task-list" role="region" aria-label="打印任务">
+  <div ref="list" class="task-list" role="region" aria-label="打印任务">
+    <p v-if="device.queueError" class="muted" role="alert">
+      暂时无法读取打印队列
+    </p>
+    <QueueList
+      v-else-if="device.printQueue?.items.length"
+      :device="device"
+      :queue="device.printQueue"
+      :manage="canReprint"
+      @queue="emit('queue', $event)"
+      @review="request = { record: $event.record, entry: $event.id }"
+    />
     <ul role="list">
       <li
         v-if="active(device)"
         class="task-card"
         :data-tone="deviceTone(device)"
       >
-        <component
-          :is="device.jobId ? 'button' : 'div'"
+        <button
+          type="button"
           class="task-line"
-          :aria-expanded="device.jobId ? expanded : undefined"
-          :aria-controls="device.jobId ? 'job-detail' : undefined"
-          @click="device.jobId && (expanded = !expanded)"
+          aria-haspopup="dialog"
+          @click="viewing = true"
         >
           <div class="name">
-            <FileBox /><span class="task-name">{{
-              device.task || "暂无任务信息"
-            }}</span
-            ><ChevronDown class="chevron push" v-if="device.jobId" />
+            <ScanLine v-if="device.calibration" /><FileBox v-else />
+            <span class="task-name">{{ title }}</span>
+            <ChevronRight class="chevron push" />
           </div>
           <div class="task-progress">
             <div class="row">
@@ -49,7 +83,7 @@ watch(
                 title="打印速度模式与倍率"
                 >{{ speed(device) }}</span
               >
-              <span class="push layers"
+              <span v-if="!device.calibration" class="push layers"
                 ><Layers />第 {{ device.layer ?? "—" }} /
                 {{ device.layers ?? "—" }} 层</span
               >
@@ -62,22 +96,34 @@ watch(
             <span>剩余 {{ duration(device.minutes) }}</span>
             <b v-if="eta">预计 {{ eta }} 完成</b>
           </div>
-        </component>
-        <TaskDisclosure
-          v-if="device.jobId"
-          :key="device.jobId"
-          id="job-detail"
-          :open="expanded"
-        >
-          <JobPreview :base="jobUrl(device)" :layer="device.layer" />
-        </TaskDisclosure>
+        </button>
+        <KeepAlive :key="device.jobId ?? title">
+          <CurrentTaskDialog
+            v-if="viewing"
+            :device="device"
+            :eta="eta"
+            @close="viewing = false"
+          />
+        </KeepAlive>
       </li>
       <PrintHistory
+        :device-name="device.name"
+        :can-reprint="canReprint"
+        @reprint="request = { record: $event }"
         :device="device.id"
         :active="active(device)"
         :revision="active(device) ? undefined : device.state"
       />
     </ul>
+    <ReprintDialog
+      v-if="request && canReprint"
+      :device="device"
+      :record="request.record"
+      :entry="request.entry"
+      @added="added"
+      @queue="emit('queue', $event)"
+      @close="request = undefined"
+    />
   </div>
 </template>
 <style scoped>
@@ -111,8 +157,7 @@ watch(
 .task-line:focus-visible {
   outline-offset: -3px;
 }
-button.task-line:hover,
-button[aria-expanded="true"] {
+.task-line:hover {
   background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 .task-name {
@@ -125,9 +170,6 @@ button[aria-expanded="true"] {
   width: 18px;
   height: 18px;
   color: var(--sub);
-}
-[aria-expanded="true"] .chevron {
-  transform: rotate(180deg);
 }
 .task-progress {
   margin: 0.85rem 0 0.7rem;
@@ -169,9 +211,6 @@ button[aria-expanded="true"] {
   color: var(--accent);
   font-weight: 580;
 }
-[aria-expanded="true"].task-line {
-  border-radius: var(--panel-radius) var(--panel-radius) 0 0;
-}
 @container (max-width:360px) {
   .layers svg {
     display: none;
@@ -185,11 +224,6 @@ button[aria-expanded="true"] {
   }
   .task-progress b {
     font-size: 1.32rem;
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .chevron {
-    transition: transform 0.24s ease;
   }
 }
 </style>

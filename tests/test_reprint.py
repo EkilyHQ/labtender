@@ -93,6 +93,13 @@ def populate(history, obj):
     history.record([event | dict(state="CANCELLED", seen=20)])
 
 
+def cleared_body(post, token, slots):
+    result = post("/manage/reprint/bed", {"token": token})
+    if result.status_code != 200:
+        raise AssertionError(result.text)
+    return dict(token=token, check=result.json()["check"], cleared=True, slots=slots, confirmed=True)
+
+
 class ReprintAPI(unittest.TestCase):
     origin = "http://127.0.0.1:8081"
     headers = {"origin": origin, "x-labtender": "manage"}
@@ -125,7 +132,7 @@ class ReprintAPI(unittest.TestCase):
     def body(self):
         token = self.prepare()["token"]
         self.assertTrue(token)
-        return dict(token=token, slots=[0, 2], confirmed=True)
+        return cleared_body(self.post, token, [0, 2])
 
     queue_url = "/manage/reprint/queue"
 
@@ -198,7 +205,7 @@ class ReprintAPI(unittest.TestCase):
         response = self.post(self.prepare_url, self.request | {"entry": 1})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse(response.json()["canQueue"])
-        return dict(token=response.json()["token"], slots=[0, 2], confirmed=True)
+        return cleared_body(self.post, response.json()["token"], [0, 2])
 
     def test_only_confirmed_head_is_consumed(self):
         self.enqueue()
@@ -357,7 +364,7 @@ class ReprintAPI(unittest.TestCase):
         self.assertEqual(len(self.history.page({"test"})["items"]), 1)
 
     def test_changed_machine_during_transfer_must_not_launch(self):
-        def change(p, _):
+        def change(p, _, *, deadline):
             p.job_generation += 1
             return "unique.gcode.3mf"
         self.upload.side_effect = change
@@ -384,9 +391,12 @@ class ReprintAPI(unittest.TestCase):
 
     def test_transfer_error_and_ambiguous_submission(self):
         self.upload.side_effect = OSError("PRIVATE")
-        response = self.post(self.start_url, self.body())
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            response = self.post(self.start_url, self.body())
         self.assertEqual(response.status_code, 502)
-        self.assertNotIn("PRIVATE", response.text)
+        self.assertIs(response.json()["sent"], False)
+        self.assertIn("storage=card stage=upload reason=failed", logs.output[0])
+        self.assertNotIn("PRIVATE", response.text + str(logs.output))
         self.p.client.publish.assert_not_called()
         self.upload.side_effect = None
         self.p.client.publish.side_effect = OSError
@@ -490,8 +500,9 @@ class Concurrency(unittest.IsolatedAsyncioTestCase):
         other = await service.prepare("test", 1)
         with (patch("jobs.upload_copy", return_value="test.gcode.3mf") as upload,
               patch.object(service, "observe", return_value="started")):
+            checks = [await service.check_bed(t["token"]) for t in (first, other)]
             results = await asyncio.gather(
-                *(service.start(ticket["token"], [0, 2]) for ticket in (first, other)),
+                *(service.start(t["token"], [0, 2], c["check"]) for t, c in zip((first, other), checks)),
                 return_exceptions=True,
             )
         self.assertEqual(results[0], {"status": "started"})

@@ -55,9 +55,7 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await expect(title).toHaveValue("未保存的外观");
 });
 
-test("mobile device selection and reduced motion", async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.setViewportSize({ width: 320, height: 760 });
+async function mockSettingsDevices(page: import("@playwright/test").Page) {
   await page.route("**/manage/devices", async (route) =>
     route.fulfill({
       json: {
@@ -85,6 +83,12 @@ test("mobile device selection and reduced motion", async ({ page }) => {
       },
     }),
   );
+}
+
+test("mobile device selection and reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 320, height: 760 });
+  await mockSettingsDevices(page);
   await page.goto("/#settings");
   const mill = page.getByRole("button", { name: /Mill/ });
   await mill.click();
@@ -117,6 +121,7 @@ test("type overview scopes devices, summaries and detail navigation", async ({
   await button("3D 打印机总览").click();
   await expect(page.locator(".device")).toHaveCount(2);
   await expect(page.locator(".summary")).toContainText("2 / 2");
+  await expect(page.locator(".summary")).toContainText("工作中");
   await button("收起3D 打印机").press("Enter");
   await expect(button("展开3D 打印机")).toHaveAttribute(
     "aria-expanded",
@@ -137,9 +142,9 @@ test("type overview scopes devices, summaries and detail navigation", async ({
   await expect(page.locator(".device")).toContainText("色带");
   await button("数控机床总览").click();
   await expect(page.locator(".device")).toHaveCount(1);
-  await expect(page.locator(".summary")).not.toContainText("打印中");
+  await expect(page.locator(".summary")).not.toContainText("工作中");
   await button("返回总览").click();
-  await expect(page.locator(".device")).toHaveCount(4);
+  await expect(page.locator(".device")).toHaveCount(1);
 });
 
 test("mobile type navigation folds independently and dismisses on selection", async ({
@@ -188,6 +193,10 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   await page.route("**/api/v1/events", (route) => route.abort());
   await page.route("**/api/v1/overview", async (route) => {
     const data = await (await route.fetch()).json();
+    // Settings tests can temporarily register another CNC on this demo server.
+    data.devices = data.devices.filter((d: { id: string }) =>
+      ["a1", "x2d", "photo", "cnc"].includes(d.id),
+    );
     const first = data.devices[0];
     data.timestamp = start;
     Object.assign(first, {
@@ -224,7 +233,7 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await expect(side.locator(".entry.offline")).toBeInViewport();
   await expect(selected).not.toBeInViewport();
-  await expect(side.getByText("总揽", { exact: true })).toBeInViewport();
+  await expect(side.getByText("总览", { exact: true })).toBeInViewport();
   expect(await settings.boundingBox()).toEqual(top);
   expect(await list.evaluate((el) => el.scrollWidth)).toEqual(
     await list.evaluate((el) => el.clientWidth),
@@ -255,4 +264,48 @@ test("mobile sidebar can close in place and keeps its selected group discoverabl
   await side.getByRole("button", { name: "设置", exact: true }).click();
   await expect(side).toBeHidden();
   await expect(page).toHaveURL(/#settings$/);
+});
+
+test("settings selection stays inside rounded corners without shifting icons", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1237, height: 777 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockSettingsDevices(page);
+  await page.goto("/#settings");
+  const choices = page.locator(".records .choice");
+  const second = choices.nth(1);
+  const icon = second.locator(".record-symbol");
+  await expect(icon).toBeVisible();
+  const box = await icon.boundingBox();
+  await second.click();
+  await second.hover();
+  await expect(second).toHaveAttribute("aria-pressed", "true");
+  expect(await icon.boundingBox()).toEqual(box);
+  await second.focus();
+  await second.press("Enter");
+  await expect(second).toBeFocused();
+  for (const [tab, selector] of [
+    ["设备管理", ".choice"],
+    ["设备模板", ".item"],
+    ["节点管理", ".node-choice"],
+  ]) {
+    await page.getByRole("tab", { name: tab }).click();
+    const active = page
+      .locator(selector + '[aria-pressed="true"]:visible')
+      .first();
+    await expect(active).toBeVisible();
+    expect(
+      await active.evaluate((el) => {
+        const bar = getComputedStyle(el, "::before");
+        const radius = parseFloat(getComputedStyle(el).borderTopLeftRadius);
+        return (
+          bar.content !== "none" &&
+          parseFloat(bar.top) >= radius &&
+          parseFloat(bar.bottom) >= radius &&
+          parseFloat(bar.height) > 0
+        );
+      }),
+    ).toBe(true);
+  }
 });

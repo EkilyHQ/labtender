@@ -1,18 +1,41 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onBeforeUnmount, computed } from "vue";
-import { ZoomIn, ZoomOut, RotateCcw, Expand, Minimize } from "lucide-vue-next";
+import {
+  ref,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  onDeactivated,
+  computed,
+} from "vue";
+import {
+  Pause,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Expand,
+  Minimize,
+} from "lucide-vue-next";
+import { cachedPlot, plotKey, savePlot, type Plot } from "./toolpathCache";
 const props = defineProps<{
   base: string;
   layer: number | null;
   archived?: boolean;
+  queued?: boolean;
+  hideMeta?: boolean;
 }>();
+const label = computed(() =>
+  props.queued ? "排队切片" : props.archived ? "归档切片" : "当前切片",
+);
 type Info = {
+  sha256?: string;
+  pathVersion?: number;
   filename: string;
   plate: number;
   size: number;
   cover?: boolean;
   top: boolean;
   paths: boolean;
+  pauseLayers?: number[];
   grams?: number;
   seconds?: number;
   filaments?: { type: string; grams: number; color?: string | null }[];
@@ -25,6 +48,11 @@ const mode = ref("cover"),
   total = ref(0),
   single = ref(false),
   large = ref(false);
+const pauses = computed(() =>
+  (info.value?.pauseLayers ?? []).filter(
+    (n) => Number.isInteger(n) && n >= 1 && n <= total.value,
+  ),
+);
 const canvas = ref<HTMLCanvasElement>(),
   box = ref<HTMLDivElement>();
 const materials = computed(() =>
@@ -35,19 +63,11 @@ let angle = -0.3,
   frame = 0,
   worker: Worker | undefined,
   drag: number[] | undefined;
-let plot:
-  | {
-      points: Float32Array;
-      layers: number[];
-      minX: number;
-      minY: number;
-      maxX: number;
-      maxY: number;
-    }
-  | undefined;
+let plot: Plot | undefined;
 const controller = new AbortController();
 const signal = controller.signal;
 let reading = false;
+const tooLargeMessage = "路径超过 200 万条线段，请切换到模型图或俯视图";
 async function load() {
   error.value = "";
   try {
@@ -57,8 +77,7 @@ async function load() {
     info.value = data;
     if (data.cover === false && data.top) mode.value = "top";
   } catch {
-    if (!signal.aborted)
-      error.value = props.archived ? "归档切片暂不可用" : "当前切片暂不可用";
+    if (!signal.aborted) error.value = label.value + "暂不可用";
   }
 }
 function reset() {
@@ -76,6 +95,14 @@ async function select(next: string) {
   reset();
   if (next !== "paths" || plot || reading) return;
   reading = true;
+  function show(data: Plot) {
+    plot = data;
+    total.value = data.layers.length - 1;
+    current.value = total.value;
+    reading = false;
+    worker?.terminate();
+    schedule();
+  }
   function failed() {
     worker?.terminate();
     reading = false;
@@ -83,6 +110,12 @@ async function select(next: string) {
       error.value = "无法生成逐层路径";
   }
   try {
+    const key = info.value && plotKey(info.value);
+    if (key) {
+      const hit = await cachedPlot(key);
+      if (signal.aborted) return;
+      if (hit) return show(hit);
+    }
     const response = await fetch(props.base + "/paths", { signal });
     if (!response.ok) throw Error();
     const source = await response.text();
@@ -91,16 +124,18 @@ async function select(next: string) {
       type: "module",
     });
     worker.onmessage = ({ data }) => {
+      if (data === "too-large") {
+        failed();
+        if (!signal.aborted && mode.value === "paths")
+          error.value = tooLargeMessage;
+        return;
+      }
       if (!data) {
         failed();
         return;
       }
-      plot = data;
-      total.value = data.layers.length - 1;
-      current.value = total.value;
-      reading = false;
-      worker?.terminate();
-      schedule();
+      if (key) void savePlot(key, data);
+      show(data);
     };
     worker.onerror = failed;
     worker.postMessage(source);
@@ -152,6 +187,11 @@ function draw() {
         y = p[k + 1] - cy;
       const u = scale * (x * ca - y * sa),
         v = -scale * ((x * sa + y * ca) * st + (p[k + 2] - sz / 2) * ct);
+      // Bound the canvas path size on dense plates.
+      if (k > start && (k - start) % (6 * 16384) === 0) {
+        ctx.stroke();
+        ctx.beginPath();
+      }
       if (k % 6 === 0) ctx.moveTo(u, v);
       else ctx.lineTo(u, v);
     }
@@ -178,6 +218,7 @@ function resize(factor: number) {
 }
 function escape(e: KeyboardEvent) {
   if (e.key === "Escape" && large.value) {
+    e.preventDefault();
     e.stopImmediatePropagation();
     large.value = false;
   }
@@ -188,6 +229,9 @@ onMounted(() => {
   load();
   observer.observe(box.value!);
   window.addEventListener("keydown", escape, true);
+});
+onDeactivated(() => {
+  large.value = false;
 });
 onBeforeUnmount(() => {
   controller.abort();
@@ -242,10 +286,15 @@ onBeforeUnmount(() => {
       <div class="stage" @wheel="wheel">
         <div v-if="error" role="alert">
           {{ error }}
-          <button @click="info ? select(mode) : load()">重试</button>
+          <button
+            v-if="error !== tooLargeMessage"
+            @click="info ? select(mode) : load()"
+          >
+            重试
+          </button>
         </div>
         <div v-else-if="!info" role="status">
-          {{ archived ? "正在读取归档…" : "正在从打印机读取切片…" }}
+          {{ archived ? "正在读取归档…" : "正在加载切片…" }}
         </div>
         <template v-else-if="mode === 'paths'">
           <canvas
@@ -269,35 +318,60 @@ onBeforeUnmount(() => {
             :key="mode"
             :src="base + '/' + mode"
             :style="{ width: zoom * 100 + '%', height: zoom * 100 + '%' }"
-            :alt="archived ? '归档切片预览' : '当前切片预览'"
+            :alt="label + '预览'"
             @error="error = '无法读取预览图'"
           />
         </div>
       </div>
       <div class="layers" v-if="mode === 'paths' && total">
-        <span>{{ current }} / {{ total }} 层</span>
-        <input
-          type="range"
-          min="1"
-          :max="total"
-          v-model.number="current"
-          aria-label="预览层"
-        />
+        <span class="layer-count"
+          ><span :style="{ width: String(total).length + 'ch' }">{{
+            current
+          }}</span>
+          / {{ total }} 层</span
+        >
+        <div class="layer-slider">
+          <div v-if="pauses.length" class="pause-rail">
+            <button
+              v-for="n in pauses"
+              :key="n"
+              type="button"
+              class="pause-mark"
+              :style="{
+                left: total === 1 ? '50%' : ((n - 1) / (total - 1)) * 100 + '%',
+              }"
+              :title="'第 ' + n + ' 层暂停 · 点击预览'"
+              :aria-label="'预览第 ' + n + ' 层暂停点'"
+              :aria-pressed="current === n"
+              @click="current = n"
+            >
+              <Pause
+                :size="11"
+                fill="currentColor"
+                aria-hidden="true"
+              /><span>{{ n }}</span>
+            </button>
+          </div>
+          <input
+            type="range"
+            min="1"
+            :max="total"
+            v-model.number="current"
+            aria-label="预览层"
+          />
+        </div>
         <button v-if="layer && layer <= total" @click="current = layer">
           {{ archived ? "最后层" : "当前层" }}
         </button>
         <label><input type="checkbox" v-model="single" />单层</label>
       </div>
     </div>
-    <div class="meta" v-if="info">
-      <template v-if="!archived">
-        <h3>文件详情</h3>
-        <b>{{ info.filename }}</b>
-      </template>
-      <span>第 {{ info.plate }} 盘</span
+    <div class="meta" v-if="info && !hideMeta">
+      <b v-if="!archived">{{ info.filename }}</b>
+      <span v-if="!queued">第 {{ info.plate }} 盘</span
       ><span>{{ (info.size / 1048576).toFixed(2) }} MB</span
       ><span v-if="info.grams">预计 {{ materials }} {{ info.grams }} g</span>
-      <span v-if="info.seconds"
+      <span v-if="info.seconds && !queued"
         >预计总时长 {{ Math.ceil(info.seconds / 60) }} 分钟</span
       >
       <span
@@ -452,9 +526,80 @@ canvas:active {
 .layers {
   border-bottom: 1px solid var(--line);
 }
-.layers input[type="range"] {
+.layer-count {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.layer-count span {
+  display: inline-block;
+  text-align: right;
+}
+.layer-slider {
   min-width: 78px;
   flex: 1;
+  position: relative;
+}
+.layers:has(.pause-rail) {
+  padding-top: 32px;
+}
+.pause-rail {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 100%;
+  height: 24px;
+}
+.layers .pause-mark {
+  position: absolute;
+  top: 0;
+  /* Keep centering independent of the shared button press transform. */
+  translate: -50% 0;
+  height: 21px;
+  width: max-content;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  background: var(--amber);
+  color: var(--alert);
+  font-size: 11px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.pause-mark::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 4px solid transparent;
+
+  border-top-color: var(--amber);
+}
+.layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: #ffbf52;
+  color: #472800;
+  z-index: 1;
+}
+.layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"])::after {
+  border-top-color: #ffbf52;
+}
+.layers .pause-mark:is(:hover, :focus-visible) {
+  z-index: 2;
+}
+@container (max-width:435px) {
+  .layers:has(.pause-rail) {
+    padding-top: 30px;
+  }
+  .layers .pause-mark {
+    padding: 0 3px;
+  }
+}
+.layers input[type="range"] {
+  width: 100%;
+  display: block;
+  margin: 0;
   accent-color: var(--accent);
 }
 .large {
@@ -503,46 +648,24 @@ canvas:active {
     margin-left: 0;
   }
 }
-.meta h3 {
-  width: 100%;
-  margin: 0 0 6px;
-  color: var(--ink);
-}
-@container (min-width:720px) {
-  .job:not(.large, .archived) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) clamp(235px, 32%, 400px);
-  }
-  .job:not(.large, .archived) .meta {
-    display: grid;
-    align-content: start;
-    padding: 24px;
-    gap: 14px;
-    border-left: 1px solid var(--line);
-  }
-  .job:not(.large, .archived) .meta b {
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 14px;
-  }
-}
-.job.archived:not(.large) {
+.job:not(.large) {
   border-radius: 0;
   overflow: visible;
   background: transparent;
 }
-.archived:not(.large) .tools {
+.job:not(.large) .tools {
   padding-inline: 0;
 }
-.archived:not(.large) .stage {
+.job:not(.large) .stage {
   width: 100%;
-  border-radius: 10px;
+  border-radius: 12px;
   overflow: hidden;
-  max-height: 16rem;
+  max-height: min(42dvh, 340px);
 }
-.archived:not(.large) .meta {
-  padding: 0.6rem 0 0;
-  gap: 0.25rem 0.8rem;
-  font-size: 0.775rem;
+.job:not(.large) .meta {
+  padding: 0.75rem 0 0;
+  gap: 0.32rem 0.8rem;
+  font-size: 0.8rem;
 }
 .large .visual {
   flex: 1;

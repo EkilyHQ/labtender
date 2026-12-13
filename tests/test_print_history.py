@@ -69,3 +69,41 @@ class PrintHistoryTest(TestCase):
         self.emit("RUNNING", 2, task="next")
         self.emit("CANCELLED", 3, task="next")
         self.assertEqual([r["state"] for r in self.rows()], ["CANCELLED", "UNKNOWN"])
+
+    def test_timeline_scope_overlap_and_open_runs(self):
+        self.emit("RUNNING", 1, device="gone")
+        self.emit("RUNNING", 1, task="old")
+        self.emit("FINISH", 3, task="old")
+        self.emit("RUNNING", 4, task="auto_cali_for_user_param.gcode")
+        self.emit("FINISH", 9, task="auto_cali_for_user_param.gcode")
+        self.emit("RUNNING", 10, task="current")
+        self.emit("RUNNING", 1, device="b", task="long")
+        self.history.record(self.events.drain())
+        result = self.history.timeline(["a","b"], 8)
+        self.assertFalse(result["more"])
+        self.assertEqual([r["task"] for r in result["items"]],
+                         ["current", "long", "auto_cali_for_user_param.gcode"])
+        self.assertTrue(result["items"][-1]["calibration"])
+        self.assertTrue(result["items"][0]["open"])
+        self.assertEqual(result["items"][-1]["ended"], 9)
+        self.assertFalse({"errors", "identity", "slice", "format"} & result["items"][0].keys())
+        self.assertEqual(self.history.timeline([], 1)["items"], [])
+        self.assertTrue(self.history.timeline(["a","b"], 8, limit=2)["more"])
+
+    def test_timeline_keeps_photo_completion_times_and_omits_queue(self):
+        self.history.record([dict(device="photo", printer="Photo", first=1000, photoJobs=[
+            dict(identity=str(i), task=state, state=state, format="image/jpeg",
+                 first=t, ended=t+5 if state == "FINISH" else None, open=state != "FINISH")
+            for i,(state,t) in enumerate([("FINISH",5),("FINISH",18),("QUEUED",19),
+                                          ("HELD",19),("RUNNING",20)])
+        ])])
+        rows = self.history.timeline(["photo"],20)["items"]
+        self.assertEqual([(x["state"], x["first"], x["ended"]) for x in rows],
+                         [("RUNNING",20,None),("FINISH",18,23)])
+
+    def test_timeline_uses_history_cancel_interpretation(self):
+        self.emit("RUNNING", 10)
+        self.emit("FAILED", 12)
+        self.history.record(self.events.drain())
+        self.history.db.execute("UPDATE prints SET errors=?", ('["打印错误 0x0300400C"]',))
+        self.assertEqual(self.history.timeline(["a"], 10)["items"][0]["state"], "CANCELLED")
