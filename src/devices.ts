@@ -1,3 +1,4 @@
+import { deviceUrl } from "./mesh";
 import type { Reading } from "./templates";
 import type { Readings } from "./PrinterReadings.vue";
 type Tray = {
@@ -29,6 +30,10 @@ export type QueueItem = {
 };
 export type PrintQueue = { revision: number; items: QueueItem[] };
 export type Device = {
+  meshNode?: string;
+  meshHost?: string;
+  nativeName?: string;
+  meshOnline?: boolean;
   printQueue?: PrintQueue;
   queueError?: boolean;
   pauseReason?: PauseReason;
@@ -114,11 +119,11 @@ export const status = (p: Device) =>
           : (p.calibration && calibrationLabels[p.state]) ||
             labels[p.state] ||
             p.state
-    : p.connection === "stale"
+    : p.meshOnline === false ? "主机离线" : p.connection === "stale"
       ? "数据过期"
       : "离线";
 export const jobUrl = (p: Device) =>
-  "/api/v1/devices/" + encodeURIComponent(p.id) + "/job/" + p.jobId;
+  deviceUrl(p.id) + "/job/" + p.jobId;
 export const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
 export function speed(p: Device) {

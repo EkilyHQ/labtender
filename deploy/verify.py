@@ -15,6 +15,10 @@ async def verify(url, version):
         page = (await http.get(url + "/")).raise_for_status()
         if "/assets/" not in page.text:
             raise ValueError("Dashboard UI unavailable")
+        if url == "http://127.0.0.1:8080":
+            status = (await http.get("http://127.0.0.1:8081/manage/software")).raise_for_status().json()
+            if status.get("current") != version or status.get("supported") is not True:
+                raise ValueError("Update service unavailable")
         async with (
             streamable_http_client(url + "/mcp", http_client=http) as (read, write, _),
             ClientSession(read, write) as session,
@@ -22,7 +26,8 @@ async def verify(url, version):
             hello = await session.initialize()
             tools = {t.name for t in (await session.list_tools()).tools}
             if (hello.serverInfo.name != "labtender-mcp" or "list_devices" not in tools
-                    or tools.intersection({"prepare_job", "enqueue_job", "start_job"})):
+                    or tools.intersection({"prepare_job", "enqueue_job", "start_job", "move_queue_item",
+                                           "remove_queue_item", "replace_queue_item", "reorder_queue"})):
                 raise ValueError("Unexpected MCP endpoint or permissions")
             result = await session.call_tool("list_devices", {})
             data = result.structuredContent

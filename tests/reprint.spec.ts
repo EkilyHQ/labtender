@@ -154,9 +154,7 @@ async function viewArchive(page: Page, manage = true, demo = false) {
   await fixture(page, manage, demo);
   const first = page.locator(".past").first();
   await first.locator(".history-line").click();
-  await first
-    .getByAltText("归档切片预览")
-    .evaluate((image: HTMLImageElement) => image.decode());
+  await expect(first.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   return first.getByRole("button", { name: "重新打印" });
 }
 
@@ -582,6 +580,10 @@ test("queue details follow the chosen entry even if another client reorders or r
       { revision, items },
     );
   }
+  const previews: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/paths")) previews.push(r.url());
+  });
   let reads = 0;
   await page.route("**/devices/a1/queue/2**", async (r) => {
     const part = r.request().url().split("/queue/2")[1];
@@ -632,10 +634,10 @@ test("queue details follow the chosen entry even if another client reorders or r
   await expect(dialog).toHaveAccessibleName(/排队任务详情.*归档样例/);
   await expect(dialog).toContainText("历史重打");
   await expect(dialog.locator(".settings")).toHaveCount(0);
-  await expect(dialog.getByAltText("排队切片预览")).toHaveAttribute(
-    "src",
-    /print-history\/49\/archive\/cover$/,
-  );
+  await expect(
+    dialog.locator("canvas.geometry[data-ready=true]"),
+  ).toBeVisible();
+  expect(previews.at(-1)).toMatch(/print-history\/49\/archive\/paths$/);
   await expect(dialog.getByRole("button", { name: "开始打印" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(rows.first()).toBeFocused();
@@ -654,12 +656,11 @@ test("queue details follow the chosen entry even if another client reorders or r
       .locator(".body")
       .evaluate((el) => el.scrollWidth <= el.clientWidth),
   ).toBe(true);
-  await expect(dialog.getByAltText("排队切片预览")).toHaveAttribute(
-    "src",
-    /devices\/a1\/queue\/2\/cover$/,
-  );
+  await expect(
+    dialog.locator("canvas.geometry[data-ready=true]"),
+  ).toBeVisible();
+  expect(previews.at(-1)).toMatch(/devices\/a1\/queue\/2\/paths$/);
   await expect(dialog.locator("a[download]")).toHaveCount(0);
-  await dialog.getByText("逐层路径").click();
   await expect(dialog.getByLabel("预览层")).toHaveValue("200");
   await update(3, [upload, archive]);
   await expect(dialog).toHaveAccessibleName(/排队任务详情.*上传样例/);
@@ -906,7 +907,9 @@ test("bed photo consent follows the saved printer, review and delete are local a
   await choice.nth(0).click();
   const toggle = page.getByRole("switch", { name: "保存清床照片" });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
-  const back = page.getByRole("button", { name: "设备列表", exact: true });
+  const back = page
+    .locator("dialog.option-sheet[open] .bar")
+    .getByRole("button", { name: "关闭", exact: true });
   await back.click();
   await choice.nth(2).click();
   await expect(toggle).toHaveCount(0);
@@ -934,7 +937,7 @@ test("bed photo consent follows the saved printer, review and delete are local a
   await expect(page.getByText("已保存", { exact: true })).toBeVisible();
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await page.getByRole("button", { name: "查看标注" }).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog", { name: "清床标注" });
   await expect(dialog.getByAltText("本机保存的打印板照片")).toBeVisible();
   await expect(
     dialog.getByRole("button", { name: "拍照并保存到本机" }),

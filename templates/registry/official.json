@@ -1,0 +1,137 @@
+{
+  "revision": 1,
+  "templates": {
+    "bambu-a1": {
+      "bindings": {
+        "bed": "bed_temper",
+        "bedTarget": "bed_target_temper",
+        "hotendFan": "heatbreak_fan_speed",
+        "layer": "layer_num",
+        "layers": "total_layer_num",
+        "minutes": "mc_remaining_time",
+        "nozzle": "nozzle_temper",
+        "nozzleTarget": "nozzle_target_temper",
+        "partFan": "cooling_fan_speed",
+        "progress": "mc_percent",
+        "speed": "spd_mag",
+        "speedMode": "spd_lvl"
+      },
+      "discovery": {
+        "method": "bambu",
+        "models": [
+          "N2S",
+          "A1",
+          "Bambu Lab A1"
+        ]
+      },
+      "driver": "bambu",
+      "model": "A1",
+      "name": "Bambu Lab A1",
+      "options": {
+        "amsEnvironment": false,
+        "auxFans": false,
+        "camera": "tls-jpeg",
+        "chamber": false,
+        "external": "tracked",
+        "feeder": "ams-lite",
+        "files": "ftps",
+        "frame": "open",
+        "remaining": false,
+        "tools": "single"
+      },
+      "panels": [
+        "camera",
+        "temperature",
+        "materials"
+      ],
+      "schemaVersion": 2
+    },
+    "bambu-x2d": {
+      "bindings": {
+        "bed": "bed_temper",
+        "bedTarget": "bed_target_temper",
+        "hotendFan": "heatbreak_fan_speed",
+        "layer": "layer_num",
+        "layers": "total_layer_num",
+        "minutes": "mc_remaining_time",
+        "nozzle": "nozzle_temper",
+        "nozzleTarget": "nozzle_target_temper",
+        "partFan": "cooling_fan_speed",
+        "progress": "mc_percent",
+        "speed": "spd_mag",
+        "speedMode": "spd_lvl"
+      },
+      "discovery": {
+        "method": "bambu",
+        "models": [
+          "N6",
+          "X2D",
+          "Bambu Lab X2D"
+        ]
+      },
+      "driver": "bambu",
+      "model": "X2D",
+      "name": "Bambu Lab X2D",
+      "options": {
+        "amsEnvironment": true,
+        "auxFans": true,
+        "camera": "rtsps",
+        "chamber": true,
+        "external": "manual",
+        "feeder": "ams",
+        "files": "internal",
+        "frame": "enclosed",
+        "remaining": true,
+        "tools": "dual"
+      },
+      "panels": [
+        "camera",
+        "temperature",
+        "materials"
+      ],
+      "schemaVersion": 2
+    },
+    "makera-cnc": {
+      "discovery": {
+        "method": "udp-status",
+        "namePrefix": ""
+      },
+      "driver": "udp-status",
+      "model": "Makera CNC",
+      "name": "Makera CNC",
+      "options": {
+        "addressColumn": 2,
+        "columns": 5,
+        "nameColumn": 1,
+        "portColumn": 3,
+        "statusColumn": 5,
+        "timeout": 10
+      },
+      "panels": [],
+      "schemaVersion": 2
+    },
+    "princiao-smart-2-pro": {
+      "discovery": {
+        "method": "ipp",
+        "models": [
+          "Princiao Smart 2 Pro",
+          "Smart 2 Pro"
+        ]
+      },
+      "driver": "ipp",
+      "model": "Smart 2 Pro",
+      "name": "Princiao Smart 2 Pro",
+      "options": {
+        "interval": 15,
+        "jobs": true,
+        "manufacturer": "Princiao",
+        "ribbon": true
+      },
+      "panels": [
+        "queue",
+        "media"
+      ],
+      "schemaVersion": 2
+    }
+  }
+}

@@ -1,6 +1,7 @@
 """Local, read-only protocol implementations. Never load code from a template."""
 
 import asyncio
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,7 +79,8 @@ DRIVERS = {
     "bambu": Driver(
         ("host", "serial", "code", "certificate_sha256"),
         lambda row, spec, home, lan: Printer(
-            row, home / "printer.cer", compile_template(spec)
+            row, Path(__file__).with_name("printer.cer") if os.name == "nt" else home / "printer.cer",
+            compile_template(spec)
         ),
         inspect_bambu,
         demo_bambu,

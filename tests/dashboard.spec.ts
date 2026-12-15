@@ -131,7 +131,9 @@ test("capability-specific details", async ({ page }) => {
 test("loopback device editor", async ({ page }) => {
   await page.goto("http://127.0.0.1:18185/");
   await page.getByRole("button", { name: "添加设备" }).click();
-  await page.locator("select").selectOption("Makera CNC");
+  await page
+    .getByRole("combobox", { name: "设备模板" })
+    .selectOption("Makera CNC");
   await expect(page.locator("input[type=password]")).toHaveCount(0);
   await page.getByLabel("设备名称").fill("Mill");
   await page.getByLabel("IP 地址").fill("192.168.1.124");
@@ -152,21 +154,26 @@ for (const width of [320, 390, 1440]) {
   test("dashboard settings " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "设置", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "设备列表" })).toBeVisible();
+    await page.getByRole("button", { name: "选项", exact: true }).click();
+    await expect(
+      page.getByRole("region", { name: "网络拓扑图" }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "添加设备" }).click();
-    await page.locator("select").selectOption("Makera CNC");
+    await page
+      .getByRole("combobox", { name: "设备模板" })
+      .selectOption("Makera CNC");
     await page.getByLabel("设备名称").fill("Lab mill");
     await page.getByLabel("IP 地址").fill("192.168.1.119");
     await page.getByText("保存配置").click();
     await expect(page.getByText("已保存")).toBeVisible();
     await page.reload();
     const saved = page
-      .getByRole("tabpanel", { name: "设备管理" })
+      .getByRole("tabpanel", { name: "网络拓扑" })
       .getByRole("button", { name: "Lab mill" });
     await expect(saved).toBeVisible();
-    if (width <= 740) await saved.click();
-    else await expect(page.locator("#list-cnc")).toContainText("Lab mill");
+    if (width > 740)
+      await expect(page.locator("#list-cnc")).toContainText("Lab mill");
+    await saved.click();
     expect(
       await page.evaluate(() => document.body.scrollWidth),
     ).toBeLessThanOrEqual(width);
@@ -189,9 +196,11 @@ test("read-only settings expose health without admin controls", async ({
     r.fulfill({ json: { manage: false } }),
   );
   await page.goto("/#settings");
+  await page.locator(".map-host").click();
   await expect(page.locator(".resources")).toBeVisible();
   await expect(page.getByText("局域网地址")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "设置" })).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "选项" })).toHaveCount(1);
   await expect(page.locator("form")).toHaveCount(0);
   await page.getByRole("radio", { name: "深色" }).check();
   await expect(page.locator(".shell")).toHaveClass(/dark/);

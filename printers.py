@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import socket
 import ssl
 import time
 from threading import Lock
@@ -45,6 +46,10 @@ def nozzle_sources(extruder):
         key = (unit, slot)
         sources[key] = index + 1 if key not in sources else None
     return sources
+
+
+def external_label(slot):
+    return f"外置 {slot - 253}"
 
 
 def trays(ams, external, model, extruder=None):
@@ -95,9 +100,12 @@ def trays(ams, external, model, extruder=None):
             result.append(item)
     for index, tray in enumerate(external):
         if tray and (tray.get("tray_type") or tray.get("tray_info_idx")):
+            slot = integer(tray.get("id"), 255)
+            label = (external_label(slot) if supports(model, "dual") and slot in (254, 255)
+                     else f"外置 {index + 1}")
             item = material(
                 tray,
-                f"外置 {index + 1}",
+                label,
                 str(ams.get("tray_now")) == "254"
                 and str(tray.get("id", 254)) == "254",
             )
@@ -244,6 +252,28 @@ class Printer:
         c.on_disconnect = self.disconnect
         c.on_message = self.receive
         c.on_subscribe = self.subscribed
+
+    def enrollment_pin(self):
+        """Probe only during enrollment. Never send MQTT credentials on this socket."""
+        if self.client.pin:
+            return None
+        context = ssl.create_default_context(cafile=str(self.ca))
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
+
+        def handshake():
+            with socket.create_connection((self.host, 8883), timeout=5) as sock:
+                with context.wrap_socket(sock, server_hostname=self.client.serial) as tls:
+                    return hashlib.sha256(tls.getpeercert(True)).hexdigest()
+
+        try:
+            handshake()
+        except ssl.SSLCertVerificationError as exc:
+            if exc.verify_code != 92:  # X509_V_ERR_CA_CERT_MISSING_KEY_USAGE
+                raise
+            # Keep trusted roots and hostname verification. Never modify MQTT's context.
+            context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+            return handshake()
+        return None
 
     def start(self):
         self.client.connect_async(self.host, 8883, 30)

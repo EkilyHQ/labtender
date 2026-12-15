@@ -2,13 +2,16 @@
 
 import os
 import socket
+import mesh
+import software_update
 import uvicorn
 
-from app import app, config, demo, printers, home, can_manage, identity, directory, history
-from admin import management
+from app import app, config, demo, printers, home, can_manage, identity, directory, history, room
+from app import mcp, healthy
+from admin import management, persist
 
 
-def main():
+def main(on_server=None):
     port = int(os.environ.get("LABTENDER_ADMIN_PORT", "8081"))
     public = int(os.environ.get("LABTENDER_PORT", "8080"))
     if public == port:
@@ -25,6 +28,7 @@ def main():
         identity=identity,
         directory=directory,
         history=history,
+        room=room,
     )
 
     app.state.recovery = admin.state.recovery
@@ -32,7 +36,19 @@ def main():
 
     app.state.management = admin
 
+    platform = None if demo or (port, public) != (8081, 8080) else software_update.installed_platform(app.version)
+    updates = app.state.updates = software_update.Updates(
+        app.version, platform, home, persist, lambda: software_update.busy(admin.state, mcp, healthy),
+        private=port,
+    )
+    updates.install(admin)
+
     async def route(scope, receive, send):
+        return await updates.dispatch(scope, receive, send, dispatch)
+
+    async def dispatch(scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith(mesh.PREFIX + "/"):
+            return await room.incoming(scope, receive, send, app, admin)
         is_admin = scope["type"] == "http" and (
             scope["server"] == ("127.0.0.1", port)
             or scope["path"].startswith("/manage/")
@@ -44,7 +60,7 @@ def main():
             (dashboard, ("127.0.0.1" if demo else "0.0.0.0", public)),
             (private, ("127.0.0.1", port)),
         ]:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR, 1)
             sock.bind(addr)
         server = uvicorn.Server(
             uvicorn.Config(
@@ -56,6 +72,8 @@ def main():
             )
         )
         app.state.stopping = lambda: server.should_exit
+        if on_server:
+            on_server(server)
         server.run(sockets=[dashboard, private])
 
 

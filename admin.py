@@ -6,21 +6,30 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import tempfile
 import uuid
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import bed_check
+import file_folders
+import shared_files
 import nodes
+import mesh
 import reprint
+import template_catalog
+import windows_host
+from lan_discovery import Nearby
 from branding import DEFAULT, changed
 from device_adapters import DRIVERS, adapter, bind
 from device_templates import (
-    BUILTINS,
+    CUSTOM_ID,
+    catalog,
     LEGACY,
     MAX_TEMPLATES,
     TemplateError,
@@ -41,15 +50,16 @@ from recovery import AddressRecovery, learned
 
 
 def persist(path, config):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        name = Path(temp.name)
-        try:
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    name = Path(temp.name)
+    try:
+        with temp:
             temp.write(json.dumps(config, indent=2, ensure_ascii=False).encode())
             temp.flush()
             os.fsync(temp.fileno())
-            os.replace(name, path)
-        finally:
-            name.unlink(missing_ok=True)
+        os.replace(name, path)
+    finally:
+        name.unlink(missing_ok=True)
 
 
 def validate(data, existing, network, templates):
@@ -151,18 +161,47 @@ def management(
     identity=None,
     directory=None,
     history=None,
+    room=None,
 ):
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    if room is not None:
+        room.install(admin)
     lock = asyncio.Lock()
     version = edit_version = uuid.uuid4().hex
     templates = prepare(config)
+    retired = set(template_catalog.retained(config))
+
+    def active_templates():
+        return {k: v for k, v in templates.items() if k not in retired}
+
+    def update_catalog(changes):
+        nonlocal version, retired
+        if not demo:
+            path = home / "config.json"
+            if path.exists():
+                saved = json.loads(path.read_bytes())
+                prepare(saved)
+                if saved != config:
+                    raise OSError("Configuration modified outside the management service")
+            persist(path, config | changes)
+        config.update(changes)
+        if "retainedTemplates" in changes:
+            templates.clear()
+            templates.update(catalog(config))
+            retired = set(template_catalog.retained(config))
+            # A source update only changes future choices. No running adapter is rebound.
+        version = uuid.uuid4().hex
+
+    updates = admin.state.template_updates = template_catalog.Updates(
+        config, lock, update_catalog, room
+    )
 
     def save_discovered(rows, moved):
         nonlocal version
         if not demo:
             path = home / "config.json"
             if path.exists():
-                saved = json.loads(path.read_text())
+                saved = json.loads(path.read_bytes())
                 prepare(saved)
                 if saved != config:
                     raise OSError("Configuration modified outside the management service")
@@ -179,6 +218,10 @@ def management(
 
     @admin.middleware("http")
     async def authorized(req: Request, call_next):
+        if mesh.TUNNEL in req.scope:
+            if not req.scope[mesh.TUNNEL]() or not mesh.permitted(req.method, req.url.path):
+                return Response(status_code=403)
+            return await call_next(req)
         host = req.headers.get("host")
         if tuple(req.scope["server"]) == ("127.0.0.1", port):
             if req.client.host != "127.0.0.1" or host not in (
@@ -192,7 +235,7 @@ def management(
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
-                "application/octet-stream" if req.url.path == "/manage/jobs/upload" else "application/json"
+                "application/octet-stream" if req.url.path.endswith("/manage/jobs/upload") else "application/json"
             )
         ):
             return Response(status_code=403)
@@ -208,11 +251,25 @@ def management(
     def mark():
         return FileResponse("dist/mark.svg")
 
+    @admin.post("/manage/files/folders")
+    async def organize_files(req: Request):
+        if demo or history is None:
+            raise HTTPException(403, "当前看板不支持整理文件")
+        data = await mesh.settings_body(req, limit=40 * 1024)
+        try:
+            return await asyncio.to_thread(file_folders.change, history, data)
+        except sqlite3.Error:
+            raise HTTPException(503, "暂时无法保存文件夹，请稍后重试") from None
+
     @admin.get("/manage/nodes")
     async def node_records():
         if directory is None:
             raise HTTPException(503)
-        return directory(private=True)
+        result = directory(private=True)
+        if room is None:
+            return result
+        return [row | {"sharing": room.topology()} if row.get("local") else row
+                for row in result]
 
     @admin.post("/manage/node")
     async def edit_node(req: Request):
@@ -275,6 +332,23 @@ def management(
             except OSError:
                 raise HTTPException(503, "保存失败，原外观已保留") from None
 
+    def list_templates():
+        names = {k: v["name"] for k, v in template_catalog.subscriptions(config).items()}
+        latest = {k.split("@")[0]: k for k in active_templates()}
+        used = {d.get("templateId") for d in config["devices"]}
+        for key, spec in templates.items():
+            if key in retired and key not in used:
+                continue
+            sid = key.split(":")[0]
+            yield dict(
+                id=key,
+                builtin=not CUSTOM_ID.fullmatch(key),
+                retired=key in retired,
+                source=names.get(sid),
+                replacement=latest.get(key.split("@")[0]) if key in retired else None,
+                definition=spec,
+            )
+
     @admin.get("/manage/devices")
     async def records():
         live = {p.info["id"]: p.snapshot() for p in printers}
@@ -310,12 +384,62 @@ def management(
             version=version,
             editVersion=edit_version,
             demo=demo,
+            windows=bool(config.get("local_only")),
             profiles=[p.describe(DRIVERS[p.driver].inputs) for p in PROTOCOLS.values()],
-            templates=[
-                dict(id=key, builtin=key in BUILTINS, definition=spec)
-                for key, spec in templates.items()
-            ],
+            templateUpdates=updates.status(),
+            templates=list(list_templates()),
         )
+
+    @admin.get(mesh.TEMPLATES)
+    async def shared_templates(req: Request):
+        # A LAN browser cannot read a private library by guessing the route.
+        if mesh.TUNNEL not in req.scope or not req.scope[mesh.TUNNEL]() or demo:
+            raise HTTPException(403)
+        shared = config.get("publishedTemplates")
+        if not shared:
+            raise HTTPException(404)
+        return template_catalog.validate(shared, studio=True)
+
+    @admin.post("/manage/template-updates")
+    async def template_updates(req: Request):
+        data = await mesh.settings_body(req, limit=8192)
+        expected = data.pop("version", None)
+        if expected != version:
+            raise HTTPException(409, "模板已更新，请重新加载")
+        action = data.pop("action", None)
+        if demo:
+            raise HTTPException(400, "模拟模式不连接模板库")
+        try:
+            if action is None and set(data) == {"automatic"} and type(data["automatic"]) is bool:
+                async with lock:
+                    update_catalog({"autoTemplates": data["automatic"]})
+            elif action is None and not data:
+                await updates.check()
+            elif action == "subscribe" and set(data) in ({"name", "url"}, {"name", "peer"}):
+                await updates.subscribe(data)
+            elif (
+                action in ("check", "remove")
+                and set(data) == {"id"}
+                and isinstance(data["id"], str)
+            ):
+                if action == "check":
+                    await updates.check(data["id"])
+                else:
+                    await updates.remove(data["id"])
+            elif action == "publish" and set(data) == {"ids"}:
+                async with lock:
+                    if expected != version:
+                        raise HTTPException(409, "模板已更新，请重新加载")
+                    update_catalog(
+                        {"publishedTemplates": template_catalog.publish(config, data["ids"])}
+                    )
+            else:
+                raise HTTPException(400, "请检查更新设置")
+        except TemplateError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (ValueError, TypeError, KeyError, RecursionError, httpx.HTTPError, OSError):
+            raise HTTPException(503, "无法读取或保存模板库，请检查地址或配对状态") from None
+        return updates.status()
 
     @admin.post("/manage/templates/{action}")
     async def template_action(action: str, req: Request):
@@ -350,7 +474,7 @@ def management(
                             json.loads(data["sample"]), spec["metrics"]
                         )
                     return response
-                if key in BUILTINS:
+                if key in templates and not CUSTOM_ID.fullmatch(key):
                     raise HTTPException(403, "内置模板只读，可复制为新模板")
                 if key is not None and key not in templates:
                     raise HTTPException(404, "模板不存在")
@@ -407,6 +531,9 @@ def management(
     photos = bed_check.Photos(None if demo else home, config)
     admin.state.bed_sampler = bed_check.Sampler(photos, printers, lock)
     reprint.register(admin, printers, history, lock, demo, photos)
+    if not demo and room is not None and history is not None and home is not None:
+        room.files = shared_files.Library(home, room, history, admin.state.reprints)
+        room.files.install(admin)
 
     async def control(req: Request, label: str, send, *, speed=False):
         try:
@@ -452,6 +579,17 @@ def management(
     async def print_speed(req: Request):
         return await control(req, "打印速度", Printer.set_speed, speed=True)
 
+    nearby = Nearby()
+
+    @admin.post("/manage/discover")
+    async def discover_devices(req: Request):
+        data = await mesh.settings_body(req)
+        if data.keys() - {"refresh"} or type(data.get("refresh", False)) is not bool:
+            raise HTTPException(400, "发现请求格式有误")
+        if demo:
+            return dict(devices=[], scanning=False, unavailable=[])
+        return await nearby.search(config, active_templates(), data.get("refresh", False))
+
     @admin.post("/manage/{action}")
     async def change(action: str, req: Request):
         nonlocal version, edit_version
@@ -460,6 +598,7 @@ def management(
         if lock.locked():
             raise HTTPException(409, "正在处理另一项操作，请稍后重试")
         async with lock:
+            network, iface = config.get("lan"), config.get("interface")
             try:
                 data = await req.json()
                 if not isinstance(data, dict):
@@ -482,7 +621,13 @@ def management(
                     row = old | dict(host=data["host"], previous_host=old["host"],
                                      broadcast_name=previous.broadcast_name or old["name"])
                 elif action in ("save", "test"):
-                    row = validate(data, old, config["lan"], templates)
+                    if config.get("local_only"):
+                        iface, network = windows_host.select_lan(data.get("host") or (old or {}).get("host"))
+                        if any(d is not old for d in rows) and network != config["lan"]:
+                            raise HTTPException(400, "请使用已配置的设备网段")
+                    if data.get("templateId") in retired and (not old or old["templateId"] != data["templateId"]):
+                        raise HTTPException(409, "该模板已有新版，请重新选择")
+                    row = validate(data, old, network, templates)
                     if old and row["host"] != old["host"]:
                         row.pop("previous_host", None)
                     if any(
@@ -532,7 +677,19 @@ def management(
                     if demo:
                         report = driver.simulate(row, spec)
                     else:
-                        candidate = adapter(row, spec, home, config["lan"], config.get("interface"))
+                        candidate = adapter(row, spec, home, network, iface)
+                        if not old and spec["driver"] == "bambu" and not row.get("certificate_sha256"):
+                            try:
+                                pin = await asyncio.to_thread(candidate.enrollment_pin)
+                            except ssl.SSLCertVerificationError:
+                                raise HTTPException(422, "证书验证失败，请核对打印机序列号和 IP 地址") from None
+                            except OSError:
+                                raise HTTPException(503, "无法建立安全连接，请检查打印机地址和局域网连接") from None
+                            if pin:
+                                return JSONResponse({
+                                    "detail": "请核对打印机序列号",
+                                    "certificateCandidate": pin,
+                                }, status_code=409)
                         candidate.start()
                         report = await driver.inspect(candidate, action == "test")
                     if action == "test":
@@ -576,7 +733,13 @@ def management(
                         except (OSError, sqlite3.Error):
                             raise HTTPException(503, "无法一并移除清床照片和设备配置") from None
                     else:
-                        persist(home / "config.json", config | dict(devices=updated))
+                        saved = config | dict(devices=updated)
+                        if config.get("local_only"):
+                            saved.update(lan=network, interface=iface)
+                        persist(home / "config.json", saved)
+                        if config.get("local_only"):
+                            config.update(lan=network, interface=iface)
+                            recovery.lan = ipaddress.ip_network(network)
                 config["devices"] = updated
                 version = edit_version = uuid.uuid4().hex
                 if previous and (candidate or not row["enabled"]):

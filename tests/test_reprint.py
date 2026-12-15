@@ -437,6 +437,40 @@ class ArchiveVerification(unittest.TestCase):
             with self.assertRaises(ValueError):
                 jobs.upload_copy(printer, obj)
 
+    def test_remaining_is_display_only_and_requires_supported_readings(self):
+        p = fake_printer("X2D")
+        plan = reprint.slice_plan(archive(dual=True))
+        ams = p.data["ams"]
+        tray = ams["ams"][0]["tray"][0]
+        tray["remain"] = 67
+        p.data["vir_slot"][0]["remain"] = 100
+        rows, _, stamp = reprint.inspect(p, plan)
+        self.assertNotIn("remaining", rows[0]["choices"][0])
+        ams["tray_is_bbl_bits"] = "1"
+        for value in (67, 0, 100, -1):
+            tray["remain"] = value
+            rows, _, current = reprint.inspect(p, plan)
+            self.assertEqual(stamp, current)
+            self.assertEqual(rows[0]["choices"][0].get("remaining"), value if value >= 0 else None)
+            self.assertNotIn("remaining", rows[1]["choices"][0])
+
+    def test_cross_nozzle_colors_are_explained_but_never_offered(self):
+        p = fake_printer("X2D")
+        plan = reprint.slice_plan(archive(dual=True))
+        external = p.data["vir_slot"][0]
+        self.assertEqual(reprint.normalize(p.data, "X2D")["materials"][-1]["label"], "外置 2")
+        ams = p.data["ams"]["ams"][0]["tray"][0]
+        ams["tray_color"], external["tray_color"] = external["tray_color"], ams["tray_color"]
+        rows, _, _ = reprint.inspect(p, plan)
+        self.assertEqual([r["suggested"] for r in rows], [None, None])
+        self.assertEqual([r["otherNozzle"]["number"] for r in rows], [1, 2])
+        self.assertEqual([s["id"] for s in rows[1]["choices"]], [255])
+        self.assertNotIn(255, [s["id"] for s in rows[0]["choices"]])
+        p.data["vt_tray"] = p.data.pop("vir_slot")[0]
+        self.assertEqual(reprint.inspect(p, plan)[0][1]["choices"], [])
+        p.data["device"]["extruder"] = dict(info=[dict(id=0, snow=0xFF00, info=2)])
+        self.assertEqual(reprint.inspect(p, plan)[0][1]["choices"], rows[1]["choices"])
+
     def test_internal_both_physical_tools_and_exact_file(self):
         p = fake_printer("X2D")
         obj = archive(dual=True)

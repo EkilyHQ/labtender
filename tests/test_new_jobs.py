@@ -111,6 +111,66 @@ class UploadAPI(unittest.TestCase):
         self.assertEqual(info["plates"], [2])
         return dict(upload=info["upload"], plate=2, device=device)
 
+    def test_upload_preview_is_plate_bound_sanitized_and_not_a_ticket(self):
+        key = self.document(header="; PRIVATE_GCODE\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG1 X2 Y1 E1")
+        doc = self.client.app.state.job_uploads.get(key["upload"], self.p)
+        url = "/manage/jobs/paths"
+        self.assertEqual(self.client.post(url, json=key).status_code, 403)
+        self.assertEqual(self.post(url, key | {"device": "dual"}).status_code, 409)
+        self.assertEqual(self.post(url, key | {"plate": 1}).status_code, 400)
+        self.assertEqual(self.post(url, key | {"plate": True}).status_code, 400)
+        with patch.object(self.history.paths, "read", side_effect=AssertionError("persistent cache")):
+            plan = self.post(self.prepare, key).json()
+            info = plan["preview"]
+            self.assertEqual(info["sha256"], doc.sha256)
+            self.assertEqual(info["plate"], 2)
+            self.assertEqual(info["slice"], doc.slices[2])
+            self.assertNotIn(key["upload"], json.dumps(info))
+            response = self.post(url, key)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-encoding"], "gzip")
+            self.assertIn(b"L\nZ0.2\nG1 X2 Y1 E1", response.content)
+            self.assertNotIn(b"PRIVATE", response.content)
+        self.assertFalse(self.history.paths.path.exists())
+        self.assertEqual(self.history.print_queues(["test"]), {})
+        self.post("/manage/jobs/discard", {"upload": key["upload"]})
+        self.assertEqual(self.post(url, key).status_code, 409)
+        self.p.client.publish.assert_not_called()
+
+    def test_temporary_and_queue_download_expire_without_touching_prints(self):
+        job = self.document()
+        doc = self.client.app.state.job_uploads.get(job["upload"], self.p)
+        url = f"/manage/files/staged/{doc.sha256}/download"
+        self.assertEqual(self.client.get(url, headers={"host": "wrong"}).status_code, 403)
+        self.assertEqual(self.client.get(url).content, doc.data)
+        self.assertEqual(self.client.get(url.replace(doc.sha256, job["upload"])).status_code, 404)
+        self.assertEqual(self.post(self.queue, job | {"revision": 0}).status_code, 200)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        queue = "/manage/files/queue/test/1/download"
+        response = self.client.get(queue)
+        self.assertEqual(response.content, doc.data)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertIn(quote("底座.gcode.3mf"), response.headers["content-disposition"])
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(self.client.get(queue.replace("test", "dual")).status_code, 404)
+        self.assertEqual(self.post(self.queue, dict(device="test", revision=1, entry=1)).status_code, 200)
+        self.assertEqual(self.client.get(queue).status_code, 404)
+        self.p.client.publish.assert_not_called()
+
+    def test_live_original_requires_exact_active_cached_job(self):
+        obj = archive()
+        job = self.p.job
+        job.archive = obj
+        key = "b" * 24
+        with patch.object(job, "current", side_effect=lambda printer, token: token == key), \
+                patch.object(job, "load", side_effect=AssertionError("no fetch")):
+            url = f"/manage/files/job/test/{key}/download"
+            self.assertEqual(self.client.get(url).content, obj.buf.getvalue())
+            self.assertEqual(self.client.get(url.replace(key, "d" * 24)).status_code, 404)
+            job.archive = None
+            self.assertEqual(self.client.get(url).status_code, 404)
+        self.p.client.publish.assert_not_called()
+
     def test_management_demo_paths_size_limits(self):
         data = sliced()
         for patch_headers in ({"origin": "http://untrusted"}, {"x-labtender":"no"}, {"content-type":"application/json"}):

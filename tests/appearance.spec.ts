@@ -12,7 +12,7 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(page.locator(".sidebar-status")).toHaveCount(0);
   await expect(page.locator("main .pi-status")).toHaveCount(0);
   await expect(mobile.locator(".pi-status:visible")).toHaveCount(0);
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "选项", exact: true }).click();
   await page.getByRole("tab", { name: "看板外观" }).click();
   const file = page
     .getByRole("tabpanel", { name: "看板外观" })
@@ -30,7 +30,7 @@ test("local logo and text sync across views and can be restored", async ({
   await expect(mobile.locator(".mobile span")).toHaveText("测试实验室", {
     timeout: 7000,
   });
-  await expect(page).toHaveTitle("测试实验室 · 设置");
+  await expect(page).toHaveTitle("测试实验室 · 选项");
   await expect(mobile).toHaveTitle("测试实验室 · 总览");
   await page.reload();
   await page.getByRole("tab", { name: "看板外观" }).click();
@@ -126,10 +126,10 @@ test("mobile settings and appearance tab fit at the start of both transitions", 
     content:
       'main > .content, [role="tabpanel"] { animation-play-state: paused !important; }',
   });
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "选项", exact: true }).click();
   await page.getByRole("tab", { name: "看板外观" }).click();
   await expect(page.getByRole("radiogroup")).toBeVisible();
-  for (const panel of ["main > .content", "#panel-3"]) {
+  for (const panel of ["main > .content", "#panel-1"]) {
     await expect(page.locator(panel)).toHaveCSS(
       "animation-play-state",
       "paused",
@@ -215,7 +215,7 @@ test("browser title tracks the displayed brand and page", async ({ page }) => {
     ["materials", "耗材库"],
     ["type/3d", "3D 打印机总览"],
     ["a1", "Bambu Lab A1"],
-    ["settings", "设置"],
+    ["settings", "选项"],
   ]) {
     await page.evaluate((hash) => {
       location.hash = hash;

@@ -10,9 +10,10 @@ import {
   status,
   jobUrl,
 } from "./devices";
+import { jobDownload } from "./taskDetails";
 import TaskDialog from "./TaskDialog.vue";
 import JobPreview from "./JobPreview.vue";
-const props = defineProps<{ device: Device; eta: string }>();
+const props = defineProps<{ device: Device; eta: string; manage: boolean }>();
 defineEmits<{ close: [] }>();
 const title = computed(() =>
   props.device.calibration ? "自动校准" : props.device.task || "暂无任务信息",
@@ -54,6 +55,7 @@ const facts = computed<[string, string][]>(() => {
     <JobPreview
       v-if="device.jobId && !device.calibration"
       :base="jobUrl(device)"
+      :download="manage ? jobDownload(device.id, device.jobId) : undefined"
       :layer="device.layer"
     />
     <p v-else-if="!device.calibration" class="muted">当前任务暂无可用切片</p>

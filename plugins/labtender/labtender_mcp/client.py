@@ -220,7 +220,10 @@ class Endpoint:
             hints = spec.get("annotations", {})
             if self.mode == "read" and hints.get("readOnlyHint") is not True:
                 raise JobError("看板工具权限与本机选择不符")
-            if self.mode != "print" and (name == "start_job" or hints.get("destructiveHint")):
+            queue_edit = self.mode == "queue" and name in {
+                "remove_queue_item", "reorder_queue", "replace_queue_item", "move_queue_item"
+            }
+            if self.mode != "print" and (name == "start_job" or (hints.get("destructiveHint") and not queue_edit)):
                 raise JobError("看板工具权限与本机选择不符")
             catalog[name] = spec
         if "list_devices" not in catalog:

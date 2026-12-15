@@ -204,7 +204,7 @@ class Inventory:
         self.blocked = False
         if path and path.exists():
             try:
-                entries = json.loads(path.read_text())
+                entries = json.loads(path.read_bytes())
                 self.rows = {r["id"]: r for r in entries}
             except (OSError, ValueError, TypeError, KeyError):
                 self.error = "无法读取历史记录，原文件已保留"
@@ -314,7 +314,7 @@ class Inventory:
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", dir=self.path.parent, prefix=".materials-", delete=False
+                mode="w", encoding="utf-8", dir=self.path.parent, prefix=".materials-", delete=False
             ) as f:
                 tmp = f.name
                 json.dump(

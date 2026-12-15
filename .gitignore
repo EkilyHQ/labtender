@@ -17,3 +17,5 @@ node.json
 /connection.json
 /venv/
 /releases/
+
+/mesh.json

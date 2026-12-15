@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   ref,
+  shallowRef,
   watch,
   onMounted,
   onBeforeUnmount,
@@ -8,6 +9,7 @@ import {
   computed,
 } from "vue";
 import {
+  ArrowDownToLine,
   Pause,
   ZoomIn,
   ZoomOut,
@@ -16,37 +18,43 @@ import {
   Minimize,
 } from "lucide-vue-next";
 import { cachedPlot, plotKey, savePlot, type Plot } from "./toolpathCache";
-import type { SliceInfo } from "./fileLibrary";
+import {
+  initialView,
+  extrusionRenderer,
+  plateView,
+  renderPaths,
+  colorRuns,
+  layerTrack,
+  frameBed,
+  surface,
+  plateName,
+} from "./plateView";
+import type { PreviewInfo as Info } from "./fileLibrary";
+import { uploadPaths, type UploadPreview } from "./jobUpload";
+import FileDownload from "./FileDownload.vue";
 const props = defineProps<{
-  base: string;
+  base: string | UploadPreview;
+  download?: string;
   layer: number | null;
   archived?: boolean;
   queued?: boolean;
   hideMeta?: boolean;
 }>();
 const label = computed(() =>
-  props.queued ? "排队切片" : props.archived ? "归档切片" : "当前切片",
+  typeof props.base !== "string"
+    ? "上传切片"
+    : props.base.startsWith("/manage/files/library/")
+      ? "文件预览"
+      : props.queued
+        ? "排队切片"
+        : props.archived
+          ? "归档切片"
+          : "当前切片",
 );
-type Info = {
-  slice?: SliceInfo;
-  sha256?: string;
-  pathVersion?: number;
-  filename: string;
-  plate: number;
-  size: number;
-  cover?: boolean;
-  top: boolean;
-  paths: boolean;
-  pauseLayers?: number[];
-  grams?: number;
-  seconds?: number;
-  filaments?: { type: string; grams: number; color?: string | null }[];
-};
 const emit = defineEmits<{ loaded: [info: Info] }>();
 const info = ref<Info>();
-const mode = ref("cover"),
-  error = ref(""),
-  zoom = ref(1),
+const error = ref(""),
+  view = ref(initialView()),
   current = ref(1),
   total = ref(0),
   single = ref(false),
@@ -57,51 +65,145 @@ const pauses = computed(() =>
   ),
 );
 const canvas = ref<HTMLCanvasElement>(),
+  bed = ref<HTMLCanvasElement>(),
   box = ref<HTMLDivElement>();
+const previewFailure = ref(""),
+  imageFailed = ref(false);
+const picture = computed(() =>
+  typeof props.base !== "string"
+    ? props.base.image
+    : info.value?.cover !== false
+      ? props.base + "/cover"
+      : info.value?.top
+        ? props.base + "/top"
+        : null,
+);
+const plate = computed(
+  () => info.value?.slice?.bed || plateName(info.value?.bedType),
+);
+const board = computed(() => {
+  const item = info.value;
+  if (
+    !item?.bedBounds ||
+    !/^Bambu Lab (A1|X2D)$/i.test(item.printerModel || "")
+  )
+    return;
+  const [x, y, x1, y1] = item.bedBounds;
+  if (x === 0 && y === 0 && x1 === 256 && y1 === 256)
+    return surface(item.bedType);
+});
+const top = computed(
+  () => view.value.angle === 0 && view.value.tilt === Math.PI / 2,
+);
+
 const materials = computed(() =>
   Array.from(new Set(info.value?.filaments?.map((x) => x.type))).join(" / "),
 );
-let angle = -0.3,
-  tilt = 0.96,
-  frame = 0,
-  worker: Worker | undefined,
-  drag: number[] | undefined;
+let frame = 0,
+  worker: Worker | undefined;
 let plot: Plot | undefined;
+let renderer: ReturnType<typeof extrusionRenderer>;
+let passes: ReturnType<typeof colorRuns> = [];
+const track = shallowRef<ReturnType<typeof layerTrack>>();
+const dragging = ref(false);
+function hideTip() {
+  dragging.value = false;
+}
+const position = computed(() =>
+  total.value > 1 ? (current.value - 1) / (total.value - 1) : 0.5,
+);
+const tints = computed(() =>
+  (track.value?.layerTools[current.value - 1] ?? []).map((id) => {
+    const item =
+      used.value.find((f) => f.id === id + 1) ??
+      (used.value.length === 1 ? used.value[0] : undefined);
+    const spec = info.value?.slice?.filaments?.find(
+      (f) => f.id === (item?.id ?? id + 1),
+    );
+    const hex =
+      item?.color?.slice(0, 7).toUpperCase() ??
+      (spec?.color ? "#" + spec.color : null);
+    const name =
+      spec?.color?.toUpperCase() === hex?.slice(1)
+        ? spec?.colorName
+        : undefined;
+    const material = spec?.materialName || spec?.type || item?.type;
+    return {
+      id,
+      hex,
+      name: [name || hex || "颜色未知", material].filter(Boolean).join(" · "),
+    };
+  }),
+);
+
 const controller = new AbortController();
 const signal = controller.signal;
 let reading = false;
-const tooLargeMessage = "路径超过 200 万条线段，请切换到模型图或俯视图";
+const step = ref("");
+const percent = ref<number>();
+const rendered = ref(false);
+const loadingLabel = computed(() =>
+  info.value ? step.value : props.archived ? "正在读取归档…" : "正在加载切片…",
+);
+const tooLargeMessage = "路径超过 200 万条线段，无法显示 3D";
 async function load() {
   error.value = "";
   try {
-    const r = await fetch(props.base, { signal });
-    if (!r.ok) throw Error();
-    const data: Info = await r.json();
+    let data: Info;
+    if (typeof props.base === "string") {
+      const r = await fetch(props.base, { signal });
+      if (!r.ok) throw Error();
+      data = await r.json();
+    } else {
+      data = props.base.info;
+    }
     if (signal.aborted) return;
     info.value = data;
     emit("loaded", data);
-    if (data.cover === false && data.top) mode.value = "top";
+    if (data.paths) void readPlot();
+    else
+      previewFailure.value = data.cachedOnly
+        ? "仅缓存了缩略图"
+        : "切片未提供可用路径";
   } catch {
     if (!signal.aborted) error.value = label.value + "暂不可用";
   }
 }
-function reset() {
-  zoom.value = 1;
-  angle = -0.3;
-  tilt = 0.96;
-  schedule();
+function reset(overhead = false) {
+  view.value = initialView();
+  if (overhead) {
+    view.value.angle = 0;
+    view.value.tilt = Math.PI / 2;
+  }
 }
 const used = computed(
   () => info.value?.filaments?.filter((f) => f.grams > 0) ?? [],
 );
-async function select(next: string) {
-  mode.value = next;
-  error.value = "";
-  reset();
-  if (next !== "paths" || plot || reading) return;
+async function readPlot() {
+  if (plot || reading) return;
+  previewFailure.value = "";
   reading = true;
+  percent.value = undefined;
+  step.value = "正在检查浏览器缓存…";
   function show(data: Plot) {
+    step.value = "正在绘制 3D 预览…";
+    percent.value = undefined;
     plot = data;
+    renderer = extrusionRenderer(data);
+    const colors = new Map<number, string>();
+    for (const item of used.value) {
+      if (item.color && /^#[0-9a-f]{6}/i.test(item.color)) {
+        const color = item.color.slice(0, 7);
+        if (item.id) colors.set(item.id - 1, color);
+        if (used.value.length === 1) colors.set(-1, color);
+      }
+    }
+    for (const f of info.value?.slice?.filaments ?? []) {
+      if (!colors.has(f.id - 1) && f.color && /^[0-9a-f]{6}$/i.test(f.color))
+        colors.set(f.id - 1, "#" + f.color);
+    }
+    passes = colorRuns(data, colors);
+    track.value = layerTrack(data, colors);
     total.value = data.layers.length - 1;
     current.value = total.value;
     reading = false;
@@ -111,8 +213,7 @@ async function select(next: string) {
   function failed() {
     worker?.terminate();
     reading = false;
-    if (!signal.aborted && mode.value === "paths")
-      error.value = "无法生成逐层路径";
+    if (!signal.aborted) previewFailure.value = "无法生成三维预览";
   }
   try {
     const key = info.value && plotKey(info.value);
@@ -121,25 +222,42 @@ async function select(next: string) {
       if (signal.aborted) return;
       if (hit) return show(hit);
     }
-    const response = await fetch(props.base + "/paths", { signal });
+    step.value = "正在从看板读取打印路径…";
+    const response =
+      typeof props.base === "string"
+        ? await fetch(props.base + "/paths", { signal })
+        : await uploadPaths(props.base, signal);
+    if (response.status === 409 && typeof props.base !== "string") {
+      failed();
+      previewFailure.value = "暂存切片不可用，请重新选择文件";
+      return;
+    }
     if (!response.ok) throw Error();
+    step.value = "正在下载打印路径…";
     const source = await response.text();
     if (signal.aborted) return;
+    step.value = "浏览器正在解析打印路径…";
+    percent.value = 0;
     worker = new Worker(new URL("./toolpath.worker.ts", import.meta.url), {
       type: "module",
     });
     worker.onmessage = ({ data }) => {
+      if (signal.aborted) return;
+      if (typeof data?.percent === "number") {
+        percent.value = data.percent;
+        return;
+      }
       if (data === "too-large") {
         failed();
-        if (!signal.aborted && mode.value === "paths")
-          error.value = tooLargeMessage;
+        if (!signal.aborted) previewFailure.value = tooLargeMessage;
         return;
       }
       if (!data) {
         failed();
         return;
       }
-      if (key) void savePlot(key, data);
+      // Reuse an already cached archive but don't persist unconfirmed uploads.
+      if (key && typeof props.base === "string") void savePlot(key, data);
       show(data);
     };
     worker.onerror = failed;
@@ -154,72 +272,60 @@ function schedule() {
 }
 function draw() {
   const el = canvas.value;
-  if (!plot || !el || mode.value !== "paths" || !el.clientWidth) return;
-  const ctx = el.getContext("2d");
-  if (!ctx) return;
-  const { points: p, layers, minX, minY, maxX, maxY } = plot;
-  const ratio = Math.min(devicePixelRatio, 2);
-  const w = (el.width = Math.round(el.clientWidth * ratio)),
-    h = (el.height = Math.round(el.clientHeight * ratio));
-  const cx = (minX + maxX) / 2,
-    cy = (minY + maxY) / 2;
-  const ca = Math.cos(angle),
-    sa = Math.sin(angle),
-    ct = Math.cos(tilt),
-    st = Math.sin(tilt);
-  const sx = maxX - minX,
-    sy = maxY - minY,
-    sz = p[p.length - 1];
-  const scale =
-    0.88 *
-    zoom.value *
-    Math.min(
-      w / (Math.abs(sx * ca) + Math.abs(sy * sa) || 1),
-      h / ((Math.abs(sy * ca) + Math.abs(sx * sa)) * st + sz * ct || 1),
-    );
-  ctx.translate(w / 2, h / 2);
-  ctx.lineWidth = Math.max(0.8, Math.min(4, scale * 0.38));
-  const split = layers[current.value - 1],
-    end = layers[current.value];
-  for (const [start, stop, color] of [
-    [0, single.value ? 0 : split, "#4a9488"],
-    [split, end, "#bff594"],
-  ] as const) {
-    ctx.strokeStyle = color;
-    ctx.beginPath();
-    for (let k = start; k < stop; k += 3) {
-      const x = p[k] - cx,
-        y = p[k + 1] - cy;
-      const u = scale * (x * ca - y * sa),
-        v = -scale * ((x * sa + y * ca) * st + (p[k + 2] - sz / 2) * ct);
-      // Bound the canvas path size on dense plates.
-      if (k > start && (k - start) % (6 * 16384) === 0) {
-        ctx.stroke();
-        ctx.beginPath();
-      }
-      if (k % 6 === 0) ctx.moveTo(u, v);
-      else ctx.lineTo(u, v);
-    }
-    ctx.stroke();
-  }
+  if (!plot || !el || !bed.value || !el.clientWidth) return;
+  const bounds = info.value?.bedBounds;
+  const f = plateView(
+    bed.value,
+    plot,
+    frameBed(plot, bounds),
+    !!bounds,
+    view.value,
+    board.value,
+  );
+  renderPaths(el, plot, f, current.value, single.value, passes, renderer);
+  el.dataset.ready = "true";
+  rendered.value = true;
+}
+const pointers = new Map<number, PointerEvent>();
+function grab(e: PointerEvent) {
+  if (!total.value) return;
+  canvas.value?.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, e);
 }
 function move(e: PointerEvent) {
-  if (!drag) return;
-  angle += (e.clientX - drag[0]) * 0.012;
-  tilt = Math.max(
-    0.1,
-    Math.min(Math.PI / 2, tilt + (e.clientY - drag[1]) * 0.012),
+  const prev = pointers.get(e.pointerId);
+  if (!prev) return;
+  const other = Array.from(pointers.values()).find(
+    (p) => p.pointerId !== e.pointerId,
   );
-  drag = [e.clientX, e.clientY];
-  schedule();
+  const dx = e.clientX - prev.clientX,
+    dy = e.clientY - prev.clientY;
+  pointers.set(e.pointerId, e);
+  if (other) {
+    const distance = (p: PointerEvent) =>
+      Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY);
+    if (distance(prev) > 0) resize(distance(e) / distance(prev));
+  }
+  if (other || e.shiftKey || e.buttons === 2) {
+    view.value.x += dx / (other ? 2 : 1);
+    view.value.y += dy / (other ? 2 : 1);
+  } else orbit(dx, dy);
+}
+function orbit(dx: number, dy: number) {
+  view.value.angle += dx * 0.012;
+  view.value.tilt = Math.max(
+    0.1,
+    Math.min(Math.PI / 2, view.value.tilt + dy * 0.012),
+  );
 }
 function wheel(event: WheelEvent) {
-  if (!large.value && !event.ctrlKey) return;
+  if (!total.value || (!large.value && !event.ctrlKey && !event.shiftKey))
+    return;
   event.preventDefault();
   resize(event.deltaY > 0 ? 0.92 : 1.08);
 }
 function resize(factor: number) {
-  zoom.value = Math.min(5, Math.max(0.5, zoom.value * factor));
+  view.value.zoom = Math.min(10, Math.max(0.5, view.value.zoom * factor));
 }
 function escape(e: KeyboardEvent) {
   if (e.key === "Escape" && large.value) {
@@ -228,17 +334,29 @@ function escape(e: KeyboardEvent) {
     large.value = false;
   }
 }
-watch([zoom, current, single, large, mode], schedule, { flush: "post" });
+watch([view, current, single, large], schedule, {
+  deep: true,
+  flush: "post",
+});
 const observer = new ResizeObserver(schedule);
 onMounted(() => {
+  window.addEventListener("pointerup", hideTip, true);
+  window.addEventListener("pointercancel", hideTip, true);
+  window.addEventListener("blur", hideTip);
   load();
   observer.observe(box.value!);
   window.addEventListener("keydown", escape, true);
 });
 onDeactivated(() => {
+  hideTip();
+  pointers.clear();
   large.value = false;
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("pointerup", hideTip, true);
+  window.removeEventListener("pointercancel", hideTip, true);
+  window.removeEventListener("blur", hideTip);
+  renderer?.dispose();
   controller.abort();
   observer.disconnect();
   worker?.terminate();
@@ -251,33 +369,29 @@ onBeforeUnmount(() => {
     <slot v-if="archived && !large" name="archive" :filename="info?.filename" />
     <div class="visual">
       <div class="tools">
-        <div class="modes" role="group" aria-label="预览视图" :data-mode="mode">
-          <button
-            v-for="[key, label] in [
-              ['cover', '模型图'],
-              ['top', '俯视图'],
-              ['paths', '逐层路径'],
-            ]"
-            :key="key"
-            :aria-pressed="mode === key"
-            :disabled="
-              !info ||
-              (key === 'cover' && info.cover === false) ||
-              (key === 'top' && !info.top) ||
-              (key === 'paths' && !info.paths)
-            "
-            @click="select(key)"
-          >
-            {{ label }}
-          </button>
-        </div>
-        <button class="icon push" aria-label="缩小预览" @click="resize(0.8)">
+        <FileDownload
+          v-if="download && info && !large"
+          :href="download"
+          :name="info.filename"
+        />
+        <button
+          type="button"
+          class="icon push"
+          aria-label="俯视图"
+          title="俯视图"
+          :aria-pressed="top"
+          :disabled="!total"
+          @click="reset(true)"
+        >
+          <ArrowDownToLine />
+        </button>
+        <button class="icon" aria-label="缩小预览" @click="resize(0.8)">
           <ZoomOut />
         </button>
         <button class="icon" aria-label="放大预览" @click="resize(1.25)">
           <ZoomIn />
         </button>
-        <button class="icon" aria-label="重置视角" @click="reset">
+        <button class="icon" aria-label="重置视角" @click="reset()">
           <RotateCcw />
         </button>
         <button
@@ -291,44 +405,72 @@ onBeforeUnmount(() => {
       <div class="stage" @wheel="wheel">
         <div v-if="error" role="alert">
           {{ error }}
-          <button
-            v-if="error !== tooLargeMessage"
-            @click="info ? select(mode) : load()"
-          >
-            重试
-          </button>
+          <button @click="load">重试</button>
         </div>
-        <div v-else-if="!info" role="status">
-          {{ archived ? "正在读取归档…" : "正在加载切片…" }}
-        </div>
-        <template v-else-if="mode === 'paths'">
+        <template v-else-if="info">
+          <canvas ref="bed" class="plate" aria-hidden="true"></canvas>
           <canvas
             ref="canvas"
-            aria-label="打印挤出路径"
-            @pointerdown="
-              canvas?.setPointerCapture($event.pointerId);
-              drag = [$event.clientX, $event.clientY];
-            "
-            @lostpointercapture="drag = undefined"
+            class="geometry"
+            role="img"
+            :aria-label="label + '预览'"
+            :tabindex="total ? 0 : -1"
+            :data-view="top ? 'top' : 'orbit'"
+            @pointerdown="grab"
+            @contextmenu.prevent
+            @lostpointercapture="pointers.delete($event.pointerId)"
             @pointermove="move"
+            @keydown.left.prevent="orbit(-10, 0)"
+            @keydown.right.prevent="orbit(10, 0)"
+            @keydown.up.prevent="orbit(0, 10)"
+            @keydown.down.prevent="orbit(0, -10)"
           ></canvas>
-          <span v-if="!total" role="status">正在整理逐层路径…</span>
-          <span v-else class="hint">拖动旋转 · 挤出路径示意</span>
+          <div class="picture" v-if="!total && picture && !imageFailed">
+            <img
+              :src="picture"
+              :style="{
+                width: view.zoom * 100 + '%',
+                height: view.zoom * 100 + '%',
+              }"
+              :alt="label + '预览'"
+              @error="imageFailed = true"
+            />
+          </div>
+          <div v-if="previewFailure" class="loading" role="status">
+            {{ previewFailure }}
+            <button
+              v-if="
+                previewFailure &&
+                info.paths &&
+                previewFailure !== tooLargeMessage
+              "
+              @click="readPlot"
+            >
+              重试
+            </button>
+          </div>
+          <template v-else-if="rendered">
+            <span class="plate-name"
+              >{{ plate }}{{ info.bedBounds ? "" : " · 尺寸示意" }}</span
+            >
+            <span v-if="!dragging" class="hint">拖动旋转 · 挤出路径示意</span>
+          </template>
         </template>
-        <div v-else-if="mode === 'cover' && info.cover === false" role="status">
-          切片未包含模型图
-        </div>
-        <div class="picture" v-else>
-          <img
-            :key="mode"
-            :src="base + '/' + mode"
-            :style="{ width: zoom * 100 + '%', height: zoom * 100 + '%' }"
-            :alt="label + '预览'"
-            @error="error = '无法读取预览图'"
-          />
+        <div
+          v-if="!error && !previewFailure && !rendered"
+          class="loading load-progress"
+          role="status"
+        >
+          <span>{{ loadingLabel }}</span>
+          <b v-if="percent != null" aria-hidden="true">{{ percent }}%</b>
+          <progress
+            :aria-label="loadingLabel"
+            max="100"
+            :value="percent"
+          ></progress>
         </div>
       </div>
-      <div class="layers" v-if="mode === 'paths' && total">
+      <div class="layers" v-if="total">
         <span class="layer-count"
           ><span :style="{ width: String(total).length + 'ch' }">{{
             current
@@ -336,6 +478,11 @@ onBeforeUnmount(() => {
           / {{ total }} 层</span
         >
         <div class="layer-slider">
+          <span
+            class="color-track"
+            :style="{ backgroundImage: track?.image }"
+            aria-hidden="true"
+          ></span>
           <div v-if="pauses.length" class="pause-rail">
             <button
               v-for="n in pauses"
@@ -357,12 +504,32 @@ onBeforeUnmount(() => {
               /><span>{{ n }}</span>
             </button>
           </div>
+          <div v-if="dragging" class="tip-rail" aria-hidden="true">
+            <span
+              class="layer-tip"
+              :style="{
+                left: position * 100 + '%',
+                transform: 'translateX(-' + position * 100 + '%)',
+                '--anchor': position * 100 + '%',
+              }"
+            >
+              <span v-for="t in tints" :key="t.id"
+                ><i :style="{ backgroundColor: t.hex ?? 'transparent' }"></i
+                >{{ t.name }}</span
+              >
+            </span>
+          </div>
           <input
             type="range"
             min="1"
             :max="total"
             v-model.number="current"
             aria-label="预览层"
+            :aria-valuetext="
+              '第 ' + current + ' 层，' + tints.map((t) => t.name).join('、')
+            "
+            @pointerdown="dragging = true"
+            @blur="hideTip"
           />
         </div>
         <button v-if="layer && layer <= total" @click="current = layer">
@@ -421,55 +588,9 @@ onBeforeUnmount(() => {
   font-size: 13px;
   color: var(--sub);
 }
-.tools button:not(.icon),
 .layers button {
   padding: 7px 9px;
   border-radius: 7px;
-}
-.modes {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  position: relative;
-  isolation: isolate;
-  border-radius: 10px;
-  background: var(--bg);
-  padding: 3px;
-}
-.modes::before {
-  content: "";
-  position: absolute;
-  inset: 3px auto 3px 3px;
-  width: calc((100% - 6px) / 3);
-  background: var(--card);
-  box-shadow:
-    0 1px 3px #07153020,
-    0 0 0 1px var(--hairline);
-  border-radius: 7px;
-  z-index: -1;
-}
-.modes[data-mode="top"]::before {
-  transform: translateX(100%);
-}
-.modes[data-mode="paths"]::before {
-  transform: translateX(200%);
-}
-.modes button {
-  text-align: center;
-  white-space: nowrap;
-}
-.modes [aria-pressed="true"] {
-  color: var(--accent);
-  font-weight: 620;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .modes::before {
-    transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-}
-@media (prefers-contrast: more) {
-  .modes [aria-pressed="true"] {
-    outline: 1px solid currentColor;
-  }
 }
 .layers button {
   background: var(--accent-soft);
@@ -511,6 +632,60 @@ canvas {
 canvas:active {
   cursor: grabbing;
 }
+.tools .icon[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.plate,
+.plate-name,
+.hint {
+  pointer-events: none;
+}
+.loading,
+.plate-name,
+.hint {
+  position: absolute;
+  background: #101c30bb;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: calc(100% - 20px);
+  overflow-wrap: anywhere;
+}
+.loading {
+  bottom: 8px;
+}
+.load-progress {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+  width: 240px;
+  padding: 10px 12px;
+  background: #101c30ed;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.load-progress progress {
+  grid-column: 1/-1;
+  width: 100%;
+  height: 7px;
+  accent-color: #8dbaff;
+  color-scheme: dark;
+}
+.plate-name {
+  top: 9px;
+  left: 10px;
+}
+@container (max-width:430px) {
+  .stage .hint {
+    display: none;
+  }
+  .plate-name {
+    font-size: 10px;
+    top: 5px;
+    left: 5px;
+  }
+}
 .hint {
   position: absolute;
   bottom: 6px;
@@ -545,18 +720,18 @@ canvas:active {
   position: relative;
 }
 .layers:has(.pause-rail) {
-  padding-top: 32px;
+  padding-bottom: 32px;
 }
 .pause-rail {
   position: absolute;
   left: 8px;
   right: 8px;
-  bottom: 100%;
+  top: 100%;
   height: 24px;
 }
 .layers .pause-mark {
   position: absolute;
-  top: 0;
+  bottom: 0;
   /* Keep centering independent of the shared button press transform. */
   translate: -50% 0;
   height: 21px;
@@ -575,12 +750,12 @@ canvas:active {
 .pause-mark::after {
   content: "";
   position: absolute;
-  top: 100%;
+  bottom: 100%;
   left: 50%;
   transform: translateX(-50%);
   border: 4px solid transparent;
 
-  border-top-color: var(--amber);
+  border-bottom-color: var(--amber);
 }
 .layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"]) {
   background: #ffbf52;
@@ -588,20 +763,104 @@ canvas:active {
   z-index: 1;
 }
 .layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"])::after {
-  border-top-color: #ffbf52;
+  border-bottom-color: #ffbf52;
 }
 .layers .pause-mark:is(:hover, :focus-visible) {
   z-index: 2;
 }
 @container (max-width:435px) {
   .layers:has(.pause-rail) {
-    padding-top: 30px;
+    padding-bottom: 30px;
   }
   .layers .pause-mark {
     padding: 0 3px;
   }
 }
+.tip-rail {
+  position: absolute;
+  inset: auto -4px calc(100% + 4px);
+  pointer-events: none;
+  z-index: 3;
+}
+.layer-tip {
+  position: absolute;
+  bottom: 0;
+  display: flex;
+  gap: 5px 9px;
+  flex-wrap: wrap;
+  width: max-content;
+  max-width: max(100%, min(185px, 60cqw));
+  overflow-wrap: anywhere;
+  background: #14213a;
+  color: white;
+  padding: 6px 9px;
+  border-radius: 9px;
+  box-shadow: 0 2px 10px #00153540;
+  font-size: 12px;
+  line-height: 16px;
+}
+.layer-tip::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: clamp(10px, var(--anchor), 100% - 10px);
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: #14213a;
+}
+.layer-tip span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.layer-tip i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #ffffff70;
+  flex: none;
+}
+.color-track {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 10px;
+  border-radius: 6px;
+  background-size: 100% 100%;
+  box-shadow:
+    0 0 0 1px #8191aa99,
+    inset 0 1px 2px #0002;
+  pointer-events: none;
+}
+.layers input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 20px;
+  border: 2px solid white;
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 1px #172a49,
+    0 2px 4px #08132c55;
+  background: #20365a44;
+}
+.layers input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 16px;
+  border: 2px solid white;
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 1px #172a49,
+    0 2px 4px #08132c55;
+  background: #20365a44;
+}
 .layers input[type="range"] {
+  appearance: none;
+  position: relative;
+  background: transparent;
+  cursor: pointer;
+  height: 24px;
   width: 100%;
   display: block;
   margin: 0;
@@ -626,10 +885,6 @@ canvas:active {
     gap: 2px;
     padding: 6px;
   }
-  .tools button:not(.icon) {
-    padding: 7px 5px;
-    font-size: 12px;
-  }
   .icon {
     width: 28px;
   }
@@ -638,13 +893,15 @@ canvas:active {
   }
 }
 
-@container (max-width:345px) {
-  .modes {
-    width: 100%;
+@container (max-width:360px) {
+  .tools :deep(.download-label) {
+    display: none;
   }
+}
+@container (max-width:345px) {
   .tools .icon {
     height: 40px;
-    width: 42px;
+    width: min(42px, 14cqw);
   }
   .tools {
     justify-content: space-evenly;

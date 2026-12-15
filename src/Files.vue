@@ -9,6 +9,8 @@ import {
 } from "vue";
 import {
   ChevronDown,
+  Check,
+  Folder,
   FileBox,
   FolderOpen,
   RefreshCw,
@@ -28,13 +30,42 @@ import {
   nozzleSummary,
   materialTitle,
   preview,
+  stagedPreview,
   type PrintFile,
   type FileUse,
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
+import FileFolders from "./FileFolders.vue";
+import { ALL_FILES, folderPath, type Organization } from "./fileFolders";
 import FileDialog from "./FileDialog.vue";
-const props = defineProps<{ offline: boolean }>();
-defineEmits<{ task: [target: TaskTarget] }>();
+import type { Device, PrintQueue } from "./devices";
+import ReprintDialog from "./ReprintDialog.vue";
+import CacheSettings, { type CacheStats } from "./CacheSettings.vue";
+const props = defineProps<{
+  offline: boolean;
+  manage: boolean;
+  devices: Device[];
+  connections: string;
+}>();
+const emit = defineEmits<{
+  task: [target: TaskTarget];
+  queue: [id: string, queue: PrintQueue];
+}>();
+const cache = shallowRef<CacheStats>();
+const draft = ref<{ device: string; sha256: string; plate: number }>();
+const target = computed(() =>
+  props.devices.find((d) => d.id === draft.value?.device),
+);
+function queued(queue: PrintQueue) {
+  if (draft.value) emit("queue", draft.value.device, queue);
+  draft.value = undefined;
+  selected.value = undefined;
+  refresh();
+}
+watch(
+  () => props.connections,
+  () => refresh(),
+);
 const items = shallowRef<PrintFile[]>();
 const busy = ref(false),
   error = ref(""),
@@ -43,6 +74,37 @@ const busy = ref(false),
   device = ref("");
 const selected = ref<string>();
 const pageSize = 24;
+const organization = shallowRef<Organization>();
+const location = ref(ALL_FILES);
+const selection = ref<string[] | null>(null);
+const folderNames = computed(() => {
+  const folders = organization.value?.folders ?? [];
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  return new Map(
+    folders.map((f) => [
+      f.id,
+      folderPath(byId, f.id)
+        .map((p) => p.name)
+        .join(" / "),
+    ]),
+  );
+});
+function updateFolders(data?: Organization) {
+  // A refresh can race the response to a local edit.
+  if (data && organization.value && data.revision < organization.value.revision)
+    return;
+  organization.value = data;
+  if (!data || (location.value > 0 && !folderNames.value.has(location.value)))
+    location.value = ALL_FILES;
+  if (!data) selection.value = null;
+}
+watch(
+  () => props.manage,
+  (allowed) => {
+    if (!allowed) updateFolders();
+    else refresh();
+  },
+);
 const limit = ref(pageSize);
 const unavailable = ref(new Set<string>());
 const controller = new AbortController();
@@ -58,8 +120,14 @@ async function load() {
     if (!response.ok) throw Error();
     const data = await response.json();
     if (!Array.isArray(data.items)) throw Error();
+    if (props.manage) updateFolders(data.organization);
+    cache.value = props.manage ? data.cache : undefined;
+    error.value = data.partial
+      ? "部分主机的文件未同步"
+      : data.error
+        ? "部分任务尚未同步"
+        : "";
     items.value = data.items;
-    error.value = data.error ? "部分任务尚未同步" : "";
     if (selected.value && !detail.value) selected.value = undefined;
   } catch {
     if (!controller.signal.aborted)
@@ -91,7 +159,7 @@ const devices = computed(() => {
 watch(devices, (values) => {
   if (!values.has(device.value)) device.value = "";
 });
-watch([filter, query, device], () => (limit.value = pageSize));
+watch([filter, query, device, location], () => (limit.value = pageSize));
 watch(
   () => props.offline,
   (offline) => {
@@ -104,20 +172,41 @@ const detail = computed(() =>
 const filtered = computed(() => {
   const results = [];
   for (const file of items.value ?? []) {
-    const use = matches(file, filter.value, device.value, query.value);
+    const folder = organization.value?.placements[file.sha256] ?? 0;
+    if (location.value !== ALL_FILES && folder !== location.value) continue;
+    const path = folderNames.value.get(folder);
+    const search = path
+      ?.toLowerCase()
+      .includes(query.value.trim().toLowerCase())
+      ? ""
+      : query.value;
+    const use = matches(file, filter.value, device.value, search);
     if (!use) continue;
     const plate = findPlate(file, use, query.value) ?? plateNumbers(use)[0];
     // A staged upload can include plates without a stored preview.
-    const stored = isStored(use)
-      ? use
-      : file.uses.filter(isStored).find((u) => u.plate === plate);
-    const base = stored ? preview(stored) : "";
+    const stored =
+      use.kind !== "staged"
+        ? use
+        : (file.uses.filter(isStored).find((u) => u.plate === plate) ??
+          stagedPreview(file, plate));
+    const base = stored ? preview(file, stored) : "";
     const queued = file.uses.some((u) => u.kind === "queue");
     const mcp = file.uses.some((u) => u.source === "mcp");
     const slice = file.slices?.[plate];
     const spec = nozzleSummary(slice?.nozzles);
     const colors = slice?.filaments ?? [];
-    results.push({ file, use, base, queued, mcp, slice, spec, colors, plate });
+    results.push({
+      file,
+      use,
+      base,
+      queued,
+      mcp,
+      slice,
+      spec,
+      colors,
+      plate,
+      path: path ?? (folderNames.value.size ? "未归类" : ""),
+    });
   }
   return results;
 });
@@ -126,6 +215,12 @@ const total = computed(() =>
 );
 function inspect(file: PrintFile, event: MouseEvent) {
   (event.currentTarget as HTMLElement).focus({ preventScroll: true });
+  if (selection.value) {
+    const i = selection.value.indexOf(file.sha256);
+    if (i !== -1) selection.value.splice(i, 1);
+    else if (selection.value.length < 512) selection.value.push(file.sha256);
+    return;
+  }
   selected.value = file.sha256;
 }
 function reset() {
@@ -151,8 +246,15 @@ function displayName(use: FileUse) {
     <span v-if="items" class="muted" aria-live="polite"
       >{{ filtered.length }} 个文件 · {{ total }}</span
     >
+    <CacheSettings
+      v-if="manage && cache"
+      class="push"
+      :stats="cache"
+      @changed="retry"
+    />
     <button
-      class="icon push"
+      class="icon"
+      :class="{ push: !manage || !cache }"
       type="button"
       :disabled="busy"
       aria-label="刷新文件"
@@ -187,7 +289,11 @@ function displayName(use: FileUse) {
             v-model="query"
             type="search"
             aria-label="搜索文件、设备或耗材"
-            placeholder="搜索文件、设备或耗材"
+            :placeholder="
+              folderNames.size
+                ? '搜索文件、文件夹或耗材'
+                : '搜索文件、设备或耗材'
+            "
         /></label>
       </div>
     </div>
@@ -195,6 +301,16 @@ function displayName(use: FileUse) {
       {{ error || "看板连接中断，正在重新连接…"
       }}<button type="button" :disabled="busy" @click="retry">重试</button>
     </div>
+    <FileFolders
+      v-if="manage && items && organization"
+      v-model:location="location"
+      v-model:selection="selection"
+      :data="organization"
+      :files="items"
+      :offline="offline"
+      @changed="updateFolders"
+      @refresh="retry"
+    />
     <div v-if="!items && busy" role="status" class="empty">
       <LoaderCircle class="spin" />正在读取文件…
     </div>
@@ -202,7 +318,12 @@ function displayName(use: FileUse) {
       <FolderOpen aria-hidden="true" /><template
         v-if="filter || device || query"
         >没有符合条件的文件<button @click="reset">清除筛选</button></template
-      ><template v-else
+      ><template v-else-if="location === 0">所有文件均已归类</template>
+      <template v-else-if="location > 0"
+        >此文件夹中还没有文件
+        <button @click="location = ALL_FILES">查看全部文件</button></template
+      >
+      <template v-else
         >暂无文件<span>已归档的 3MF 和排队中的切片会显示在这里</span></template
       >
     </div>
@@ -218,6 +339,7 @@ function displayName(use: FileUse) {
           spec,
           colors,
           plate,
+          path,
         } in filtered.slice(0, limit)"
         :key="file.sha256"
         role="listitem"
@@ -225,7 +347,13 @@ function displayName(use: FileUse) {
         <button
           class="file"
           :title="filename(use)"
-          aria-haspopup="dialog"
+          :aria-haspopup="selection ? undefined : 'dialog'"
+          :aria-pressed="selection?.includes(file.sha256)"
+          :disabled="
+            !!selection &&
+            selection.length >= 512 &&
+            !selection.includes(file.sha256)
+          "
           @click="inspect(file, $event)"
         >
           <span class="picture">
@@ -239,7 +367,12 @@ function displayName(use: FileUse) {
               @error="unavailable.add(base)"
             />
             <FileBox v-else aria-hidden="true" />
-            <span class="markers">
+            <span class="markers" v-if="selection">
+              <span class="check" aria-hidden="true"
+                ><Check v-if="selection.includes(file.sha256)"
+              /></span>
+            </span>
+            <span v-else class="markers">
               <span v-if="queued" class="queued"
                 ><ListOrdered aria-hidden="true" />排队中</span
               >
@@ -251,6 +384,24 @@ function displayName(use: FileUse) {
           </span>
           <span class="caption">
             <b>{{ displayName(use) }}</b>
+            <span class="origin" v-if="use.device.startsWith('@')">
+              {{ use.printer.split(" · ").at(-1) }} ·
+              {{
+                file.cachedOriginal
+                  ? "原件已缓存"
+                  : use.kind === "cached"
+                    ? file.cachedParts?.[plate]?.includes("paths")
+                      ? "仅预览"
+                      : "仅缩略图"
+                    : "共享"
+              }}
+            </span>
+            <span
+              v-if="path && location === ALL_FILES"
+              class="file-path"
+              :title="path"
+              ><Folder aria-hidden="true" />{{ path }}</span
+            >
             <span class="info">
               <span
                 :title="
@@ -317,14 +468,47 @@ function displayName(use: FileUse) {
       v-if="detail"
       :key="detail.sha256"
       :file="detail"
+      :devices="props.devices"
+      :offline="offline"
+      @create="
+        (device, plate) => (draft = { device, plate, sha256: detail!.sha256 })
+      "
+      :manage="manage"
       :query="query"
-      :use="matches(detail, filter, device, query) || detail.uses[0]"
-      @close="selected = undefined"
+      :use="
+        matches(detail, filter, device, query) ||
+        matches(detail, filter, device, '') ||
+        detail.uses[0]
+      "
+      @close="
+        selected = undefined;
+        refresh();
+      "
       @task="$emit('task', $event)"
+    />
+    <ReprintDialog
+      v-if="draft && target && manage"
+      :key="draft.device"
+      :device="target"
+      :library="draft"
+      @added="queued"
+      @queue="emit('queue', draft.device, $event)"
+      @close="
+        draft = undefined;
+        refresh();
+      "
     />
   </div>
 </template>
 <style scoped>
+.origin {
+  display: block;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
 .library {
   container: files / inline-size;
 }
@@ -476,7 +660,7 @@ select {
 .estimates {
   border-top: 1px solid var(--hairline);
   padding-top: 8px;
-  margin-top: 10px;
+  margin-top: auto;
   white-space: nowrap;
   flex-wrap: wrap;
   gap: 5px 12px;
@@ -547,6 +731,47 @@ select {
 .file:hover {
   border-color: var(--field-focus);
   box-shadow: var(--hover-elevation);
+}
+.file[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.file:disabled {
+  opacity: 0.6;
+}
+.markers .check {
+  margin-left: auto;
+  width: 23px;
+  height: 23px;
+  border: 1px solid var(--field-line);
+  border-radius: 50%;
+  padding: 3px;
+  background: var(--card);
+}
+[aria-pressed="true"] .markers .check {
+  color: var(--button-ink);
+  border-color: var(--button);
+  background: var(--button);
+}
+.markers .check svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 3px;
+}
+.file-path {
+  display: block;
+  color: var(--sub);
+  margin-top: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.file-path svg {
+  width: 13px;
+  height: 13px;
+  vertical-align: -2px;
+  margin-right: 5px;
 }
 .file:focus-visible {
   outline-offset: 1px;
@@ -619,8 +844,12 @@ select {
   height: 13px;
 }
 .caption {
-  display: block;
+  display: flex;
+  flex-direction: column;
   padding: 9px 14px 14px;
+}
+.caption > :has(+ .estimates) {
+  padding-bottom: 10px;
 }
 .caption b,
 .info span:first-child {

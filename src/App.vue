@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, ref, watch, watchEffect } from "vue";
 import {
   Wifi,
@@ -7,7 +8,7 @@ import {
   WifiZero,
   Menu,
   X,
-  Settings,
+  SlidersHorizontal,
   ChevronRight,
   Activity,
   LoaderCircle,
@@ -54,7 +55,9 @@ import {
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import "./style.css";
 import "./sidebar.css";
+import type { SharedNode } from "./mesh";
 type Snapshot = {
+  sharedNodes?: SharedNode[];
   brandingRevision: string;
   system: {
     cpu: number;
@@ -70,6 +73,8 @@ type Snapshot = {
   timestamp: number;
 };
 const data = ref<Snapshot>();
+const shared = computed(() => data.value?.sharedNodes ?? []);
+const catalogKey = computed(() => shared.value.map((n) => n.nodeId).join(","));
 const failure = ref(false);
 const selected = ref("");
 const task = ref<TaskTarget>();
@@ -275,7 +280,7 @@ const overviewTitle = computed(() =>
 );
 watchEffect(() => {
   const page = settings.value
-    ? "设置"
+    ? "选项"
     : files.value
       ? "文件"
       : library.value
@@ -328,16 +333,15 @@ const overview = computed(
     !files.value,
 );
 const collapsedSections = ref<Record<string, boolean>>({});
+const working = (p: Device) =>
+  p.online &&
+  (active(p) || (p.kind === "cnc" && /^(run|running|busy)$/i.test(p.state)));
 const overviewSections = computed(() => {
   const running: Device[] = [],
     attention: Device[] = [];
   for (const p of visibleDevices.value) {
     if (issue(p)) attention.push(p);
-    else if (
-      active(p) ||
-      (p.kind === "cnc" && /^(run|running|busy)$/i.test(p.state))
-    )
-      running.push(p);
+    else if (working(p)) running.push(p);
   }
   return [
     { id: "running", name: "进行中", items: running },
@@ -476,7 +480,12 @@ function hint(p: Device) {
                 @click="openDevice(p)"
               >
                 <b class="entry-name"
-                  ><span :title="p.name">{{ p.name }}</span>
+                  ><span :title="p.name">
+                    {{ p.nativeName ?? p.name }}
+                    <span v-if="p.meshHost" class="entry-host">{{
+                      p.meshHost
+                    }}</span>
+                  </span>
                   <span
                     v-if="p.online && !failure && p.readings?.wifiDbm != null"
                     class="signal push"
@@ -520,7 +529,7 @@ function hint(p: Device) {
           :aria-current="settings ? 'page' : undefined"
           @click="show('settings')"
         >
-          <Settings />设置
+          <SlidersHorizontal />选项
         </button>
       </div>
     </aside>
@@ -529,7 +538,7 @@ function hint(p: Device) {
       :device="current"
       @queue="updateQueue"
       :demo="data.demo"
-      :manage="manage === true"
+      :manage="manage === true && current.meshOnline !== false"
       :eta="eta(current)"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
       @back="back"
@@ -553,26 +562,43 @@ function hint(p: Device) {
           <ArrowLeft v-if="library || files" /><Spool v-else /></button
         ><button
           class="icon mobile-settings"
-          :aria-label="settings ? '返回总览' : '设置'"
+          :aria-label="settings ? '返回总览' : '选项'"
           @click="show(settings ? '' : 'settings')"
         >
-          <ArrowLeft v-if="settings" /><Settings v-else />
+          <ArrowLeft v-if="settings" /><SlidersHorizontal v-else />
         </button>
       </header>
       <div class="content" :key="selected" :class="{ overview: !selected }">
-        <Materials v-if="library" :offline="failure" />
-        <Files v-else-if="files" :offline="failure" @task="task = $event" />
+        <Materials
+          v-if="library"
+          :key="catalogKey"
+          :nodes="shared"
+          :offline="failure"
+        />
+        <Files
+          v-else-if="files"
+          :manage="manage === true && !!data && !data.demo"
+          :devices="visibleDevices"
+          :connections="catalogKey"
+          @queue="updateQueue"
+          :offline="failure"
+          @task="task = $event"
+        />
         <template v-else-if="settings">
-          <Admin v-if="manage" embedded />
+          <Admin v-if="manage" embedded :live="data?.devices" @inspect="show" />
           <section v-else-if="manage === null">正在检查管理权限…</section>
           <template v-else
             ><div class="row title">
-              <h1>设置</h1>
-              <span class="muted">节点只读</span>
+              <h1>选项</h1>
+              <span class="muted">仅查看</span>
             </div>
             <ThemePicker />
-            <NodePanel active
-          /></template>
+            <NodePanel
+              active
+              :devices="data?.devices.filter((d) => !d.meshNode)"
+              @inspect="show"
+            />
+          </template>
         </template>
         <section v-else-if="failure" class="device-note" role="alert">
           <WifiOff aria-hidden="true" />
@@ -604,18 +630,12 @@ function hint(p: Device) {
                   data-tone="printing"
                   v-if="
                     visibleDevices.some(
-                      (p) => p.kind === '3d' || p.kind === 'photo',
+                      (p) =>
+                        p.kind === '3d' || p.kind === 'photo' || working(p),
                     )
                   "
                 >
-                  <b>{{
-                    visibleDevices.filter(
-                      (p) =>
-                        p.online &&
-                        (p.kind === "3d" || p.kind === "photo") &&
-                        p.state === "RUNNING",
-                    ).length
-                  }}</b>
+                  <b>{{ visibleDevices.filter(working).length }}</b>
                   工作中</span
                 ><span
                   :data-tone="
@@ -633,9 +653,10 @@ function hint(p: Device) {
               <LayoutGrid aria-hidden="true" />
               <span>{{ category ? "该类型暂无设备" : "还没有配置设备" }}</span>
               <button v-if="manage" @click="show('settings')">
-                前往设备管理
+                前往网络拓扑
               </button>
             </section>
+            <SoftwareUpdate v-if="overview && manage" summary />
             <TaskGantt
               v-if="overview"
               :devices="visibleDevices"
@@ -699,7 +720,12 @@ function hint(p: Device) {
                 <DeviceBadge :device="current" />
               </template>
               <NewJobButton
-                v-if="current.kind === 'photo' && manage && !data.demo"
+                v-if="
+                  current.kind === 'photo' &&
+                  manage &&
+                  current.meshOnline !== false &&
+                  !data.demo
+                "
                 :key="current.id"
                 :device="current"
               />

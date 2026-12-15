@@ -3,12 +3,13 @@ import { computed, shallowRef } from "vue";
 import { ChevronDown, ListOrdered, SlidersHorizontal } from "lucide-vue-next";
 import { type Device, type QueueItem, duration } from "./devices";
 import { nozzleSummary, temperature, type SliceInfo } from "./fileLibrary";
-import { queueUrl } from "./taskDetails";
+import { queueUrl, queueDownload } from "./taskDetails";
 import FileSlice from "./FileSlice.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDialog from "./TaskDialog.vue";
 const props = defineProps<{
   device: Device;
+  manage: boolean;
   detail: QueueItem;
   position: number;
   count: number;
@@ -91,6 +92,11 @@ const facts = computed(() => {
     <JobPreview
       queued
       :base="queueUrl(device.id, detail)"
+      :download="
+        manage || detail.record != null
+          ? queueDownload(device.id, detail.id, detail.record)
+          : undefined
+      "
       :layer="null"
       @loaded="loaded"
     />

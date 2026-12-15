@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route } from "./mesh";
+
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { ChevronRight, FileBox, FileImage, ScanLine } from "lucide-vue-next";
 import HistoryTaskDialog from "./HistoryTaskDialog.vue";
@@ -32,17 +34,24 @@ async function load(append = false) {
   controller?.abort();
   const c = (controller = new AbortController());
   busy.value = true;
-  const params = new URLSearchParams({ device: props.device, limit: "10" });
+  const params = new URLSearchParams({ device: address(props.device).id, limit: "10" });
   if (append && rows.value.length)
     params.set("before", String(rows.value[rows.value.length - 1].id));
   try {
-    const response = await fetch("/api/v1/print-history?" + params, {
+    const response = await fetch(route(props.device, "/api/v1/print-history?" + params), {
       signal: c.signal,
       cache: "no-store",
     });
     if (!response.ok) throw Error();
     const data = await response.json();
     if (c.signal.aborted) return;
+    if (!Array.isArray(data.items)) throw Error();
+    if (props.device.startsWith("@")) {
+      for (const r of data.items) {
+        if (r.device !== address(props.device).id) throw Error();
+        r.device = props.device;
+      }
+    }
     rows.value = append ? [...rows.value, ...data.items] : data.items;
     more.value = data.more;
     error.value = data.error ? "历史记录暂未保存，正在重试" : "";

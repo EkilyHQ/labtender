@@ -18,6 +18,8 @@ import {
 } from "lucide-vue-next";
 import {
   type Definition,
+  type UpdateState,
+  type LibraryRequest,
   type DeviceTemplate,
   type Protocol,
   type TemplateRequest,
@@ -28,12 +30,17 @@ import {
 } from "./templates";
 import TemplateFields from "./TemplateFields.vue";
 import MetricList from "./MetricList.vue";
+import TemplateDiscovery from "./TemplateDiscovery.vue";
+import TemplateUpdates from "./TemplateUpdates.vue";
 const props = defineProps<{
   profiles: Protocol[];
   templates: DeviceTemplate[];
   devices: { templateId: string }[];
   request: TemplateRequest;
   busy: boolean;
+  demo: boolean;
+  updates?: UpdateState;
+  updateLibrary: LibraryRequest;
 }>();
 defineEmits<{ use: [id: string] }>();
 const selection = ref("");
@@ -45,7 +52,18 @@ const selected = computed(
 const custom = computed(() => props.templates.filter((t) => !t.builtin));
 const lists = computed(() => [
   { label: "我的模板", items: custom.value },
-  { label: "内置模板", items: props.templates.filter((t) => t.builtin) },
+  {
+    label: "内置模板",
+    items: props.templates.filter((t) => t.builtin && !t.retired && !t.source),
+  },
+  ...(props.updates?.sources ?? []).map((s) => ({
+    label: "订阅 · " + s.name,
+    items: props.templates.filter((t) => !t.retired && t.source === s.name),
+  })),
+  {
+    label: "已锁定模板",
+    items: props.templates.filter((t) => t.retired && used(t.id)),
+  },
 ]);
 const used = (id: string) =>
   props.devices.filter((d) => d.templateId === id).length;
@@ -130,7 +148,11 @@ const locked = computed(() => !!editingId.value && count.value > 0);
 const sourceVisible = ref(false);
 const examples = computed(() =>
   props.templates.filter(
-    (t) => t.builtin && t.definition.driver === shown.value?.driver,
+    (t) =>
+      t.builtin &&
+      !t.retired &&
+      !t.source &&
+      t.definition.driver === shown.value?.driver,
   ),
 );
 const comparison = computed(() => {
@@ -283,7 +305,21 @@ async function upload() {
         "category",
         "interval",
         "metrics",
+        "discovery",
       ]) ||
+      (definition.discovery !== undefined &&
+        (!permitted(definition.discovery, [
+          "method",
+          "models",
+          "namePrefix",
+          "service",
+        ]) ||
+          !Object.entries(definition.discovery).every(([key, value]) =>
+            key === "models"
+              ? Array.isArray(value) &&
+                value.every((m) => typeof m === "string")
+              : typeof value === "string",
+          ))) ||
       (definition.options !== undefined &&
         !permitted(
           definition.options,
@@ -367,6 +403,14 @@ async function upload() {
             ><ChevronRight class="chevron" />
           </button>
         </template>
+        <TemplateUpdates
+          v-if="updates"
+          :state="updates"
+          :custom="custom"
+          :busy="busy"
+          :demo="demo"
+          :request="updateLibrary"
+        />
       </div>
       <div class="detail">
         <button class="back" ref="back" :disabled="busy" @click="close">
@@ -379,13 +423,22 @@ async function upload() {
               <button
                 class="primary"
                 :disabled="busy"
+                v-if="!selected.retired"
                 @click="$emit('use', selected.id)"
               >
                 <Plus />用此模板添加设备
               </button>
             </div>
             <div class="caption">
-              <span>{{ selected.builtin ? "内置 · 只读" : "我的模板" }}</span>
+              <span>{{
+                selected.retired
+                  ? "已锁定 · 只读"
+                  : selected.source
+                    ? selected.source + " · 只读"
+                    : selected.builtin
+                      ? "内置 · 只读"
+                      : "我的模板"
+              }}</span>
               <span>{{ profile.name }}</span><span v-if="shown.model">{{
                 shown.model
               }}</span
@@ -425,6 +478,13 @@ async function upload() {
               </button>
             </div>
 
+            <p v-if="selected.retired" class="small">
+              已保留整份原模板。{{
+                selected.replacement
+                  ? "可在「网络拓扑」中逐台选择新版，测试连接并保存。"
+                  : "原来源已移除，现有设备仍可使用。"
+              }}
+            </p>
             <p v-if="!selected.builtin && count" class="small">
               含停用设备。移除或改用其他模板后才能删除。
             </p>
@@ -512,6 +572,11 @@ async function upload() {
                       placeholder="填写实际型号"
                   /></label>
                 </div>
+                <TemplateDiscovery
+                  :spec="draft"
+                  edit
+                  @change="draft.discovery = $event"
+                />
                 <p v-if="draft.metrics">{{ profile.help }}</p>
                 <template v-if="draft.metrics">
                   <div class="cols">
@@ -656,6 +721,7 @@ async function upload() {
                   </dl>
                 </template>
               </template>
+              <TemplateDiscovery v-if="!draft" :spec="shown" :edit="false" />
               <template v-if="comparison">
                 <details v-if="comparison.rows.length" class="changes">
                   <summary>
@@ -768,6 +834,7 @@ button:disabled {
   border: 1px solid var(--line);
 }
 .group-label {
+  overflow-wrap: anywhere;
   margin: 20px 10px 6px;
   color: var(--sub);
   font-weight: 550;

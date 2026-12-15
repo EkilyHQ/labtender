@@ -30,7 +30,7 @@ def printer_uuid(value):
 
 def parse(output, model=MODEL, options=None):
     options = options or DEFAULT["options"]
-    fields = dict(re.findall(r"^\s*([\w-]+) \([^)]*\) = ([^\r\n]*)", output, re.M))
+    fields = output if isinstance(output, dict) else dict(re.findall(r"^\s*([\w-]+) \([^)]*\) = ([^\r\n]*)", output, re.M))
     ident = fields.get("printer-device-id", "")
     attrs = dict(item.split(":", 1) for item in ident.split(";") if ":" in item)
     if attrs.get("MFG") != options["manufacturer"] or attrs.get("MDL") != model:
@@ -111,7 +111,7 @@ def photo_job(raw, stamp):
     )
 
 
-def query_jobs(host):
+def cups_jobs(host):
     script = "".join(_JOB_TEST.replace("SELECTOR", key)
                      for key in ("not-completed", "completed"))
     response = subprocess.run(
@@ -125,10 +125,19 @@ def query_jobs(host):
     if (not report["Successful"] or len(report["Tests"]) != 2
             or not all(test["ResponseAttributes"] for test in report["Tests"])):
         raise ValueError("Incomplete job response")
+    return [test["ResponseAttributes"] for test in report["Tests"]]
+
+
+def query_jobs(host):
+    if os.name == "nt":
+        import ipp_client
+        groups = [ipp_client.jobs(host, key) for key in ("not-completed", "completed")]
+    else:
+        groups = cups_jobs(host)
     stamp = time.time()
     jobs = {}
-    for test in report["Tests"]:
-        for raw in test["ResponseAttributes"]:
+    for rows in groups:
+        for raw in rows:
             if "job-id" in raw or "job-state" in raw:
                 job = photo_job(raw, stamp)
                 # The printer may finish a job between the two queries.
@@ -164,7 +173,7 @@ class Photo:
         self.ending.set()
         self.worker.join(timeout=8)
 
-    def read_status(self):
+    def cups_status(self):
         result = subprocess.run(
             [
                 "/usr/bin/ipptool",
@@ -181,14 +190,22 @@ class Photo:
             errors="replace",
             env={**os.environ, "LC_ALL": "C"},
         )
-        values = parse(result.stdout, self.info["model"], self.options)
+        return result.stdout
+
+    def read_status(self):
+        if os.name == "nt":
+            import ipp_client
+            fields = ipp_client.status(self.host)
+        else:
+            fields = self.cups_status()
+        values = parse(fields, self.info["model"], self.options)
         # Check the pinned identity on every poll, even at the old IP.
         # Never request a different unit's job history after a DHCP change.
-        ids = re.findall(r"^\s*printer-uuid \(uri\) = ([^\r\n]*)", result.stdout, re.M)
+        ids = [fields.get("printer-uuid")] if isinstance(fields, dict) else re.findall(r"^\s*printer-uuid \(uri\) = ([^\r\n]*)", fields, re.M)
         uid = printer_uuid(ids[0]) if len(ids) == 1 else None
         if self.ipp_uuid and self.ipp_uuid != uid:
             raise ValueError("Printer UUID mismatch")
-        return values, uid, result.stdout
+        return values, uid, fields
 
     def poll(self):
         while not self.ending.is_set():

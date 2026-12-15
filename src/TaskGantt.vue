@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { scopedId, sharedCatalog } from "./mesh";
+
 import {
   computed,
   onBeforeUnmount,
@@ -54,9 +56,32 @@ async function refresh() {
     const data = await response.json();
     if (!Array.isArray(data.items)) throw Error();
     if (request.signal.aborted) return;
-    history.value = data.items;
-    warning.value = data.error ? "任务记录未同步" : "";
-    limited.value = data.more;
+    const merged: TimelineTask[] = [...data.items];
+    let truncated = data.more;
+    let issue = data.error ? "任务记录未同步" : "";
+    const peers = new Map(
+      printers.value.filter(d=>d.meshNode && d.meshOnline)
+        .map(d=>[d.meshNode!,{nodeId:d.meshNode!, name:d.name}])
+    );
+    if (peers.size) {
+      if (!history.value) history.value = data.items;
+      const results = await sharedCatalog([...peers.values()], "print-timeline?days=7", request.signal);
+      if (request.signal.aborted) return;
+      for(const result of results) {
+        if (!result || result.data.error) issue = "部分节点的任务记录未同步";
+        if (!result) continue;
+        const {node,data:timeline} = result;
+        truncated ||= timeline.more;
+        try {
+          merged.push(...timeline.items.map((r:TimelineTask)=>({...r, device: scopedId(node.nodeId, r.device)})));
+        } catch {
+          issue = "部分节点的任务记录未同步";
+        }
+      }
+    }
+    history.value = merged;
+    limited.value = truncated;
+    warning.value = issue;
   } catch {
     if (!request.signal.aborted)
       warning.value = history.value ? "任务记录未更新" : "暂时无法加载任务记录";
@@ -70,6 +95,7 @@ watch(
       printers.value.map((p) => [
         p.id,
         p.online,
+        p.meshOnline,
         p.state,
         p.task,
         p.jobId,
@@ -278,7 +304,7 @@ const vTip = {
 };
 function note(device: Device) {
   if (!history.value) return warning.value ? "" : "加载中…";
-  if (!device.online) return "离线";
+  if (!device.online) return device.meshOnline === false ? "主机离线" : "离线";
   if (device.jobsError) return "任务暂不可用";
   if (browsing.value) return "此时段无任务";
   if (active(device)) return "等待任务记录";
@@ -401,7 +427,11 @@ function note(device: Device) {
                 <component
                   :is="kindIcon(device.kind)"
                   aria-hidden="true"
-                /><span>{{ device.name }}</span>
+                /><span v-if="device.meshHost" class="linked">
+                  <span>{{ device.nativeName }}</span>
+                  <span>{{ device.meshHost }}</span>
+                </span>
+                <span v-else>{{ device.name }}</span>
                 <small v-if="hint">{{ hint }}</small>
               </button>
               <div class="plot">
@@ -741,12 +771,23 @@ h3 svg,
   padding-right: 10px;
   height: 100%;
 }
+.who .linked {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.2;
+}
+.who .linked span { display: block; }
+.who .linked span + span {
+  color: var(--sub);
+  font-size: 11px;
+  font-weight: 470;
+}
 .who svg {
   width: 16px;
   height: 16px;
   color: var(--sub);
 }
-.who span,
+.who span:not(.linked),
 .caption {
   overflow: hidden;
   white-space: nowrap;
@@ -1030,7 +1071,7 @@ h3 svg,
   }
 }
 @container (max-width:590px) {
-  .who span {
+  .who > span:not(.linked) {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;

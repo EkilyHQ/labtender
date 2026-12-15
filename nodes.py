@@ -11,7 +11,7 @@ from pathlib import Path
 
 def initialize(path, persist):
     if path and path.exists():
-        row = json.loads(path.read_text())
+        row = json.loads(path.read_bytes())
         for k in ("studioId", "locationId", "nodeId", "revision"):
             uuid.UUID(row[k])
         return row

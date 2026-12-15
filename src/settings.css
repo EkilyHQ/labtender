@@ -50,14 +50,14 @@
   outline: 3px solid color-mix(in srgb, var(--accent) 16%, transparent);
   outline-offset: 0;
 }
-.settings :is(.directory, .layout) {
+.settings .layout {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--panel-radius);
   box-shadow: var(--elevation);
   overflow: hidden;
 }
-.settings :is(.records, .catalog, .list) {
+.settings .catalog {
   background: var(--panel);
 }
 .settings .record-symbol {
@@ -70,10 +70,10 @@
   box-shadow: inset 0 0 0 1px var(--line);
 }
 @media (min-width: 741px) {
-  .settings :is(.choice, .item, .node-choice)[aria-pressed="true"] {
+  .settings .item[aria-pressed="true"] {
     position: relative;
   }
-  .settings :is(.choice, .item, .node-choice)[aria-pressed="true"]::before {
+  .settings .item[aria-pressed="true"]::before {
     content: "";
     position: absolute;
     inset-inline-start: 0;

@@ -105,8 +105,7 @@ test("saved slices load only for a selected print and offer the original", async
   await expect(first).toBeVisible();
   expect(reads).toBe(0);
   await first.locator(".history-line").click();
-  await expect(first.getByAltText("归档切片预览")).toBeVisible();
-  await first.getByRole("button", { name: "逐层路径" }).click();
+  await expect(first.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   await expect(first.getByLabel("预览层")).toHaveValue("200");
   const download = page.waitForEvent("download");
   await first.getByRole("link", { name: "下载原文件" }).click();
@@ -119,7 +118,9 @@ test("saved slices load only for a selected print and offer the original", async
   await second.locator(".history-line").click();
   await expect(first.locator(".job")).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(1);
-  await expect(second.getByAltText("归档切片预览")).toBeVisible();
+  await expect(
+    second.locator("canvas.geometry[data-ready=true]"),
+  ).toBeVisible();
   await expect(second.locator("a[download]")).not.toHaveAttribute(
     "href",
     original!,

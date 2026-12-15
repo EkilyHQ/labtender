@@ -5,8 +5,9 @@ test.use({ baseURL: "http://127.0.0.1:18186" });
 
 async function library(page: Page) {
   await page.goto("/#settings");
-  await page.getByRole("tab", { name: "设备模板" }).click();
-  const panel = page.getByRole("tabpanel", { name: "设备模板" });
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
+  await page.getByRole("button", { name: "管理模板", exact: true }).click();
+  const panel = page.getByRole("region", { name: "设备模板", exact: true });
   await expect(panel.getByRole("button", { name: "新建模板" })).toBeEnabled();
   return panel;
 }
@@ -42,7 +43,7 @@ test("generic template drives a saved instance, live category and detail", async
   await panel.getByRole("button", { name: "保存模板" }).click();
   await expect(panel.getByText("模板已保存")).toBeVisible();
   await panel.getByRole("button", { name: "用此模板添加设备" }).click();
-  const devices = page.getByRole("tabpanel", { name: "设备管理" });
+  const devices = page.getByRole("region", { name: "设备配置" });
   const picker = devices.getByRole("combobox");
   await expect(picker.locator("option:checked")).toHaveText("Room meter");
   await expect(devices.locator("input[type=password]")).toHaveCount(0);
@@ -53,7 +54,7 @@ test("generic template drives a saved instance, live category and detail", async
   await expect(devices.locator(".checks b")).toHaveText(["通过", "通过"]);
   await devices.getByRole("button", { name: "保存配置" }).click();
   await expect(devices.getByText("已保存")).toBeVisible();
-  await page.getByRole("tab", { name: "设备模板" }).click();
+  await page.getByRole("button", { name: "管理模板", exact: true }).click();
   await expect(panel.getByRole("button", { name: "删除模板" })).toBeDisabled();
   const downloading = page.waitForEvent("download");
   await panel.getByRole("button", { name: "导出模板" }).click();
@@ -70,6 +71,10 @@ test("generic template drives a saved instance, live category and detail", async
   expect(JSON.stringify(saved)).not.toMatch(
     /192\.168|Room one|\/example|never-export|23\.5/,
   );
+  await page
+    .locator("dialog.option-sheet[open] .bar")
+    .getByRole("button", { name: "关闭", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "环境监测总览" }),
   ).toBeVisible();
@@ -105,13 +110,17 @@ test("generic template drives a saved instance, live category and detail", async
   page.once("dialog", (dialog) => dialog.accept());
   await panel.getByRole("button", { name: "保存模板" }).click();
   await expect(panel.getByText("模板已保存")).toBeVisible();
+  await page
+    .locator("dialog.option-sheet[open] .bar")
+    .getByRole("button", { name: "关闭", exact: true })
+    .click();
   await expect(page.getByRole("button", { name: "实验区总览" })).toBeVisible();
-  await page.getByRole("tab", { name: "设备管理" }).click();
-  await devices.getByRole("button", { name: /Room one/ }).click();
+  await page.locator(".map-leaf").filter({ hasText: "Room one" }).click();
   page.once("dialog", (dialog) => dialog.accept());
   await devices.getByRole("button", { name: "移除设备" }).click();
-  await expect(devices.getByText("已移除")).toBeVisible();
-  await page.getByRole("tab", { name: "设备模板" }).click();
+  await expect(page.getByText("已移除")).toBeVisible();
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
+  await page.getByRole("button", { name: "管理模板", exact: true }).click();
   page.once("dialog", (dialog) => dialog.accept());
   await panel.getByRole("button", { name: "删除模板" }).click();
   await expect(panel.getByText("模板已删除")).toBeVisible();
@@ -152,7 +161,8 @@ test("copy a profile, export and import as a new draft with no overwrite", async
     panel.locator(".item").filter({ hasText: "Desk A1" }),
   ).toHaveCount(2);
   await page.reload();
-  await page.getByRole("tab", { name: "设备模板" }).click();
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
+  await page.getByRole("button", { name: "管理模板", exact: true }).click();
   await expect(
     panel.locator(".item").filter({ hasText: "Desk A1" }),
   ).toHaveCount(2);
@@ -210,8 +220,8 @@ for (const width of [320, 390, 1268]) {
       await panel.getByRole("button", { name: "保存模板" }).click();
       await expect(panel.getByRole("alert")).toContainText("路径无效");
       await expect(panel.getByLabel("模板名称")).toHaveValue("Desk");
-      await page.getByRole("tab", { name: "节点管理" }).click();
-      await page.getByRole("tab", { name: "设备模板" }).click();
+      await page.getByRole("button", { name: "返回设备配置" }).click();
+      await page.getByRole("button", { name: "管理模板", exact: true }).click();
       await expect(panel.getByLabel("模板名称")).toHaveValue("Desk");
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
@@ -229,8 +239,8 @@ test("changing the connection family clears credentials and limits the payload",
   page,
 }) => {
   await page.goto("/#settings");
-  const devices = page.getByRole("tabpanel", { name: "设备管理" });
-  await devices.getByRole("button", { name: "添加设备" }).click();
+  const devices = page.getByRole("region", { name: "设备配置" });
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
   await devices.getByLabel("设备名称").fill("Test");
   await devices.getByLabel("IP 地址").fill("192.168.1.219");
   await devices.getByLabel("序列号").fill("MOCK88888");
@@ -273,13 +283,13 @@ test("the current template opens from the device form without discarding typed n
   page,
 }) => {
   await page.goto("/#settings");
-  const devices = page.getByRole("tabpanel", { name: "设备管理" });
-  await devices.getByRole("button", { name: "添加设备" }).click();
+  const devices = page.getByRole("region", { name: "设备配置" });
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
   await devices.getByRole("combobox").selectOption("bambu-x2d");
   await devices.getByLabel("设备名称").fill("Workshop 2");
   await devices.getByLabel("IP 地址").fill("192.168.1.221");
   await devices.getByRole("button", { name: "管理模板" }).click();
-  const panel = page.getByRole("tabpanel", { name: "设备模板" });
+  const panel = page.getByRole("region", { name: "设备模板", exact: true });
   await expect(
     panel.getByRole("heading", { name: "Bambu Lab X2D" }),
   ).toBeVisible();
@@ -360,6 +370,12 @@ for (const { key, protocol, model, count } of models) {
       const name = "重建模板 " + count;
       await panel.getByLabel("模板名称").fill(name);
       await panel.getByLabel("设备型号").fill(model);
+      await panel.getByRole("switch", { name: "自动发现设备" }).click();
+      if (shipped.discovery.models) {
+        await panel
+          .getByLabel("广播型号")
+          .fill(shipped.discovery.models.join(","));
+      }
       // Rebuild from independent choices, with neither a preset nor an import.
       const choose = async (k: string, v: string) => {
         await panel.locator('[data-option="' + k + '"] select').selectOption(v);
@@ -398,7 +414,7 @@ for (const { key, protocol, model, count } of models) {
       expect(file).toEqual({ ...shipped, name });
       expect(file).not.toHaveProperty("profile");
       await panel.getByRole("button", { name: "用此模板添加设备" }).click();
-      const d = page.getByRole("tabpanel", { name: "设备管理" });
+      const d = page.getByRole("region", { name: "设备配置" });
       await d.getByLabel("设备名称").fill("自建 " + count);
       await d.getByLabel("IP 地址").fill("192.168.1." + (180 + count));
       if (protocol === "Bambu LAN") {
@@ -409,6 +425,10 @@ for (const { key, protocol, model, count } of models) {
       await expect(d.locator(".checks b").first()).toHaveText("通过");
       await d.getByRole("button", { name: "保存配置" }).click();
       await expect(d.getByText("已保存")).toBeVisible();
+      await page
+        .locator("dialog.option-sheet[open] .bar")
+        .getByRole("button", { name: "关闭", exact: true })
+        .click();
       const entry = page.locator(".entry").filter({ hasText: "自建 " + count });
       await entry.click();
       await expect(
@@ -484,4 +504,36 @@ test("visible comparison tracks hardware, panel and report mapping, including a 
     name: "历史模板",
     panels: old.panels,
   });
+});
+
+test("custom discovery is imported and unsafe nested config is rejected before upload", async ({
+  page,
+}) => {
+  const diy = JSON.parse(await readFile("examples/studio-meter.json", "utf8"));
+  const previews: unknown[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/manage/templates/preview"))
+      previews.push(r.postDataJSON());
+  });
+  await library(page);
+  const input = page.getByLabel("选择模板文件");
+  const file = { name: "meter.json", mimeType: "application/json" };
+  await input.setInputFiles({
+    ...file,
+    buffer: Buffer.from(
+      JSON.stringify({
+        ...diy,
+        discovery: { ...diy.discovery, password: "secret" },
+      }),
+    ),
+  });
+  await expect(page.getByText(/模板含有不支持的字段/)).toBeVisible();
+  expect(previews).toHaveLength(0);
+  await input.setInputFiles({
+    ...file,
+    buffer: Buffer.from(JSON.stringify(diy)),
+  });
+  await expect(page.getByLabel("名称前缀")).toHaveValue("Studio Meter");
+  await expect(page.getByLabel("mDNS 服务类型")).toHaveValue("_http._tcp");
+  expect(previews).toHaveLength(1);
 });

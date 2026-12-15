@@ -58,7 +58,8 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
             with closing(cache.connect()) as db, db:
                 db.execute("UPDATE previews SET data=x'00'")
             cache.read(self.obj)
-            with patch("path_cache.VERSION", 2):
+            from path_cache import VERSION
+            with patch("path_cache.VERSION", VERSION + 1):
                 cache.read(self.obj)
             with patch.dict(self.obj.info, plate=2):
                 cache.read(self.obj)

@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, nextTick } from "vue";
+import SoftwareUpdate from "./SoftwareUpdate.vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
-  ArrowLeft,
   ChevronRight,
   Cpu,
   HardDrive,
   MemoryStick,
-  MapPin,
   Network,
   ExternalLink,
   Pencil,
@@ -14,7 +13,27 @@ import {
   MonitorCog,
   Box,
 } from "lucide-vue-next";
-const props = defineProps<{ active: boolean; manage?: boolean }>();
+import NetworkMap from "./NetworkMap.vue";
+import MeshPanel from "./MeshPanel.vue";
+import OptionSheet from "./OptionSheet.vue";
+import NetworkIcon from "./NetworkIcon.vue";
+import { scopedId } from "./mesh";
+import {
+  deviceStatus,
+  peerStatus,
+  type Host,
+  type Sharing,
+  type MappedDevice,
+} from "./topology";
+const props = defineProps<{
+  active: boolean;
+  manage?: boolean;
+  devices?: MappedDevice[];
+  windows?: boolean;
+  embedded?: boolean;
+}>();
+const emit = defineEmits<{ edit: [id: string]; inspect: [id: string] }>();
+
 type NodeInfo = {
   nodeId: string;
   name: string;
@@ -52,6 +71,7 @@ type NodeInfo = {
     issues: number;
     disabled: number;
   };
+  sharing?: Sharing;
   tailscale: string | null;
   network?: {
     hostname: string;
@@ -62,20 +82,80 @@ type NodeInfo = {
 };
 const rows = ref<NodeInfo[]>([]),
   selected = ref(""),
-  detail = ref(false),
   failed = ref(false),
   loaded = ref(false),
   saving = ref(false);
-const current = computed(
-  () =>
-    rows.value.find((item) => item.nodeId === selected.value) ?? rows.value[0],
+const local = computed(() => rows.value.find((n) => n.local));
+const direct = computed(() => local.value?.sharing);
+const ready = computed(() =>
+  direct.value
+    ? direct.value.ready && !direct.value.mismatch
+    : local.value?.tailscale === "Running",
+);
+const hosts = computed<Host[]>(() => {
+  const ordered = [...rows.value].sort(
+    (a, b) => Number(b.local) - Number(a.local),
+  );
+  const result: Host[] = ordered.map((n) => ({
+    id: n.nodeId,
+    name: n.name,
+    local: n.local,
+    online: n.online,
+    platform: /raspberry pi/i.test(n.hardware.model || n.hardware.os || "")
+      ? "pi"
+      : (n.local && props.windows) || /windows/i.test(n.hardware.os || "")
+        ? "pc"
+        : "server",
+    location: n.locationName,
+    address: n.network?.lan[0],
+    hostname: n.network?.hostname,
+    state: n.online ? "在线" : "离线",
+    devices: n.local ? (props.devices ?? []) : [],
+  }));
+  for (const peer of direct.value?.peers ?? []) {
+    if (
+      !/^[0-9a-f]{32}$/.test(peer.node) ||
+      result.some((h) => h.id === peer.node)
+    )
+      continue;
+    const connected = ready.value && peer.connected && !peer.changed;
+    result.push({
+      id: peer.node,
+      name: peer.name,
+      local: false,
+      platform: "pc",
+      online: connected,
+      location: "共享主机",
+      state: peerStatus(peer, !!direct.value?.mismatch, ready.value),
+      devices:
+        peer.changed || direct.value?.mismatch
+          ? []
+          : (peer.devices ?? []).map((d) => ({
+              ...d,
+              online: connected && d.online,
+            })),
+    });
+  }
+  return result;
+});
+const via = computed(
+  () => !!local.value && (ready.value || !!direct.value?.peers.length),
+);
+const current = computed(() =>
+  rows.value.find((n) => n.nodeId === selected.value),
+);
+const host = computed(() => hosts.value.find((h) => h.id === selected.value));
+const deviceId = ref("");
+const leaf = computed(() =>
+  host.value?.devices.find((d) => d.id === deviceId.value),
+);
+const remote = computed(() =>
+  direct.value?.peers.find((p) => p.node === host.value?.id),
 );
 const draft =
   ref<Pick<NodeInfo, "nodeId" | "revision" | "name" | "locationName">>();
 const warning = ref(""),
   notice = ref("");
-const back = ref<HTMLButtonElement>(),
-  choices = ref<HTMLButtonElement[]>([]);
 const editable = computed(
   () => props.manage && current.value?.local && current.value.revision,
 );
@@ -97,7 +177,8 @@ function duration(t: number) {
   );
 }
 const resources = computed(() => {
-  const s = current.value.system;
+  const s = current.value?.system;
+  if (!s) return [];
   return [
     {
       label: "CPU",
@@ -122,7 +203,8 @@ const resources = computed(() => {
   ];
 });
 const counts = computed(() => {
-  const d = current.value.devices;
+  const d = current.value?.devices;
+  if (!d) return [];
   return [
     ["已配置", d.configured],
     ["在线", d.online],
@@ -145,6 +227,7 @@ async function load() {
     if (!res.ok) throw Error();
     const nodes: NodeInfo[] = await res.json();
     if (c !== controller) return;
+    if (!Array.isArray(nodes)) throw Error();
     rows.value = nodes;
     failed.value = false;
     loaded.value = true;
@@ -175,22 +258,39 @@ watch(
   { immediate: true },
 );
 onBeforeUnmount(stop);
-async function choose(item: NodeInfo) {
+function choose(id: string) {
   if (saving.value) return;
-  selected.value = item.nodeId;
-  detail.value = true;
-  notice.value = "";
-  await nextTick();
-  back.value?.focus();
+  draft.value = undefined;
+  deviceId.value = "";
+  selected.value = id;
+  notice.value = warning.value = "";
 }
-async function leave() {
-  detail.value = false;
-  await nextTick();
-  choices.value
-    .find((el) => el.getAttribute("aria-pressed") === "true")
-    ?.focus();
+function openLocal() {
+  if (local.value) choose(local.value.nodeId);
 }
+defineExpose({ openLocal, localName: computed(() => local.value?.name) });
+function openDevice(owner: string, d: MappedDevice) {
+  if (props.manage && !d.displayOnly && local.value?.nodeId === owner) {
+    emit("edit", d.id);
+    return;
+  }
+  choose(owner);
+  deviceId.value = d.id;
+}
+function inspect() {
+  const h = host.value,
+    d = leaf.value;
+  if (!h || !d) return;
+  if (failed.value || !h.online) return;
+  if (h.local) emit("inspect", d.id);
+  else if (remote.value?.connected && /^[a-zA-Z0-9_-]{1,96}$/.test(d.id))
+    emit("inspect", scopedId(h.id, d.id));
+}
+watch(host, (h) => {
+  if (!h && selected.value) choose("");
+});
 function edit() {
+  if (!current.value) return;
   const { nodeId, revision, name, locationName } = current.value;
   draft.value = { nodeId, revision, name, locationName };
   warning.value = notice.value = "";
@@ -200,7 +300,7 @@ async function save() {
     saving.value ||
     !draft.value ||
     !editable.value ||
-    draft.value.nodeId !== current.value.nodeId
+    draft.value.nodeId !== current.value?.nodeId
   )
     return;
   saving.value = true;
@@ -227,36 +327,79 @@ async function save() {
 }
 </script>
 <template>
-  <p v-if="failed" role="alert" class="error">
+  <p v-if="failed && !host" role="alert" class="error">
     节点连接中断，{{ rows.length ? "以下为上次读取结果" : "正在尝试重新连接" }}
     <button @click="load">重试</button>
   </p>
-  <section class="nodes" :class="{ detail }" v-if="current">
-    <div class="list">
-      <h3>
-        节点列表 <span>{{ rows.length }}</span>
-      </h3>
-      <button
-        ref="choices"
-        class="node-choice"
-        v-for="item in rows"
-        :key="item.nodeId"
-        :aria-pressed="item.nodeId === current.nodeId"
-        @click="choose(item)"
-        :disabled="saving || (!!draft && item.nodeId !== current.nodeId)"
-      >
-        <span class="place"><MapPin />{{ item.locationName }}</span>
-        <span class="node-name"
-          ><i :class="{ down: failed || !item.online }" />{{ item.name
-          }}<small v-if="item.local">本机</small></span
-        >
-        <ChevronRight class="arrow" />
-      </button>
+  <NetworkMap
+    v-if="hosts.length"
+    :hosts="hosts"
+    :tail="via"
+    :ready="ready"
+    :stale="failed"
+    @host="choose"
+    @device="openDevice"
+    @sharing="openLocal"
+  />
+  <section
+    v-else-if="(failed || loaded) && devices?.length"
+    class="fallback"
+    aria-label="本机设备"
+  >
+    <h3><Box />本机设备</h3>
+    <button
+      v-for="d in devices"
+      :key="d.id"
+      class="peer-device"
+      :disabled="d.displayOnly && !embedded"
+      @click="
+        manage && !d.displayOnly ? emit('edit', d.id) : emit('inspect', d.id)
+      "
+    >
+      <NetworkIcon :device="d" />{{ d.name
+      }}<span class="push">{{ deviceStatus(d) }}</span
+      ><ChevronRight />
+    </button>
+  </section>
+  <section v-else-if="!failed" role="status">
+    {{ loaded ? "暂无主机" : "正在读取主机信息…" }}
+  </section>
+  <OptionSheet
+    :open="!!host"
+    :title="deviceId ? '设备详情' : '主机详情'"
+    :busy="saving"
+    :back="deviceId ? '返回所属主机' : undefined"
+    @back="choose(selected)"
+    @close="choose('')"
+  >
+    <div v-if="failed" role="alert" class="stale-note">
+      主机连接中断，以下为上次读取结果。<button @click="load">重试</button>
     </div>
-    <div class="details" :key="current.nodeId">
-      <button class="back" @click="leave" ref="back">
-        <ArrowLeft />节点列表
-      </button>
+    <div v-if="host && deviceId" class="details">
+      <template v-if="leaf">
+        <div class="heading">
+          <NetworkIcon :device="leaf" class="hardware" />
+          <div class="identity">
+            <h2>{{ leaf.name }}</h2>
+            <div class="sub">
+              {{ host.name }} · {{ deviceStatus(leaf, host.online) }}
+            </div>
+          </div>
+        </div>
+        <p v-if="!host.local" class="note">
+          设备连接和模板由「{{ host.name }}」管理。
+        </p>
+        <button
+          v-if="(!manage || embedded) && host.online && !failed"
+          class="edit"
+          @click="inspect"
+        >
+          查看设备 <ChevronRight />
+        </button>
+      </template>
+      <p v-else>该主机已不再提供此设备。</p>
+    </div>
+    <div class="details nodes" v-else-if="current" :key="current.nodeId">
       <div class="heading">
         <div class="glyph"><Server /></div>
         <div class="identity">
@@ -310,16 +453,20 @@ async function save() {
       <p v-if="notice" role="status">{{ notice }}</p>
       <div class="metadata">
         <span>{{
-          current.role === "standalone"
-            ? "独立节点"
-            : current.role === "primary"
-              ? "主节点"
-              : "普通节点"
+          current.role === "shared"
+            ? "共享节点"
+            : current.role === "standalone"
+              ? "独立节点"
+              : current.role === "primary"
+                ? "主节点"
+                : "普通节点"
         }}</span>
         <span>Labtender v{{ current.version }}</span
         ><span>运行 {{ duration(current.system.uptime) }}</span>
         <span>最近上报 {{ fmt.format(current.updated * 1000) }}</span>
       </div>
+      <MeshPanel v-if="manage && current.local" @changed="load" />
+      <SoftwareUpdate v-if="manage && current.local" />
       <div class="resources">
         <div v-for="r in resources" :key="r.label">
           <div class="row">
@@ -407,30 +554,52 @@ async function save() {
         </div>
       </div>
     </div>
-  </section>
-  <section v-else-if="!failed" role="status">
-    {{ loaded ? "暂无节点" : "正在读取节点信息…" }}
-  </section>
+    <div class="details" v-else-if="host && remote">
+      <div class="heading">
+        <NetworkIcon class="hardware" :platform="host.platform" />
+        <div class="identity">
+          <h2>{{ host.name }}</h2>
+          <div class="sub">Tailscale · {{ host.state }}</div>
+        </div>
+        <span class="sub">仅查看</span>
+      </div>
+      <p class="note">
+        {{
+          remote.changed || direct?.mismatch
+            ? "连接身份已变化，请在本机核对配对信息。"
+            : !remote.devices
+              ? "尚未收到设备清单。"
+              : !host.online
+                ? "连接中断，以下为上次收到的设备。"
+                : "设备配置由这台主机管理。"
+        }}
+      </p>
+      <button
+        v-for="d in host.devices"
+        :key="d.id"
+        class="peer-device"
+        @click="openDevice(host.id, d)"
+      >
+        <NetworkIcon :device="d" />{{ d.name }}
+        <span class="push">{{
+          deviceStatus(d, host.online)
+        }}</span><ChevronRight />
+      </button>
+      <p v-if="remote.devices?.length === 0" class="note">暂无共享设备</p>
+      <button v-if="manage" class="edit manage" @click="openLocal">
+        管理本机共享<ChevronRight />
+      </button>
+    </div>
+  </OptionSheet>
 </template>
 <style scoped>
-.nodes {
-  padding: 0;
-  display: grid;
-  grid-template-columns: minmax(190px, 24%) minmax(0, 1fr);
-  overflow: hidden;
+.details {
   overflow-wrap: anywhere;
 }
-.list {
-  border-right: 1px solid var(--line);
-  background: var(--panel);
-  padding: 20px 12px;
-}
 h3,
-.place,
-.node-name,
 .edit,
-.back,
-.actions {
+.actions,
+.peer-device {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -439,41 +608,16 @@ h3 {
   font-weight: 620;
   font-size: 15px;
 }
-.list h3 {
-  margin: 0 9px 15px;
-}
-.list h3 span,
-.place,
 dt,
 .metadata,
 .resource-info,
-.counts {
+.counts,
+.note,
+.peer-device span {
   font-size: 13px;
   color: var(--sub);
   font-weight: 400;
 }
-.node-choice {
-  width: 100%;
-  border-radius: 9px;
-  padding: 13px;
-  position: relative;
-  display: block;
-  overflow-wrap: anywhere;
-}
-.node-choice[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.node-choice:hover {
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
-.node-name {
-  font-weight: 650;
-  font-size: 15px;
-  margin-top: 6px;
-  padding-left: 4px;
-}
-.place svg,
 .edit svg {
   width: 15px;
 }
@@ -481,20 +625,38 @@ svg {
   flex: none;
   color: var(--accent);
 }
-.down {
-  background: var(--alert);
+.hardware {
+  width: 56px;
+  height: 52px;
 }
-.arrow,
-.back {
-  display: none;
+.peer-device {
+  padding: 12px 0;
+  width: 100%;
+  border-bottom: 1px solid var(--line);
 }
-small {
-  font-weight: 400;
-  background: transparent;
-  color: var(--sub);
+.peer-device:hover {
+  color: var(--accent);
+}
+.peer-device > :deep(svg:first-child) {
+  width: 35px;
+  height: 32px;
+}
+.peer-device span {
   white-space: nowrap;
-  font-size: 12px;
-  padding: 0;
+}
+.manage {
+  margin-top: 24px;
+}
+.stale-note {
+  margin: 16px;
+  background: var(--amber);
+  color: var(--alert);
+  border-radius: 8px;
+  padding: 12px;
+}
+.error button,
+.stale-note button {
+  color: var(--accent);
 }
 .details {
   padding: 24px 26px;
@@ -545,7 +707,6 @@ h2 {
 }
 .edit,
 .actions button,
-.back,
 .error button {
   color: var(--accent);
   font-weight: 550;
@@ -735,43 +896,11 @@ dd {
   }
 }
 @media (max-width: 740px) {
-  .nodes {
-    display: block;
-  }
-  .nodes:not(.detail) .details,
-  .detail .list {
-    display: none;
-  }
-  .list {
-    border: none;
-  }
-  .arrow {
-    position: absolute;
-    top: 30px;
-    right: 7px;
-    display: block;
-  }
-  .node-choice {
-    padding-right: 30px;
-  }
-  .node-choice[aria-pressed="true"] {
-    background: transparent;
-    color: inherit;
-  }
   .details {
-    padding: 10px 16px 18px;
-  }
-  .back {
-    display: flex;
-    padding-left: 0;
-    margin-bottom: 10px;
+    padding: 16px;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .node-choice,
-  .edit {
-    transition: background 0.18s;
-  }
   .details,
   form {
     animation: reveal-panel 0.22s ease-out;

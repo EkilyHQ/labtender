@@ -3,6 +3,7 @@
   "name": "Bambu Lab A1",
   "driver": "bambu",
   "model": "A1",
+  "discovery": {"method": "bambu", "models": ["N2S", "A1", "Bambu Lab A1"]},
   "options": {
     "camera": "tls-jpeg",
     "files": "ftps",

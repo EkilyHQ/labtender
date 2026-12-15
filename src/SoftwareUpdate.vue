@@ -1,0 +1,374 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  ArrowDownToLine,
+  ChevronRight,
+  RefreshCw,
+  PackageCheck,
+} from "lucide-vue-next";
+
+defineProps<{ summary?: boolean }>();
+type Status = {
+  current: string;
+  supported: boolean;
+  auto: boolean;
+  checked: number;
+  latest: { version: string; notes: string; size: number } | null;
+  phase:
+    "available" | "checking" | "waiting" | "preparing" | "switching" | "idle";
+  failed: boolean;
+  reason: string;
+  error: string;
+};
+const status = ref<Status>();
+const error = ref("");
+const pending = ref(false);
+const checking = computed(
+  () => status.value?.phase === "checking" || pending.value,
+);
+const queued = computed(() =>
+  ["waiting", "preparing", "switching"].includes(status.value?.phase || ""),
+);
+const detail = computed(() => {
+  const s = status.value;
+  if (!s) return "";
+  if (!s.supported) return "请先使用正式安装包启用更新服务";
+  if (s.phase === "waiting")
+    return (s.reason || "正在确认设备空闲") + "，空闲后自动继续";
+  if (s.phase === "preparing")
+    return "正在核验安装包并准备更新，切换前会再次检查设备";
+  if (s.phase === "switching") return "正在重启本机看板，请稍候";
+  if (s.phase === "checking") return "正在检查 GitHub Releases…";
+  if (s.failed) return "上次更新未完成，仍在运行 v" + s.current;
+  if (s.latest)
+    return (
+      "当前 v" +
+      s.current +
+      " · " +
+      (s.latest.size / 1048576).toFixed(1) +
+      " MiB · 空闲后重启本机看板"
+    );
+  if (!s.checked) return "每天自动检查官方发行版";
+  return (
+    (s.error ? "上次检查" : "已是最新版本 · ") +
+    new Date(s.checked * 1000).toLocaleString("zh-CN", {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+  );
+});
+let timer: number;
+let active: AbortController | undefined;
+let disposed = false;
+async function request(action?: "check" | "configure" | "install" | "cancel") {
+  if (disposed || pending.value) return;
+  clearTimeout(timer);
+  active?.abort();
+  const current = (active = new AbortController());
+  pending.value = !!action;
+  const s = status.value;
+  const body =
+    action === "install"
+      ? { action, version: s?.latest?.version }
+      : action === "configure"
+        ? { action, auto: !s?.auto }
+        : { action };
+  try {
+    const r = await fetch("/manage/software", {
+      signal: current.signal,
+      ...(action
+        ? {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Labtender": "manage",
+            },
+            body: JSON.stringify(body),
+          }
+        : {}),
+    });
+    if (!r.ok) throw Error();
+    const next = await r.json();
+    if (typeof next.current !== "string") throw Error();
+    if (active !== current) return;
+    status.value = next;
+    error.value = "";
+  } catch {
+    if (active === current)
+      error.value = queued.value
+        ? "正在重新连接本机看板…"
+        : "未能读取更新状态，请稍后再试";
+  } finally {
+    if (active === current && !disposed) {
+      pending.value = false;
+      timer = window.setTimeout(
+        () => request(),
+        queued.value || checking.value || error.value ? 4000 : 60000,
+      );
+    }
+  }
+}
+onMounted(() => request());
+onBeforeUnmount(() => {
+  disposed = true;
+  clearTimeout(timer);
+  active?.abort();
+});
+</script>
+
+<template>
+  <section
+    v-if="status && (!summary || status.latest)"
+    class="software"
+    :class="{ banner: summary }"
+    aria-label="程序更新"
+  >
+    <div class="release">
+      <div class="mark">
+        <ArrowDownToLine v-if="status.latest" /><PackageCheck v-else />
+      </div>
+      <div class="copy">
+        <strong>{{
+          status.latest
+            ? "Labtender v" + status.latest.version + " 可更新"
+            : "程序更新"
+        }}</strong>
+        <p aria-live="polite">{{ detail }}</p>
+      </div>
+      <div v-if="status.supported" class="buttons">
+        <button
+          v-if="!summary && !queued"
+          class="secondary"
+          :disabled="checking"
+          @click="request('check')"
+        >
+          <RefreshCw :class="{ spin: checking }" />检查更新
+        </button>
+        <button
+          v-if="queued"
+          class="secondary"
+          :disabled="pending || status.phase === 'switching'"
+          @click="request('cancel')"
+        >
+          {{ status.phase === "switching" ? "切换中" : "取消更新" }}
+        </button>
+        <button
+          v-else-if="status.latest"
+          class="install"
+          :disabled="checking"
+          @click="request('install')"
+        >
+          {{ status.failed ? "重试更新" : "更新本机" }}
+        </button>
+      </div>
+    </div>
+    <p v-if="error || status.error" class="problem" role="status">
+      {{ error || status.error }}
+    </p>
+    <details v-if="status.latest" :key="status.latest.version" :open="!summary">
+      <summary><ChevronRight />更新内容</summary>
+      <p class="notes">{{ status.latest.notes || "此版本未提供更新说明。" }}</p>
+    </details>
+    <div v-if="!summary && status.supported" class="preference">
+      <div>
+        <strong id="update-label">空闲时自动更新</strong>
+        <p>
+          每天检查官方版本。{{
+            status.auto
+              ? "打印、传输和待确认任务结束后再安装。"
+              : "目前只提醒，手动选择何时安装。"
+          }}
+        </p>
+      </div>
+      <button
+        class="toggle"
+        role="switch"
+        aria-labelledby="update-label"
+        :aria-checked="status.auto"
+        :disabled="checking || status.phase === 'switching'"
+        @click="request('configure')"
+      ></button>
+    </div>
+  </section>
+  <p v-else-if="!summary && error" class="problem" role="status">{{ error }}</p>
+</template>
+
+<style scoped>
+.software {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  min-width: 0;
+  background: var(--card);
+  padding: 16px;
+  margin-bottom: 18px;
+  color: var(--ink);
+  font-size: 14px;
+}
+.software.banner {
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--line));
+  box-shadow: var(--elevation);
+  padding: 16px 20px;
+}
+.release,
+.buttons,
+.preference,
+summary,
+.buttons button,
+.mark {
+  display: flex;
+  align-items: center;
+}
+.release,
+.preference {
+  gap: 12px;
+}
+.release {
+  flex-wrap: wrap;
+}
+.mark {
+  background: var(--accent-soft);
+  color: var(--accent);
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+}
+.mark svg {
+  width: 21px;
+  height: 21px;
+}
+.copy {
+  flex: 1 1 168px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+strong {
+  font-weight: 650;
+}
+p {
+  color: var(--sub);
+  font-size: 13px;
+  margin: 4px 0 0;
+  line-height: 1.55;
+}
+.problem {
+  color: var(--alert);
+  margin-top: 10px;
+}
+.buttons {
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.buttons button {
+  gap: 6px;
+  border-radius: 10px;
+  padding: 10px 13px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.buttons button:disabled,
+.toggle:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.buttons svg,
+summary svg {
+  width: 16px;
+  height: 16px;
+}
+.secondary {
+  color: var(--accent);
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--field-line);
+}
+.install {
+  color: var(--button-ink);
+  background: var(--button);
+}
+.install:hover {
+  background: var(--button-hover);
+}
+details {
+  margin-top: 12px;
+}
+summary {
+  gap: 5px;
+  color: var(--accent);
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+  width: fit-content;
+  font-weight: 600;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+details[open] svg {
+  transform: rotate(90deg);
+}
+.notes {
+  max-height: 184px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-top: 8px;
+}
+.preference {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  justify-content: space-between;
+}
+.toggle {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  border-radius: 18px;
+  background: var(--sub);
+}
+.toggle::after {
+  content: "";
+  display: block;
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  background: var(--card);
+  border-radius: 50%;
+}
+.toggle[aria-checked="true"] {
+  background: var(--button);
+}
+.toggle[aria-checked="true"]::after {
+  left: 19px;
+}
+@media (max-width: 540px) {
+  .software,
+  .software.banner {
+    margin-bottom: 12px;
+    padding: 14px;
+  }
+  .release {
+    gap: 10px;
+  }
+  .buttons {
+    margin-left: 0;
+  }
+  .buttons button {
+    min-height: 38px;
+  }
+  .copy {
+    flex-basis: calc(100% - 54px);
+  }
+}
+</style>

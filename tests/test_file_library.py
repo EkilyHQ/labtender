@@ -127,6 +127,67 @@ class FilesTest(unittest.TestCase):
                     self.assertEqual(client.get("/api/v1/files").json()["items"], [])
                     self.assertEqual(client.get("/api/v1/files/" + self.sha + "/download").status_code,404)
 
+    def test_organization_is_local_to_managers_and_never_exposes_photos(self):
+        os.environ["LABTENDER_DEMO"] = "1"
+        import app
+        admin = management({"devices": []}, [self.printer], None, 8081, history=self.history)
+        url = "/manage/files/folders"
+        headers = {"origin": "http://127.0.0.1:8081", "x-labtender": "manage"}
+        with TestClient(admin, base_url=headers["origin"], client=("127.0.0.1", 9001)) as api:
+            create = dict(revision=0, action="create", parent=0, name="私人项目")
+            self.assertEqual(api.post(url, json=create).status_code, 403)
+            self.assertEqual(api.post(url, json=create, headers=headers).status_code, 200)
+            private = new_jobs.Document(self.printer, b"private", "photo.jpg", media="paper", sha256=self.sha)
+            admin.state.job_uploads.items["photo"] = private, time.monotonic() + 100
+            self.assertEqual(api.get("/manage/files/staged/" + self.sha + "/download").status_code, 404)
+        with patch.object(app, "history", self.history), TestClient(
+            app.app, base_url="http://localhost", client=("127.0.0.1", 8888)
+        ) as client:
+            with patch.object(app, "can_manage", return_value=False):
+                self.assertNotIn("organization", client.get("/api/v1/files").json())
+            with patch.object(app, "can_manage", return_value=True):
+                value = client.get("/api/v1/files").json()["organization"]
+                self.assertEqual(value["folders"][0]["name"], "私人项目")
+
+    def test_organization_is_persistent_and_independent_of_archive_and_queue(self):
+        import file_folders as folders
+        from fastapi import HTTPException
+        rid = self.attach("存档", self.raw, 2, 1)
+        queue = self.history.edit_queue("test", 0, add=dict(task="复打", record=rid, plate=2))
+        self.assertEqual(folders.read(self.history), dict(revision=0, folders=[], placements={}))
+        def edit(revision, action, **fields):
+            return folders.change(self.history, dict(revision=revision, action=action, **fields))
+        edit(0, "create", name=" 部件 ", parent=0)
+        edit(1, "create", name="Test", parent=1)
+        for action, fields in [("create", dict(name="test", parent=1)),
+                               ("create", dict(name="../bad", parent=0)),
+                               ("create", dict(name=" ", parent=0)),
+                               ("edit", dict(id=1, name="部件", parent=2)),
+                               ("move", dict(files=[self.sha, "bad"], parent=1)),
+                               ("move", dict(files=[], parent=1)),
+                               ("move", dict(files=[self.sha], parent=3)),
+                               ("remove", dict(id=1)), ("remove", dict(id=True))]:
+            with self.assertRaises(HTTPException):
+                edit(2, action, **fields)
+        with self.assertRaises(HTTPException) as conflict:
+            edit(1, "remove", id=2)
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(folders.read(self.history)["revision"], 2)
+        edit(2, "move", files=[self.sha, "b" * 64], parent=2)
+        edit(3, "edit", id=2, name="样品", parent=0)
+        restored = History(self.history.path)
+        self.addCleanup(lambda: restored.db.close())
+        state = folders.read(restored)
+        self.assertEqual(state["folders"], [dict(id=1, name="部件", parent=0), dict(id=2, name="样品", parent=0)])
+        self.assertEqual(state["placements"], {self.sha: 2, "b" * 64: 2})
+        edit(4, "edit", id=2, name="子目录", parent=1)
+        self.assertEqual(edit(5, "remove", id=2)["placements"][self.sha], 1)
+        self.assertEqual(edit(6, "move", files=[self.sha], parent=0)["placements"], {"b" * 64: 1})
+        self.assertEqual(edit(7, "remove", id=1)["placements"], {})
+        self.assertEqual(self.history.archived(rid).buf.getvalue(), self.raw)
+        self.assertEqual(self.history.print_queues(["test"])["test"], queue)
+        self.assertEqual(len(self.history.files(self.names)), 1)
+
     def test_single_record_is_sanitized_and_available_past_first_page(self):
         os.environ["LABTENDER_DEMO"] = "1"
         import app

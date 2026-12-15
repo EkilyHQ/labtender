@@ -1,0 +1,267 @@
+"""Two paired ASGI collectors, independent browsers and private on-disk caches."""
+import asyncio
+import gzip
+import hashlib
+import io
+import sqlite3
+import struct
+import tempfile
+import time
+import unittest
+from collections import Counter
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import Request
+from fastapi.responses import Response
+
+import file_cache
+import jobs
+import mesh
+import reprint
+from shared_files import Library
+from test_mesh import A, B, Host, choice
+from test_new_jobs import sliced
+from file_cache import MIB
+
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 1, 1)
+
+
+class SharedTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.a, self.b = [
+            Host(Path(self.enterContext(tempfile.TemporaryDirectory())), host, node)
+            for host, node in [(A, "a"), (B, "b")]
+        ]
+        for h in self.a, self.b:
+            self.addCleanup(h.db.db.close)
+        self.a.connect(self.b)
+        self.b.connect(self.a)
+        left, right = self.a.room, self.b.room
+        await left.probe(B)
+        await right.probe(A)
+        left.change(choice(left.status()["peers"][0]))
+        right.change(choice(right.status()["peers"][0]))
+        self.assertTrue(await left.pull(B.id))
+        self.assertTrue(await right.pull(A.id))
+        self.lib = left.files
+        self.calls = Counter()
+        self.raw = sliced(extra={"Metadata/plate_2.png": PNG, "Metadata/plate_1.png": PNG+b"1"})
+        self.sha = hashlib.sha256(self.raw).hexdigest()
+        self.base = "/manage/files/library/" + self.sha + "/2"
+        self.stage = dict(sha256=self.sha, device="test", node="", plate=2)
+        self.bad = False
+
+        @self.b.dashboard.get("/api/v1/files")
+        async def files(req: Request):
+            self.assertTrue(req.scope[mesh.TUNNEL]())
+            self.calls["files"] += 1
+            if getattr(self, "show_staged", False):
+                items = self.b.db.files({}, self.b.admin.state.job_uploads.staged_files())
+                return dict(nodeId=self.b.local["nodeId"], items=items)
+            uses = [dict(kind="archive", record=n, plate=n, printer="A1", device="test",
+                         at=n, filename="sample.gcode.3mf", task=f"sample-{n}") for n in [2, 1]]
+            return dict(nodeId=self.b.local["nodeId"], items=[dict(sha256=self.sha, size=len(self.raw), uses=uses)])
+
+        @self.b.dashboard.get("/api/v1/print-history/{plate}/archive")
+        @self.b.dashboard.get("/api/v1/print-history/{plate}/archive/{part}")
+        async def part(plate: int, part: str = "info"):
+            self.calls[part] += 1
+            obj = jobs.Archive(io.BytesIO(self.raw), "sample.gcode.3mf", plate)
+            if part == "info":
+                return self.b.db.preview_info(obj)
+            if part == "download":
+                await asyncio.sleep(.01)
+                return reprint.download(self.raw[:-1] + b"x" if self.bad else self.raw, obj.info["filename"])
+            if part == "paths":
+                return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
+            return Response(obj.cover, media_type="image/png")
+
+    async def test_cross_browser_and_restart_then_unpair(self):
+        [item], stats, partial = await self.lib.merged([])
+        self.assertEqual(item["uses"][0]["device"], "@"+self.b.local["nodeId"]+":test")
+        self.assertFalse(partial)
+        self.assertEqual(stats, dict(used=0, originals=0, limitMiB=2048))
+        self.assertEqual(self.calls, {"files":1})
+        async with self.a.browser() as phone, self.a.browser() as desktop:
+            covers = await asyncio.gather(phone.get(self.base+"/cover"), desktop.get(self.base+"/cover"))
+            self.assertEqual([c.content for c in covers], [PNG, PNG])
+            self.assertEqual((await desktop.get(self.base[:-1]+"1/cover")).content, PNG+b"1")
+            self.assertEqual((await phone.get(self.base)).json()["sha256"], self.sha)
+            self.assertIn(b"G1 X1", (await phone.get(self.base+"/paths")).content)
+            self.assertIn(b"G1 X1", (await desktop.get(self.base+"/paths")).content)
+            self.assertEqual((self.calls["cover"], self.calls["paths"], self.calls["download"]), (2,1,0))
+            self.a.room.update(A, {})
+            [offline], stats, _ = await self.lib.merged([])
+            self.assertTrue(all(u["kind"]=="cached" for u in offline["uses"]))
+            self.assertEqual((await desktop.get(self.base+"/download")).status_code, 404)
+            self.assertEqual((await desktop.get(self.base[:-1]+"1")).json()["paths"],False)
+            self.assertIn(b"G1 X1", (await desktop.get(self.base+"/paths")).content)
+            self.a.room.update(A,{B.id:B})
+            self.assertTrue(await self.a.room.pull(B.id))
+            await self.lib.merged([])
+            results = await asyncio.gather(desktop.get(self.base+"/download"),phone.get(self.base[:-1]+"1/download"))
+            self.assertTrue(all(r.content==self.raw for r in results))
+            self.assertEqual(self.calls["download"],1)
+            self.a.room.change(choice(self.a.room.status()["peers"][0],"remove"))
+            self.assertEqual((await phone.get(self.b.base+"/api/v1/print-history/2/archive")).status_code,503)
+            self.assertEqual((await phone.get(self.base+"/download")).content, self.raw)
+            self.assertEqual((await phone.post("/manage/files/stage",json=self.stage|dict(node="b"*32))).status_code,503)
+            # Cached original can be checked and queued on the surviving machine.
+            receipt=await phone.post("/manage/files/stage",json=self.stage)
+            self.assertEqual(receipt.status_code,200,receipt.text)
+            request=dict(upload=receipt.json()["upload"],device="test",plate=2)
+            preview=await phone.post("/manage/reprint/prepare",json=request)
+            self.assertEqual(preview.status_code,200,preview.text)
+            unsafe=await phone.post("/manage/reprint/start",json=dict(token=preview.json()["token"],confirmed=True))
+            self.assertNotEqual(unsafe.status_code,200)
+            queued=await phone.post("/manage/reprint/queue",json=request|dict(revision=0))
+            self.assertEqual(queued.status_code,200,queued.text)
+            self.assertEqual(self.a.db.queued_upload("test",1).info["sha256"], self.sha)
+            self.a.printer.client.publish.assert_not_called()
+        reboot=Library(self.a.room.path.parent,self.a.room,self.a.db,self.a.admin.state.reprints)
+        [saved],stats,_=await reboot.merged([])
+        self.assertTrue(saved["cachedOriginal"])
+        self.assertEqual(stats["originals"],1)
+        self.assertEqual((await reboot.asset(self.sha,1,"download")).body,self.raw)
+        self.assertIn(b"G1 X1",gzip.decompress((await reboot.asset(self.sha,2,"paths")).body))
+        self.assertEqual(self.calls["download"],1)
+        # Simulate pressure after the node owns a queued upload. Only cache rows are evicted.
+        payload = bytes(MIB)
+        large = hashlib.sha256(payload).hexdigest()
+        with patch("file_cache.shutil.disk_usage") as disk:
+            disk.return_value.free=2**32
+            self.assertTrue(reboot.cache.put(large, 1, "download", {}, payload))
+            self.assertLessEqual(reboot.cache.resize(1)["used"], MIB)
+        self.assertEqual(self.a.db.original(self.sha),self.raw)
+        self.assertEqual(self.a.db.queued_upload("test",1).info["sha256"], self.sha)
+
+    async def test_staged_preview_and_same_origin_dispatch_never_pull_original(self):
+        self.show_staged = True
+        async with self.b.browser() as remote, self.a.browser() as local:
+            upload = await remote.post(mesh.UPLOAD+"?device=test",content=self.raw,
+                headers={"content-type":"application/octet-stream","x-labtender-filename":"remote.3mf"})
+            self.assertEqual(upload.status_code, 200, upload.text)
+            with patch.object(self.a.room, "file_request", wraps=self.a.room.file_request) as transfer:
+                rows, _, partial = await self.lib.merged([])
+                [entry] = [row for row in rows if row["sha256"] == self.sha]
+                self.assertFalse(partial)
+                self.assertEqual(entry["uses"][0]["kind"],"staged")
+                self.assertEqual((await local.get(self.base+"/cover")).content,PNG)
+                self.assertIn(b"G1 X1", (await local.get(self.base+"/paths")).content)
+                result = await local.post("/manage/files/stage",json=self.stage|dict(node="b"*32))
+                self.assertEqual(result.status_code,200,result.text)
+                self.assertEqual(result.json()["sha256"],self.sha)
+                paths = [call.args[1] for call in transfer.await_args_list]
+                self.assertIn(mesh.LOCAL_STAGE, paths)
+                self.assertNotIn(mesh.UPLOAD, paths)
+                self.assertFalse(any(p.endswith("/download") for p in paths))
+            # A peer cannot use this route as a proxy or fetch the resulting ticket from us.
+            self.assertEqual((await local.post(mesh.LOCAL_STAGE,json=self.stage)).status_code,400)
+            self.assertEqual(self.lib.cache.index()[0]["originals"],0)
+            self.assertEqual((await local.post("/manage/files/stage",json=self.stage|dict(plate=24,node="b"*32))).status_code,400)
+            self.a.room.update(A,{})
+            [saved],_,_=await self.lib.merged([])
+            self.assertEqual(saved["cachedParts"][2],["paths","cover"])
+            self.assertIn(b"G1 X1", (await local.get(self.base+"/paths")).content)
+            self.assertFalse(self.b.db.print_queues(["test"]))
+            self.b.printer.client.publish.assert_not_called()
+
+    async def test_no_bad_copy_or_wrong_node_and_no_relay(self):
+        await self.lib.merged([])
+        self.bad=True
+        async with self.a.browser() as here, self.b.browser() as there:
+            for part in ("paths","download"):
+                result=await here.get(self.base+"/"+part)
+                self.assertEqual(result.status_code,502,result.text)
+            self.assertEqual(self.lib.cache.index()[1],[])
+            self.bad=False
+            self.assertEqual((await here.get(self.base+"/download")).content,self.raw)
+            for path in (self.base, self.base+"/download", "/manage/files/cache", "/manage/files/stage"):
+                self.assertEqual((await there.get(self.a.base+path)).status_code,404)
+            self.assertIn((await here.get(self.base+"/../secret")).status_code,{404,422})
+            url="/manage/files/cache"
+            self.assertEqual((await here.post(url,json={"limitMiB":1},headers={"origin":"https://bad.example"})).status_code,403)
+            for value in [True,0,-1,"10",65537]:
+                self.assertEqual((await here.post(url,json={"limitMiB":value})).status_code,400)
+            self.assertEqual((await here.post(url,json={"limitMiB":64})).json()["limitMiB"],64)
+            self.assertEqual(file_cache.FileCache(self.lib.cache.path).index()[0]["limitMiB"],64)
+        self.a.printer.client.publish.assert_not_called()
+        self.b.printer.client.publish.assert_not_called()
+
+    async def test_damaged_copy_does_not_hide_other_files_or_cache_a_bad_preview(self):
+        await self.lib.merged([])
+        await self.lib.asset(self.sha, 2, "cover")
+        await self.lib.asset(self.sha, 2, "paths")
+        self.a.room.update(A, {})
+        with self.lib.cache.connection() as db:
+            db.execute("UPDATE copies SET meta=x'00' WHERE part='cover'")
+        [row], _, _ = await self.lib.merged([])
+        self.assertEqual(row["cachedParts"], {2:["paths"]})
+        self.assertIn(b"G1 X1", gzip.decompress((await self.lib.asset(self.sha, 2, "paths")).body))
+        from shared_files import valid_data
+        self.assertFalse(valid_data("top", PNG[:18], self.sha, 0))
+        self.assertFalse(valid_data("cover", PNG[:16]+struct.pack(">II", 8000, 200), self.sha, 0))
+
+    async def test_task_preview_reuses_cache_and_original_regenerates_offline(self):
+        url=self.b.base+"/api/v1/print-history/2/archive"
+        async with self.a.browser() as here:
+            self.assertEqual((await here.get(url+"/cover")).content,PNG)
+            self.assertEqual(self.calls["download"],0)
+            await self.lib.merged([])
+            self.assertEqual((await here.get(self.base+"/cover")).content,PNG)
+            self.assertEqual(self.calls["cover"],1)
+            self.assertEqual((await here.get(url+"/download")).content,self.raw)
+            self.a.room.update(A,{})
+            await self.lib.merged([])
+            self.assertIn(b"G1 X1", (await here.get(self.base+"/paths")).content)
+            self.assertEqual(self.calls["paths"],0)
+            with patch("shared_files.preview_bytes", side_effect=AssertionError("should reuse rebuilt paths")):
+                self.assertIn(b"G1 X1", (await here.get(self.base+"/paths")).content)
+
+    async def test_local_duplicates_share_source_and_remote_target_gets_only_staging(self):
+        async with self.a.browser() as here:
+            upload=await here.post(mesh.UPLOAD+"?device=test",content=self.raw,
+                                   headers={"content-type":"application/octet-stream","x-labtender-filename":"test.3mf"})
+            self.assertEqual(upload.status_code,200)
+            local=self.a.db.files({},self.a.admin.state.job_uploads.staged_files())
+            items,_,_=await self.lib.merged(local)
+            [item]=[f for f in items if f["sha256"]==self.sha]
+            self.assertEqual(len(item["uses"]),3)
+            staged=await here.post("/manage/files/stage",json=self.stage|dict(node="b"*32))
+            self.assertEqual(staged.status_code,200,staged.text)
+            doc=self.b.admin.state.job_uploads.get(staged.json()["upload"],self.b.printer)
+            self.assertEqual(doc.sha256,self.sha)
+            self.assertEqual(self.calls["download"],0)
+            self.assertFalse(self.b.db.print_queues(["test"]))
+            self.b.printer.client.publish.assert_not_called()
+
+
+class CacheTests(unittest.TestCase):
+    def test_lru_budget_protected_data_and_version_keys(self):
+        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db=file_cache.FileCache(root/"cache.db")
+        db.resize(1)
+        body=b"x"*(400*1024)
+        with patch("file_cache.shutil.disk_usage") as disk:
+            disk.return_value.free=2**32
+            for n in (1,2):
+                self.assertTrue(db.put("a"*64,n,"paths",{},body))
+            self.assertEqual(db.get("a"*64,1,"paths")[1],body)
+            db.put("a"*64,3,"paths",{},body)
+            self.assertIsNone(db.get("a"*64,2,"paths"))
+            self.assertIsNotNone(db.get("a"*64,1,"paths"))
+            self.assertLessEqual(db.index()[0]["used"],MIB)
+            self.assertFalse(db.put("b"*64,3,"paths",{},body*3))
+            sha=hashlib.sha256(body).hexdigest()
+            self.assertTrue(db.put(sha,1,"download",{},body))
+            disk.return_value.free=50
+            self.assertFalse(db.put("c"*64,1,"cover",{},body))
+            with patch("file_cache.VERSION",99):
+                updated=file_cache.FileCache(root/"cache.db")
+                self.assertEqual(len(updated.index()[1]),1)
+                self.assertEqual(updated.get(sha,12,"download")[1],body)
+                with updated.connection() as conn:
+                    conn.execute("UPDATE copies SET data=x'00'")
+                self.assertIsNone(updated.get(sha,1,"download"))
+                self.assertEqual(updated.index()[0]["used"],0)

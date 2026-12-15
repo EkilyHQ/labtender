@@ -1,3 +1,25 @@
+import { address, route } from "./mesh";
+import type { PreviewInfo } from "./fileLibrary";
+
+export type UploadPreview = {
+  device: string;
+  upload: string;
+  info: PreviewInfo;
+  image?: string;
+};
+export function uploadPaths(source: UploadPreview, signal: AbortSignal) {
+  return fetch(route(source.device, "/manage/jobs/paths"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+    signal,
+    body: JSON.stringify({
+      device: address(source.device).id,
+      upload: source.upload,
+      plate: source.info.plate,
+    }),
+  });
+}
+
 export type Upload = { upload: string; model: string; plates: number[] };
 export const maxFile = 24 * 1024 ** 2;
 
@@ -18,9 +40,9 @@ export async function uploadFile(
   signal: AbortSignal,
   media?: string,
 ): Promise<Upload | { upload: string; media: string }> {
-  const params = new URLSearchParams({ device });
+  const params = new URLSearchParams({ device: address(device).id });
   if (media) params.set("media", media);
-  const response = await fetch("/manage/jobs/upload?" + params, {
+  const response = await fetch(route(device, "/manage/jobs/upload?" + params), {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
@@ -49,9 +71,9 @@ export async function uploadFile(
   return data;
 }
 
-export function discard(upload?: string) {
+export function discard(device: string, upload?: string) {
   if (!upload) return;
-  void fetch("/manage/jobs/discard", {
+  void fetch(route(device, "/manage/jobs/discard"), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
     body: JSON.stringify({ upload }),

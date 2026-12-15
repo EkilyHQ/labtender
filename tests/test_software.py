@@ -1,0 +1,402 @@
+"""Use synthetic releases, both platform service adapters and no physical devices."""
+import asyncio
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from types import SimpleNamespace as Object
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi import FastAPI
+import httpx
+
+from admin import persist
+import mesh
+import release_update as client
+import software_update as sw
+from deploy import host, package
+from deploy.windows import updater
+
+
+CURRENT = "0.21.1"
+TARGET = "0.22.0"
+DATA = b"verified update"
+DIGEST = hashlib.sha256(DATA).hexdigest()
+RELEASE = dict(version=TARGET, digest=DIGEST, size=len(DATA), notes="更新说明")
+INSTALL = dict(action="install", version=TARGET)
+AUTO = dict(action="configure", auto=True)
+
+
+def reply(data):
+    value = io.BytesIO(data)
+    value.status = 200
+    return value
+
+
+def github(platform, **changes):
+    asset = dict(name=client.asset_name(TARGET, platform), state="uploaded",
+                 browser_download_url=client.asset_url(TARGET, platform),
+                 size=len(DATA), digest="sha256:" + DIGEST)
+    doc = dict(tag_name="v" + TARGET, draft=False, prerelease=False, body=RELEASE["notes"], assets=[asset])
+    doc.update(changes)
+    return reply(json.dumps(doc).encode())
+
+
+class Releases(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_each_platform_rechecks_exact_asset_and_hash_before_install(self):
+        claim = dict(lease="a" * 64, target=TARGET, digest=DIGEST)
+        for platform in ("windows", "linux"):
+            def install(path, target, lease):
+                self.assertEqual(path.read_bytes(), DATA)
+                self.assertEqual((target, lease), (TARGET, claim["lease"]))
+            with patch.object(client, "exchange", return_value=claim), patch.object(
+                client, "fetch", side_effect=[github(platform), reply(DATA)]
+            ) as fetch:
+                client.perform(platform, CURRENT, self.root, install)
+                self.assertEqual(fetch.call_args_list[-1].args[0], client.asset_url(TARGET, platform))
+            for artifact in [DATA + b"x", DATA[:-1], DATA[::-1]]:
+                with patch.object(client, "exchange", return_value=claim) as exchange, patch.object(
+                    client, "fetch", side_effect=[github(platform), reply(artifact)]
+                ), self.assertRaises(ValueError):
+                    client.perform(platform, CURRENT, self.root, lambda *_: self.fail())
+                exchange.assert_called_with("failed", lease=claim["lease"])
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_no_downgrade_no_untrusted_artifacts_or_redirects(self):
+        with patch.object(client, "fetch", return_value=github("linux")):
+            self.assertIsNone(client.latest("1.2.0", "linux"))
+        for invalid in (dict(prerelease=True), dict(draft=True), dict(tag_name="v1.2.3-beta"),
+                        dict(tag_name="v0.22.0/next"), dict(assets=[])):
+            with patch.object(client, "fetch", return_value=github("linux", **invalid)), self.assertRaises(ValueError):
+                client.latest(CURRENT, "linux")
+        doc = json.loads(github("windows").read())
+        for bad in [dict(browser_download_url="https://elsewhere.invalid/setup.exe"), dict(digest=None),
+                    dict(name="installer.exe"), dict(state="pending"), dict(size=999999999)]:
+            doc["assets"] = [json.loads(github("windows").read())["assets"][0] | bad]
+            with patch.object(client, "fetch", return_value=reply(json.dumps(doc).encode())), self.assertRaises(ValueError):
+                client.latest(CURRENT, "windows")
+        for href in ("http://github.com/file", "https://github.com@bad.invalid/", "https://example.com"):
+            with self.assertRaises(ValueError):
+                client.GitHubRedirect().redirect_request(Object(full_url="https://github.com"), None, 302, "", {}, href)
+        claim = dict(lease="a" * 64, target=TARGET, digest="b" * 64)
+        with patch.object(client, "exchange", return_value=claim), patch.object(
+            client, "fetch", side_effect=[github("linux")]
+        ), self.assertRaises(ValueError):
+            client.perform("linux", CURRENT, self.root, lambda *_: self.fail())
+
+    def test_linux_release_parser_rejects_escape_links_duplicates_and_wrong_version(self):
+        name = "labtender-" + TARGET
+        for member in (name+"/../escape", name+"/link", "/etc/anything", name+"/duplicate", name+"/RELEASE.json"):
+            path = self.root / "bundle.tar.gz"
+            with tarfile.open(path, "w:gz") as f:
+                i = tarfile.TarInfo(member)
+                if member.endswith("link"):
+                    i.type = tarfile.SYMTYPE
+                    i.linkname = "outside"
+                f.addfile(i)
+                if member.endswith("duplicate"):
+                    f.addfile(i)
+            with self.assertRaises((ValueError, FileExistsError)):
+                client.unpack(path, self.root, TARGET)
+            self.assertFalse((self.root / "escape").exists())
+
+    def test_verified_pi_bundle_and_immediate_pre_stop_guard(self):
+        target = json.loads((package.ROOT / "package.json").read_bytes())["version"]
+        if not (package.ROOT / "dist/index.html").exists():
+            self.skipTest("requires built app")
+        package.build(package.ROOT, self.root, "a" * 40)
+        bundle = self.root / client.asset_name(target, "linux")
+        root = client.unpack(bundle, self.root / "image", target)
+        self.assertEqual(host.manifest(root)["version"], target)
+        with patch.object(host, "BASE", self.root), patch.object(host, "DATA", self.root), patch.object(
+                host, "ready"), patch.object(host, "allow_switch", side_effect=ValueError) as gate, patch.object(
+                host, "system") as system, self.assertRaises(ValueError):
+            host.switch(CURRENT, TARGET, scheduled="1" * 64)
+        gate.assert_called_once_with(TARGET, "1" * 64)
+        system.assert_not_called()
+
+
+class Schedule(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.reason = ""
+        self.latest = self.enterContext(patch.object(client, "latest", return_value=RELEASE))
+        self.subject = self.start()
+
+    def start(self, current=CURRENT):
+        return sw.Updates(current, "linux", self.root, persist, lambda: self.reason)
+
+    def claim(self):
+        self.subject.idle_since = time.monotonic() - 31
+        return self.subject.worker(dict(action="claim"))
+
+    async def test_daily_by_default_auto_opt_in_and_cancel_survive_restart(self):
+        s = self.subject
+        await s.tick()
+        self.assertFalse(s.status()["auto"])
+        self.assertEqual(s.status()["phase"], "available")
+        self.assertEqual(s.status()["latest"]["notes"], RELEASE["notes"])
+        self.assertEqual(self.claim(), {})
+        await self.start().tick()
+        self.latest.assert_called_once()
+        s.write(checked=time.time() - sw.DAY)
+        await s.tick()
+        self.assertEqual(self.latest.call_count, 2)
+        await s.change(AUTO)
+        self.assertEqual(self.start().status()["phase"], "waiting")
+        await s.change(dict(action="cancel"))
+        again = self.start()
+        await again.check()
+        self.assertEqual(again.status()["phase"], "available")
+        self.assertFalse(again.status()["failed"])
+        with self.assertRaises(Exception):
+            await again.change(dict(action="install", version="0.25.0"))
+
+    async def test_switch_double_checks_and_rollback_stops_automatic_retry(self):
+        s = self.subject
+        await s.check()
+        self.reason = "有待确认的开印操作"
+        await s.change(INSTALL)
+        self.assertEqual(self.claim(), {})
+        self.assertEqual(s.status()["reason"], self.reason)
+        self.reason = ""
+        lease = self.claim()["lease"]
+        self.assertEqual(self.claim(), {})
+        self.reason = "正在上传"
+        self.assertEqual(s.worker(dict(action="switch", lease=lease, target=TARGET)), {"ready": False})
+        self.assertFalse(s.switching)
+        s.worker(dict(action="failed", lease=lease))
+        self.assertEqual(s.status()["phase"], "waiting")
+        self.reason = ""
+        claim = self.claim()
+        self.assertNotEqual(lease, claim["lease"])
+        self.assertEqual(s.worker(dict(action="switch", lease=lease, target=TARGET)), {})
+        self.assertTrue(s.worker(dict(action="switch", lease=claim["lease"], target=TARGET))["ready"])
+        self.assertTrue(s.switching)
+        self.assertIsNone(self.start(TARGET).status()["latest"])
+        old = self.start()
+        self.assertTrue(old.status()["failed"])
+        await old.change(AUTO)
+        await old.check()
+        self.assertEqual(old.status()["phase"], "available")
+        self.assertTrue(old.status()["failed"])
+
+    async def test_activity_holds_entire_stream_and_new_writes_are_deferred(self):
+        s = self.subject
+        await s.check()
+        await s.change(INSTALL)
+        scope = dict(type="http", method="GET", path="/manage/files/library/abc/1/download")
+        async def stream(*_):
+            self.assertEqual(self.claim(), {})
+            await asyncio.sleep(0)
+            self.assertEqual(s.transfers, 1)
+        await s.dispatch(scope, None, None, stream)
+        self.assertEqual(s.transfers, 0)
+        lease = self.claim()["lease"]
+        self.assertTrue(s.worker(dict(action="switch", lease=lease, target=TARGET))["ready"])
+        events = []
+        async def send(event):
+            events.append(event)
+        for path in ("/mcp", "/mesh/v1/manage/jobs/upload", "/manage/reprint/start"):
+            events.clear()
+            await s.dispatch(scope | dict(method="POST", path=path), None, send, stream)
+            self.assertEqual(events[0]["status"], 503)
+
+    async def test_worker_private_socket_token_and_no_mesh_right_to_update(self):
+        s = self.subject
+        admin = FastAPI()
+        s.install(admin)
+        await s.check()
+        await s.change(INSTALL)
+        s.idle_since = time.monotonic() - 31
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=admin)) as http:
+            good = {"X-Labtender-Worker": s.secret}
+            for port, headers, code in ((8080, good, 403), (8081, {}, 403), (8081, good, 200)):
+                res = await http.post(f"http://127.0.0.1:{port}"+client.WORKER, headers=headers,
+                                      json=dict(action="claim"))
+                self.assertEqual(res.status_code, code)
+            self.assertEqual(res.json()["target"], TARGET)
+        self.assertFalse(mesh.permitted("POST", client.WORKER))
+        self.assertFalse(mesh.permitted("POST", sw.API))
+
+    async def test_interrupted_worker_never_spins_or_discards_pending_on_busy(self):
+        s = self.subject
+        await s.change(AUTO)
+        await s.check()
+        self.assertFalse(s.ready())
+        s.idle_since -= 31
+        with patch.object(sw, "launch_linux") as launch:
+            await s.tick()
+            launch.assert_called_once()
+        self.claim()
+        s.launched -= sw.LEASE_SECONDS+1
+        await s.tick()
+        self.assertTrue(s.status()["failed"])
+        self.assertEqual(s.status()["phase"], "available")
+
+    def test_queue_is_not_a_pending_launch(self):
+        job = Object(saving=None, inflight=None)
+        printer = Object(job=job, snapshot=lambda: dict(kind="3d", id="test", online=True, state="IDLE",
+                                                        printQueue={"items":[{"id":123}]}))
+        jobs = Object(printers=[printer], history=Object(error=None, pending=[], reprint_pending=lambda device: False), busy=set(), lock=asyncio.Lock(),
+                      tickets={}, uploads=Object(items={}))
+        mcp = Object(uploads=Object(pending={}))
+        state = Object(bed_sampler=Object(tasks={}), reprints=jobs)
+        check = lambda: sw.busy(state, mcp, lambda: True)
+        self.assertFalse(check())
+        for collection in (jobs.busy, mcp.uploads.pending, state.bed_sampler.tasks):
+            if isinstance(collection, set):
+                collection.add(1)
+            else:
+                collection["id"] = True
+            self.assertTrue(check())
+            collection.clear()
+        jobs.history.pending.append("terminal event")
+        self.assertTrue(check())
+        jobs.history.pending.clear()
+        jobs.history.reprint_pending = lambda device: device == "test"
+        self.assertIn("开印回执", check())
+        jobs.history.reprint_pending = lambda device: False
+        jobs.tickets[1] = Object(expires=time.monotonic()+100)
+        self.assertTrue(check())
+        jobs.tickets.clear()
+        jobs.uploads.items["x"] = (None, time.monotonic()+567)
+        self.assertTrue(check())
+        jobs.uploads.items.clear()
+        job.inflight = Object(done=lambda: False)
+        self.assertTrue(check())
+        self.assertTrue(sw.device_block([dict(kind="photo", online=True, state="IDLE", queue=1)]))
+        for status in ("RUNNING", "PAUSE", "PREPARE", "UNKNOWN"):
+            self.assertTrue(sw.device_block([dict(kind="3d", online=True, state=status)]))
+
+
+class WindowsOverlay(unittest.TestCase):
+    """Run real bootstrap control flow against a disposable SCM and service image."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = root
+        image = root / "app"
+        image.mkdir()
+        (image / "VERSION").write_text(TARGET)
+        data = root / "data"
+        data.mkdir()
+        self.payload = {k:os.urandom(40) for k in (
+            "config.json", "node.json", "mesh.json", "print-history.sqlite3", "photo.jpg")}
+        for key, value in self.payload.items():
+            (data / key).write_bytes(value)
+        self.active = {"Labtender", "LabtenderNetwork"}
+        self.started, self.stopped = [], []
+        self.env = self.enterContext(patch.dict(os.environ, {"LABTENDER_DEMO":"1"}))
+        os.environ.pop("LABTENDER_UPGRADE_LEASE", None)
+        self.enterContext(patch.dict(sys.modules, {
+            "pywintypes":Mock(), "win32service":Object(SERVICE_STOPPED=1, SERVICE_RUNNING=4),
+            "win32serviceutil":Object(StartService=self.started.append, WaitForServiceStatus=Mock(),
+                                      QueryServiceStatus=lambda _: (0, 4)),
+            "serve":Object(app=Object(version=TARGET)), "tailnet":Object(ROOT=image),
+            "updater":Object(ROOT=image), "service":Object(ROOT=image),
+        }))
+        spec = importlib.util.spec_from_file_location("win_boot", package.ROOT/"deploy/windows/bootstrap.py")
+        b = self.b = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(b)
+        b.ROOT = b.APP = image
+        b.BASE = root
+        b.DATA = data
+        b.NETWORK = root / "network"
+        b.installed = self.active.__contains__
+        b.stop = self.stopped.append
+        b.firewall = Mock()
+        def command(exe, verb, key, *_):
+            if exe == "sc" and verb == "create":
+                self.active.add(key)
+            if exe == "sc" and verb == "delete":
+                self.active.remove(key)
+        b.run = Mock(side_effect=command)
+        self.enterContext(patch.object(b.subprocess, "run"))
+        self.http = Mock()
+        b.build_opener = Mock(return_value=self.http)
+        self.watch = self.enterContext(patch.object(client, "before_stop", return_value=True))
+
+    def assert_kept(self):
+        for key, value in self.payload.items():
+            self.assertEqual((self.root / "data" / key).read_bytes(), value)
+
+    def test_first_overlay_adds_helper_keeps_data_then_can_update_when_idle(self):
+        b = self.b
+        self.http.open.side_effect = [reply(b'[{"state":"RUNNING","kind":"3d","online":true}]'),
+                                      reply(b"[]"), reply(json.dumps(dict(status="ok",version=TARGET)).encode()),
+                                      reply(b'<script src="/assets/index.js"></script>'),
+                                      reply(json.dumps(dict(current=TARGET, supported=True)).encode())]
+        with self.assertRaises(RuntimeError):
+            b.preflight()
+        self.assertFalse(self.stopped)
+        b.preflight()
+        self.watch.assert_not_called()
+        self.assertNotIn(b.UPDATER, self.stopped)
+        b.install()
+        self.assertEqual(self.started, [b.READER, b.SERVICE, b.UPDATER])
+        self.assertIn(b.UPDATER, self.active)
+        self.assertRegex(json.loads((b.NETWORK / client.KEY).read_text()), client.SHA)
+        self.assert_kept()
+        os.environ["LABTENDER_UPGRADE_LEASE"] = "f" * 64
+        self.stopped.clear()
+        self.watch.return_value = False
+        with self.assertRaises(RuntimeError):
+            b.preflight()
+        self.watch.assert_called_with(TARGET, "f" * 64)
+        self.assertFalse(self.stopped)
+        self.watch.return_value = True
+        b.preflight()
+        self.assertCountEqual(self.stopped, [b.READER, b.SERVICE, b.UPDATER])
+        self.assert_kept()
+
+    def test_failed_health_cleans_new_helper_before_prior_service_restore(self):
+        b = self.b
+        self.http.open.side_effect = [reply(json.dumps(dict(status="error",version=TARGET)).encode())]
+        with self.assertRaisesRegex(RuntimeError,"mismatch"):
+            b.install()
+        self.assertNotIn(b.UPDATER, self.active)
+        self.assertCountEqual(self.stopped, [b.READER, b.SERVICE, b.UPDATER])
+        self.assert_kept()
+        script=(package.ROOT/"deploy/windows/installer.nsi").read_text()
+        self.assertLess(script.index("!insertmacro move app next failed"),
+                        script.index("!insertmacro move previous app failed"))
+        self.assertIn("!insertmacro maintenance app install",script.split("restart:")[1].split("failed:")[0])
+
+    def test_broken_dashboard_or_unavailable_worker_also_restores_prior_image(self):
+        for cause in ("dashboard", "worker"):
+            with self.subTest(cause):
+                self.stopped.clear()
+                self.http.open.side_effect = [
+                    reply(json.dumps(dict(status="ok", version=TARGET)).encode()),
+                    reply(b"broken" if cause == "dashboard" else b"/assets/index.js"),
+                    reply(json.dumps(dict(current=TARGET, supported=False)).encode()),
+                ]
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    self.b.install()
+                self.assertNotIn(self.b.UPDATER, self.active)
+                self.assertCountEqual(self.stopped, list(self.b.SERVICES))
+                self.assert_kept()
+
+    def test_update_service_executes_only_protected_verified_installer(self):
+        package_file = self.root / "download.exe"
+        package_file.write_bytes(DATA)
+        with patch.object(updater, "BASE", self.root), patch.object(
+            updater.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ), patch.object(updater.subprocess, "Popen") as run:
+            updater.install(package_file, TARGET, "2"*64, Object(wait=lambda _: True))
+        exe = self.root / "LabtenderUpdate.exe"
+        self.assertEqual(exe.read_bytes(), DATA)
+        self.assertEqual(run.call_args.args[0], [str(exe),"/S"])
+        self.assertEqual(run.call_args.kwargs["env"]["LABTENDER_UPGRADE_LEASE"], "2"*64)

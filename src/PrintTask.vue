@@ -99,6 +99,7 @@ watch(
         </button>
         <KeepAlive :key="device.jobId ?? title">
           <CurrentTaskDialog
+            :manage="canReprint"
             v-if="viewing"
             :device="device"
             :eta="eta"

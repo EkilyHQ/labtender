@@ -16,6 +16,7 @@ from starlette.responses import Response
 from . import __version__
 from .api import Dashboard, JobError
 from .service import INSTRUCTIONS, Service
+from .schemas import CHANGES
 from .uploads import Uploads
 
 
@@ -68,7 +69,14 @@ class Gateway:
             await connection.service.close()
 
     async def tools(self):
-        return [types.Tool(**spec) for spec in self.server.request_context.lifespan_context.tools()]
+        ctx = self.server.request_context
+        client = ctx.session.client_params.clientInfo
+        # The pre-0.5 bridge rejects the entire queue-mode catalog if a tool
+        # warns of destructive changes. Keep its existing queue/read tools usable.
+        legacy = (ctx.lifespan_context.mode == "queue" and client.name == "labtender-bridge"
+                  and re.fullmatch(r"0\.[0-4]\.[0-9]+", client.version))
+        return [types.Tool(**spec) for spec in ctx.lifespan_context.tools()
+                if not legacy or spec["name"] not in CHANGES]
 
     async def call(self, name, arguments):
         ctx = self.server.request_context

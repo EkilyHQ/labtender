@@ -1,4 +1,5 @@
 """One confirmed, pre-rendered photo per IPP request. Never replay a lost reply."""
+import os
 import plistlib
 import re
 import struct
@@ -67,6 +68,9 @@ def check_jpeg(data, size):
 def ipp(host, media, path=None):
     if media not in PAPER:
         raise ValueError
+    if os.name == "nt":
+        import ipp_client
+        return ipp_client.photo(host, media, path)
     args = ["/usr/bin/ipptool", "-T", "12", "-X", "-L"]
     if path:
         args += ["-f", path]
@@ -87,7 +91,7 @@ def preflight(p, media, identity):
         values, uid, output = p.read_status()
         if not uid or identity != (p.host, uid, p.info["name"]) or p.ipp_uuid != uid:
             raise HTTPException(409, "照片打印机身份或地址已变化，请重新连接并检查")
-        formats = re.search(r"^\s*document-format-supported \([^)]*\) = ([^\r\n]+)", output, re.M)
+        formats = (None, output.get("document-format-supported", "")) if isinstance(output, dict) else re.search(r"^\s*document-format-supported \([^)]*\) = ([^\r\n]+)", output, re.M)
         if not formats or "image/jpeg" not in [v.strip() for v in formats[1].split(",")]:
             raise HTTPException(409, "此打印机不支持 JPEG 照片打印")
         if values["media"] != media:
@@ -116,11 +120,15 @@ def start(doc):
     preflight(doc.printer, doc.media, doc.identity)
     submitted = False
     try:
-        with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
-            f.write(doc.data)
-            f.flush()
+        if os.name == "nt":
             submitted = True
-            groups = ipp(doc.identity[0], doc.media, f.name)
+            groups = ipp(doc.identity[0], doc.media, doc.data)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
+                f.write(doc.data)
+                f.flush()
+                submitted = True
+                groups = ipp(doc.identity[0], doc.media, f.name)
         job_id, = [g["job-id"] for g in groups if "job-id" in g]
         if type(job_id) is int and job_id > 0:
             return dict(status="accepted", job=job_id)

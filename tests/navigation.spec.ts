@@ -4,25 +4,22 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   page,
 }) => {
   await page.goto("/#settings");
-  const devices = page.getByRole("tab", { name: "设备管理" });
+  const devices = page.getByRole("tab", { name: "网络拓扑" });
   const appearance = page.getByRole("tab", { name: "看板外观" });
   await page.getByRole("button", { name: "添加设备" }).click();
   await page.getByLabel("设备名称").fill("未保存的设备");
+  await page.keyboard.press("Escape");
   await devices.focus();
   await page.keyboard.press("ArrowRight");
-  const templates = page.getByRole("tab", { name: "设备模板" });
-  await expect(templates).toBeFocused();
-  await templates.press("ArrowRight");
-  const nodes = page.getByRole("tab", { name: "节点管理" });
-  await expect(nodes).toBeFocused();
-  await nodes.press("ArrowRight");
   await expect(appearance).toBeFocused();
   await expect(appearance).toHaveAttribute("aria-selected", "true");
   const title = page.getByLabel("看板名称");
   await expect(title).toBeEnabled();
   await title.fill("未保存的外观");
   await appearance.press("Home");
+  await page.getByRole("button", { name: "添加设备", exact: true }).click();
   await expect(page.getByLabel("设备名称")).toHaveValue("未保存的设备");
+  await page.keyboard.press("Escape");
   await devices.press("End");
   const agent = page.getByRole("tab", { name: "智能体" });
   await expect(agent).toBeFocused();
@@ -30,7 +27,7 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await agent.press("ArrowLeft");
   await expect(appearance).toBeFocused();
   await expect(title).toHaveValue("未保存的外观");
-  await expect(page.locator("#panel-3")).toHaveCSS(
+  await expect(page.locator("#panel-1")).toHaveCSS(
     "animation-name",
     "reveal-panel",
   );
@@ -93,7 +90,7 @@ test("mobile device selection and reduced motion", async ({ page }) => {
   const mill = page.getByRole("button", { name: /Mill/ });
   await mill.click();
   await expect(page.getByLabel("设备名称")).toHaveValue("Mill");
-  const editor = page.getByRole("tabpanel", { name: "设备管理" });
+  const editor = page.getByRole("region", { name: "设备配置" });
   await expect(editor.getByText("访问码")).toHaveCount(0);
   await expect(editor.locator('input[type="password"]')).toHaveCount(0);
   await expect(page.locator("main .content")).toHaveCSS(
@@ -104,10 +101,13 @@ test("mobile device selection and reduced motion", async ({ page }) => {
     "animation-name",
     "none",
   );
-  await page.getByRole("button", { name: "设备列表" }).click();
+  await page
+    .locator("dialog.option-sheet[open] .bar")
+    .getByRole("button", { name: "关闭", exact: true })
+    .click();
   await expect(mill).toBeFocused();
   await page.getByRole("tab", { name: "看板外观" }).click();
-  await expect(page.locator("#panel-3")).toHaveCSS("animation-name", "none");
+  await expect(page.locator("#panel-1")).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
 });
 
@@ -216,7 +216,7 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   const side = page.locator("aside");
   const list = side.locator(".device-nav");
   const selected = side.locator('[aria-current="page"]');
-  const settings = side.getByRole("button", { name: "设置", exact: true });
+  const settings = side.getByRole("button", { name: "选项", exact: true });
   await expect(selected).toHaveCount(1);
   await expect(side.locator(".device-heading")).toContainText("11 / 12 在线");
   await expect(selected.locator(".entry-state")).toContainText("打印中 68%");
@@ -261,51 +261,43 @@ test("mobile sidebar can close in place and keeps its selected group discoverabl
   await menu.click();
   await side.getByLabel("展开3D 打印机").press("Enter");
   await expect(current).toBeInViewport();
-  await side.getByRole("button", { name: "设置", exact: true }).click();
+  await side.getByRole("button", { name: "选项", exact: true }).click();
   await expect(side).toBeHidden();
   await expect(page).toHaveURL(/#settings$/);
 });
 
-test("settings selection stays inside rounded corners without shifting icons", async ({
+test("map and library selection retain focus, stable icons and rounded corners", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1237, height: 777 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await mockSettingsDevices(page);
   await page.goto("/#settings");
-  const choices = page.locator(".records .choice");
-  const second = choices.nth(1);
-  const icon = second.locator(".record-symbol");
+  const second = page.locator(".map-leaf").nth(1);
+  const icon = second.locator(".unit");
   await expect(icon).toBeVisible();
   const box = await icon.boundingBox();
-  await second.click();
   await second.hover();
-  await expect(second).toHaveAttribute("aria-pressed", "true");
   expect(await icon.boundingBox()).toEqual(box);
-  await second.focus();
-  await second.press("Enter");
+  await second.click();
+  await expect(page.getByRole("dialog", { name: "Mill" })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(second).toBeFocused();
-  for (const [tab, selector] of [
-    ["设备管理", ".choice"],
-    ["设备模板", ".item"],
-    ["节点管理", ".node-choice"],
-  ]) {
-    await page.getByRole("tab", { name: tab }).click();
-    const active = page
-      .locator(selector + '[aria-pressed="true"]:visible')
-      .first();
-    await expect(active).toBeVisible();
-    expect(
-      await active.evaluate((el) => {
-        const bar = getComputedStyle(el, "::before");
-        const radius = parseFloat(getComputedStyle(el).borderTopLeftRadius);
-        return (
-          bar.content !== "none" &&
-          parseFloat(bar.top) >= radius &&
-          parseFloat(bar.bottom) >= radius &&
-          parseFloat(bar.height) > 0
-        );
-      }),
-    ).toBe(true);
-  }
+  expect(await icon.boundingBox()).toEqual(box);
+  await second.press("Enter");
+  await page.getByRole("button", { name: "管理模板" }).click();
+  const active = page.locator('.item[aria-pressed="true"]:visible').first();
+  await expect(active).toBeVisible();
+  expect(
+    await active.evaluate((el) => {
+      const bar = getComputedStyle(el, "::before");
+      const radius = parseFloat(getComputedStyle(el).borderTopLeftRadius);
+      return (
+        bar.content !== "none" &&
+        parseFloat(bar.top) >= radius &&
+        parseFloat(bar.bottom) >= radius &&
+        parseFloat(bar.height) > 0
+      );
+    }),
+  ).toBe(true);
 });

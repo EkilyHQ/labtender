@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route } from "./mesh";
+
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   AlertCircle,
@@ -161,14 +163,14 @@ async function start() {
       paper.value !== media ||
       device !== props.device.id
     ) {
-      discard(upload);
+      discard(device, upload);
       throw Error("设备或相纸已变化，请重新检查");
     }
     submitted = true;
-    const res = await fetch("/manage/jobs/photo/start", {
+    const res = await fetch(route(device, "/manage/jobs/photo/start"), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ device, upload, confirmed: true }),
+      body: JSON.stringify({ device: address(device).id, upload, confirmed: true }),
       signal: c.signal,
     });
     if (res.status === 403) {

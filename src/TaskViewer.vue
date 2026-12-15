@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route } from "./mesh";
+
 import { computed, ref, watch, onBeforeUnmount } from "vue";
 import { active, type Device, type PrintQueue } from "./devices";
 import { type TaskTarget, type Entry } from "./taskDetails";
@@ -38,13 +40,14 @@ async function load() {
   const request = (controller = new AbortController());
   error.value = "";
   try {
-    const response = await fetch("/api/v1/print-history/" + target.record, {
+    const response = await fetch(route(target.device, "/api/v1/print-history/" + target.record), {
       cache: "no-store",
       signal: request.signal,
     });
     if (!response.ok) throw Error();
     const row: Entry = await response.json();
-    if (row.id !== target.record || row.device !== target.device) throw Error();
+    if (row.id !== target.record || row.device !== address(target.device).id) throw Error();
+    row.device = target.device;
     if (!request.signal.aborted) record.value = row;
   } catch {
     if (!request.signal.aborted) error.value = "暂时无法读取任务详情";
@@ -89,6 +92,7 @@ function added(queue: PrintQueue) {
     @close="emit('close')"
   />
   <QueueTaskDialog
+    :manage="manage"
     v-else-if="entry && device"
     :device="device"
     :detail="entry"
@@ -97,6 +101,7 @@ function added(queue: PrintQueue) {
     @close="emit('close')"
   />
   <CurrentTaskDialog
+    :manage="manage"
     v-else-if="live && device"
     :key="device.jobId"
     :device="device"
@@ -106,7 +111,7 @@ function added(queue: PrintQueue) {
   <HistoryTaskDialog
     v-else-if="record"
     :r="record"
-    :device-name="record.printer || device?.name || target.device"
+    :device-name="device?.meshNode ? device.name : record.printer || device?.name || target.device"
     :photo="!!record.format || device?.kind === 'photo'"
     :can-reprint="canReprint"
     @reprint="review = true"

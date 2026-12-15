@@ -83,7 +83,7 @@ function facts(r: Entry) {
       </p>
     </div>
     <div v-if="r.archived" class="archive">
-      <JobPreview archived :base="archiveUrl(r.id)" :layer="r.layer">
+      <JobPreview archived :base="archiveUrl(r.id, r.device)" :layer="r.layer">
         <template #archive="{ filename }">
           <div class="archive-bar">
             <span class="archive-name" title="切片已归档">
@@ -91,7 +91,7 @@ function facts(r: Entry) {
               <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
             </span>
             <a
-              :href="archiveUrl(r.id) + '/download'"
+              :href="archiveUrl(r.id, r.device) + '/download'"
               :download="r.slice?.filename || filename"
             >
               <Download />下载原文件

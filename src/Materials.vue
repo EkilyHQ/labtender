@@ -17,7 +17,8 @@ import {
   ChevronDown,
   RefreshCw,
 } from "lucide-vue-next";
-defineProps<{ offline: boolean }>();
+import { sharedCatalog, type SharedNode } from "./mesh";
+const props = defineProps<{ offline: boolean; nodes: SharedNode[] }>();
 type Supply = FilamentColor & {
   id: string;
   kind?: "ribbon";
@@ -70,10 +71,29 @@ async function load() {
     });
     if (!r.ok) throw Error();
     const data = await r.json();
-    rolls.value = data.items;
-    ribbons.value = data.ribbons ?? [];
-    ready.value = true;
+    const allRolls: Supply[] = data.items;
+    const allRibbons: Supply[] = data.ribbons ?? [];
     error.value = data.error || "";
+    if (props.nodes.length) {
+      if (!ready.value && (allRolls.length || allRibbons.length)) {
+        rolls.value = allRolls.slice();
+        ribbons.value = allRibbons.slice();
+        ready.value = true;
+      }
+      const remote = await sharedCatalog(props.nodes, "materials", ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      for (const result of remote) {
+        if (!result || result.data.error) error.value = "部分主机的耗材未同步";
+        if (!result) continue;
+        const {node, data:catalog} = result;
+        const project = (item:Supply) => ({...item,id:node.nodeId+":"+item.id,device:item.device+" · "+node.name});
+        allRolls.push(...catalog.items.map(project));
+        allRibbons.push(...(catalog.ribbons ?? []).map(project));
+      }
+    }
+    rolls.value = allRolls;
+    ribbons.value = allRibbons;
+    ready.value = true;
   } catch {
     error.value = "暂时无法更新耗材记录";
   } finally {

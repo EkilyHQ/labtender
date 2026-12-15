@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route } from "./mesh";
+
 import { computed, ref, watch, onBeforeUnmount } from "vue";
 import {
   Lightbulb,
@@ -65,10 +67,10 @@ async function toggle() {
     10000,
   );
   try {
-    const res = await fetch("/manage/" + props.control, {
+    const res = await fetch(route(props.id, "/manage/" + props.control), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ id: props.id, on: target.value }),
+      body: JSON.stringify({ id: address(props.id).id, on: target.value }),
       signal: controller.signal,
     });
     if (request === controller && !res.ok)

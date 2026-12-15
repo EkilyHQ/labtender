@@ -14,11 +14,10 @@ test("direct preview, top view, layers and camera", async ({ page }) => {
   await expect(page.getByText(/42.6 g/)).toBeVisible();
   expect(details).toHaveLength(1);
   await page.getByRole("button", { name: "俯视图" }).click();
-  await expect(page.getByAltText("当前切片预览")).toHaveAttribute(
-    "src",
-    /\/top$/,
+  await expect(page.locator("canvas.geometry")).toHaveAttribute(
+    "data-view",
+    "top",
   );
-  await page.getByRole("button", { name: "逐层路径" }).click();
   await expect(page.getByLabel("预览层")).toHaveValue("200");
   await page.getByRole("button", { name: "当前层" }).click();
   await expect(page.getByLabel("预览层")).toHaveValue("136");
@@ -47,7 +46,7 @@ test("file failures leave printer art and telemetry intact", async ({
   await expect(page.getByRole("dialog")).toContainText("68%");
   await page.unroute("**/job/**");
   await page.getByText("重试").click();
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
 });
 
 test("reopening the same task reuses its viewer after dismissal", async ({
@@ -60,15 +59,15 @@ test("reopening the same task reuses its viewer after dismissal", async ({
   await page.goto("/#a1");
   const task = page.locator("button.task-line");
   await task.click();
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   await page.getByRole("button", { name: "俯视图" }).click();
   await page.getByRole("dialog").getByLabel("关闭").click();
   await expect(page.locator(".job")).toHaveCount(0);
   await task.click();
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
-  await expect(page.getByAltText("当前切片预览")).toHaveAttribute(
-    "src",
-    /\/top$/,
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
+  await expect(page.locator("canvas.geometry")).toHaveAttribute(
+    "data-view",
+    "top",
   );
   expect(reads).toBe(1);
 });
@@ -107,7 +106,9 @@ test("live details stay current while waiting for a slice and close when a diffe
       { jobId, progress },
     );
   await update("sample", 77);
-  await expect(dialog.getByAltText("当前切片预览")).toBeVisible();
+  await expect(
+    dialog.locator("canvas.geometry[data-ready=true]"),
+  ).toBeVisible();
   await expect(dialog).toContainText("77%");
   await update("sample", 79);
   await expect(dialog).toContainText("79%");
@@ -137,7 +138,6 @@ test("path geometry survives reload and is scoped by plate, digest and parser", 
   await page.goto("/#a1");
   async function view(count: number) {
     await page.locator("button.task-line").click();
-    await page.getByRole("button", { name: "逐层路径" }).click();
     await expect(page.getByLabel("预览层")).toHaveValue("200");
     expect(paths).toBe(count);
     expect(workers).toBe(count);
@@ -182,6 +182,17 @@ test("path geometry survives reload and is scoped by plate, digest and parser", 
 test("dense plate survives the old 600k segment ceiling and reload", async ({
   page,
 }) => {
+  await page.addInitScript(() => {
+    new MutationObserver(() => {
+      const bar = document.querySelector<HTMLProgressElement>(".job progress");
+      if (bar && bar.position > 0 && bar.position < 1)
+        document.body.dataset.parsed = "yes";
+    }).observe(document, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["value"],
+    });
+  });
   const block = "G1 X10 Y10 E1\nG1 X20 Y20 E1\n".repeat(10001);
   const body = ("L\nZ0.2\n" + block).repeat(31);
   let requests = 0;
@@ -205,9 +216,11 @@ test("dense plate survives the old 600k segment ceiling and reload", async ({
   for (let n = 0; n < 2; n++) {
     if (n) await page.reload();
     await page.locator("button.task-line").click();
-    await page.getByRole("button", { name: "逐层路径" }).click();
     const slider = page.getByLabel("预览层");
     await expect(slider).toHaveValue("31", { timeout: 12000 });
+    await expect(page.locator(".job progress")).toHaveCount(0);
+    if (!n)
+      await expect(page.locator("body")).toHaveAttribute("data-parsed", "yes");
     await page.getByLabel("单层").check();
     await slider.press("Home");
     await expect(slider).toHaveValue("1");
@@ -226,7 +239,6 @@ test("planned pause markers navigate only the preview and leave dragging availab
   });
   await page.goto("/#a1");
   await page.locator("button.task-line").click();
-  await page.getByRole("button", { name: "逐层路径" }).click();
   const slider = page.getByLabel("预览层");
   await expect(slider).toHaveValue("200");
   await expect(page.locator(".pause-mark")).toHaveCount(4);
@@ -266,4 +278,145 @@ test("planned pause markers navigate only the preview and leave dragging availab
   }
   await slider.press("ArrowLeft");
   await expect(slider).toHaveValue("199");
+});
+
+test("printed coordinates, orbit and multi-color layers share one plate", async ({
+  page,
+}) => {
+  await page.route("**/job/sample", async (r) => {
+    const response = await r.fetch();
+    await r.fulfill({
+      response,
+      json: {
+        ...(await response.json()),
+        bedType: "Smooth PEI Plate",
+        slice: {
+          filaments: [
+            { id: 2, materialName: "PLA Translucent", color: "204DE8" },
+            {
+              id: 1,
+              materialName: "PLA Basic",
+              color: "EF1522",
+              colorName: "红色",
+            },
+          ],
+        },
+        filaments: [
+          { id: 1, grams: 1, color: "#ef1522" },
+          { id: 2, grams: 1, color: "#204de8" },
+        ],
+      },
+    });
+  });
+  await page.route("**/job/sample/paths", (r) =>
+    r.fulfill({
+      body: "M83\nF0\nL\nZ0.2\nG1 X20 Y20\nG1 X90 Y20 E1\nL\nZ0.4\nG1 X20 Y20 E1\nF1\nG1 X20 Y80 E1\nL\nZ0.6\nG1 X20 Y20 E1\n",
+    }),
+  );
+  await page.goto("/#a1");
+  await page.locator("button.task-line").click();
+  const model = page.locator("canvas.geometry[data-ready=true]");
+  await expect(model).toBeVisible();
+  await expect(page.locator(".plate-name")).toHaveText("光面 PEI 打印板");
+  await page.getByRole("button", { name: "俯视图" }).click();
+  await expect(model).toHaveAttribute("data-view", "top");
+  await expect
+    .poll(() =>
+      model.evaluate((el: HTMLCanvasElement) => {
+        const ctx = el.getContext("2d")!;
+        const data = ctx.getImageData(0, 0, el.width, el.height).data;
+        const colors = new Set<string>();
+        for (let i = 0; i < data.length; i += 4)
+          if (data[i + 3] > 50) {
+            const index = i / 4;
+            if (
+              index % el.width > el.width / 2 ||
+              index / el.width < el.height / 2
+            )
+              return "wrong quadrant";
+            colors.add(data[i] > data[i + 2] ? "red" : "blue");
+          }
+        return [...colors].sort().join();
+      }),
+    )
+    .toBe("blue,red");
+  const box = (await model.boundingBox())!;
+  await page.mouse.move(box.x + 80, box.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 120, box.y + 40);
+  await page.mouse.up();
+  await expect(model).toHaveAttribute("data-view", "orbit");
+  const rail = page.locator(".color-track");
+  expect(
+    await rail.evaluate(async (el) => {
+      const img = new Image();
+      img.src = getComputedStyle(el).backgroundImage.slice(5, -2);
+      await img.decode();
+      const c = document.createElement("canvas");
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      return [
+        [0, 5],
+        [2, 5],
+        [2, 25],
+        [3, 5],
+      ].map(([x, y]) => ctx.getImageData(x, y, 1, 1).data[0]);
+    }),
+  ).toEqual([239, 239, 32, 32]);
+  await page.getByLabel("单层").check();
+  await page.getByLabel("预览层").press("Home");
+  await expect(page.getByLabel("预览层")).toHaveValue("1");
+  await expect(page.getByRole("group", { name: "预览视图" })).toHaveCount(0);
+  const tip = page.locator(".layer-tip");
+  const slider = (await page.getByLabel("预览层").boundingBox())!;
+  const y = slider.y + slider.height / 2;
+  await page.mouse.move(slider.x + 8, y);
+  await page.mouse.down();
+  await expect(tip).toHaveText("红色 · PLA Basic");
+  await page.mouse.move(slider.x + slider.width / 2, y);
+  await expect(tip).toHaveText("红色 · PLA Basic#204DE8 · PLA Translucent");
+  await page.mouse.move(slider.x + slider.width - 8, y);
+  await expect(tip).toHaveText("#204DE8 · PLA Translucent");
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await expect(tip).toHaveCount(0);
+});
+
+test("unavailable geometry leaves the sliced preview usable", async ({
+  page,
+}) => {
+  await page.route("**/job/sample/paths", (r) => r.fulfill({ status: 503 }));
+  await page.goto("/#a1");
+  await page.locator("button.task-line").click();
+  await expect(page.locator(".job .loading")).toContainText("无法生成三维预览");
+  await expect(page.locator(".job .picture img")).toBeVisible();
+  await page.unroute("**/job/sample/paths");
+  await page.locator(".job").getByText("重试").click();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
+});
+
+test("loading a path has no guessed percentage and failure clears progress", async ({
+  page,
+}) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/job/sample/paths", async (r) => {
+    await gate;
+    await r.fulfill({ status: 503 });
+  });
+  await page.goto("/#a1");
+  await page.locator("button.task-line").click();
+  const bar = page.locator(".job progress");
+  try {
+    await expect(bar).toHaveAccessibleName(/从看板读取打印路径/);
+    expect(await bar.evaluate((el: HTMLProgressElement) => el.position)).toBe(
+      -1,
+    );
+  } finally {
+    release();
+  }
+  await expect(page.locator(".job .loading")).toContainText("无法生成三维预览");
+  await expect(bar).toHaveCount(0);
 });

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "name": "工作室温湿度计",
+  "driver": "http-json",
+  "category": "环境监测",
+  "interval": 15,
+  "metrics": [
+    {
+      "label": "温度",
+      "path": "data.temperature",
+      "unit": "°C"
+    },
+    {
+      "label": "湿度",
+      "path": "data.humidity",
+      "unit": "%"
+    }
+  ],
+  "discovery": {
+    "method": "mdns",
+    "service": "_http._tcp",
+    "namePrefix": "Studio Meter"
+  }
+}

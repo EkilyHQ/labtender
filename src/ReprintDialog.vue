@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route as nodeRoute } from "./mesh";
+
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   AlertCircle,
@@ -7,6 +9,7 @@ import {
   ScanLine,
   ChevronDown,
   Clock3,
+  Download,
   FileBox,
   LoaderCircle,
   ListPlus,
@@ -14,6 +17,11 @@ import {
   RefreshCw,
   X,
 } from "lucide-vue-next";
+import JobPreview from "./JobPreview.vue";
+import { libraryUrl, type PreviewInfo } from "./fileLibrary";
+import { archiveUrl, queueDownload } from "./taskDetails";
+import FileDownload from "./FileDownload.vue";
+import SpoolSwap from "./SpoolSwap.vue";
 import JobFile from "./JobFile.vue";
 import BedReview from "./BedReview.vue";
 import { discard, maxFile, uploadFile, type Upload } from "./jobUpload";
@@ -31,6 +39,7 @@ type Filament = FilamentColor & {
   profile: string;
   choices: Choice[];
   suggested: number | null;
+  otherNozzle?: { label: string; number: number };
 };
 type Preview = {
   token: string | null;
@@ -44,6 +53,7 @@ type Preview = {
   filename: string;
   model?: string;
   image?: string;
+  preview?: PreviewInfo;
   cover: boolean;
   grams?: number;
   seconds?: number;
@@ -64,9 +74,15 @@ const props = defineProps<{
   device: Device;
   record?: number | null;
   entry?: number;
+  library?: { sha256: string; plate: number };
 }>();
 const creating = props.record === undefined;
 const file = ref<Upload>();
+const source = ref<{ url: string; name: string }>();
+function releaseSource() {
+  if (source.value) URL.revokeObjectURL(source.value.url);
+  source.value = undefined;
+}
 const plate = ref<number>();
 const emit = defineEmits<{
   close: [];
@@ -75,12 +91,35 @@ const emit = defineEmits<{
 }>();
 const modal = ref<HTMLDialogElement>();
 const preview = ref<Preview | null>(null);
+const uploadedPreview = computed(() => {
+  const info = preview.value?.preview;
+  if (file.value && info && info.plate === plate.value)
+    return {
+      device: props.device.id,
+      upload: file.value.upload,
+      info,
+      image: preview.value?.image,
+    };
+});
+const original = computed(() =>
+  props.record != null
+    ? archiveUrl(props.record, props.device.id) + "/download"
+    : props.library && !source.value
+      ? libraryUrl(props.library.sha256, props.library.plate) + "/download"
+      : props.entry != null
+        ? queueDownload(props.device.id, props.entry)
+        : undefined,
+);
 const choices = ref<(number | null)[]>([]);
 const reviewing = ref(false);
 const sampleNotice = ref("");
 const phase = ref<
   "pick" | "uploading" | "checking" | "ready" | "sending" | "done"
 >(creating ? "pick" : "checking");
+const split = computed(
+  () =>
+    creating && !!preview.value && !reviewing.value && phase.value === "ready",
+);
 const result = ref<keyof typeof receipts>("uncertain");
 const error = ref("");
 const adding = ref(false);
@@ -114,6 +153,59 @@ async function enqueue() {
   }
 }
 const blocked = computed(() => !preview.value?.token || !!error.value);
+// A physical swap is only useful when both original colors have one clear destination.
+const swapHint = computed(() => {
+  const rows = preview.value?.filaments ?? [];
+  const missing = rows.filter((row) => row.suggested == null);
+  if (missing.length !== 2) return;
+  const [a, b] = missing;
+  if (
+    !a.otherNozzle ||
+    !b.otherNozzle ||
+    a.type !== b.type ||
+    a.tool === b.tool ||
+    a.otherNozzle.number !== b.tool + 1 ||
+    b.otherNozzle.number !== a.tool + 1
+  )
+    return;
+
+  function destination(row: Filament, other: Filament) {
+    if (!other.color) return;
+    const matches = row.choices.filter((slot) => slot.color === other.color);
+    if (matches.length !== 1) return;
+    const slot = matches[0];
+    if (
+      slot.label !== other.otherNozzle?.label ||
+      (slot.profile && other.profile && slot.profile !== other.profile) ||
+      rows.some((r) => r.suggested === slot.id)
+    )
+      return;
+    return slot;
+  }
+  const first = destination(a, b),
+    second = destination(b, a);
+  if (!first || !second || first.id === second.id) return;
+  return [
+    { row: a, slot: first },
+    { row: b, slot: second },
+  ];
+});
+const spoolSwap = computed(() => {
+  const ams = swapHint.value?.find(({ slot }) => slot.id >= 0 && slot.id < 16);
+  const external = swapHint.value?.find(
+    ({ slot }) => slot.id === 254 || slot.id === 255,
+  );
+  if (!ams || !external) return;
+  const slots = preview.value!.filaments.flatMap((row) => row.choices);
+  const start = Math.floor(ams.slot.id / 4) * 4;
+  return {
+    ams,
+    external,
+    bays: Array.from({ length: 4 }, (_, i) =>
+      slots.find((slot) => slot.id === start + i),
+    ),
+  };
+});
 const ready = computed(
   () =>
     !blocked.value &&
@@ -135,7 +227,8 @@ let expiry: number, controller: AbortController | undefined;
 async function choose(input: File) {
   if (locked.value) return;
   clearTimeout(expiry);
-  discard(file.value?.upload);
+  releaseSource();
+  discard(props.device.id, file.value?.upload);
   file.value = undefined;
   plate.value = undefined;
   preview.value = null;
@@ -152,9 +245,10 @@ async function choose(input: File) {
   try {
     const data = await uploadFile(props.device.id, input, c.signal);
     if (c.signal.aborted) {
-      discard(data.upload);
+      discard(props.device.id, data.upload);
       return;
     }
+    source.value = { url: URL.createObjectURL(input), name: input.name };
     file.value = data;
     phase.value = "pick";
     if (data.plates.length === 1) {
@@ -182,12 +276,18 @@ async function post(route: "prepare" | "start", body: unknown) {
     route === "prepare" ? 15000 : 100000,
   );
   try {
-    const response = await fetch("/manage/reprint/" + route, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify(body),
-      signal: c.signal,
-    });
+    const response = await fetch(
+      nodeRoute(props.device.id, "/manage/reprint/" + route),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Labtender": "manage",
+        },
+        body: JSON.stringify(body),
+        signal: c.signal,
+      },
+    );
     if (response.status === 403) {
       error.value = "当前连接没有打印权限";
       return;
@@ -219,7 +319,7 @@ async function check() {
   phase.value = "checking";
   try {
     const plan: Preview | undefined = await post("prepare", {
-      device: props.device.id,
+      device: address(props.device.id).id,
       ...(file.value
         ? { upload: file.value.upload, plate: plate.value }
         : { record: props.record, entry: props.entry }),
@@ -291,14 +391,58 @@ watch(
     ]),
   () => invalidate("设备状态或耗材已变化，请重新检查"),
 );
+async function fromLibrary(input: { sha256: string; plate: number }) {
+  const c = (controller = new AbortController());
+  phase.value = "uploading";
+  try {
+    const { id, node } = address(props.device.id);
+    const response = await fetch("/manage/files/stage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+      signal: AbortSignal.any([c.signal, AbortSignal.timeout(145000)]),
+      body: JSON.stringify({
+        sha256: input.sha256,
+        plate: input.plate,
+        device: id,
+        node,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok)
+      throw Error(
+        typeof data.detail === "string"
+          ? data.detail
+          : "无法读取原件，请刷新后重试",
+      );
+    if (
+      c.signal.aborted ||
+      data.sha256 !== input.sha256 ||
+      !data.plates?.includes(input.plate)
+    ) {
+      discard(props.device.id, data.upload);
+      throw Error("暂存文件或打印盘不匹配，请重新选择");
+    }
+    file.value = data;
+    plate.value = input.plate;
+    await check();
+  } catch (e) {
+    error.value =
+      e instanceof Error && e.name === "Error"
+        ? e.message
+        : "无法读取原件，请检查节点连接";
+    phase.value = "pick";
+  }
+}
 onMounted(() => {
   modal.value?.showModal();
-  if (!creating) check();
+  if (props.library) void fromLibrary(props.library);
+  else if (!creating) check();
 });
 onBeforeUnmount(() => {
+  releaseSource();
   clearTimeout(expiry);
   controller?.abort();
-  if (!locked.value) discard(file.value?.upload);
+  if (!locked.value) discard(props.device.id, file.value?.upload);
   modal.value?.close();
 });
 </script>
@@ -306,6 +450,7 @@ onBeforeUnmount(() => {
 <template>
   <dialog
     ref="modal"
+    :class="{ split }"
     aria-labelledby="print-again"
     @cancel.prevent="close"
     @close="emit('close')"
@@ -368,7 +513,8 @@ onBeforeUnmount(() => {
         v-else-if="reviewing && preview?.token"
         :token="preview.token"
         :guidance="preview.bedGuidance"
-        :printer="preview.printer"
+        :printer="device.meshNode ? device.name : preview.printer"
+        :device-id="device.id"
         :filename="preview.filename"
         :plate="preview.plate"
         :bed="preview.bed"
@@ -378,171 +524,250 @@ onBeforeUnmount(() => {
         @start="start"
       />
       <div v-else class="body">
-        <template v-if="creating">
-          <div class="file-target">
-            <span><Printer />{{ device.name }}</span>
-            <JobFile v-if="file" replace @file="choose" />
-          </div>
-          <JobFile v-if="!file" @file="choose" />
-          <label class="plates" v-else-if="file.plates.length > 1">
-            选择打印盘
-            <span class="picker">
-              <select v-model="plate" @change="check">
-                <option disabled :value="undefined">请选择打印盘</option>
-                <option v-for="n in file.plates" :key="n" :value="n">
-                  第 {{ n }} 盘
-                </option>
-              </select>
-              <ChevronDown />
-            </span>
-          </label>
-          <p v-if="!file" class="help">
-            请仅使用可信来源的切片。上传后可核对机型、喷嘴和耗材，确认前不会发送到打印机。
-          </p>
-        </template>
-        <template v-if="preview">
-          <div class="file-info">
-            <div class="thumb">
-              <img
-                v-if="preview.cover"
-                :src="
-                  preview.image ||
-                  '/api/v1/print-history/' + record + '/archive/cover'
-                "
-                alt=""
-              />
-              <FileBox v-else />
+        <div class="model-pane">
+          <template v-if="creating">
+            <div class="file-target">
+              <b v-if="split">模型详情</b>
+              <span v-else><Printer />{{ device.name }}</span>
+              <JobFile v-if="file" replace @file="choose" />
             </div>
-            <div>
-              <strong>{{
-                record == null
-                  ? preview.filename.replace(/-[0-9a-f]{8}\.gcode\.3mf$/i, "")
-                  : preview.filename.replace(/\.gcode\.3mf$/i, "")
-              }}</strong>
-              <div class="facts">
-                <span>第 {{ preview.plate }} 盘</span>
-                <span v-if="preview.grams"
-                  >{{ +preview.grams.toFixed(2) }} g</span
-                >
-                <span v-if="preview.seconds"
-                  ><Clock3 />{{
-                    duration(Math.ceil(preview.seconds / 60))
-                  }}</span
+            <JobFile v-if="!file" @file="choose" />
+            <label class="plates" v-else-if="file.plates.length > 1">
+              选择打印盘
+              <span class="picker">
+                <select v-model="plate" @change="check">
+                  <option disabled :value="undefined">请选择打印盘</option>
+                  <option v-for="n in file.plates" :key="n" :value="n">
+                    第 {{ n }} 盘
+                  </option>
+                </select>
+                <ChevronDown />
+              </span>
+            </label>
+            <p v-if="!file" class="help">
+              请仅使用可信来源的切片。上传后可核对机型、喷嘴和耗材，确认前不会发送到打印机。
+            </p>
+          </template>
+          <template v-if="preview">
+            <div class="file-info">
+              <JobPreview
+                v-if="uploadedPreview"
+                :key="uploadedPreview.upload + ':' + uploadedPreview.info.plate"
+                :base="uploadedPreview"
+                :layer="null"
+                hide-meta
+              />
+              <div v-else class="thumb">
+                <img
+                  v-if="preview.cover && (preview.image || record != null)"
+                  :src="
+                    preview.image ||
+                    nodeRoute(
+                      device.id,
+                      '/api/v1/print-history/' + record + '/archive/cover',
+                    )
+                  "
+                  alt=""
+                />
+                <template v-else
+                  ><FileBox /><span v-if="split">切片未附预览图</span></template
                 >
               </div>
+              <div>
+                <strong>{{
+                  record == null
+                    ? preview.filename.replace(/-[0-9a-f]{8}\.gcode\.3mf$/i, "")
+                    : preview.filename.replace(/\.gcode\.3mf$/i, "")
+                }}</strong>
+                <div class="facts">
+                  <span>第 {{ preview.plate }} 盘</span>
+                  <span v-if="preview.grams"
+                    >{{ +preview.grams.toFixed(2) }} g</span
+                  >
+                  <span v-if="preview.seconds"
+                    ><Clock3 />{{
+                      duration(Math.ceil(preview.seconds / 60))
+                    }}</span
+                  >
+                </div>
+              </div>
             </div>
-          </div>
-          <dl>
-            <div>
-              <dt>{{ creating ? "切片机型" : "打印机" }}</dt>
-              <dd>{{ creating ? preview.model : preview.printer }}</dd>
-            </div>
-            <div>
-              <dt>打印板</dt>
-              <dd>{{ preview.bed }}</dd>
-            </div>
-            <div>
-              <dt>切片喷嘴</dt>
-              <dd>{{ preview.nozzles.join(" / ") }} mm</dd>
-            </div>
-          </dl>
-        </template>
-        <div
-          v-if="error || preview?.reasons.length"
-          class="warning"
-          role="alert"
-        >
-          <AlertCircle />
-          <div>
-            <p v-if="error">{{ error }}</p>
-            <template v-else
-              ><p v-for="reason in preview?.reasons" :key="reason">
-                {{ reason }}
-              </p></template
+            <dl>
+              <div>
+                <dt>{{ creating ? "切片机型" : "打印机" }}</dt>
+                <dd>
+                  {{
+                    device.meshNode
+                      ? device.name
+                      : creating
+                        ? preview.model
+                        : preview.printer
+                  }}
+                </dd>
+              </div>
+              <div>
+                <dt>打印板</dt>
+                <dd>{{ preview.bed }}</dd>
+              </div>
+              <div>
+                <dt>切片喷嘴</dt>
+                <dd>{{ preview.nozzles.join(" / ") }} mm</dd>
+              </div>
+            </dl>
+            <a
+              v-if="split && source"
+              :href="source.url"
+              :download="source.name"
+              class="download"
+              title="下载完整的原始 3MF 文件"
+              ><Download :size="16" />下载模型</a
             >
-          </div>
+            <FileDownload
+              v-else-if="original"
+              :href="original"
+              :name="preview.filename"
+            />
+          </template>
         </div>
-        <template v-if="preview && (!blocked || (record == null && !error))">
-          <div class="headings">
-            <b>切片耗材</b><b>{{ blocked ? "当前匹配" : "打印槽位" }}</b>
+        <div class="config-pane">
+          <div v-if="split" class="file-target">
+            <b>打印配置</b><span><Printer />{{ device.name }}</span>
           </div>
           <div
-            v-for="(row, index) in preview.filaments"
-            :key="row.index"
-            class="mapping"
+            v-if="error || preview?.reasons.length"
+            class="warning"
+            role="alert"
           >
-            <div class="original">
-              <i
-                :style="{
-                  backgroundColor: row.color ? '#' + row.color : undefined,
-                }"
-              />
-              <div>
-                <b>{{ row.materialName || row.type }} · {{ colorName(row) }}</b>
-                <small
-                  ><template v-if="preview.nozzles.length > 1"
-                    >喷嘴 {{ row.tool + 1 }} · </template
-                  >{{ +row.grams.toFixed(2) }} g</small
-                >
-              </div>
+            <AlertCircle />
+            <div>
+              <p v-if="error">{{ error }}</p>
+              <template v-else
+                ><p v-for="reason in preview?.reasons" :key="reason">
+                  {{ reason }}
+                </p></template
+              >
             </div>
-            <ArrowRight />
-            <div v-if="blocked" class="match">
-              <template v-if="selected(row, index)">
+          </div>
+          <template v-if="preview && (!blocked || (record == null && !error))">
+            <SpoolSwap
+              v-if="spoolSwap"
+              :key="preview.filename"
+              v-bind="spoolSwap"
+            />
+            <div v-else-if="swapHint" class="feed-notice">
+              <b>保留原切片，请对调这两卷耗材</b>
+              <div v-for="{ row, slot } in swapHint" :key="row.index">
+                将{{ colorName(row) }}装入 {{ slot.label }}（喷嘴
+                {{ row.tool + 1 }}）
+              </div>
+              换料后核对槽位配置并重新检查。保留当前装料则需重新切片。
+            </div>
+            <div
+              v-else-if="preview.filaments.some((row) => row.otherNozzle)"
+              class="feed-notice"
+            >
+              <b>原色在另一支喷嘴上</b>
+              <template v-for="row in preview.filaments" :key="row.index">
+                <div v-if="row.otherNozzle">
+                  {{ colorName(row) }}在{{ row.otherNozzle.label }}（喷嘴
+                  {{ row.otherNozzle.number }}），切片指定喷嘴
+                  {{ row.tool + 1 }}。
+                </div>
+              </template>
+              要保留原色，请调整装料后重新检查，或按当前装料重新切片。
+            </div>
+            <div class="headings">
+              <b>切片耗材</b><b>{{ blocked ? "当前匹配" : "打印槽位" }}</b>
+            </div>
+            <div
+              v-for="(row, index) in preview.filaments"
+              :key="row.index"
+              class="mapping"
+            >
+              <div class="original">
                 <i
                   :style="{
                     backgroundColor: row.color ? '#' + row.color : undefined,
                   }"
                 />
-                {{ selected(row, index)?.label }} ·
-                {{ colorName(selected(row, index)!) }}
-              </template>
-              <span v-else-if="row.choices.length"
-                >未匹配原色 · {{ row.choices.length }} 个同材质槽位</span
-              >
-              <span v-else>暂无可用槽位</span>
-            </div>
-            <div v-else class="picker">
-              <i
-                v-if="selected(row, index)"
-                :style="{
-                  backgroundColor: selected(row, index)?.color
-                    ? '#' + selected(row, index)?.color
-                    : undefined,
-                }"
-              />
-              <select
-                v-model="choices[index]"
-                :aria-label="row.type + ' ' + colorName(row) + ' 的打印槽位'"
-              >
-                <option disabled :value="null">
-                  {{ row.choices.length ? "请选择同材质槽位" : "无可用槽位" }}
-                </option>
-                <option
-                  v-for="slot in row.choices"
-                  :key="slot.id"
-                  :value="slot.id"
+                <div>
+                  <b
+                    >{{ row.materialName || row.type }} ·
+                    {{ colorName(row) }}</b
+                  >
+                  <small
+                    ><template v-if="preview.nozzles.length > 1"
+                      >喷嘴 {{ row.tool + 1 }} · </template
+                    >{{ +row.grams.toFixed(2) }} g</small
+                  >
+                </div>
+              </div>
+              <ArrowRight />
+              <div v-if="blocked" class="match">
+                <template v-if="selected(row, index)">
+                  <i
+                    :style="{
+                      backgroundColor: row.color ? '#' + row.color : undefined,
+                    }"
+                  />
+                  {{ selected(row, index)?.label }} ·
+                  {{ colorName(selected(row, index)!) }}
+                </template>
+                <span v-else-if="row.choices.length"
+                  >未匹配原色 · {{ row.choices.length }} 个同材质槽位</span
                 >
-                  {{ slot.label }} · {{ colorName(slot) }}
-                </option>
-              </select>
-              <ChevronDown />
+                <span v-else>暂无可用槽位</span>
+              </div>
+              <div v-else class="picker">
+                <i
+                  v-if="selected(row, index)"
+                  :style="{
+                    backgroundColor: selected(row, index)?.color
+                      ? '#' + selected(row, index)?.color
+                      : undefined,
+                  }"
+                />
+                <select
+                  v-model="choices[index]"
+                  :aria-label="row.type + ' ' + colorName(row) + ' 的打印槽位'"
+                >
+                  <option disabled :value="null">
+                    {{ row.choices.length ? "请选择同材质槽位" : "无可用槽位" }}
+                  </option>
+                  <option
+                    v-for="slot in row.choices"
+                    :key="slot.id"
+                    :value="slot.id"
+                  >
+                    {{ slot.label }} · {{ colorName(slot) }}
+                  </option>
+                </select>
+                <ChevronDown />
+              </div>
             </div>
-          </div>
-          <p class="note" v-if="!blocked && preview.filaments.some(changed)">
-            已选耗材与原切片不同，请核对颜色和材料规格。
-          </p>
-          <p class="note" v-else-if="!blocked && choices.includes(null)">
-            缺少原色，请手动选择同材质槽位。
-          </p>
-          <p v-if="!blocked" class="before-check">
-            核对打印板时将获取新画面。{{
-              preview.saveBedPhotos
-                ? "已开启本机照片留存。"
-                : "本次不保存照片。"
-            }}
-          </p>
-        </template>
+            <p class="note" v-if="!blocked && preview.filaments.some(changed)">
+              已选耗材与原切片不同，请核对颜色和材料规格。
+            </p>
+            <p
+              class="note"
+              v-else-if="
+                !blocked &&
+                choices.some(
+                  (id, i) => id === null && !preview?.filaments[i]?.otherNozzle,
+                )
+              "
+            >
+              缺少原色，请手动选择同材质槽位。
+            </p>
+            <p v-if="!blocked" class="before-check">
+              核对打印板时将获取新画面。{{
+                preview.saveBedPhotos
+                  ? "已开启本机照片留存。"
+                  : "本次不保存照片。"
+              }}
+            </p>
+          </template>
+        </div>
       </div>
       <footer v-if="phase === 'pick'">
         <button class="secondary" @click="close">取消</button>
@@ -587,6 +812,132 @@ onBeforeUnmount(() => {
 </template>
 <style scoped src="./jobDialog.css"></style>
 <style scoped>
+dialog.split:has(.job.large) {
+  width: 100vw;
+  height: 100dvh;
+  margin: 0;
+  border-radius: 0;
+  overflow: hidden;
+}
+.split:has(.job.large)
+  :is(
+    .top,
+    .file-target,
+    .plates,
+    .config-pane,
+    .queue-note,
+    footer,
+    .download
+  ) {
+  display: none;
+}
+.split .file-info:has(.job) {
+  padding-top: 0;
+  gap: 6px;
+}
+.split .model-pane:has(.job) .file-target {
+  margin-bottom: 0;
+}
+.split .file-target b {
+  color: var(--ink);
+  font-size: 15px;
+  white-space: nowrap;
+}
+.split .file-target {
+  min-height: 32px;
+  padding-bottom: 0;
+  margin-bottom: 12px;
+}
+.split .file-info {
+  flex-direction: column;
+  align-items: stretch;
+}
+.split .thumb {
+  width: 100%;
+  height: clamp(150px, 31dvh, 320px);
+  aspect-ratio: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background:
+    radial-gradient(var(--line) 0.8px, transparent 1px) center / 14px 14px,
+    var(--panel);
+  color: var(--sub);
+  font-size: 13px;
+}
+.split .thumb img {
+  padding: 10px;
+}
+.split dl {
+  border-bottom: none;
+}
+.download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 10px;
+  text-decoration: none;
+}
+.download:hover {
+  background: var(--line);
+}
+.split .config-pane {
+  border-top: 1px solid var(--hairline);
+  margin-top: 16px;
+  padding-top: 16px;
+}
+@media (min-width: 860px) {
+  dialog.split {
+    width: min(100vw - 48px, 1020px);
+  }
+  .split .sheet {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .split .top,
+  .split .body {
+    grid-column: 1 / -1;
+  }
+  .split footer {
+    grid-column: 2;
+  }
+  .split .queue-note {
+    align-self: center;
+    padding: 0 0 0 var(--pad);
+  }
+  .split .body {
+    display: grid;
+    grid-template-columns: minmax(0, 46fr) minmax(0, 54fr);
+    padding: 0;
+    overflow: hidden;
+    border-block: 1px solid var(--hairline);
+  }
+  .split .model-pane,
+  .split .config-pane {
+    margin: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-top: none;
+    padding: 18px var(--pad);
+  }
+  .split .config-pane {
+    border-left: 1px solid var(--hairline);
+  }
+  .split .thumb {
+    height: clamp(165px, 35dvh, 345px);
+  }
+}
+
 .file-info,
 .facts,
 .facts span,
@@ -674,6 +1025,12 @@ dd {
   grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1.48fr);
   align-items: center;
   gap: 10px;
+}
+div.feed-notice {
+  margin-top: 12px;
+  color: var(--alert);
+  font-size: 13px;
+  line-height: 1.6;
 }
 .headings {
   margin: 16px 0 3px;

@@ -14,10 +14,14 @@ async function settings(page: Page, cnc = false) {
     address: cnc ? { mode: "confirm", suggested: movedIP } : { mode: "auto" },
   };
   const data = { devices: [device], version: "start", editVersion: "original" };
-  await page.route("**/manage/devices", async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ json: { ...(await response.json()), ...data } });
-  });
+  // Keep the real template catalog, but serve simulated changes from this test.
+  // Polling every five seconds can race the demo server's idle connection timeout.
+  const response = await page.request.get("/manage/devices");
+  expect(response.ok()).toBeTruthy();
+  const initial = await response.json();
+  await page.route("**/manage/devices", (route) =>
+    route.fulfill({ json: { ...initial, ...data } }),
+  );
   await page.goto("/#settings");
   await page.locator("button.choice").filter({ hasText: device.name }).click();
   await expect(page.getByLabel("IP 地址")).toHaveValue(oldIP);
@@ -131,8 +135,7 @@ test("private node panel presents the configured LAN bookmark, including custom 
     await route.fulfill({ json: [node] });
   });
   await page.goto("/#settings");
-  await page.getByRole("tab", { name: "节点管理" }).click();
-  await page.locator(".node-choice").click();
+  await page.locator(".map-host").click();
   const link = page.getByRole("link", { name: "lab-node.local:8180" });
   await expect(link).toHaveAttribute("href", url);
   await expect(link).toHaveAttribute("rel", "noopener noreferrer");

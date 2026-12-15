@@ -171,6 +171,10 @@ class Jobs:
 
                 if d["kind"] == "3d":
                     info = await self.api.post("reprint/prepare", **source)
+                    remote_digest = info.get("sha256")
+                    if remote_digest and digest and remote_digest != digest:
+                        raise JobError("服务器切片哈希与上传文件不一致")
+                    digest = digest or remote_digest
                     embedded = info.pop("image", None)
                     if embedded:
                         image = base64.b64decode(
@@ -253,6 +257,56 @@ class Jobs:
         except JobError as exc:
             await self.release(plan.source)
             raise JobError(f"{exc}。请先用 get_job_status 检查队列，勿自动重试") from None
+
+    async def change(self, action, device, revision, *, entry=None, entries=None, plan_id=None,
+                     target_device=None, target_revision=None):
+        if self.mode not in ("queue", "print"):
+            raise JobError("当前连接不允许修改队列")
+        data = dict(action=action, device=device, revision=revision)
+        plan = None
+        if action == "reordered":
+            data.update(entries=entries)
+        else:
+            data.update(entry=entry)
+        if action == "moved":
+            if device == target_device:
+                raise JobError("请选择另一台目标打印机")
+            data.update(target=target_device, target_revision=target_revision)
+        if action == "replaced":
+            plan = self.lookup(plan_id)
+            if (not plan.queueable or plan.source["device"] != device or plan.revision != revision
+                    or not plan.digest or not plan.details.get("plate")):
+                raise JobError("请用同一设备和最新队列版本重新预检替换切片")
+            data.update(plan.source)
+            data.update(digest=plan.digest, plate=plan.details["plate"])
+            del self.plans[plan_id]
+        try:
+            reply = await self.api.post("reprint/queue/change", **data)
+            queue = reply["queue"]
+            if (reply["status"] != action or reply["device"] != device
+                    or queue["revision"] != revision + 1):
+                raise JobError("无法确认队列回执")
+            ids = [row["id"] for row in queue["items"]]
+            if (action == "reordered" and ids != entries) or (entry is not None and entry in ids):
+                raise JobError("队列顺序或条目不符")
+            if action in ("moved", "replaced"):
+                if action == "moved":
+                    queue = reply["targetQueue"]
+                    if reply["targetDevice"] != target_device or queue["revision"] != target_revision + 1:
+                        raise JobError("目标队列回执不符")
+                if not 1 <= reply["position"] <= len(queue["items"]):
+                    raise JobError("新条目位置不符")
+                item = queue["items"][reply["position"] - 1]
+                if (item["id"] != reply["newEntry"] or item["sha256"] != reply["sha256"]
+                        or item["plate"] != reply["plate"]
+                        or (plan and (plan.digest != item["sha256"] or plan.details["plate"] != item["plate"]))):
+                    raise JobError("队列切片校验失败")
+            return reply
+        except (JobError, TypeError, ValueError, IndexError, KeyError) as exc:
+            if plan:
+                await self.release(plan.source)
+            message = str(exc) if isinstance(exc, JobError) else "无法确认队列回执"
+            raise JobError(f"{message}。请先用 get_job_status 核对相关队列，不要自动重试") from None
 
     async def start(self, key, slots, confirm):
         plan = self.lookup(key)

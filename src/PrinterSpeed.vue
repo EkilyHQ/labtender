@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { address, route } from "./mesh";
+
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { Feather, Gauge, LoaderCircle, Rabbit, Rocket } from "lucide-vue-next";
 const props = defineProps<{
@@ -44,11 +46,11 @@ async function send(index: number) {
   error.value = "";
   timer = window.setTimeout(() => reset("设备未确认，请核对打印速度"), 10000);
   try {
-    const response = await fetch("/manage/speed", {
+    const response = await fetch(route(props.id, "/manage/speed"), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
       body: JSON.stringify({
-        id: props.id,
+        id: address(props.id).id,
         jobId: props.jobId,
         level: index + 1,
         previous: current.value + 1,

@@ -8,7 +8,7 @@ import type { Device } from "./devices";
 
 const props = defineProps<{ devices: Device[] }>();
 type Shot = { id: string; captured: number; label: string; device: string };
-const printers = computed(() => props.devices.filter((p) => p.kind === "3d"));
+const printers = computed(() => props.devices.filter((p) => !p.meshNode && p.kind === "3d"));
 const names = computed(
   () => new Map(printers.value.map((p) => [p.id, p.name])),
 );

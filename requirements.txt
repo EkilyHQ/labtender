@@ -1,5 +1,7 @@
+cryptography==51.0.1
 fastapi==0.168.0
 httpx==0.29.0
+ifaddr==0.2.0
 mcp==1.30.0
 Pillow==13.0.0
 paho-mqtt==2.1.0
@@ -8,3 +10,4 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 starlette==1.10.0
 uvicorn==0.56.0
+zeroconf==0.154.1

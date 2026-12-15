@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { deviceUrl } from "./mesh";
+
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { Expand, CameraOff, Video } from "lucide-vue-next";
 import CameraViewer from "./CameraViewer.vue";
@@ -49,7 +51,7 @@ async function connect() {
   arm(c);
   try {
     const response = await fetch(
-      "/api/v1/devices/" + encodeURIComponent(props.id) + "/live",
+      deviceUrl(props.id) + "/live",
       {
         signal: c.signal,
         cache: "no-store",

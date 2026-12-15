@@ -1,15 +1,25 @@
 # Labtender 主机安装与恢复
 
-Release 提供预构建看板、设备模板、Python 服务、MCP 和客户端 ZIP。主机无需 Node.js。适用于 64 位 Raspberry Pi OS 或其他支持用户级 systemd 的 Linux，建议 Python 3.13，最低 3.11，并且要有对应平台的依赖轮子。单台主机运行一个看板。多节点组网尚未提供。
+Release 提供预构建看板、设备模板、Python 服务、MCP 和客户端 ZIP。主机无需 Node.js。适用于 64 位 Raspberry Pi OS 或其他支持用户级 systemd 的 Linux，建议 Python 3.13，最低 3.11，并且要有对应平台的依赖轮子。单台主机运行一个看板。安装后可在「选项 → 网络拓扑 → 本机 → 共享实验室」与同一 Tailscale 网络内的 Windows 或 Linux 主机相互配对。详见[Windows 安装与组网](https://github.com/EkilyHQ/labtender/blob/main/deploy/windows/README.md)。
+
+## 看板更新
+
+旧版 Pi 首次按下文的 `upgrade` 流程升级到带更新器的发行版，选空闲时段，先完成传输、确认和打印。正式版使用默认回环端口 8081、看板端口 8080 和标准用户级 systemd 安装目录。源码运行、自定义端口与演示服务不自动安装。
+
+在「选项 → 网络拓扑 → 本机 → 程序更新」查看状态。默认每天检查一次官方稳定 Release。可手动安排「更新本机」，也可选择空闲时自动安装。切换前可取消。主机只接受官方仓库指定平台的 HTTPS 资产，重新核对标签、文件名、字节数和 GitHub 的 SHA-256。代理、来源或校验不符合要求时保留当前版本。更新程序需要联网上 GitHub，Linux 还要能安装锁定的 Python 依赖。
+
+- 打印或暂停中、设备状态不确定、传输、暂存、待确认开印、开印回执或历史写入未完成时会延后。先连续空闲 30 秒，再下载准备。切换前再次核对，忙时保留安排。已持久化的普通排队任务不阻塞更新，不会因更新自动开印。
+- Pi 由同一用户的独立 systemd 任务准备新目录，停止旧服务后先做私有备份，切换单元并核对服务状态、版本及只读 MCP。失败时恢复原服务，不用旧备份覆盖用户数据。切换期间看板会短暂断线，MCP 需重新连接。
+- 个人数据、历史、队列、照片、节点身份和配对保存在原位置。只在本机保存 `software-update.json` 和私有更新密钥。失败的同一版本不反复自动安装。检查空间、网络和 `journalctl --user -u labtender-update -u labtender.service` 后重试。
 
 ## 下载
 
 已安装 Codex 插件可直接说「在我的树莓派上部署 Labtender」，告诉智能体要使用的 SSH 主机别名和普通账户。只需连接已有服务时选「设置」。
 
-手动安装可从 [正式版本](https://github.com/EkilyHQ/labtender/releases) 选定标签，下载对应的 `labtender-版本.tar.gz` 和 `SHA256SUMS`。在目标主机新建的私有目录里校验，核对 GitHub 资产的 SHA-256 后再解压。GitHub 自动生成的源码归档不含前端构建。示例使用 0.19.0，其他版本请替换版本号。
+手动安装可从 [正式版本](https://github.com/EkilyHQ/labtender/releases) 选定标签，下载对应的 `labtender-版本.tar.gz` 和 `SHA256SUMS`。在目标主机新建的私有目录里校验，核对 GitHub 资产的 SHA-256 后再解压。GitHub 自动生成的源码归档不含前端构建。示例使用 0.22.0，其他版本请替换版本号。
 
 ```sh
-version=0.19.0
+version=0.22.0
 sha256sum "labtender-$version.tar.gz"
 grep -F "  labtender-$version.tar.gz" SHA256SUMS
 # 仅在两个摘要与 GitHub 发布资产一致后继续

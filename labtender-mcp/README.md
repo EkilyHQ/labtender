@@ -6,7 +6,7 @@
 
 正式版本优先按[主机说明](../deploy/README.md)升级。插件提供专门的部署技能，客户端设置依旧只连接已有看板。以下步骤适用于手动部署。
 
-先将 `agent_mcp/`、根目录 Python 文件、`requirements.txt` 及构建后的 `dist/` 一并部署。用看板的 Python 3.13 虚拟环境执行 `venv/bin/pip install -r requirements.txt` 并重启看板服务。无需新增监听端口。0.3.x 和 0.4.x 插件需要这个服务。旧看板请先升级，原有看板地址和权限设置可继续使用。升级前结束待确认的操作，重启后重新预检。
+先将 `agent_mcp/`、根目录 Python 文件、`requirements.txt` 及构建后的 `dist/` 一并部署。用看板的 Python 3.13 虚拟环境执行 `venv/bin/pip install -r requirements.txt` 并重启看板服务。无需新增监听端口。0.3.x 及以上插件需要这个服务。四项队列管理工具请配套使用 0.22.0 及以上看板和 0.5.0 及以上插件。旧看板请先升级，原有看板地址和权限设置可继续使用。升级前结束待确认的操作，重启后重新预检。
 
 ## Codex 桌面端
 
@@ -28,7 +28,7 @@ claude mcp add --scope user --transport http labtender http://lab.local:8080/mcp
 
 ## 带本机上传的命令行连接
 
-在看板「设置 → 智能体」选择客户端和权限后复制命令。在 Mac 或 Linux 电脑上准备 Python 3.11 或更高版本，将可信看板提供的 ZIP 保存在下载目录。以下示例给 Codex CLI 配置排队权限，给 Claude Code 配置可开印权限。已注册的用户可只更新本机连接工具，保留原命令。
+在看板「选项 → 智能体」选择客户端和权限后复制命令。在 Mac 或 Linux 电脑上准备 Python 3.11 或更高版本，将可信看板提供的 ZIP 保存在下载目录。以下示例给 Codex CLI 配置排队权限，给 Claude Code 配置可开印权限。已注册的用户可只更新本机连接工具，保留原命令。
 
 ```sh
 python3 -m venv "$HOME/.local/share/labtender-mcp"
@@ -54,6 +54,7 @@ claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/l
 | --- | --- | --- |
 | `read`，默认 | `list_devices`、`get_device_status`、`get_materials`、`get_job_status`、`get_print_history`、`get_snapshot` | 查询设备、槽位、任务和历史。仅按用户要求取一张现场图 |
 | `queue` | `prepare_job`、`discard_job`、`enqueue_job` | 预检照片或 3D 切片、释放预检、将 3D 任务加入队尾。排队不会自动开印 |
+| `queue` | `remove_queue_item`、`reorder_queue`、`replace_queue_item`、`move_queue_item` | 经用户授权管理尚未开印的任务，使用队列版本保护并发编辑 |
 | `print` | `start_job` | 通过客户端确认表单后，在原看板管理权限内发起一次打印 |
 
 1. 先按 `list_devices` 返回的 ID 选择设备。`prepare_job` 的来源三选一，传绝对文件路径 `file_path`、已归档的 3D 历史记录 `record`，或当前队首的 `entry`。预检本地文件会将文件传至看板。独立安装时，未指定 `--root` 不允许上传。每个 `--root` 只开放一个专用文件夹，可重复指定。单个普通文件上限 24 MiB，拒绝符号链接。
@@ -62,7 +63,7 @@ claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/l
 4. 只有明确获准且 `canStart` 为真时才调用 `start_job`。3D 按上述顺序提供 `slots`，照片省略。确认表单由客户端展示，3D 还需现场确认清板。未勾选、客户端不支持、超时、拒绝或校验失败时不会发送。禁止代替用户确认或改走直连。
 5. `accepted` 表示已接收，`started` 表示已启动。继续通过 `get_job_status` 和任务历史核对实际进度。回执不明或连接中断时只读核查，避免重复提交。实物质量需另行验收。
 
-3D 任务由 Labtender 统一核对打印板。开启该设备的「保存清床照片」后，确认表单会说明留存安排。只有本人确认开印后看板才尝试拍照，保存在看板本机，等待用户到「设置 → 设备管理 → 查看标注」判读。关闭留存时 MCP 不拍照。预检和入队不会触发拍照。照片不会传给 MCP 客户端，标注不授予开印权限。
+3D 任务由 Labtender 统一核对打印板。开启该设备的「保存清床照片」后，确认表单会说明留存安排。只有本人确认开印后看板才尝试拍照，保存在看板本机，等待用户到「选项 → 网络拓扑 → 对应设备 → 查看标注」判读。关闭留存时 MCP 不拍照。预检和入队不会触发拍照。照片不会传给 MCP 客户端，标注不授予开印权限。
 
 ### 打印期间排查发送失败
 
@@ -81,3 +82,18 @@ claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/l
 python -m pip install -r requirements.txt dist/assets/labtender-mcp.zip
 python -m unittest discover -s labtender-mcp/tests
 ```
+
+## 修改排队任务
+
+四个工具都需要看板管理权限和 `queue` 或 `print`。只在用户指定任务和操作后执行。先查 `list_devices` 和涉及设备的 `get_job_status`，记录 `printQueue.revision`、`items[].id`、`sha256`、`plate` 及原位置。示例参数只作示意，ID 和版本必须来自最新读取。
+
+| 工具 | 参数示例 | 结果 |
+| --- | --- | --- |
+| `remove_queue_item` | `{"device":"p1","revision":7,"entry":21}` | 移除指定 ID，可能释放此队列项独有的切片 |
+| `reorder_queue` | `{"device":"p1","revision":7,"entries":[23,21,22]}` | 提交全量 ID 排列，每项恰好出现一次 |
+| `replace_queue_item` | `{"device":"p1","revision":7,"entry":21,"plan_id":"…"}` | 原位换成新 ID。先在同一会话对同一台设备用 `prepare_job` 预检新文件或归档，核对哈希、盘号和 `canQueue` |
+| `move_queue_item` | `{"device":"p1","revision":7,"entry":21,"target_device":"p2","target_revision":4}` | 重新检查兼容性，转到同一管理主机的另一台打印机队尾，返回两条队列 |
+
+替换和转移在主机的同一数据库事务内写入、回读校验并移除旧项。跨主机没有这样的事务，不要拆成两次写操作。需要跨节点使用同一文件时可在共享文件页选择目标主机并重新预检，原队列保持不变。回执中的 `queue` 和转移的 `targetQueue` 都是完整新状态。版本冲突、回执丢失或超时时，先只读复查相关队列，核对 ID、位置、哈希和盘号，不要自动重放、补单或移除同名项。以上操作不会启动或中断打印。
+
+通过校验的 3MF 在暂存期内也会显示给直接配对的工作室主机。加入前请核对成员及两端管理权限。清床确认和开印授权始终独立。

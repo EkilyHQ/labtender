@@ -132,6 +132,54 @@ def validate_options(spec):
                     )
 
 
+# Discovery never supplies a URL, credentials, executable code or a port to probe.
+DISCOVERY_METHODS = {
+    "bambu": "bambu",
+    "ipp": "ipp",
+    "udp-status": "udp-status",
+    "http-json": "mdns",
+}
+
+
+def discovery_rule(raw, driver):
+    method = DISCOVERY_METHODS[driver]
+    if not isinstance(raw, dict) or raw.get("method") != method:
+        raise TemplateError("发现方式与连接协议不匹配")
+    if method in ("bambu", "ipp"):
+        check_keys(raw, {"method", "models"})
+        values = raw.get("models")
+        if not isinstance(values, list) or not 1 <= len(values) <= 12:
+            raise TemplateError("请填写 1 至 12 个广播型号")
+        models = [text(v, "广播型号", 96) for v in values]
+        if len(set(m.casefold() for m in models)) != len(models) or any(
+            any(c in m for c in ",，*/\\:") for m in models
+        ):
+            raise TemplateError("请填写不重复的完整广播型号，不支持通配符或地址")
+        return dict(method=method, models=models)
+    keys = {"method", "namePrefix"}
+    if method == "mdns":
+        keys.add("service")
+    check_keys(raw, keys)
+    prefix = text(raw.get("namePrefix", ""), "名称前缀", 48, optional=True)
+    if any(c in prefix for c in "*/\\:"):
+        raise TemplateError("名称前缀不支持通配符或地址")
+    rule = dict(method=method, namePrefix=prefix)
+    if method == "mdns":
+        service = text(raw.get("service"), "mDNS 服务", 22).lower()
+        if (
+            not re.fullmatch(r"_[a-z0-9](?:[a-z0-9-]{0,13}[a-z0-9])?\._tcp", service)
+            or "--" in service
+            or not re.search("[a-z]", service.split(".")[0])
+        ):
+            raise TemplateError("请填写 mDNS 服务类型，例如 _http._tcp")
+        if service == "_ipp._tcp":
+            raise TemplateError("IPP 服务请使用 IPP 打印机模板")
+        if not prefix and service == "_http._tcp":
+            raise TemplateError("通用 HTTP 服务还需指定设备名称前缀")
+        rule["service"] = service
+    return rule
+
+
 def normalize(raw):
     if (
         not isinstance(raw, dict)
@@ -148,6 +196,8 @@ def normalize(raw):
     result = dict(
         schemaVersion=2, name=text(raw.get("name"), "模板名称", 48), driver=key
     )
+    if "discovery" in raw:
+        result["discovery"] = discovery_rule(raw["discovery"], key)
     if protocol.kind != "generic":
         allowed = set(result) | {"model", "panels", "options"}
         if key == "bambu":
@@ -286,7 +336,9 @@ def supports(model, feature):
 
 
 def catalog(config):
-    result = dict(BUILTINS)
+    from template_catalog import active, retained
+
+    result = active(config) | retained(config)
     custom = config.get("templates", {})
     if not isinstance(custom, dict):
         return result

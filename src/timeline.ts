@@ -198,7 +198,7 @@ export function intervals(
         ? "现在"
         : (task.ended == null ? "最后记录 " : "") + dayTime(reported, now);
     bars.push({
-      id: String(task.id),
+      id: (device.meshNode ? device.meshNode + ":" : "") + String(task.id),
       target: {
         kind: "record" as const,
         record: task.id,

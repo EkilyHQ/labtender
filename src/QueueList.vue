@@ -184,6 +184,7 @@ function drop(position: number) {
     <QueueTaskDialog
       v-if="detail"
       :key="detail.id"
+      :manage="manage"
       :device="device"
       :detail="detail"
       :position="position"

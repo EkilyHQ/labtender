@@ -61,7 +61,7 @@ class HTTPTests(IsolatedAsyncioTestCase):
             self.connect("queue") as (queue, _, _),
         ):
             catalogs = await asyncio.gather(*(client.list_tools() for client in [writer, reader, queue]))
-            self.assertEqual([len(r.tools) for r in catalogs], [10, 6, 9])
+            self.assertEqual([len(r.tools) for r in catalogs], [14, 6, 13])
             tools = {t.name: t for t in catalogs[0].tools}
             self.assertNotIn("configure_labtender", tools)
             schema = tools["prepare_job"].inputSchema["properties"]
@@ -162,6 +162,23 @@ class HTTPTests(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(self.board.posts[-1][0], "/manage/jobs/discard")
         self.assertFalse(self.board.gateway.uploads.pending)
+
+    async def test_previous_bridge_can_still_queue_and_new_edits_are_destructive(self):
+        with patch("labtender_mcp.client.__version__", "0.4.0"):
+            bridge = Bridge((Endpoint(self.board.url), "queue", []))
+            try:
+                tools = {spec["name"] for spec in await bridge.tools()}
+                self.assertIn("enqueue_job", tools)
+                self.assertNotIn("remove_queue_item", tools)
+            finally:
+                await bridge.close()
+        async with self.connect("queue") as (queue, _, _):
+            tools = {t.name:t for t in (await queue.list_tools()).tools}
+            for name in ("remove_queue_item", "reorder_queue", "replace_queue_item", "move_queue_item"):
+                self.assertTrue(tools[name].annotations.destructiveHint)
+                self.assertFalse(tools[name].annotations.readOnlyHint)
+                self.assertTrue((await queue.call_tool(name, dict(device="p"))).isError)
+            self.assertFalse(self.board.posts)
 
     async def test_expired_read_reconnects_but_write_is_not_replayed(self):
         peer = Endpoint(self.board.url)

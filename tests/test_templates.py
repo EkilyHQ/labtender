@@ -354,6 +354,30 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()["id"]
 
+    def test_certificate_review_stops_before_mqtt_and_save(self):
+        data = dict(name="Printer", templateId="bambu-a1", serial="SERIAL0002",
+                    host="192.168.8.102", code="TEST1234")
+        pin = "b" * 64
+        candidate = Mock()
+        candidate.enrollment_pin.return_value = pin
+        with patch("admin.adapter", return_value=candidate):
+            for action in ("test", "save"):
+                response = self.post(action, **data)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["certificateCandidate"], pin)
+                self.assertNotIn(data["code"], response.text)
+                candidate.start.assert_not_called()
+                self.assertFalse((self.home / "config.json").exists())
+            candidate.enrollment_pin.reset_mock()
+            with patch("device_adapters.wait_online", new=AsyncMock(return_value=False)):
+                candidate.client.verified = True
+                candidate.connected = True
+                response = self.post("test", **data, certificate_sha256=pin)
+                self.assertEqual(response.status_code, 200, response.text)
+                candidate.enrollment_pin.assert_not_called()
+                candidate.start.assert_called_once()
+                self.assertFalse((self.home / "config.json").exists())
+
     def test_preview_is_local_and_does_not_commit(self):
         before = self.get()
         self.assertNotIn(A1["code"], json.dumps(before))

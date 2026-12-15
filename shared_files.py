@@ -1,0 +1,435 @@
+"""One-hop, content-addressed access to the studio library from a local manager."""
+import asyncio
+import hashlib
+import io
+import json
+import math
+import re
+import sqlite3
+import struct
+import time
+import zipfile
+import zlib
+from dataclasses import dataclass
+from urllib.parse import quote
+
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+
+import jobs
+import mesh
+import reprint
+from file_cache import FileCache, MAX_MIB, MIB, cache_path
+from path_cache import VERSION
+
+INDEX = "/api/v1/files"
+PART_LIMITS = {"paths": 34 * MIB, "cover": 2 * MIB, "top": 2 * MIB, "download": jobs.LIMIT}
+INVALID = (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError)
+TASK = re.compile(r"(/api/v1/(?:print-history/\d+/archive|devices/[\w-]+/(?:queue/\d+|job/[a-f0-9]{24})))"
+                  r"(?:/(info|cover|top|paths|download))?")
+DOWNLOAD = re.compile(r"/manage/files/(queue|job)/([\w-]+)/([a-f0-9]+)/download")
+
+
+def number(n, limit=2**63 - 1):
+    return type(n) is int and 0 < n <= limit
+
+
+def plates(use):
+    return use["plates"] if use["kind"] == "staged" else [use["plate"]]
+
+
+def check_use(use, link):
+    device = use["device"]
+    if (not mesh.TOKEN.fullmatch(device) or not isinstance(use["printer"], str)
+            or not isinstance(use["filename"], str) or not use["filename"].lower().endswith(".3mf")
+            or (use.get("at") is not None and not math.isfinite(use["at"]))):
+        raise ValueError
+    if use["kind"] == "archive":
+        if not number(use["record"]):
+            raise ValueError
+    elif use["kind"] == "queue":
+        if not number(use["entry"]) or not (use["record"] is None or number(use["record"])):
+            raise ValueError
+    elif (use["kind"] != "staged" or use.get("downloadable") is not True
+          or not isinstance(use["plates"], list) or not math.isfinite(use["expires"])):
+        raise ValueError
+    if not 1 <= len(plates(use)) <= 64 or not all(number(p, 9999) for p in plates(use)):
+        raise ValueError
+    # Expose only file references on the dashboard, never unsolicited node data.
+    keep = ("kind", "filename", "task", "source", "original", "at", "plate", "plates", "record",
+            "open", "entry", "position", "downloadable", "expires")
+    return {k: use[k] for k in keep if k in use} | dict(device=f'@{link["node"]}:{device}', printer=use["printer"] + " · " + link["name"])
+
+
+def addresses(sha, use):
+    if use["kind"] == "staged":
+        return f"/manage/files/staged/{sha}", f"/manage/files/staged/{sha}/download"
+    if use["record"] is not None:
+        base = f'/api/v1/print-history/{use["record"]}/archive'
+        return base, base + "/download"
+    device, entry = use["device"].split(":")[1], use["entry"]
+    return f"/api/v1/devices/{device}/queue/{entry}", f"/manage/files/queue/{device}/{entry}/download"
+
+
+@dataclass
+class Source:
+    pk: str
+    link: dict
+    item: dict
+    use: dict
+    base: str
+    download: str
+
+    def preview(self, plate):
+        return f"{self.base}/{plate}" if self.use["kind"] == "staged" else self.base
+
+    def metadata(self, plate, info=None):
+        # Cache provenance, not stale queue positions, expiring handles or live task actions.
+        by_plate = {}
+        for use in [self.use, *self.item["uses"]]:
+            for n in plates(use):
+                if info and n != plate:
+                    continue
+                ref = {k: use[k] for k in ("device", "printer", "filename", "original", "source", "at") if k in use}
+                by_plate.setdefault(n, dict(kind="cached", plate=n, **ref))
+        slices = {str(n): self.item.get("slices", {}).get(str(n), {}) for n in by_plate}
+        if info and info.get("slice"):
+            slices[str(plate)] = info["slice"]
+        return dict(size=self.item["size"], uses=list(by_plate.values()), slices=slices, info=info)
+
+
+def valid_data(part, data, sha, size):
+    if part == "download":
+        return len(data) == size and data.startswith(b"PK\x03\x04") and hashlib.sha256(data).hexdigest() == sha
+    if part == "paths":
+        # Validate the gzip footer and cap decompression without retaining the expanded path.
+        decoder = zlib.decompressobj(31)
+        total = 0
+        try:
+            for i in range(0, len(data), 32768):
+                block = data[i:i+32768]
+                while block:
+                    total += len(decoder.decompress(block, 256 * 1024))
+                    if total > 40 * MIB:
+                        return False
+                    block = decoder.unconsumed_tail
+            return decoder.eof and not decoder.unused_data
+        except zlib.error:
+            return False
+    return (len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n")
+            and all(0 < n <= 2048 for n in struct.unpack(">II", data[16:24])))
+
+
+def response(part, data, name):
+    if part == "download":
+        return reprint.download(data, name)
+    if part == "paths":
+        return Response(data, media_type="text/plain", headers={"Content-Encoding": "gzip"})
+    return Response(data, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
+
+
+def preview_bytes(raw, plate, part, history):
+    try:
+        obj = jobs.Archive(io.BytesIO(raw), "model.3mf", plate)
+        if part == "info":
+            return history.preview_info(obj)
+        data = obj.paths() if part == "paths" else getattr(obj, part)
+        if data:
+            return data
+    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, *INVALID):
+        pass
+    raise HTTPException(404, "此打印盘没有可用预览")
+
+
+class Library:
+    def __init__(self, home, room, history, service):
+        self.cache = FileCache(cache_path(home))
+        self.room, self.history, self.service = room, history, service
+        self.sources = {}
+        self.names = {}
+        self.readers = asyncio.Semaphore(3)
+        self.indexing = asyncio.Lock()
+        self.locks = [asyncio.Lock() for _ in range(128)]
+
+    async def catalog(self, pk, link):
+        try:
+            raw = await self.room.file_request(pk, INDEX, 12 * MIB)
+            data = json.loads(raw)
+            if data["nodeId"] != link["node"] or not isinstance(data["items"], list):
+                raise ValueError
+            items = []
+            for item in data["items"]:
+                if (not mesh.KEY.fullmatch(item["sha256"]) or not number(item["size"], jobs.LIMIT)
+                        or not item["uses"] or not isinstance(item.get("slices", {}), dict)):
+                    raise ValueError
+                uses = [check_use(u, link) for u in item["uses"]]
+                items.append(dict(sha256=item["sha256"], size=item["size"], uses=uses,
+                                  slices=item.get("slices", {})))
+            return items, bool(data.get("error"))
+        except (HTTPException, *INVALID):
+            return [], True
+
+    async def merged(self, local):
+        async with self.indexing:
+            peers = [(pk, link) for pk, link in self.room.links.items() if self.room.connected(pk)]
+            results = await asyncio.gather(*(self.catalog(pk, link) for pk, link in peers))
+            stats, cached = await asyncio.to_thread(self.cache.index)
+            files = {f["sha256"]: f for f in local}
+            names = {sha: item["uses"][0]["filename"] for sha, item in files.items()}
+            sources, partial = {}, False
+            for (pk, link), (items, failed) in zip(peers, results):
+                if self.room.links.get(pk) is not link or not self.room.connected(pk):
+                    continue
+                partial |= failed
+                for item in items:
+                    sha = item["sha256"]
+                    current = files.setdefault(sha, dict(sha256=sha, size=item["size"], uses=[]))
+                    if current["size"] != item["size"]:
+                        partial = True
+                        continue
+                    current["uses"].extend(item["uses"])
+                    current["slices"] = item["slices"] | current.get("slices", {})
+                    for u in item["uses"]:
+                        src = Source(pk, link, item, u, *addresses(sha, u))
+                        sources.setdefault(sha, []).append(src)
+            self.sources, self.names = sources, names
+            for sha, plate, part, meta in cached:
+                if (not number(meta.get("size"), jobs.LIMIT) or not isinstance(meta.get("slices"), dict)
+                        or not isinstance(meta.get("uses"), list) or not meta["uses"]
+                        or not all(isinstance(u, dict) and u.get("kind") == "cached"
+                                   and number(u.get("plate"), 9999) and isinstance(u.get("filename"), str)
+                                   and isinstance(u.get("device"), str) and isinstance(u.get("printer"), str)
+                                   for u in meta["uses"])):
+                    continue
+                current = files.setdefault(sha, dict(sha256=sha, size=meta["size"], uses=[]))
+                current["slices"] = meta["slices"] | current.get("slices", {})
+                present = {p for u in current["uses"] for p in plates(u)}
+                current["uses"].extend(u for u in meta["uses"] if u["plate"] not in present)
+                if part == "download":
+                    current["cachedOriginal"] = True
+                else:
+                    current.setdefault("cachedParts", {}).setdefault(plate, []).append(part)
+            ordered = sorted(files.values(), key=lambda f: f["uses"][0].get("at") or 0, reverse=True)
+            return ordered, stats, partial
+
+    def connected(self, src):
+        return self.room.links.get(src.pk) is src.link and self.room.connected(src.pk)
+
+    async def info(self, pk, base, *, original=False):
+        try:
+            data = json.loads(await self.room.file_request(pk, base, MIB))
+            if (not mesh.KEY.fullmatch(data["sha256"]) or not number(data["plate"], 9999)
+                    or not number(data["size"], jobs.LIMIT) or not isinstance(data["filename"], str)
+                    or (not original and data.get("pathVersion") != VERSION)):
+                raise ValueError
+            keys = ("filename", "plate", "sha256", "pathVersion", "size", "cover", "top", "paths",
+                    "grams", "seconds", "filaments", "slice", "pauseLayers", "bedType", "bedBounds",
+                    "printerModel")
+            return {k: data[k] for k in keys if k in data}
+        except INVALID:
+            raise HTTPException(502, "对方节点的预览信息无效或版本不匹配") from None
+
+    async def task_asset(self, pk, path):
+        """Also populate the same cache from remote current, queued and history dialogs."""
+        match = TASK.fullmatch(path)
+        download = DOWNLOAD.fullmatch(path)
+        if match:
+            base, part = match.groups()
+        elif download:
+            kind, device, number_id = download.groups()
+            base, part = f"/api/v1/devices/{device}/{kind}/{number_id}", "download"
+        else:
+            return None
+        link = self.room.links[pk]
+        try:
+            info = await self.info(pk, base, original=part == "download")
+        except HTTPException as exc:
+            if exc.status_code == 404 and download:
+                # Older nodes may provide only the validated queue attachment.
+                return None
+            raise
+        if not part or part == "info":
+            return JSONResponse(info)
+        sha, plate = info["sha256"], info["plate"]
+        device = base.split("/")[4] if "/devices/" in base else "archive"
+        use = dict(kind="cached", device=f'@{link["node"]}:{device}', printer=link["name"],
+                   plate=plate, filename=info["filename"], at=None)
+        item = dict(size=info["size"], uses=[use], slices={str(plate): info.get("slice", {})})
+        src = Source(pk, link, item, use, base, path)
+        return await self.asset(sha, plate, part, src, info)
+
+    def staged(self, sha, plate=None):
+        for doc, expires in self.service.uploads.items.values():
+            if (doc.sha256 == sha and doc.plates and not doc.media and doc.upload_info
+                    and expires > time.monotonic() and doc.printer in self.service.printers
+                    and (plate is None or plate in doc.plates)):
+                return doc.data, doc.upload_info["original"]
+
+    async def local(self, sha, *, owned=False):
+        # A paired node can only ask us to stage one of our own originals.
+        # Never forward such requests or serve them from the disposable cache.
+        if owned or sha in self.names:
+            data = await asyncio.to_thread(self.history.original, sha)
+            if data:
+                return data, self.names.get(sha, f"model-{sha[:8]}.gcode.3mf")
+        return self.staged(sha)
+
+    async def asset(self, sha, plate, part, direct=None, info=None):
+        if not mesh.KEY.fullmatch(sha) or not number(plate, 9999) or part not in {*PART_LIMITS, "info"}:
+            raise HTTPException(404)
+        # Serialize misses for the same content, including simultaneous downloads of different plates.
+        async with self.locks[int(sha[:4], 16) % len(self.locks)], self.readers:
+            candidates = [direct] if direct else self.sources.get(sha, [])
+            peers = [s for s in candidates if self.connected(s)
+                     and (part == "download" or plate in plates(s.use))]
+            local = await self.local(sha)
+            if not local and part != "info":
+                hit = await asyncio.to_thread(self.cache.get, sha, plate, part)
+                if hit:
+                    meta, data = hit
+                    return response(part, data, meta["uses"][0]["filename"])
+            if not local and part == "info":
+                saved, parts = await asyncio.to_thread(self.cache.preview, sha, plate)
+                if saved and peers:
+                    return JSONResponse(saved)
+            raw_meta = None
+            if not local and part != "download":
+                raw = await asyncio.to_thread(self.cache.get, sha, plate, "download")
+                if raw:
+                    raw_meta = raw[0]
+                    local = (raw[1], raw_meta["uses"][0]["filename"])
+            if local:
+                raw, name = local
+                if part == "download":
+                    return reprint.download(raw, name)
+                value = await asyncio.to_thread(preview_bytes, raw, plate, part, self.history)
+                if part == "info":
+                    return JSONResponse(value | dict(filename=name))
+                if raw_meta:
+                    # A cached 3MF can rebuild its own previews after a parser
+                    # upgrade or partial eviction. Keep these under the same LRU.
+                    details = await asyncio.to_thread(preview_bytes, raw, plate, "info", self.history)
+                    meta = dict(raw_meta, info=details | dict(filename=name))
+                    meta["uses"] = [u for u in meta["uses"] if u["plate"] == plate]
+                    if meta["uses"]:
+                        await asyncio.to_thread(self.cache.put, sha, plate, part, meta, value)
+                return response(part, value, name)
+            if part == "info" and saved:
+                return JSONResponse(saved | dict(paths="paths" in parts, cover="cover" in parts,
+                                                 top="top" in parts, cachedOnly=True))
+            failure = HTTPException(404, "来源未连接，本机没有所需内容")
+            for src in peers:
+                try:
+                    if part != "download":
+                        details = info or await self.info(src.pk, src.preview(plate))
+                        if (details["sha256"], details["plate"], details["size"]) != (sha, plate, src.item["size"]):
+                            raise HTTPException(409, "来源文件已变化，请刷新")
+                        if part == "info":
+                            return JSONResponse(details)
+                    else:
+                        details = None
+                    path = src.download if part == "download" else src.preview(plate) + "/" + part
+                    if not self.connected(src):
+                        continue
+                    data = await self.room.file_request(src.pk, path, PART_LIMITS[part])
+                    if not await asyncio.to_thread(valid_data, part, data, sha, src.item["size"]):
+                        raise HTTPException(502, "文件校验失败")
+                    if not self.connected(src):
+                        continue
+                    await asyncio.to_thread(self.cache.put, sha, plate, part, src.metadata(plate, details), data)
+                    return response(part, data, src.use.get("original") or src.use["filename"])
+                except HTTPException as exc:
+                    failure = exc
+            raise failure
+
+    def install(self, admin):
+        @admin.get("/manage/files/library/{sha}/{plate}")
+        @admin.get("/manage/files/library/{sha}/{plate}/{part}")
+        async def library_asset(sha: str, plate: int, part: str = "info"):
+            return await self.asset(sha, plate, part)
+
+        @admin.get("/manage/files/staged/{sha}/{plate}")
+        @admin.get("/manage/files/staged/{sha}/{plate}/{part}")
+        async def staged_asset(sha: str, plate: int, part: str = "info"):
+            if not mesh.KEY.fullmatch(sha) or part not in {"info", "cover", "top", "paths"}:
+                raise HTTPException(404)
+            async with self.readers:
+                local = self.staged(sha, plate)
+                if not local:
+                    raise HTTPException(404, "暂存文件已失效")
+                raw, name = local
+                data = await asyncio.to_thread(preview_bytes, raw, plate, part, self.history)
+                if part == "info":
+                    return JSONResponse(data | dict(filename=name))
+                return response(part, data, name)
+
+        @admin.post("/manage/files/cache")
+        async def configure(req: Request):
+            data = await mesh.settings_body(req)
+            if set(data) != {"limitMiB"} or not number(data["limitMiB"], MAX_MIB):
+                raise HTTPException(400, f"容量应为 1 至 {MAX_MIB} MiB")
+            try:
+                return await asyncio.to_thread(self.cache.resize, data["limitMiB"])
+            except (OSError, sqlite3.Error):
+                raise HTTPException(503, "本机缓存设置保存失败") from None
+
+        @admin.post(mesh.LOCAL_STAGE)
+        @admin.post("/manage/files/stage")
+        async def stage(req: Request):
+            own = req.scope["path"] == mesh.LOCAL_STAGE
+            data = await mesh.settings_body(req)
+            keys = {"sha256", "plate", "device"}
+            if (set(data) != (keys if own else keys | {"node"})
+                    or not isinstance(data["device"], str) or not mesh.TOKEN.fullmatch(data["device"])
+                    or not isinstance(data["sha256"], str) or not mesh.KEY.fullmatch(data["sha256"])
+                    or not number(data["plate"], 9999)
+                    or not isinstance(data.get("node", ""), str)
+                    or (data.get("node") and not mesh.NODE.fullmatch(data["node"]))):
+                raise HTTPException(400, "请选择文件和目标设备")
+            node = data.pop("node", "")
+            device, sha, plate = data["device"], data["sha256"], data["plate"]
+            if own:
+                printer = self.service.check_device(device)
+                local = await self.local(sha, owned=True)
+                if not local:
+                    raise HTTPException(404, "本机没有原件")
+                async with self.service.readers:
+                    return await self.service.stage_slice(printer, local[0], quote(local[1], safe=""), plate=plate)
+            if node:
+                pk = next((k for k, v in self.room.links.items() if v["node"] == node), None)
+                if not pk or not self.room.connected(pk):
+                    raise HTTPException(503, "目标节点离线")
+                link = self.room.links[pk]
+                if any(src.link is link for src in self.sources.get(sha, [])):
+                    try:
+                        raw = await self.room.file_request(pk, mesh.LOCAL_STAGE, 8192,
+                                                           body=json.dumps(data).encode())
+                    except HTTPException as exc:
+                        if exc.status_code != 404:
+                            raise
+                    else:
+                        return receipt(raw, sha, plate)
+            else:
+                printer = self.service.check_device(device)
+            doc = await self.asset(sha, plate, "download")
+            filename = doc.headers["content-disposition"].split("''")[-1]
+            if not node:
+                async with self.service.readers:
+                    return await self.service.stage_slice(printer, doc.body, filename, plate=plate)
+            if self.room.links.get(pk) is not link:
+                raise HTTPException(409, "目标节点已变化，请重新选择")
+            raw = await self.room.file_request(pk, mesh.UPLOAD, 8192, body=doc.body, filename=filename,
+                                               query="device=" + quote(device))
+            return receipt(raw, sha, plate)
+
+
+def receipt(raw, sha, plate):
+    try:
+        staged = json.loads(raw)
+        if (not mesh.TOKEN.fullmatch(staged["upload"]) or not isinstance(staged["model"], str)
+                or staged["sha256"] != sha or plate not in staged["plates"]
+                or not all(number(p, 9999) for p in staged["plates"])):
+            raise ValueError
+        return {k: staged[k] for k in ("upload", "model", "plates", "sha256")}
+    except INVALID:
+        raise HTTPException(502, "目标节点未确认暂存文件和打印盘，请核对两端版本") from None

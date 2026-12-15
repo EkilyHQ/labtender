@@ -1,3 +1,4 @@
+import json
 import asyncio
 import gzip
 import io
@@ -29,6 +30,28 @@ def sample():
 
 
 class FileTests(unittest.TestCase):
+    def test_preview_bed_uses_only_rectangular_project_coordinates(self):
+        for area, expected in [
+            (["-5x0", "250.5x0", "250.5x210", "-5x210"], [-5, 0, 250.5, 210]),
+            (["0x0", "10x0", "20x30", "0x30"], None),
+            (["0x0", "NaNx0", "10x30", "0x30"], None),
+            (None, None),
+        ]:
+            buf = sample()
+            with zipfile.ZipFile(buf, "a") as z:
+                z.writestr("Metadata/project_settings.config", json.dumps({"printable_area": area}))
+            obj = Archive(buf, "job.3mf", 1)
+            self.assertEqual(obj.info.get("bedBounds"), expected)
+            self.assertTrue(obj.info["paths"])
+
+    def test_preview_filament_markers_strip_parameters_and_ignore_service_tools(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("Metadata/plate_1.gcode",
+                       b"  T1 H-1 ; private\n; CHANGE_LAYER\nT255\nT1000\nT65535\nM621 S0A\nT7x\n")
+        obj = Archive(buf, "job.3mf", 1)
+        self.assertEqual(gzip.decompress(obj.paths()), b"F1\nL\nF0\n")
+
     def test_pause_layers_are_plate_specific(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:

@@ -15,6 +15,7 @@ import ssl
 import struct
 import time
 import zipfile
+import zlib
 from contextlib import contextmanager
 from xml.etree import ElementTree as ET
 
@@ -422,6 +423,34 @@ def png(z, key):
     return None
 
 
+def plate_preview(z):
+    """Rectangular slicer coordinates for display only. Never infer a bed from the part."""
+    details = {}
+    try:
+        project = json.loads(member(z, "Metadata/project_settings.config", 2 * 1024**2))
+        for key, field in [("curr_bed_type", "bedType"), ("printer_model", "printerModel")]:
+            value = project.get(key)
+            if isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable():
+                details[field] = value
+        area = project.get("printable_area")
+        if not isinstance(area, list) or len(area) != 4:
+            return details
+        points = []
+        for value in area:
+            if not isinstance(value, str) or not re.fullmatch(r"-?\d{1,4}(?:\.\d{1,6})?x-?\d{1,4}(?:\.\d{1,6})?", value):
+                return details
+            points.append(tuple(map(float, value.split("x"))))
+        xs, ys = zip(*points)
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        if (10 <= x1 - x0 <= 1000 and 10 <= y1 - y0 <= 1000
+                and set(points) == {(x, y) for x in (x0, x1) for y in (y0, y1)}):
+            details["bedBounds"] = [x0, y0, x1, y1]
+    except (LookupError, AttributeError, ValueError, RuntimeError, OSError, EOFError,
+            zipfile.BadZipFile, zlib.error):
+        pass
+    return details
+
+
 def metadata(z, plate):
     raw = member(z, "Metadata/slice_info.config", 524288)
     if b"<!" in raw:
@@ -440,6 +469,7 @@ def metadata(z, plate):
             grams=float(fields.get("weight") or 0) or None,
             filaments=[
                 dict(
+                    id=int(e.get("id")) if re.fullmatch(r"[1-9]\d?", e.get("id", "")) else None,
                     type=e.get("type", "")[:32],
                     grams=float(e.get("used_g") or 0),
                     color=(e.get("color") if re.fullmatch(
@@ -489,6 +519,7 @@ class Archive:
                 zipfile.BadZipFile,
             ):
                 details = {}
+            details.update(plate_preview(z))
             self.info = dict(
                 filename=name,
                 plate=plate,
@@ -518,6 +549,11 @@ class Archive:
                 elif line.startswith(b"; Z_HEIGHT:"):
                     value = float(line.split(b":", 1)[1])
                     compressed.write(f"Z{value}\n".encode())
+                elif line.lstrip().startswith((b"T", b"M621 ")):
+                    # Only expose a zero-based filament index, never tool commands.
+                    match = re.match(rb"(?:T|M621\s+S)([0-9]{1,2})(?:A)?(?=[;\s]|$)", line.lstrip())
+                    if match and int(match[1]) < 16:
+                        compressed.write(b"F" + match[1] + b"\n")
                 elif line.startswith((b"G", b"M8")):
                     cmd = line.partition(b";")[0].strip()
                     if cmd in (

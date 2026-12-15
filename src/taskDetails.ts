@@ -1,3 +1,4 @@
+import { address, route, deviceUrl } from "./mesh";
 import type { PauseReason, QueueItem } from "./devices";
 
 export type TaskTarget = { device: string; task: string } & (
@@ -30,8 +31,8 @@ export type Entry = {
   slice?: { filename: string; plate: number; grams?: number; seconds?: number };
 };
 
-export const archiveUrl = (id: number) =>
-  "/api/v1/print-history/" + id + "/archive";
+export const archiveUrl = (id: number, device = "") =>
+  route(device, "/api/v1/print-history/" + id + "/archive");
 const titles: Record<string, string> = {
   SLICING: "切片中",
   PREPARE: "准备中",
@@ -67,6 +68,34 @@ export function queueUrl(
   item: Pick<QueueItem, "id" | "record">,
 ) {
   return item.record != null
-    ? archiveUrl(item.record)
-    : "/api/v1/devices/" + encodeURIComponent(device) + "/queue/" + item.id;
+    ? archiveUrl(item.record, device)
+    : deviceUrl(device) + "/queue/" + item.id;
+}
+
+export function jobDownload(device: string, jobId: string) {
+  const { base, id } = address(device);
+  return (
+    base +
+    "/manage/files/job/" +
+    encodeURIComponent(id) +
+    "/" +
+    encodeURIComponent(jobId) +
+    "/download"
+  );
+}
+export function queueDownload(
+  device: string,
+  entry: number,
+  record?: number | null,
+) {
+  if (record != null) return archiveUrl(record, device) + "/download";
+  const { base, id } = address(device);
+  return (
+    base +
+    "/manage/files/queue/" +
+    encodeURIComponent(id) +
+    "/" +
+    entry +
+    "/download"
+  );
 }

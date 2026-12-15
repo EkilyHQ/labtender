@@ -3,6 +3,7 @@
   "name": "Bambu Lab X2D",
   "driver": "bambu",
   "model": "X2D",
+  "discovery": {"method": "bambu", "models": ["N6", "X2D", "Bambu Lab X2D"]},
   "options": {
     "camera": "rtsps",
     "files": "internal",

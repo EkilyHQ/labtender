@@ -118,15 +118,15 @@ test("private and embedded setup never include commands from a malformed node", 
   for (const base of ["/#settings", "http://127.0.0.1:18185/"]) {
     await page.goto(base);
     await page.getByRole("tab", { name: "智能体" }).click();
-    const cmd = page.locator("#panel-4 code").nth(1);
+    const cmd = page.locator("#panel-2 code").nth(1);
     await expect(cmd).toContainText(
       base[0] === "/" ? "127.0.0.1:18184" : "127.0.0.1:8080",
     );
     await expect(cmd).not.toContainText("INJECT");
     await page.getByRole("radio", { name: "Codex CLI" }).check();
     await expect(cmd).not.toContainText("INJECT");
-    await expect(page.locator("#panel-4 code").first()).toContainText("/mcp");
-    await expect(page.locator("#panel-4 code").first()).not.toContainText(
+    await expect(page.locator("#panel-2 code").first()).toContainText("/mcp");
+    await expect(page.locator("#panel-2 code").first()).not.toContainText(
       "INJECT",
     );
     const response = await page.request.get(

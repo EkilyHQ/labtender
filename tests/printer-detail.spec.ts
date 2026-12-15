@@ -17,7 +17,7 @@ test("task dialogs restore focus and preserve scroll position", async ({
   const rect = (await task.boundingBox())!;
   const initial = await page.evaluate(() => scrollY);
   await page.mouse.click(rect.x + 60, rect.y + 24);
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toHaveAccessibleName(/当前任务详情.*Gridfinity/);
   await expect(task).toHaveAttribute("aria-haspopup", "dialog");
@@ -59,7 +59,7 @@ test("reopening across the first paint retains the slice viewer", async ({
     );
   });
   expect(retained).toBe(true);
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator(".task-dialog .job")).toHaveCount(0);
 });

@@ -10,6 +10,13 @@ RECORD = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 SLOTS = {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": 0, "maximum": 255}}
 
 
+REVISION = {"type": "integer", "minimum": 0, "maximum": 2**63 - 2}
+QUEUE = {"device": DEVICE, "revision": REVISION}
+ENTRY = {**QUEUE, "entry": RECORD}
+CHANGES = {"remove_queue_item": "removed", "reorder_queue": "reordered",
+           "replace_queue_item": "replaced", "move_queue_item": "moved"}
+
+
 def tool(description, properties=None, required=(), *, effect="read"):
     return {
         "description": description,
@@ -21,7 +28,7 @@ def tool(description, properties=None, required=(), *, effect="read"):
         },
         "annotations": {
             "readOnlyHint": effect == "read",
-            "destructiveHint": effect == "print",
+            "destructiveHint": effect in ("print", "edit"),
             "idempotentHint": effect == "read",
             "openWorldHint": effect == "print",
         },
@@ -77,6 +84,25 @@ TOOLS = {
         ("plan_id",),
         effect="queue",
     ),
+    "remove_queue_item": tool(
+        "仅在明确要求时删除指定排队项。用 get_job_status 的设备 ID、队列 revision 和条目 ID，不传位置。",
+        ENTRY, ENTRY, effect="edit",
+    ),
+    "reorder_queue": tool(
+        "将同一设备的完整队列按 entries 中的队列项 ID 排序，每项恰好一次。使用最新 revision。",
+        {**QUEUE, "entries": {"type":"array", "items":RECORD, "minItems":1,
+                              "maxItems":100, "uniqueItems":True}},
+        ("device", "revision", "entries"), effect="edit",
+    ),
+    "replace_queue_item": tool(
+        "用本次连接在同一设备 prepare_job 预检的新切片或归档原位替换指定排队项。保留位置并返回新 ID，不开印。",
+        {**ENTRY, "plan_id":PLAN}, (*ENTRY, "plan_id"), effect="edit",
+    ),
+    "move_queue_item": tool(
+        "把排队项转移到同一看板管理的兼容打印机队尾。须核对两台设备的 ID 和最新 revision。返回两端队列，不开印。",
+        {**ENTRY, "target_device":DEVICE, "target_revision":REVISION},
+        (*ENTRY, "target_device", "target_revision"), effect="edit",
+    ),
     "start_job": tool(
         "实际打印一盘或一张。必须获用户明确授权并完成独立确认表单。"
         "3D 按 filaments 顺序指定 slots 中每个 choices.id，照片省略。回执不明禁止重发。",
@@ -100,8 +126,9 @@ def matches(value, spec):
     if spec["type"] == "array":
         return (
             isinstance(value, list)
-            and len(value) <= spec["maxItems"]
+            and spec.get("minItems", 0) <= len(value) <= spec["maxItems"]
             and all(matches(v, spec["items"]) for v in value)
+            and (not spec.get("uniqueItems") or len(set(value)) == len(value))
         )
     return (
         spec["type"] == "string"

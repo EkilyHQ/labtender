@@ -165,6 +165,13 @@ class History:
              CREATE TABLE IF NOT EXISTS print_files (
                 print_id INTEGER PRIMARY KEY REFERENCES prints(id),
                 sha TEXT NOT NULL REFERENCES slice_files(sha));
+             CREATE TABLE IF NOT EXISTS folder_revision (
+                id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
+             INSERT OR IGNORE INTO folder_revision VALUES(1,0);
+             CREATE TABLE IF NOT EXISTS file_folders (
+                id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS file_placements (
+                sha TEXT PRIMARY KEY, folder INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS print_queues (
                 device TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS queued_uploads (
@@ -470,6 +477,116 @@ class History:
             obj.upload_info = json.loads(row["info"])
         return obj
 
+    @staticmethod
+    def _store_upload(db, device, entry, upload):
+        size = db.execute("SELECT coalesce(sum(length(content)),0) FROM queued_uploads").fetchone()[0]
+        if size + upload.info["size"] > 256 * 1024**2:
+            raise QueueConflict("排队文件已达 256 MiB 上限，请先移除不需要的任务")
+        with upload.buf.getbuffer() as content:
+            db.execute("INSERT INTO queued_uploads VALUES(?,?,?,?,?,?)",
+                       (device, entry, upload.info["filename"], upload.info["plate"],
+                        upload.info["sha256"], content))
+        if upload.upload_info:
+            db.execute("INSERT INTO queued_file_info VALUES(?,?,?)",
+                       (device, entry, json.dumps(upload.upload_info)))
+
+    @staticmethod
+    def _queue_item(db, device, item, *, content=False):
+        # No transfer of actual bytes when reporting queue state to an agent.
+        record = item["record"]
+        if record is None:
+            columns = "sha,plate,content" if content else "sha,plate"
+            row = db.execute(f"SELECT {columns} FROM queued_uploads WHERE device=? AND entry=?",
+                             (device, item["id"])).fetchone()
+        else:
+            columns = "f.sha,p.slice,f.content" if content else "a.sha,p.slice"
+            table = " JOIN slice_files f ON f.sha=a.sha" if content else ""
+            row = db.execute(f"""SELECT {columns} FROM prints p JOIN print_files a ON p.id=a.print_id
+                               {table} WHERE p.device=? AND p.id=? AND p.open=0 AND p.format IS NULL""",
+                             (device, record)).fetchone()
+        if not row:
+            return None
+        plate = row[1] if record is None else json.loads(row[1])["plate"]
+        if plate != item["plate"] or (content and hashlib.sha256(row[2]).hexdigest() != row[0]):
+            raise QueueConflict("排队切片或盘号已变化，请核对原件")
+        return row[0]
+
+    @classmethod
+    def _details(cls, db, device, queue):
+        for item in queue["items"]:
+            item["sha256"] = cls._queue_item(db, device, item)
+        return queue
+
+    def queue_details(self, device):
+        with self.lock:
+            db = self.connection()
+            revision, items = self._queue(db, device)
+            return self._details(db, device, dict(revision=revision, items=items))
+
+    @classmethod
+    def _editable(cls, db, device, revision):
+        current, items = cls._queue(db, device)
+        if current != revision:
+            raise QueueConflict("队列已更新，请先读取最新队列")
+        if any(item.get("review") for item in items):
+            raise QueueConflict("队首发送结果待核对，请先到看板处理")
+        return items
+
+    def change_queue(self, device, revision, action, *, entry=None, entries=None, expected=None,
+                     target=None, target_revision=None, add=None, upload=None, digest=None):
+        """Replace in place or move across printers with a single SQLite commit.
+        IDs are never reused. A lost response cannot apply the same revision twice.
+        """
+        with self.lock, self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            items = self._editable(db, device, revision)
+            out = dict(device=device, status=action)
+            if action == "reordered":
+                by_id = {item["id"]: item for item in items}
+                if not entries or len(entries) != len(items) or set(by_id) != set(entries):
+                    raise QueueConflict("请按新顺序提交全部队列项 ID，每项恰好一次")
+                items = [by_id[k] for k in entries]
+            else:
+                index = next((i for i, item in enumerate(items) if item["id"] == entry), None)
+                if index is None:
+                    raise QueueConflict("找不到指定队列项")
+                previous = items.pop(index)
+                out["entry"] = entry
+                if action in ("replaced", "moved"):
+                    sha = self._queue_item(db, device, previous, content=True)
+                    if not sha or (sha, previous["plate"]) != expected:
+                        raise QueueConflict("源任务的切片或盘号不符")
+                    if action == "moved":
+                        if target == device or (digest, add["plate"]) != expected:
+                            raise QueueConflict("目标设备或切片不正确")
+                        dest = self._editable(db, target, target_revision)
+                        if len(dest) >= 100:
+                            raise QueueConflict("目标队列已满")
+                        pos = len(dest)
+                    else:
+                        target, target_revision, dest, pos = device, revision, items, index
+                    new = dict(id=target_revision + 1, **add)
+                    dest.insert(pos, new)
+                    out.update(newEntry=new["id"], position=pos+1, sha256=digest, plate=new["plate"])
+                elif action != "removed":
+                    raise QueueConflict("未知队列操作")
+                # Space is reclaimed inside the same transaction. Even an I/O
+                # error on the last write restores the original and its metadata.
+                db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+                if action in ("replaced", "moved"):
+                    if upload is not None:
+                        self._store_upload(db, target, new["id"], upload)
+                    if not digest or self._queue_item(db, target, new, content=True) != digest:
+                        raise QueueConflict("写入后的切片哈希或盘号不符")
+                    if action == "moved":
+                        result = self._save_queue(db, target, target_revision, dest)
+                        out.update(targetDevice=target, targetQueue=self._details(db, target, result))
+            queue = self._save_queue(db, device, revision, items)
+            out["queue"] = self._details(db, device, queue)
+        if upload is not None and upload.info["paths"]:
+            self.previews.append((new["id"], target))
+        return out
+
     def edit_queue(self, device, revision, *, add=None, entry=None, position=None, upload=None):
         with self.lock, self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -480,16 +597,7 @@ class History:
                 if len(items) >= 100:
                     raise QueueConflict("每台打印机最多可排 100 项任务")
                 if upload is not None:
-                    size = db.execute("SELECT coalesce(sum(length(content)),0) FROM queued_uploads").fetchone()[0]
-                    if size + upload.info["size"] > 256 * 1024**2:
-                        raise QueueConflict("排队文件已达 256 MiB 上限，请先移除不需要的任务")
-                    with upload.buf.getbuffer() as content:
-                        db.execute("INSERT INTO queued_uploads VALUES(?,?,?,?,?,?)",
-                                   (device, current + 1, upload.info["filename"], upload.info["plate"],
-                                    upload.info["sha256"], content))
-                    if upload.upload_info:
-                        db.execute("INSERT INTO queued_file_info VALUES(?,?,?)",
-                                   (device, current + 1, json.dumps(upload.upload_info)))
+                    self._store_upload(db, device, current + 1, upload)
                 items.append(dict(id=current + 1, **add))
             else:
                 i = next((i for i, item in enumerate(items) if item["id"] == entry), None)
@@ -572,6 +680,17 @@ class History:
             raise ValueError("Corrupt archive")
         return obj
 
+    def original(self, sha):
+        """Existing archive/queue bytes take precedence over disposable remote copies."""
+        with self.lock:
+            row = self.connection().execute(
+                """SELECT content FROM slice_files WHERE sha=?
+                   UNION ALL SELECT content FROM queued_uploads WHERE sha=? LIMIT 1""",
+                (sha, sha),
+            ).fetchone()
+        if row and hashlib.sha256(row["content"]).hexdigest() == sha:
+            return row["content"]
+
     def preview_info(self, obj):
         """Only the verified plate being previewed, sharing the file library's summaries."""
         info = obj.info
@@ -597,18 +716,11 @@ class History:
                 specs = self.slice_specs.get(sha, {})
                 missing = plates.difference(specs)
                 if missing:
-                    with self.lock:
-                        row = self.connection().execute(
-                            """SELECT content FROM slice_files WHERE sha=?
-                               UNION ALL SELECT content FROM queued_uploads WHERE sha=? LIMIT 1""",
-                            (sha, sha),
-                        ).fetchone()
-                    if not row:
+                    content = self.original(sha)
+                    if content is None:
                         continue
-                    fresh = {}
-                    if hashlib.sha256(row["content"]).hexdigest() == sha:
-                        fresh = read_slices(row["content"], missing)
-                    del row
+                    fresh = read_slices(content, missing)
+                    del content
                     specs = {**specs, **{n: fresh.get(n, {}) for n in missing}}
                 cached[sha] = {n: specs[n] for n in plates}
                 item.setdefault("slices", {}).update(cached[sha])
@@ -670,7 +782,7 @@ class History:
 
         for doc in staged:
             add(doc["sha256"], doc["size"], dict(
-                kind="staged", device=doc["device"], printer=doc["printer"],
+                kind="staged", downloadable=True, device=doc["device"], printer=doc["printer"],
                 filename=doc["filename"], original=doc["original"], source=doc["source"],
                 at=doc["uploaded"], expires=doc["expires"], plates=doc["plates"],
             ))

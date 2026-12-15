@@ -6,11 +6,9 @@ import os
 import signal
 import sqlite3
 import socket
-import subprocess
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from urllib.parse import quote
 
 import psutil
 from fastapi import Query, FastAPI, HTTPException, Request
@@ -18,9 +16,12 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import nodes
+import mesh
+import windows_host
 from agent_mcp.gateway import Gateway
 from admin import persist
 import print_history
+import file_folders
 import reprint
 from branding import DEFAULT
 from hms_catalog import family
@@ -30,6 +31,7 @@ from json_device import DEMO_DOCUMENT, extract
 from device_adapters import adapter
 from device_templates import (
     BUILTINS,
+    catalog,
     LEGACY,
     prepare,
     public_info,
@@ -39,12 +41,14 @@ from device_templates import (
 from photo import MODEL
 from cnc import CNC_MODEL
 
-home = Path.home() / ".config/labtender"
+home = (Path(os.environ["LABTENDER_DATA"]) if os.name == "nt" and "LABTENDER_DATA" in os.environ
+        else Path.home() / ".config/labtender")
 demo = os.getenv("LABTENDER_DEMO") == "1"
 demo_since = time.time()
 history = print_history.History(":memory:" if demo else home / "print-history.sqlite3")
 inventory = Inventory(None if demo else home / "materials.json")
-config = {} if demo else json.loads((home / "config.json").read_text())
+config = {} if demo else (windows_host.load(home, persist) if os.name == "nt"
+                          else json.loads((home / "config.json").read_bytes()))
 
 
 @atexit.register
@@ -66,6 +70,7 @@ def load_devices(config, home):
 
 printers = load_devices(config, home)
 identity = {}
+room = mesh.Mesh(None if demo else home / "mesh.json", identity, persist)
 hardware = nodes.hardware(demo)
 tail_state = "Running" if demo else None
 local = {}
@@ -93,19 +98,23 @@ def network():
         for a in items
         if a.family == socket.AF_INET
     }
+    status = mesh.tail_status()
+    here, visible = mesh.topology(status, addrs)
+    if here:
+        addrs[here.ip] = "tailscale0"
     try:
-        status = json.loads(
-            subprocess.check_output(["tailscale", "status", "--json"], timeout=3)
-        )
-        return addrs, own_peers(status), status.get("BackendState")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return addrs, set(), None
+        same_user = own_peers(status)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        same_user = set()
+    return addrs, same_user, status.get("BackendState"), here, visible
 
 
 def allowed(source, destination):
     ip = ipaddress.ip_address(source)
     if ip.is_loopback:
         return True
+    if config.get("local_only"):
+        return False
     interface = local.get(destination)
     if interface == "tailscale0":
         return source in peers
@@ -131,7 +140,7 @@ def can_manage(request: Request):
 
 
 def metrics():
-    ram, disk = psutil.virtual_memory(), psutil.disk_usage("/")
+    ram, disk = psutil.virtual_memory(), psutil.disk_usage(str(home.anchor) or "/")
     sensor = Path("/sys/class/thermal/thermal_zone0/temp")
     try:
         temp = round(int(sensor.read_text()) / 1000, 1)
@@ -273,9 +282,10 @@ def fixtures():
         device.update(public_info(key, BUILTINS[key]))
     # User-created devices in the sandbox exercise the same readers and display
     # metadata as the four fixed fixtures. No network activity or private files.
+    templates = catalog(config)
     for row in config.get("devices", []):
         key = row.get("templateId")
-        spec = config.get("templates", {}).get(key) or BUILTINS.get(key)
+        spec = templates.get(key)
         if not row.get("enabled") or not spec:
             continue
         view = public_info(key, spec)
@@ -392,7 +402,8 @@ async def collect():
     next_check = 0
     while True:
         if not demo and time.monotonic() >= next_check:
-            local, peers, tail_state = await asyncio.to_thread(network)
+            local, peers, tail_state, here, visible = await asyncio.to_thread(network)
+            room.update(here, visible, tail_state)
             next_check = time.monotonic() + 10
         sources = list(printers)
         devices = fixtures() if demo else [p.snapshot() for p in sources]
@@ -529,8 +540,14 @@ async def lifespan(app):
                     history.last_cancellation, printer.info["id"]
                 )
         printer.start()
+    mesh_task = None if demo else asyncio.create_task(room.run())
     task = asyncio.create_task(collect())
     warmer = None if demo else asyncio.create_task(warm_previews())
+    software = (asyncio.create_task(app.state.updates.run())
+                if not demo and hasattr(app.state, "updates") else None)
+    updater = None
+    if not demo and hasattr(app.state, "management"):
+        updater = asyncio.create_task(app.state.management.state.template_updates.run())
     recovery = None
     if not demo and hasattr(app.state, "recovery"):
         recovery = asyncio.create_task(app.state.recovery.run(lambda: local))
@@ -549,10 +566,22 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if mesh_task:
+            mesh_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await mesh_task
         if warmer:
             warmer.cancel()
             with suppress(asyncio.CancelledError):
                 await warmer
+        if software:
+            software.cancel()
+            with suppress(asyncio.CancelledError):
+                await software
+        if updater:
+            updater.cancel()
+            with suppress(asyncio.CancelledError):
+                await updater
         if recovery:
             recovery.cancel()
             with suppress(asyncio.CancelledError):
@@ -572,7 +601,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.19.0",
+    version="0.22.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -587,9 +616,9 @@ def healthy():
 async def restrict(request: Request, call_next):
     dest = request.scope["server"][0]
     hosts = {"localhost", "127.0.0.1", *local, *config.get("hosts", [])}
-    if request.headers.get("host", "").split(":")[
-        0
-    ].lower() not in hosts or not allowed(request.client.host, dest):
+    if (not request.scope.get(mesh.TUNNEL) and
+            (request.headers.get("host", "").split(":")[0].lower() not in hosts
+             or not allowed(request.client.host, dest))):
         return Response(status_code=403)
     if not healthy():
         return Response(status_code=503)
@@ -617,9 +646,24 @@ def health():
     return {"status": "ok", "version": app.version, "online": sum(d["online"] for d in sample["devices"])}
 
 
-@app.get("/api/v1/overview")
-def overview():
+def dashboard_sample(request):
+    if mesh.TUNNEL in request.scope:
+        return dict(devices=sample["devices"], timestamp=sample["timestamp"])
+    # Only the local, management-capable dashboard may aggregate direct links.
+    # A peer or MCP client cannot observe or route through another peer.
+    if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
+            and can_manage(request)):
+        return sample | dict(
+            devices=[*sample["devices"], *room.devices()],
+            sharedNodes=[dict(nodeId=v["node"], name=v["name"])
+                         for pk, v in room.links.items() if room.connected(pk)],
+        )
     return sample
+
+
+@app.get("/api/v1/overview")
+async def overview(request: Request):
+    return dashboard_sample(request)
 
 
 @app.get("/api/v1/devices")
@@ -627,12 +671,22 @@ def devices():
     return sample["devices"]
 
 
-@app.get("/api/v1/devices/{device_id}")
-def detail(device_id: str):
+def device_sample(device_id: str):
     for device in devices():
         if device["id"] == device_id:
             return device
     raise HTTPException(404)
+
+
+@app.get("/api/v1/devices/{device_id}")
+def detail(device_id: str, request: Request):
+    device = device_sample(device_id)
+    if request.scope.get("labtender.mcp") and device.get("canReprint") and not demo:
+        try:
+            return device | dict(printQueue=history.queue_details(device_id))
+        except (sqlite3.Error, print_history.QueueConflict, ValueError, KeyError):
+            raise HTTPException(503, "无法核对队列文件") from None
+    return device
 
 
 @app.get("/api/v1/devices/{device_id}/live")
@@ -650,7 +704,8 @@ async def live(device_id: str, request: Request):
             not stopping()
             and healthy()
             and p in printers
-            and allowed(request.client.host, request.scope["server"][0])
+            and (request.scope[mesh.TUNNEL]() if mesh.TUNNEL in request.scope
+                 else allowed(request.client.host, request.scope["server"][0]))
             and p.connected
             and time.time() - p.updated < 45
         )
@@ -705,6 +760,8 @@ async def job(device_id: str, job_id: str, part: str = "info"):
         if part == "info":
             return dict(
                 filename="Gridfinity.gcode.3mf",
+                bedBounds=[0, 0, 256, 256],
+                bedType="Textured PEI Plate", printerModel="Bambu Lab A1",
                 plate=1,
                 size=1500000,
                 top=True,
@@ -740,10 +797,12 @@ async def job(device_id: str, job_id: str, part: str = "info"):
         raise HTTPException(
             503, "暂时无法读取切片", headers={"Retry-After": "30"}
         ) from None
+    if part == "info":
+        info = await asyncio.to_thread(history.preview_info, obj)
     if printer not in printers or not cache.current(printer, job_id):
         raise HTTPException(404)
     if part == "info":
-        return obj.info
+        return info
     if part == "paths":
         return Response(
             cache.path_data,
@@ -778,7 +837,7 @@ def saved_preview(obj, part):
 @app.get("/api/v1/devices/{device_id}/queue/{entry}/{part}")
 def queued_preview(device_id: str, entry: int, part: str = "info"):
     # Uploaded jobs have no history record. Only expose a verified local preview.
-    if not 0 < entry < 2**63 or part not in PREVIEW_PARTS or not detail(device_id).get("canReprint"):
+    if not 0 < entry < 2**63 or part not in PREVIEW_PARTS or not device_sample(device_id).get("canReprint"):
         raise HTTPException(404)
     try:
         return saved_preview(history.queued_upload(device_id, entry), part)
@@ -796,10 +855,7 @@ def archived_job(record: int, part: str = "info"):
     try:
         obj = history.archived(record)
         if part == "download":
-            name = quote(obj.info["filename"], safe="")
-            return Response(obj.buf.getvalue(), media_type="application/octet-stream",
-                            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{name}",
-                                     "X-Content-Type-Options": "nosniff"})
+            return reprint.download(obj.buf.getvalue(), obj.info["filename"])
         return saved_preview(obj, part)
     except LookupError:
         raise HTTPException(404, "没有对应的切片归档") from None
@@ -812,12 +868,19 @@ async def files(request: Request):
     names = {d["id"]: d["name"] for d in sample.get("devices", [])}
     admin = getattr(app.state, "management", None)
     uploads = getattr(admin.state, "job_uploads", None) if admin else None
-    staged = uploads.staged_files() if uploads and can_manage(request) else ()
+    peer = mesh.TUNNEL in request.scope and request.scope[mesh.TUNNEL]()
+    manager = not peer and not request.scope.get("labtender.mcp") and can_manage(request)
+    staged = uploads.staged_files() if uploads and (manager or peer) else ()
+    extra = {}
     try:
         items = await asyncio.to_thread(history.files, names, staged)
+        if manager:
+            extra["organization"] = await asyncio.to_thread(file_folders.read, history)
+            if room.files:
+                items, extra["cache"], extra["partial"] = await room.files.merged(items)
     except (sqlite3.Error, ValueError, KeyError):
         raise HTTPException(503, "暂时无法读取文件列表") from None
-    return dict(items=items, error=history.error) | nodes.source(identity)
+    return dict(items=items, error=history.error, **extra) | nodes.source(identity)
 
 
 @app.get("/api/v1/print-timeline")
@@ -867,7 +930,7 @@ async def materials():
     result = inventory.response()
     for row in result["items"] + result["ribbons"]:
         row.update(nodes.source(identity))
-    return result
+    return result | nodes.source(identity)
 
 
 @app.get("/api/v1/studio")
@@ -902,7 +965,7 @@ def directory(private=False):
             private=private,
             online=healthy(),
             port=getattr(app.state, "dashboard_port", 8080),
-        )
+        ) | ({"role": "shared"} if private and room.links else {})
     ]
 
 
@@ -936,7 +999,7 @@ async def events(request: Request):
         ):
             if previous != sample["timestamp"]:
                 previous = sample["timestamp"]
-                yield "data: " + json.dumps(sample) + "\n\n"
+                yield "data: " + json.dumps(dashboard_sample(request)) + "\n\n"
             await asyncio.sleep(1)
 
     return StreamingResponse(stream(), media_type="text/event-stream")

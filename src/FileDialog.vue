@@ -1,33 +1,62 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { Download, ChevronRight, History, ListOrdered } from "lucide-vue-next";
+import { computed, ref, watch } from "vue";
+import type { Device } from "./devices";
+import FileDownload from "./FileDownload.vue";
+import { ChevronRight, History, ListOrdered } from "lucide-vue-next";
 import FileSlice from "./FileSlice.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDialog from "./TaskDialog.vue";
-import { date, archiveUrl, type TaskTarget } from "./taskDetails";
+import { date, type TaskTarget } from "./taskDetails";
 import {
   bytes,
   findPlate,
+  fileDownload,
   plateNumbers,
   filename,
   isStored,
   preview,
+  stagedPreview,
   label,
   target,
   type FileUse,
   type PrintFile,
   type StoredUse,
+  type CachedUse,
 } from "./fileLibrary";
 
-const props = defineProps<{ file: PrintFile; use: FileUse; query: string }>();
-defineEmits<{ close: []; task: [target: TaskTarget] }>();
+const props = defineProps<{
+  file: PrintFile;
+  use: FileUse;
+  query: string;
+  manage: boolean;
+  devices: Device[];
+  offline: boolean;
+}>();
+const download = computed(() =>
+  fileDownload(props.file, props.use, props.manage),
+);
+defineEmits<{
+  close: [];
+  task: [target: TaskTarget];
+  create: [device: string, plate: number];
+}>();
 const stored = computed(() => props.file.uses.filter(isStored));
-const archive = computed(() => stored.value.find((u) => u.kind === "archive"));
+const archive = computed(() => {
+  const sources = stored.value.filter((u) => u.kind === "archive");
+  return sources.find((u) => u.device === props.use.device) ?? sources[0];
+});
 const plates = computed(() => {
-  const options = new Map<number, StoredUse>();
-  for (const use of stored.value) {
+  const options = new Map<number, StoredUse | CachedUse>();
+  for (const use of props.file.uses) {
+    if (use.kind === "staged") continue;
     const prev = options.get(use.plate);
-    if (!prev || (prev.kind === "queue" && use.kind === "archive"))
+    if (
+      !prev ||
+      (prev.kind === "queue" && use.kind === "archive") ||
+      (prev.kind === use.kind &&
+        use.device === props.use.device &&
+        prev.device !== props.use.device)
+    )
       options.set(use.plate, use);
   }
   return options;
@@ -44,18 +73,59 @@ const plate = ref(
 const selected = computed(() =>
   options.value.includes(plate.value) ? plate.value : options.value[0],
 );
-const view = computed(() => plates.value.get(selected.value));
+const view = computed(
+  () =>
+    plates.value.get(selected.value) ??
+    stagedPreview(props.file, selected.value),
+);
 const spec = computed(() => {
   const info = props.file.slices?.[selected.value];
   return info && Object.keys(info).length ? info : undefined;
 });
+const chosen = ref("");
+const compatible = computed(() => {
+  const model = spec.value?.model?.replace(/^Bambu Lab /, "");
+  return props.devices.filter(
+    (d) =>
+      d.canReprint &&
+      d.meshOnline !== false &&
+      (!model || d.model.replace(/^Bambu Lab /, "") === model),
+  );
+});
+watch(
+  [selected, () => compatible.value.map((d) => d.id).join(",")],
+  () => {
+    if (!compatible.value.some((d) => d.id === chosen.value))
+      chosen.value =
+        compatible.value.length === 1 ? compatible.value[0].id : "";
+  },
+  { immediate: true },
+);
 const kind = computed(() =>
-  archive.value ? "已归档" : stored.value.length ? "排队中" : "暂存中",
+  props.use.kind === "cached"
+    ? "本机缓存"
+    : archive.value
+      ? "已归档"
+      : stored.value.length
+        ? "排队中"
+        : "暂存中",
 );
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
   const rows: [string, string][] = [["来源", label(u)]];
-  if (u.kind === "staged") {
+  if (u.kind === "cached") {
+    rows.push(
+      ["文件大小", bytes(props.file.size)],
+      [
+        "可用内容",
+        props.file.cachedOriginal
+          ? "完整原件"
+          : props.file.cachedParts?.[selected.value]?.includes("paths")
+            ? "3D 预览"
+            : "缩略图",
+      ],
+    );
+  } else if (u.kind === "staged") {
     rows.push(
       ["文件大小", bytes(props.file.size)],
       ["暂存至", date(u.expires)],
@@ -83,7 +153,7 @@ const facts = computed<[string, string][]>(() => {
     <div class="layout" :class="{ split: spec && view }">
       <div class="preview">
         <div
-          v-if="options.length > 1 || archive || (spec && view)"
+          v-if="options.length > 1 || download || (spec && view)"
           class="actions"
         >
           <select
@@ -98,19 +168,43 @@ const facts = computed<[string, string][]>(() => {
           </select>
           <span v-else-if="spec && view">第 {{ selected }} 盘</span>
           <span v-if="spec && view">{{ bytes(file.size) }}</span>
-          <a
-            v-if="archive"
-            :href="archiveUrl(archive.record) + '/download'"
-            :download="filename(archive)"
-            ><Download aria-hidden="true" />下载原文件</a
-          >
+          <FileDownload
+            v-if="download"
+            class="original-download"
+            :href="download"
+            :name="filename(archive ?? use)"
+          />
         </div>
+        <div class="dispatch" v-if="manage && download && compatible.length">
+          <select v-model="chosen" aria-label="目标打印机">
+            <option disabled value="">选择打印机</option>
+            <option v-for="d in compatible" :key="d.id" :value="d.id">
+              {{ d.name }}
+            </option>
+          </select>
+          <button
+            type="button"
+            :disabled="!chosen || offline"
+            @click="$emit('create', chosen, selected)"
+          >
+            新建任务
+          </button>
+        </div>
+        <p
+          v-else-if="manage && download && !compatible.length && view"
+          class="unmatched"
+        >
+          当前没有匹配此切片的打印机。
+        </p>
+        <p v-else-if="use.kind === 'cached' && !download" class="staged">
+          本机没有原件，来源主机连接后可下载或新建任务。
+        </p>
         <JobPreview
           v-if="view"
-          :key="preview(view)"
-          :base="preview(view)"
+          :key="preview(file, view)"
+          :base="preview(file, view)"
           :queued="view.kind === 'queue' && view.record === null"
-          :archived="view.record != null"
+          :archived="view.kind === 'cached' || view.record != null"
           :hide-meta="
             !!spec && !!(spec.filaments || spec.grams || spec.seconds)
           "
@@ -133,7 +227,11 @@ const facts = computed<[string, string][]>(() => {
         <button
           v-for="item in stored"
           :key="
-            item.kind === 'queue' ? item.device + ':' + item.entry : item.record
+            item.device +
+            ':' +
+            item.kind +
+            ':' +
+            (item.kind === 'queue' ? item.entry : item.record)
           "
           @click="$emit('task', target(item))"
           aria-haspopup="dialog"
@@ -162,6 +260,37 @@ const facts = computed<[string, string][]>(() => {
   </TaskDialog>
 </template>
 <style scoped>
+.dispatch {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 0 4px;
+}
+.dispatch select {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  min-height: 38px;
+  font-size: 13px;
+}
+.dispatch button {
+  min-height: 38px;
+  background: var(--button);
+  color: var(--button-ink);
+  border-radius: 10px;
+  padding: 9px 14px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.dispatch button:disabled {
+  opacity: 0.45;
+}
 .task-dialog.with-slice:not(:has(.job.large)) {
   width: min(1060px, calc(100vw - 36px));
 }
@@ -204,7 +333,6 @@ const facts = computed<[string, string][]>(() => {
   border-top: 1px solid var(--hairline);
 }
 .actions,
-.actions a,
 .related button {
   display: flex;
   align-items: center;
@@ -218,16 +346,8 @@ const facts = computed<[string, string][]>(() => {
   margin-top: 8px;
   flex-wrap: wrap;
 }
-.actions a {
+.original-download {
   margin-left: auto;
-  text-decoration: none;
-  color: var(--accent);
-  min-height: 34px;
-  font-size: 13px;
-  font-weight: 600;
-}
-.actions a:hover {
-  text-decoration: underline;
 }
 select {
   padding: 6px 10px;
@@ -290,6 +410,7 @@ code {
   user-select: all;
   word-break: break-all;
 }
+.unmatched,
 .staged {
   color: var(--sub);
   line-height: 1.8;

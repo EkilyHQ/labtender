@@ -12,6 +12,28 @@ DEFAULT = BUILTINS["makera-cnc"]
 CNC_MODEL = DEFAULT["model"]
 
 
+def parse_status(packet, source, options):
+    try:
+        fields = packet.decode("utf8").strip().split(",")
+        if len(fields) != options["columns"]:
+            return
+        name, host, port, status = (
+            fields[options[k + "Column"] - 1]
+            for k in ("name", "address", "port", "status")
+        )
+    except ValueError:
+        return
+    if (
+        host == source
+        and 0 < len(name) <= 128 and name.isprintable()
+        and port.isascii() and port.isdecimal() and 1 <= len(port) <= 5
+        and 0 < int(port) <= 65535
+        and 0 < len(status) <= 64
+        and status.isprintable()
+    ):
+        return name, status
+
+
 class CNC:
     def __init__(self, row, options=None, lan=None):
         self.lan = ipaddress.ip_network(lan) if lan else None
@@ -42,40 +64,26 @@ class CNC:
     def accept(self, packet, source):
         if self.lan and not usable(source, self.lan, {}):
             return
-        try:
-            fields = packet.decode("utf8").strip().split(",")
-            if len(fields) != self.options["columns"]:
-                return
-            name, host, port, status = (
-                fields[self.options[k + "Column"] - 1]
-                for k in ("name", "address", "port", "status")
-            )
-        except ValueError:
+        result = parse_status(packet, source, self.options)
+        if result is None:
             return
-        if (
-            host == source
-            and 0 < len(name) <= 128 and name.isprintable()
-            and port.isascii() and port.isdecimal() and 1 <= len(port) <= 5
-            and 0 < int(port) <= 65535
-            and 0 < len(status) <= 64
-            and status.isprintable()
-        ):
-            with self.lock:
-                if source == self.host:
-                    if self.broadcast_name and name != self.broadcast_name:
-                        return
-                    self.broadcast_name = name
-                    self.latest = (time.time(), status)
-                    self.offers.clear()
-                elif name == (self.broadcast_name or self.info["name"]):
-                    # Names are only hints. Never update telemetry from another IP.
-                    now = time.monotonic()
-                    self.expire(now)
-                    if source not in self.offers and len(self.offers) >= 2:
-                        self.ambiguous_until = now + self.options["timeout"]
-                        return
-                    first = self.offers.get(source, (now, now, name))[0]
-                    self.offers[source] = (first, now, name)
+        name, status = result
+        with self.lock:
+            if source == self.host:
+                if self.broadcast_name and name != self.broadcast_name:
+                    return
+                self.broadcast_name = name
+                self.latest = (time.time(), status)
+                self.offers.clear()
+            elif name == (self.broadcast_name or self.info["name"]):
+                # Names are only hints. Never update telemetry from another IP.
+                now = time.monotonic()
+                self.expire(now)
+                if source not in self.offers and len(self.offers) >= 2:
+                    self.ambiguous_until = now + self.options["timeout"]
+                    return
+                first = self.offers.get(source, (now, now, name))[0]
+                self.offers[source] = (first, now, name)
 
     def expire(self, now):
         self.offers = {

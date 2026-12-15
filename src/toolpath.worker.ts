@@ -9,6 +9,10 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
     relativeE = true,
     index = -1;
   const layers: number[] = [];
+  const runs: number[] = [];
+  let filament = -1,
+    last = -2;
+
   let positions = new Float32Array(65536),
     used = 0;
   const tooLarge = new Error("too large");
@@ -25,6 +29,11 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
       grown.set(positions);
       positions = grown;
     }
+    if (used % 6 === 0 && last !== filament) {
+      if (runs.length >= 131072) throw tooLarge;
+      runs.push(used, filament);
+      last = filament;
+    }
     positions[used++] = a;
     positions[used++] = b;
     positions[used++] = z;
@@ -35,11 +44,28 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
   }
   try {
     // Don't retain a second array of every line in a multi-MB plate.
+    // Count consumed source characters, throttled to avoid flooding the UI.
+    let nextReport = 65536,
+      nextReportTime = performance.now() + 60;
     for (let start = 0; start < data.length;) {
+      if (start >= nextReport) {
+        const now = performance.now();
+        if (now >= nextReportTime) {
+          self.postMessage({
+            percent: Math.floor((start * 100) / data.length),
+          });
+          nextReportTime = now + 60;
+        }
+        nextReport = start + 65536;
+      }
       const end = data.indexOf("\n", start);
       const line = data.slice(start, end < 0 ? data.length : end);
       start = end < 0 ? data.length : end + 1;
       if (!line) continue;
+      if (line[0] === "F") {
+        filament = Number(line.slice(1));
+        continue;
+      }
       if (line === "L") {
         index++;
         layers.push(used);
@@ -128,7 +154,7 @@ self.onmessage = ({ data }: MessageEvent<string>) => {
     const points = positions.slice(0, used);
     layers.push(points.length);
     self.postMessage(
-      { points, layers, minX, minY, maxX, maxY },
+      { points, layers, runs, minX, minY, maxX, maxY },
       { transfer: [points.buffer] },
     );
   } catch (error) {

@@ -1,3 +1,4 @@
+import { address, route } from "./mesh";
 import type { Device, PrintQueue } from "./devices";
 
 type Edit =
@@ -15,10 +16,10 @@ export async function editQueue(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch("/manage/reprint/queue", {
+    const response = await fetch(route(device.id, "/manage/reprint/queue"), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ device: device.id, revision, ...change }),
+      body: JSON.stringify({ device: address(device.id).id, revision, ...change }),
       signal: controller.signal,
     });
     if (response.status === 403) throw Error("当前连接没有队列管理权限");

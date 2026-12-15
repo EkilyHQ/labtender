@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import {
   Activity,
+  Network,
   TriangleAlert,
   Clock3,
   Layers3,
@@ -44,6 +45,7 @@ const category = computed(() => {
 });
 const subtitle = computed(() => {
   const p = props.device;
+  if (p.meshOnline === false) return p.updated ? "上次上报 " + time(p.updated) : "暂时无法获取状态";
   if (p.kind === "cnc") return p.online ? "正在接收广播" : "未收到近期广播";
   if (!p.online) return "上次上报 " + time(p.updated);
   if (p.kind === "generic")
@@ -88,8 +90,12 @@ const subtitle = computed(() => {
             ></span
           >
           <span class="kind">{{ category }}</span>
+          <span v-if="device.meshHost" class="host" :title="device.meshHost">
+            <Network :size="13" aria-hidden="true" />
+            <span>{{ device.meshHost }}</span>
+          </span>
         </div>
-        <h2>{{ device.name }}</h2>
+        <h2 :title="device.name">{{ device.nativeName ?? device.name }}</h2>
         <div class="sub" v-if="subtitle" :title="subtitle">{{ subtitle }}</div>
       </div>
       <div class="art">
@@ -166,7 +172,7 @@ const subtitle = computed(() => {
       class="placeholder"
     >
       <template v-if="!device.online"
-        ><Unplug aria-hidden="true" />等待重新连接</template
+        ><Unplug aria-hidden="true" />{{ device.meshOnline === false ? "等待主机重新连接" : "等待重新连接" }}</template
       >
       <template v-else><Timer aria-hidden="true" />等待下一次打印</template>
     </div>
@@ -203,7 +209,7 @@ const subtitle = computed(() => {
   flex-wrap: wrap;
   row-gap: 4px;
 }
-.identity .row:has(.camera-warning) {
+.identity .row:has(.camera-warning, .host) {
   flex-wrap: nowrap;
 }
 .camera-warning {
@@ -226,6 +232,23 @@ const subtitle = computed(() => {
     align-self: stretch;
     padding: 0 6px;
   }
+}
+.host {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.host svg { flex-shrink: 0; }
+.host span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@container (max-width: 390px) {
+  .identity .row:has(.host) .kind { display: none; }
 }
 .kind {
   color: var(--sub);

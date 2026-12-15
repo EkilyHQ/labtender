@@ -1,5 +1,36 @@
 import { colorName, type FilamentColor } from "./filamentColors";
-import { archiveUrl, queueUrl, type TaskTarget } from "./taskDetails";
+import {
+  archiveUrl,
+  queueUrl,
+  queueDownload,
+  type TaskTarget,
+} from "./taskDetails";
+import type { Bed } from "./plateView";
+
+export type PreviewInfo = {
+  slice?: SliceInfo;
+  bedType?: string;
+  printerModel?: string;
+  bedBounds?: Bed;
+  sha256?: string;
+  pathVersion?: number;
+  cachedOnly?: boolean;
+  filename: string;
+  plate: number;
+  size: number;
+  cover?: boolean;
+  top: boolean;
+  paths: boolean;
+  pauseLayers?: number[];
+  grams?: number;
+  seconds?: number;
+  filaments?: {
+    id?: number;
+    type: string;
+    grams: number;
+    color?: string | null;
+  }[];
+};
 
 type Base = {
   device: string;
@@ -13,8 +44,16 @@ export type StoredUse = Base & { plate: number; task: string } & (
     | { kind: "archive"; record: number; open: boolean }
     | { kind: "queue"; record: number | null; entry: number; position: number }
   );
+export type CachedUse = Base & { kind: "cached"; plate: number };
 export type FileUse =
-  StoredUse | (Base & { kind: "staged"; expires: number; plates: number[] });
+  | CachedUse
+  | StoredUse
+  | (Base & {
+      kind: "staged";
+      downloadable?: boolean;
+      expires: number;
+      plates: number[];
+    });
 export type NozzleSpec = {
   number?: number;
   diameter?: number;
@@ -62,6 +101,8 @@ export type PrintFile = {
   sha256: string;
   size: number;
   uses: FileUse[];
+  cachedOriginal?: boolean;
+  cachedParts?: Record<number, string[]>;
   slices?: Record<number, SliceInfo>;
 };
 
@@ -148,27 +189,68 @@ export const filters = [
 ] as const;
 export const filename = (u: FileUse) => u.original || u.filename;
 export const label = (u: FileUse) =>
-  u.source === "mcp"
-    ? "MCP 上传"
-    : u.source === "web"
-      ? "网页上传"
-      : u.kind === "archive"
-        ? "任务归档"
-        : u.kind === "staged"
-          ? "暂存中"
-          : u.record != null
-            ? "历史重打"
-            : "排队上传";
+  u.kind === "cached"
+    ? "本机缓存"
+    : u.source === "mcp"
+      ? "MCP 上传"
+      : u.source === "web"
+        ? "网页上传"
+        : u.kind === "archive"
+          ? "任务归档"
+          : u.kind === "staged"
+            ? "暂存中"
+            : u.record != null
+              ? "历史重打"
+              : "排队上传";
 export function bytes(n: number) {
+  if (n >= 1024 ** 3) return +(n / 1024 ** 3).toFixed(2) + " GB";
   if (n < 1024) return n + " B";
   if (n < 1024 ** 2) return +(n / 1024).toFixed(1) + " KB";
   return +(n / 1024 ** 2).toFixed(2) + " MB";
 }
-export const isStored = (u: FileUse): u is StoredUse => u.kind !== "staged";
-export const preview = (u: StoredUse) =>
-  u.kind === "archive"
-    ? archiveUrl(u.record)
-    : queueUrl(u.device, { id: u.entry, record: u.record });
+export const isStored = (u: FileUse): u is StoredUse =>
+  u.kind === "archive" || u.kind === "queue";
+export const libraryUrl = (sha: string, plate: number) =>
+  "/manage/files/library/" + sha + "/" + plate;
+export function stagedPreview(
+  file: PrintFile,
+  plate: number,
+): CachedUse | undefined {
+  const use = file.uses.find(
+    (u) => u.kind === "staged" && u.downloadable && u.plates.includes(plate),
+  );
+  if (use) return { ...use, kind: "cached", plate };
+}
+export const preview = (file: PrintFile, u: StoredUse | CachedUse) =>
+  u.kind === "cached" || u.device.startsWith("@")
+    ? libraryUrl(file.sha256, u.plate)
+    : u.kind === "archive"
+      ? archiveUrl(u.record, u.device)
+      : queueUrl(u.device, { id: u.entry, record: u.record });
+// An archive is permanent. Prefer it even if the same bytes are queued or staged.
+export function fileDownload(file: PrintFile, use: FileUse, manage: boolean) {
+  if (
+    manage &&
+    (use.device.startsWith("@") || use.kind === "cached" || file.cachedOriginal)
+  ) {
+    if (!file.cachedOriginal && file.uses.every((u) => u.kind === "cached"))
+      return;
+    return libraryUrl(file.sha256, plateNumbers(use)[0]) + "/download";
+  }
+  const archived = file.uses.filter((u) => u.kind === "archive");
+  const copy = archived.find((u) => u.device === use.device) ?? archived[0];
+  if (copy) return archiveUrl(copy.record, copy.device) + "/download";
+  if (!manage) return;
+  const queues = file.uses.filter((u) => u.kind === "queue");
+  const queue = queues.find((u) => u.device === use.device) ?? queues[0];
+  if (queue) return queueDownload(queue.device, queue.entry, queue.record);
+  if (
+    use.kind === "staged" &&
+    use.downloadable &&
+    /^[a-f0-9]{64}$/.test(file.sha256)
+  )
+    return "/manage/files/staged/" + file.sha256 + "/download";
+}
 export function target(u: StoredUse): TaskTarget {
   const { device, task } = u;
   return u.kind === "queue"
@@ -193,7 +275,7 @@ export function matches(
           u.device,
           u.printer,
           label(u),
-          u.kind !== "staged" ? u.task : "",
+          isStored(u) ? u.task : "",
           f.sha256,
         ]
           .join(" ")

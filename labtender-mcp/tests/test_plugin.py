@@ -101,13 +101,15 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.configure())["mode"], "queue")
             self.assertEqual(self.forms[-1]["properties"]["url"]["default"], self.url)
             self.assertEqual(json.loads(self.config.read_text())["roots"], [str(self.root)])
-            self.assertEqual(len(await self.names()), 10)
+            self.assertEqual(len(await self.names()), 14)
+            self.assertTrue({"remove_queue_item", "reorder_queue", "replace_queue_item", "move_queue_item"}
+                            <= set(await self.names()))
             self.assertNotIn("start_job", await self.names())
             self.assertTrue((await self.client.call_tool("start_job", {"plan_id": "a" * 24})).isError)
             self.choice["permission"] = "可开印"
             self.assertEqual((await self.configure())["mode"], "print")
             self.assertIn("start_job", await self.names())
-            self.assertEqual(len(await self.names()), 11)
+            self.assertEqual(len(await self.names()), 15)
             self.assertEqual(self.forms[-1]["properties"]["permission"]["default"], "可排队")
             self.choice["permission"] = "只读"
             self.assertEqual((await self.configure())["mode"], "read")

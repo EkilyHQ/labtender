@@ -7,7 +7,7 @@ import struct
 import time
 import subprocess
 from device_templates import runtime
-from stream import video_frames, decode
+from stream import FFMPEG, video_frames, decode
 from contextlib import closing, suppress
 
 
@@ -74,7 +74,7 @@ def read_frame(printer):
 async def fragmented(source, camera):
     # Remux only. The printer URL and credentials never reach FFmpeg.
     proc = await asyncio.create_subprocess_exec(
-        "ffmpeg",
+        FFMPEG,
         "-loglevel",
         "error",
         "-probesize",

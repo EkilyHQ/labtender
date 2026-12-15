@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 
 # Increment when Archive.paths changes the preview format or filtering rules.
-VERSION = 1
+VERSION = 2
 BUDGET = 192 * 1024**2
 RESERVE = 512 * 1024**2
 log = logging.getLogger("uvicorn.error")

@@ -136,7 +136,7 @@ def prepare(release, wheelhouse):
 
 def ready(version):
     import http.client
-    for _ in range(30):
+    for _ in range(120):
         conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=1)
         try:
             conn.request("GET", "/healthz")
@@ -170,13 +170,24 @@ def snapshot():
     print("Private backup:", dest)
 
 
-def switch(old, new, *, rollback=False):
+def allow_switch(target, lease):
+    # The verified bundle runs under python -I, outside of the service venv.
+    spec = importlib.util.spec_from_file_location("release_update", SOURCE / "release_update.py")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    if not helper.before_stop(target, lease):
+        raise ValueError("Deferred or cancelled while preparing; existing service left running")
+
+
+def switch(old, new, *, rollback=False, scheduled=None):
     if old:
         size = sum(p.stat().st_size for p in DATA.rglob("*") if not p.is_symlink() and p.is_file())
         if shutil.disk_usage(BASE).free < size + 16 * 1024**2:
             raise ValueError("Not enough space for private backup")
         if not rollback:
             ready(old)
+        if scheduled:
+            allow_switch(new, scheduled)
         system("stop", UNIT.name)
         try:
             snapshot()
@@ -288,7 +299,7 @@ def deploy(args, release):
             DATA.mkdir(mode=0o700, parents=True)
             atomic(DATA / "config.json", json.dumps(config, indent=2).encode())
             atomic(pending, version.encode())
-    switch(current, version, rollback=args.action == "rollback")
+    switch(current, version, rollback=args.action == "rollback", scheduled=getattr(args, "scheduled", None))
     pending.unlink(missing_ok=True)
     print("Active:", version)
 
@@ -305,6 +316,7 @@ def main():
             sub.add_argument("--host")
         if action == "upgrade":
             sub.add_argument("--adopt", action="store_true")
+            sub.add_argument("--scheduled", help=argparse.SUPPRESS)
         if action in ("install", "upgrade"):
             sub.add_argument("--wheelhouse", type=Path)
     args = parser.parse_args()

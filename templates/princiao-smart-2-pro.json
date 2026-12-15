@@ -3,6 +3,7 @@
   "name": "Princiao Smart 2 Pro",
   "driver": "ipp",
   "model": "Smart 2 Pro",
+  "discovery": {"method": "ipp", "models": ["Princiao Smart 2 Pro", "Smart 2 Pro"]},
   "options": {
     "manufacturer": "Princiao",
     "interval": 15,

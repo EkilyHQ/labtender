@@ -110,7 +110,7 @@ const temperatureRows = computed(() => {
       </p>
       <p v-if="!device.online" class="error device-alert" role="alert">
         {{
-          device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测"
+          device.meshOnline === false ? "共享主机离线，暂时无法操作这台打印机" : device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测"
         }}
       </p>
       <div

@@ -1,6 +1,7 @@
 """LAN address hints for already configured devices. No subnet probing."""
 
 import ipaddress
+import os
 import re
 import socket
 import subprocess
@@ -23,7 +24,7 @@ def usable(host, lan, local):
     )
 
 
-def announcement(packet, source):
+def bambu_announcement(packet, source):
     """Only trust a plain source-matched location as a *hint*, never as a URL."""
     if len(packet) > 4096 or not packet.startswith(b"NOTIFY * HTTP/1.1\r\n"):
         return None
@@ -33,15 +34,22 @@ def announcement(packet, source):
             break
         key, _, value = line.partition(b":")
         key = key.lower()
-        if key in (b"usn", b"location", b"nts"):
+        if key in (b"usn", b"location", b"nts", b"devmodel.bambu.com"):
             if key in headers:
                 return None
             headers[key] = value.strip()
     if (headers.get(b"location") == source.encode()
             and headers.get(b"nts", b"ssdp:alive").lower() == b"ssdp:alive"
             and re.fullmatch(rb"[A-Za-z0-9]{8,32}", headers.get(b"usn", b""))):
-        return headers[b"usn"].decode()
+        raw = headers.get(b"devmodel.bambu.com", b"")
+        model = raw.decode().strip() if re.fullmatch(rb"[ -~]{1,96}", raw) else ""
+        return headers[b"usn"].decode(), model
     return None
+
+
+def announcement(packet, source):
+    hint = bambu_announcement(packet, source)
+    return hint[0] if hint else None
 
 
 def bind_lan(sock, interface):
@@ -122,6 +130,14 @@ def ipp_hosts(known):
     Fixed executable and format, no shell, URI, path or command from service data.
     The caller filters the resulting IPv4s and verifies printer-uuid over IPP.
     """
+    if os.name == "nt":
+        import windows_host
+        rows = windows_host.ipp_services(list(windows_host.networks()))
+        hosts = {}
+        for host, uid in rows:
+            if uid in known:
+                hosts.setdefault(uid, set()).add(host)
+        return hosts
     result = subprocess.run(
         ["/usr/bin/ippfind", "-T", "3", "_ipp._tcp", "--exec", "/usr/bin/printf",
          "%s|%s|%s\\n", "{service_hostname}", "{service_port}", "{txt_uuid}", ";"],

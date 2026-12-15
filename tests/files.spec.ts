@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import type { Organization } from "../src/fileFolders";
 import type { PrintFile } from "../src/fileLibrary";
 
 const base = {
@@ -47,7 +48,14 @@ const sample: PrintFile[] = [
 ];
 async function openFiles(
   page: Page,
-  { items = sample, manage = true, fail = false } = {},
+  {
+    items = sample,
+    manage = true,
+    fail = false,
+    cache = undefined as
+      { used: number; limitMiB: number; originals: number } | undefined,
+    organization = undefined as Organization | undefined,
+  } = {},
 ) {
   const data = await (await page.request.get("/api/v1/overview")).json();
   data.demo = false;
@@ -73,7 +81,7 @@ async function openFiles(
     if (path.endsWith("/files"))
       return fail
         ? route.fulfill({ status: 503 })
-        : route.fulfill({ json: { items } });
+        : route.fulfill({ json: { items, organization, cache } });
     if (path.endsWith("/cover")) return route.fulfill({ status: 404 });
     if (path.endsWith("/archive") || path.endsWith("/queue/92"))
       return route.fulfill({
@@ -487,4 +495,333 @@ test("staged plates never borrow an archived thumbnail or settings from another 
   await expect(select).toHaveValue("3");
   await expect(file.locator(".job")).toHaveCount(0);
   expect(requests.some((p) => p.includes("POST "))).toBe(false);
+});
+
+test("organize files by content, navigate nested folders, move to root and keep files after deleting a folder", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 810 });
+  const organization: Organization = {
+    revision: 0,
+    folders: [],
+    placements: {},
+  };
+  const requests = await openFiles(page, { organization });
+  const files = page.locator(".file-grid .file");
+  const dialog = page.getByRole("dialog");
+  const click = (name: string) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await page.route("**/manage/files/folders", async (r) => {
+    expect(r.request().headers()["x-labtender"]).toBe("manage");
+    const body = r.request().postDataJSON();
+    expect(body.revision).toBe(organization.revision);
+    const { id, name, parent } = body;
+    organization.revision++;
+    switch (body.action) {
+      case "create":
+        organization.folders.push({ id: organization.revision, name, parent });
+        break;
+      case "edit":
+        Object.assign(
+          organization.folders.find((f) => f.id === id)!,
+          { name, parent },
+        );
+        break;
+      case "move":
+        for (const key of body.files) organization.placements[key] = parent;
+        break;
+      case "remove":
+        organization.folders = organization.folders.filter((f) => f.id !== id);
+        for (const [k, v] of Object.entries(organization.placements))
+          if (v === id) delete organization.placements[k];
+        break;
+      default:
+        throw Error("unexpected operation");
+    }
+    await r.fulfill({ json: organization });
+  });
+  async function create(name: string) {
+    await click("新建文件夹");
+    await dialog.getByLabel("文件夹名称").fill(name);
+    await click("创建");
+    await expect(dialog).toHaveCount(0);
+  }
+  await create("样件");
+  await page.locator(".folder-open").filter({ hasText: "样件" }).click();
+  await expect(files).toHaveCount(0);
+  await create("第一版");
+  expect(organization.folders[1].parent).toBe(1);
+  await click("全部文件");
+  await click("选择文件");
+  await files.nth(0).click();
+  await files.nth(1).click();
+  await click("移动到");
+  await dialog.getByRole("radio", { name: "样件 / 第一版" }).check();
+  await click("移动");
+  await expect(dialog).toHaveCount(0);
+  expect(organization.placements).toEqual({
+    [sample[0].sha256]: 2,
+    [sample[1].sha256]: 2,
+  });
+  await expect(files).toHaveCount(3);
+  await page.locator(".folder-open").filter({ hasText: "样件" }).click();
+  await click("编辑文件夹 第一版");
+  await dialog.getByLabel("文件夹名称").fill("归档");
+  await dialog.getByLabel("上级文件夹").selectOption("0");
+  await click("保存");
+  await expect(dialog).toHaveCount(0);
+  await click("全部文件");
+  await page.locator(".folder-open").filter({ hasText: "归档" }).click();
+  await expect(files).toHaveCount(2);
+  await click("选择文件");
+  await files.first().click();
+  await click("移动到");
+  await dialog.getByRole("radio", { name: "未归类" }).check();
+  await click("移动");
+  await expect(files).toHaveCount(1);
+  await click("全部文件");
+  await click("编辑文件夹 归档");
+  await click("删除");
+  await expect(dialog).toContainText("原文件和打印任务都会保留");
+  await click("确认删除");
+  await expect(dialog).toHaveCount(0);
+  await page.locator(".folder-open").filter({ hasText: "未归类" }).click();
+  await expect(files).toHaveCount(3);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    390,
+  );
+  expect(requests.filter((q) => q.startsWith("POST"))).toEqual([]);
+});
+
+test("folder changes reject stale revisions and never expose organization to read-only clients", async ({
+  page,
+}) => {
+  const organization: Organization = {
+    revision: 0,
+    folders: [],
+    placements: {},
+  };
+  await openFiles(page, { organization });
+  await page.route("**/manage/files/folders", (r) => {
+    organization.folders.push({ id: 1, name: "另一个窗口", parent: 0 });
+    organization.revision = 1;
+    return r.fulfill({ status: 409 });
+  });
+  await page.getByRole("button", { name: "新建文件夹" }).click();
+  await page.getByLabel("文件夹名称").fill("重复");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("文件夹已更新");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".folder-open").first()).toContainText(
+    "另一个窗口",
+  );
+  await page.route("**/api/v1/access", (r) =>
+    r.fulfill({ json: { manage: false } }),
+  );
+  await page.reload();
+  await expect(page.locator(".file-grid .file")).toHaveCount(3);
+  await expect(page.getByText("另一个窗口")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "选择文件" })).toHaveCount(0);
+});
+
+test("manager can download queue-only and live staged originals, expired files never save JSON", async ({
+  page,
+}) => {
+  const items = structuredClone(sample);
+  items[2].uses = [{ ...staged, downloadable: true }];
+  await openFiles(page, { items });
+  await page.route("**/manage/files/library/**", (r) =>
+    r.fulfill({
+      json: {
+        filename: staged.original,
+        plate: 2,
+        size: items[2].size,
+        paths: false,
+        cover: false,
+        top: false,
+      },
+    }),
+  );
+  const bytes = Buffer.from("PK-test-file");
+  let expired = false;
+  await page.route("**/manage/files/**/download", (r) =>
+    expired
+      ? r.fulfill({ status: 404, json: { detail: "expired" } })
+      : r.fulfill({
+          headers: {
+            "content-disposition":
+              "attachment; filename*=UTF-8''" +
+              encodeURIComponent("原始切片.3mf"),
+          },
+          contentType: "application/octet-stream",
+          body: bytes,
+        }),
+  );
+  const files = page.locator(".file-grid .file");
+  const link = page.getByRole("link", { name: "下载原文件" });
+  const events: string[] = [];
+  page.on("download", (d) => events.push(d.suggestedFilename()));
+  for (const [index, path] of [
+    [1, "queue/a1/92"],
+    [2, "staged/" + items[2].sha256],
+  ] as const) {
+    await files.nth(index).click();
+    await expect(link).toHaveAttribute(
+      "href",
+      "/manage/files/" + path + "/download",
+    );
+    const pending = page.waitForEvent("download");
+    await link.click();
+    const download = await pending;
+    expect(download.suggestedFilename()).toBe("原始切片.3mf");
+    expect(
+      await (await import("node:fs/promises")).readFile(await download.path()),
+    ).toEqual(bytes);
+    await page.keyboard.press("Escape");
+  }
+  expired = true;
+  await files.nth(2).click();
+  await link.click();
+  await expect(page.getByRole("alert")).toContainText("过期");
+  expect(events).toHaveLength(2);
+});
+
+test("create a destination while moving on a narrow screen and search by folder path", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const organization: Organization = {
+    revision: 0,
+    folders: [],
+    placements: {},
+  };
+  await openFiles(page, { organization });
+  await page.route("**/manage/files/folders", (r) => {
+    const data = r.request().postDataJSON();
+    if (!organization.revision) {
+      expect(data).toEqual({
+        revision: 0,
+        action: "create",
+        name: "五色",
+        parent: 0,
+      });
+      organization.folders.push({ id: 1, name: "五色", parent: 0 });
+    } else {
+      expect(data).toEqual({
+        revision: 1,
+        action: "move",
+        files: [sample[0].sha256],
+        parent: 1,
+      });
+      organization.placements[sample[0].sha256] = 1;
+    }
+    organization.revision++;
+    return r.fulfill({ json: organization });
+  });
+  await page.getByRole("button", { name: "选择文件", exact: true }).click();
+  const tiles = page.locator(".file-grid .file");
+  await tiles.first().click();
+  await page.getByRole("button", { name: "移动到", exact: true }).click();
+  const modal = page.getByRole("dialog");
+  expect(
+    await modal.evaluate((e) => e.scrollWidth <= e.clientWidth),
+  ).toBeTruthy();
+  await modal.getByRole("button", { name: "新建文件夹" }).click();
+  await modal.getByLabel("文件夹名称").fill("五色");
+  await modal.getByRole("button", { name: "创建", exact: true }).click();
+  await expect(modal.getByRole("radio", { name: "五色" })).toBeChecked();
+  await modal.getByRole("button", { name: "移动", exact: true }).click();
+  await expect(modal).toHaveCount(0);
+  await page.getByRole("searchbox").fill("五色");
+  await expect(tiles).toHaveCount(1);
+  await expect(tiles).toContainText("底座");
+});
+
+test("cached previews remain visible offline, but only a verified original can create a task", async ({
+  page,
+}) => {
+  const use = {
+    ...base,
+    kind: "cached" as const,
+    device: "@" + "b".repeat(32) + ":a1",
+    printer: "A1 · Studio-West",
+  };
+  const items: PrintFile[] = [
+    {
+      sha256: "a".repeat(64),
+      size: 300000,
+      uses: [use],
+      cachedParts: { 2: ["cover"] },
+    },
+    {
+      sha256: "b".repeat(64),
+      size: 500000,
+      uses: [{ ...use, filename: "灯罩.gcode.3mf" }],
+      cachedOriginal: true,
+    },
+  ];
+  const requests = await openFiles(page, {
+    items,
+    cache: { used: 1024 ** 2 * 12, limitMiB: 2048, originals: 1 },
+  });
+  const posts: unknown[] = [];
+  await page.route("**/manage/files/library/**", (r) =>
+    r.fulfill({
+      json: {
+        filename: base.filename,
+        size: 300000,
+        plate: 2,
+        paths: false,
+        top: false,
+        cover: false,
+        cachedOnly: true,
+      },
+    }),
+  );
+  await page.route("**/manage/files/stage", (r) => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({
+      json: {
+        sha256: "c".repeat(64),
+        plates: [2],
+        model: "A1",
+        upload: "stub",
+      },
+    });
+  });
+  await page.route("**/manage/files/cache", (r) => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: {} });
+  });
+  await page.getByRole("button", { name: "本机缓存", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "本机缓存" });
+  await expect(modal).toContainText("12 MB / 2 GiB");
+  await modal.getByRole("spinbutton").fill("8");
+  await expect(modal.locator(".warn")).toBeVisible();
+  await modal.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(modal).toHaveCount(0);
+  const tiles = page.locator(".file-grid .file");
+  await expect(tiles.first()).toContainText("仅缩略图");
+  await tiles.first().click();
+  const file = page.getByRole("dialog");
+  await expect(file).toContainText("本机没有原件");
+  await expect(file.getByRole("link")).toHaveCount(0);
+  await expect(file.getByText("新建任务", { exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(tiles.last()).toContainText("原件已缓存");
+  await tiles.last().click();
+  await expect(file.getByRole("link")).toHaveAttribute(
+    "href",
+    /\/2\/download$/,
+  );
+  await file.getByLabel("目标打印机").selectOption("a1");
+  await file.getByRole("button", { name: "新建任务" }).click();
+  await expect(
+    page.getByText("暂存文件或打印盘不匹配，请重新选择"),
+  ).toBeVisible();
+  expect(posts).toEqual([
+    { limitMiB: 8 },
+    { sha256: items[1].sha256, device: "a1", plate: 2, node: "" },
+  ]);
+  expect(requests.filter((p) => p.includes("/reprint/"))).toEqual([]);
 });

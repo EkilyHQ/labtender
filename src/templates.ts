@@ -27,7 +27,46 @@ export type Metric = { label: string; path: string; unit: string };
 export type Reading = Omit<Metric, "path"> & {
   value: string | number | boolean | null;
 };
+export type DiscoveryRule =
+  | { method: "bambu" | "ipp"; models: string[] }
+  | { method: "udp-status"; namePrefix: string }
+  | { method: "mdns"; service: string; namePrefix: string };
+export type Discovered = {
+  host: string;
+  serial?: string;
+  port?: number;
+  templates: string[];
+  driver: string;
+  name?: string;
+  model?: string;
+};
+type UpdateStatus = {
+  revision: number;
+  checked?: number;
+  checking: boolean;
+  error: string;
+};
+export type StudioSource = UpdateStatus & {
+  id: string;
+  name: string;
+  count: number;
+  url?: string;
+  peer?: string;
+};
+export type UpdateState = UpdateStatus & {
+  automatic: boolean;
+  sources?: StudioSource[];
+  peers?: { node: string; name: string }[];
+  published?: string[];
+};
+export type LibraryAction =
+  | { automatic: boolean }
+  | { action: "subscribe"; name: string; peer?: string; url?: string }
+  | { action: "check" | "remove"; id: string }
+  | { action: "publish"; ids: string[] };
+export type LibraryRequest = (action?: LibraryAction) => Promise<void>;
 export type Definition = {
+  discovery?: DiscoveryRule;
   schemaVersion: 2;
   name: string;
   driver: string;
@@ -42,8 +81,16 @@ export type Definition = {
 export type DeviceTemplate = {
   id: string;
   builtin: boolean;
+  retired?: boolean;
+  source?: string;
+  replacement?: string;
   definition: Definition;
 };
+export function templateLabel(item: DeviceTemplate) {
+  return [item.definition.name, item.source, item.retired ? "已锁定" : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
 export type TemplateRequest = (
   action: "preview" | "save" | "remove",
   data: { id?: string; definition?: Definition; sample?: string },
@@ -117,12 +164,28 @@ export function optionText(field: OptionField, value?: OptionValue) {
   );
 }
 
+export function discoveryText(rule?: DiscoveryRule) {
+  if (!rule) return "手动添加";
+  if ("models" in rule) return "广播型号 " + rule.models.join("、");
+  const prefix = rule.namePrefix ? "名称以「" + rule.namePrefix + "」开头" : "";
+  return rule.method === "mdns"
+    ? [rule.service, prefix].filter(Boolean).join(" · ")
+    : prefix || "按广播列格式匹配";
+}
+
 export function compareTemplate(
   spec: Definition,
   base: Definition,
   protocol: Protocol,
 ) {
   const rows: { field: string; current: string; expected: string }[] = [];
+  if (discoveryText(spec.discovery) !== discoveryText(base.discovery)) {
+    rows.push({
+      field: "局域网发现",
+      current: discoveryText(spec.discovery),
+      expected: discoveryText(base.discovery),
+    });
+  }
   for (const s of protocol.sections)
     for (const f of s.fields) {
       const current = spec.options?.[f.key],
@@ -154,5 +217,44 @@ export function compareTemplate(
         expected: expected ? "显示" : "隐藏",
       });
   }
+  return rows;
+}
+
+/** Explain a proposed version change, including generic sensor definitions. */
+export function revisionChanges(
+  before: Definition,
+  after: Definition,
+  protocol: Protocol,
+) {
+  const rows = compareTemplate(before, after, protocol);
+  for (const [key, field] of [
+    ["name", "模板名称"],
+    ["category", "设备分类"],
+    ["interval", "读取间隔（秒）"],
+  ] as const) {
+    if (before[key] !== after[key])
+      rows.push({
+        field,
+        current: String(before[key] ?? "—"),
+        expected: String(after[key] ?? "—"),
+      });
+  }
+  function readings(spec: Definition) {
+    return (spec.metrics ?? []).map((m) =>
+      [m.label, m.path, m.unit].filter(Boolean).join(" · "),
+    );
+  }
+  const old = readings(before),
+    next = readings(after);
+  for (let i = 0; i < Math.max(old.length, next.length); i++) {
+    if (old[i] !== next[i])
+      rows.push({
+        field: "读数 " + (i + 1),
+        current: old[i] || "—",
+        expected: next[i] || "—",
+      });
+  }
+  if (!rows.length)
+    rows.push({ field: "配置顺序", current: "原版", expected: "新版" });
   return rows;
 }

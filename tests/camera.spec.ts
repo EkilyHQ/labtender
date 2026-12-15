@@ -65,7 +65,7 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
   const frame = await camera.locator(".frame").elementHandle();
   const origin = await camera.boundingBox();
   await page.locator("button.task-line").click();
-  await expect(page.getByAltText("当前切片预览")).toBeVisible();
+  await expect(page.locator("canvas.geometry[data-ready=true]")).toBeVisible();
   expect((await camera.boundingBox())!.y).toBe(origin!.y);
   for (const width of [390, 1268]) {
     await page.setViewportSize({ width, height: 850 });

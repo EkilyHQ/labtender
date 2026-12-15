@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { route } from "./mesh";
+
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import {
   AlertCircle,
@@ -23,6 +25,7 @@ type Inspection = {
   sampleWarning?: string;
 };
 const props = defineProps<{
+  deviceId: string;
   token: string;
   guidance?: string;
   printer: string;
@@ -69,7 +72,7 @@ async function request(label?: "occupied" | "uncertain") {
   const timeout = window.setTimeout(() => c.abort(), 17000);
   try {
     const response = await fetch(
-      "/manage/reprint/bed" + (label ? "/label" : ""),
+      route(props.deviceId, "/manage/reprint/bed" + (label ? "/label" : "")),
       {
         method: "POST",
         headers: {
@@ -114,7 +117,7 @@ async function request(label?: "occupied" | "uncertain") {
   } catch {
     status.value = "failed";
     current.value = undefined;
-    if (label) notice.value = "未确认标注结果，请在设置中查看记录。";
+    if (label) notice.value = "未确认标注结果，请在「选项」中查看记录。";
   } finally {
     busy.value = false;
     clearTimeout(timeout);
@@ -132,7 +135,7 @@ onBeforeUnmount(() => {
   clearTimeout(expiry);
   if (submitted || !current.value) return;
   // Best-effort disposal when leaving the review. The server also expires checks.
-  void fetch("/manage/reprint/bed/discard", {
+  void fetch(route(props.deviceId,"/manage/reprint/bed/discard"), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
     body: JSON.stringify({ token: props.token, check: current.value.check }),

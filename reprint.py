@@ -13,10 +13,11 @@ import sqlite3
 import time
 import zipfile
 from dataclasses import dataclass
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 import bed_check
 import jobs
@@ -28,7 +29,7 @@ from device_templates import runtime, supports
 from materials import color_fields, short_code
 from print_history import ACTIVE, QueueConflict
 from slice_info import PLATES
-from printers import Printer, normalize
+from printers import Printer, external_label, normalize, nozzle_sources
 from telemetry import flags, integer, numeric
 
 EXPIRED = "设备、耗材或任务状态已变化，请重新检查"
@@ -209,10 +210,19 @@ def supplies(data, profile):
             kind = "AMS Lite" if supports(profile, "amsLite") else "AMS"
             add(slot, f"{kind} {uid + 1} · {pos + 1}", tray, tool)
     if dual:
-        for tray in data.get("vir_slot") or []:
+        external = data.get("vir_slot") or []
+        legacy = data.get("vt_tray")
+        if not external and legacy:
+            unit = integer(legacy.get("id"), 255)
+            feeds = nozzle_sources(data.get("device", {}).get("extruder") or {})
+            if unit in (254, 255) and feeds.get((unit, 0)) == 256 - unit:
+                external = [legacy]
+        for tray in external:
+            if not tray:
+                continue
             slot = integer(tray.get("id"), 255)
             if slot in (254, 255):
-                add(slot, f"外置 {slot - 253}", tray, 255 - slot)
+                add(slot, external_label(slot), tray, 255 - slot)
     stamp = hashlib.sha256(json.dumps([slots, identities], sort_keys=True).encode()).digest()
     return slots, stamp
 
@@ -257,6 +267,13 @@ def inspect_locked(printer, plan):
                     label = f"喷嘴 {tool + 1}" if dual else "喷嘴"
                     reasons.append(f"{label}当前为 {current[tool]:g} mm，切片需要 {required:g} mm，请更换喷嘴或重新切片")
     slots, spool_stamp = supplies(data, profile)
+    # Remaining estimates are display data, not part of the spool identity stamp.
+    if dual:
+        levels = {tray["label"]: tray.get("remaining") for tray in snapshot["materials"]}
+        for slot in slots.values():
+            level = levels.get(slot["label"])
+            if level is not None:
+                slot["remaining"] = level
     rows, taken = [], set()
     for item in plan["filaments"]:
         choices = [s for s in slots.values() if s["type"] == item["type"] and s["tool"] == item["tool"]]
@@ -269,7 +286,14 @@ def inspect_locked(printer, plan):
                       and (not item["profile"] or s["profile"] == item["profile"])), None)
         if match is not None:
             taken.add(match)
-        rows.append(item | dict(choices=choices, suggested=match))
+        row = item | dict(choices=choices, suggested=match)
+        if dual and item["color"] and not any(s["color"] == item["color"] for s in choices):
+            other = next((s for s in slots.values()
+                          if s["type"] == item["type"] and s["tool"] != item["tool"]
+                          and s["color"] == item["color"]), None)
+            if other:
+                row["otherNozzle"] = dict(label=other["label"], number=other["tool"] + 1)
+        rows.append(row)
     stamp = (printer.job_generation, printer.host, printer.client.serial, printer.info["name"],
              profile, spool_stamp, tuple((n["index"], n["material"], n["diameter"])
                                          for n in readings["nozzles"]))
@@ -397,10 +421,90 @@ class Reprints:
         profile = runtime(p)
         return matches_model(profile, plan) and valid_filename(profile, obj)
 
+    async def stage_slice(self, printer, raw, filename, source="web", *, plate=None):
+        doc, model = await asyncio.to_thread(new_jobs.inspect_file, printer, raw, filename, source=source)
+        if self.check_device(printer.info["id"]) is not printer:
+            raise HTTPException(409, EXPIRED)
+        if plate is not None and plate not in doc.plates:
+            raise HTTPException(400, "原件中没有选中的打印盘")
+        return dict(upload=self.uploads.put(doc), model=model, plates=doc.plates, sha256=doc.sha256)
+
     async def read_plate(self, printer, record, entry, upload, plate):
         doc = self.uploads.get(upload, printer) if upload else None
         return await asyncio.to_thread(load_slice, self.history, record, printer.info["id"],
                                        entry, doc, plate)
+
+    @staticmethod
+    def queued_fields(obj, record):
+        seconds = obj.info.get("seconds")
+        task = obj.info["filename"].removesuffix(".gcode.3mf")
+        if record is None:
+            task = task.removesuffix("-" + obj.info["sha256"][:8])
+        return dict(record=record, task=task, plate=obj.info["plate"],
+                    seconds=seconds if seconds and seconds > 0 else None)
+
+    @staticmethod
+    def require_fit(printer, obj, plan):
+        # Queueing does not require idle hardware or a cleared plate. A move
+        # still has to match the actual model and all installed tool diameters.
+        if not Reprints.queueable(printer, obj, plan):
+            raise QueueConflict("切片与目标机型不符，请重新切片")
+        with printer.lock:
+            now = time.time()
+            if (not printer.connected or not printer.client.verified
+                    or not 0 <= now - printer.updated < 45 or not 0 <= now - printer.state_updated < 45):
+                raise QueueConflict("暂时无法核对目标设备的喷嘴")
+            profile = runtime(printer)
+            nozzles = normalize(printer.data, profile)["readings"]["nozzles"]
+            dual = supports(profile, "dual")
+            tools = {n["index"] if dual else 0: n["diameter"] for n in nozzles}
+            if (tools != plan["nozzles"] or len(nozzles) != len(tools)
+                    or len(tools) != (2 if dual else 1)):
+                raise QueueConflict("目标设备的喷嘴与切片不符，原队列已保留")
+
+    async def change_queue(self, device, revision, action, *, entry=None, entries=None, target=None,
+                           target_revision=None, record=None, plate=None, upload=None, digest=None):
+        printer = self.check_device(device)
+        dest = self.check_device(target) if target else printer
+        changes = dict(entry=entry, entries=entries)
+        if action in ("replaced", "moved"):
+            queue = await asyncio.to_thread(self.history.queue_details, device)
+            item = next((i for i in queue["items"] if i["id"] == entry), None)
+            if queue["revision"] != revision or not item or not item["sha256"] or item.get("review"):
+                raise QueueConflict("原队列项已变化或缺少切片，请先核对队列")
+            expected = (item["sha256"], item["plate"])
+            async with self.readers:
+                if action == "moved":
+                    obj, _ = await self.read_plate(printer, item["record"], entry, None, None)
+                    if (obj.info["sha256"], obj.info["plate"]) != expected:
+                        raise QueueConflict("原切片校验失败")
+                    # A history path belongs to a specific printer. On the
+                    # destination, persist a fully verified, self-contained copy.
+                    doc, _ = await asyncio.to_thread(new_jobs.inspect_file, dest,
+                                                     obj.buf.getvalue(), obj.info["filename"], source="mcp")
+                    digest, plate = expected
+                    obj, plan = await asyncio.to_thread(load_slice, self.history, None, target, None, doc, plate)
+                    changes.update(target=target, target_revision=target_revision)
+                else:
+                    obj, plan = await self.read_plate(dest, record, None, upload, plate)
+            if (obj.info["sha256"], obj.info["plate"]) != (digest, plate):
+                raise QueueConflict("预检和待写入的切片哈希或盘号不一致")
+            changes.update(add=self.queued_fields(obj, record), digest=digest, expected=expected,
+                           upload=obj if record is None else None)
+        if self.check_device(device) is not printer or (target and self.check_device(target) is not dest):
+            raise HTTPException(409, EXPIRED)
+        async with self.lock:
+            if upload:
+                self.uploads.get(upload, dest)
+            if action in ("replaced", "moved"):
+                self.require_fit(dest, obj, plan)
+            result = await asyncio.to_thread(self.history.change_queue, device, revision, action, **changes)
+            if upload:
+                self.uploads.remove(upload)
+            self.tickets = {k: v for k, v in self.tickets.items()
+                            if not (v.printer is printer and v.entry is not None)
+                            and not (upload and v.upload == upload)}
+            return result
 
     async def edit_queue(self, device, revision, *, record=None, entry=None, position=None,
                          upload=None, plate=None):
@@ -411,12 +515,7 @@ class Reprints:
                 obj, plan = await self.read_plate(printer, record, None, upload, plate)
             if not self.queueable(printer, obj, plan):
                 raise HTTPException(409, "归档文件与设备不匹配，无法加入队列")
-            seconds = obj.info.get("seconds")
-            task = obj.info["filename"].removesuffix(".gcode.3mf")
-            if upload:
-                task = task.removesuffix("-" + obj.info["sha256"][:8])
-            add = dict(record=record, task=task,
-                       plate=obj.info["plate"], seconds=seconds if seconds and seconds > 0 else None)
+            add = self.queued_fields(obj, record)
         if self.check_device(device) is not printer:
             raise HTTPException(409, EXPIRED)
         async with self.lock:
@@ -445,8 +544,13 @@ class Reprints:
             reasons.append("机内文件名无法安全识别，请下载原文件后使用切片软件发送")
         token = None
         consent = self.photos.consent(p)
+        extra = {}
         if upload:
-            self.uploads.get(upload, p)
+            doc = self.uploads.get(upload, p)
+            # Reuse the validated plate and upload's public slice summary. The
+            # browser can inspect a busy printer's job without a start ticket.
+            if not mcp:
+                extra["preview"] = obj.info | {"slice": (doc.slices or {}).get(plate, {})}
             self.tickets = {k: v for k, v in self.tickets.items() if v.upload != upload}
         if not reasons:
             now = time.monotonic()
@@ -465,9 +569,10 @@ class Reprints:
                     model=plan["model"], image=image,
                     canQueue=entry is None and self.queueable(p, obj, plan),
                     nozzles=[v for _, v in sorted(plan["nozzles"].items())],
-                    filename=obj.info["filename"], plate=obj.info["plate"], cover=obj.info["cover"],
+                    filename=obj.info["filename"], plate=obj.info["plate"], sha256=obj.info["sha256"],
+                    cover=obj.info["cover"],
                     seconds=obj.info.get("seconds"), grams=obj.info.get("grams"),
-                    storage=runtime(p).files, filaments=rows)
+                    storage=runtime(p).files, filaments=rows, **extra)
 
     def recheck(self, ticket, device, plan, slots):
         p = ticket.printer
@@ -683,16 +788,29 @@ class Reprints:
         return "uncertain"
 
 
+def download(data, name):
+    # Legacy archives can carry an already suffixed long task name. Preserve
+    # safe 3MF names without applying the narrower upload naming limits.
+    if not isinstance(name, str) or not name.lower().endswith(".3mf") or not name.isprintable() or any(
+            char in name for char in "/\\"):
+        name = "model.3mf"
+    safe = quote(name, safe="")
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{safe}",
+                             "X-Content-Type-Options": "nosniff"})
+
+
 def register(admin, printers, history, lock, demo, photos):
     service = Reprints(history, printers, lock, photos)
     admin.state.job_uploads = service.uploads
+    admin.state.reprints = service
 
     async def body(req, *shapes):
         if demo:
             raise HTTPException(403, "模拟模式不发送打印任务")
         raw = bytearray()
         async for block in req.stream():
-            if len(raw) + len(block) > 2048:
+            if len(raw) + len(block) > (4096 if req.url.path.endswith("/queue/change") else 2048):
                 raise HTTPException(413, "请求过大")
             raw.extend(block)
         try:
@@ -728,14 +846,68 @@ def register(admin, printers, history, lock, demo, photos):
                 doc = await asyncio.to_thread(photo_print.prepare, printer, raw, media)
                 info = dict(media=doc.media)
             else:
-                doc, model = await asyncio.to_thread(
-                    new_jobs.inspect_file, printer, raw, req.headers.get("x-labtender-filename", ""),
+                return await service.stage_slice(
+                    printer, raw, req.headers.get("x-labtender-filename", ""),
                     source="mcp" if req.scope.get("labtender.mcp") else "web",
                 )
-                info = dict(model=model, plates=doc.plates)
             if service.device(device) is not printer:
                 raise HTTPException(409, EXPIRED)
             return dict(upload=service.uploads.put(doc), **info)
+
+    @admin.post("/manage/jobs/paths")
+    async def upload_paths(req: Request):
+        data = await body(req, {"device", "upload", "plate"})
+        if not isinstance(data["device"], str) or not valid_upload(data):
+            raise HTTPException(400, "请选择有效的打印盘")
+        device, key, plate = data["device"], data["upload"], data["plate"]
+        printer = service.check_device(device)
+        async with service.readers:
+            obj, _ = await service.read_plate(printer, None, None, key, plate)
+            # Temporary uploads must not populate the persistent archive cache.
+            if not obj.info["paths"]:
+                raise HTTPException(413, "切片路径过大")
+            try:
+                paths = await asyncio.to_thread(obj.paths)
+            except (OSError, ValueError, zlib.error, zipfile.BadZipFile):
+                raise HTTPException(409, "无法生成打印路径") from None
+            service.uploads.get(key, service.check_device(device))
+            return Response(paths, media_type="text/plain", headers={"Content-Encoding": "gzip"})
+
+    @admin.get("/manage/files/queue/{device}/{entry}/download")
+    async def queue_download(device: str, entry: int):
+        if demo or not history or not valid_id(entry):
+            raise HTTPException(404)
+        try:
+            async with service.readers:
+                obj = await asyncio.to_thread(history.queued_upload, device, entry)
+            return download(obj.buf.getvalue(), (obj.upload_info or {}).get("original") or obj.info["filename"])
+        except (LookupError, QueueConflict, ValueError, zipfile.BadZipFile):
+            raise HTTPException(404, "排队文件已移除或无法校验") from None
+        except sqlite3.Error:
+            raise HTTPException(503, "暂时无法读取排队文件") from None
+
+    @admin.get("/manage/files/job/{device}/{job_id}/download")
+    async def current_download(device: str, job_id: str):
+        if demo:
+            raise HTTPException(404)
+        printer = service.device(device)
+        # Only the exact running job already loaded by the preview. A stale
+        # link must never trigger another read from a printer or pick a new job.
+        if (not isinstance(printer, Printer) or not printer.job.current(printer, job_id)
+                or not printer.job.archive):
+            raise HTTPException(404, "当前任务已变化或切片尚未就绪")
+        obj = printer.job.archive
+        return download(obj.buf.getvalue(), obj.info["filename"])
+
+    @admin.get("/manage/files/staged/{sha}/download")
+    async def staged_download(sha: str):
+        # Only this node’s validated live 3MFs. No handles, photos or cached peer files.
+        if not demo and re.fullmatch("[a-f0-9]{64}", sha):
+            for doc, expiry in service.uploads.items.values():
+                if (doc.sha256 == sha and doc.plates and doc.upload_info and not doc.media
+                        and expiry > time.monotonic() and doc.printer in printers):
+                    return download(doc.data, doc.upload_info["original"])
+        raise HTTPException(404, "暂存文件已失效")
 
     @admin.post("/manage/jobs/discard")
     async def discard(req: Request):
@@ -777,6 +949,46 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法更新打印队列") from None
+
+    @admin.post("/manage/reprint/queue/change")
+    async def change_queue(req: Request):
+        if not req.scope.get("labtender.mcp"):
+            raise HTTPException(403)
+        base = {"device", "revision", "action"}
+        one = base | {"entry"}
+        move = one | {"target", "target_revision"}
+        replace = one | {"digest", "plate"}
+        order = base | {"entries"}
+        data = await body(req, one, order, move, replace | {"upload"}, replace | {"record"})
+        def version(v):
+            return type(v) is int and 0 <= v < 2**63 - 1
+        def device(v):
+            return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v)
+        keys = data.keys()
+        action = data["action"]
+        valid = device(data["device"]) and version(data["revision"])
+        if keys == order:
+            ids = data["entries"]
+            valid = valid and action == "reordered" and isinstance(ids, list) and 0 < len(ids) <= 100 and all(map(valid_id, ids))
+        else:
+            valid = valid and valid_id(data["entry"])
+            if keys == one:
+                valid = valid and action == "removed"
+            elif keys == move:
+                valid = (valid and action == "moved" and device(data["target"])
+                         and data["target"] != data["device"] and version(data["target_revision"]))
+            else:
+                valid = (valid and action == "replaced" and valid_id(data["plate"]) and data["plate"] <= 9999
+                         and isinstance(data["digest"], str) and re.fullmatch("[a-f0-9]{64}", data["digest"])
+                         and (valid_id(data.get("record")) or valid_upload(data)))
+        if not valid:
+            raise HTTPException(400, "队列请求格式有误")
+        try:
+            return await service.change_queue(**data)
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (KeyError, TypeError, ValueError, AttributeError, sqlite3.Error):
+            raise HTTPException(503, "无法核对或保存排队任务，请先读取队列") from None
 
     @admin.post("/manage/reprint/prepare")
     async def prepare(req: Request):

@@ -17,6 +17,7 @@ jobs:
         with:
           node-version: 22
       - run: pip install -r requirements.txt
+      - run: python deploy/template_registry.py
       - run: npm ci
       - run: npm run build
       - run: python deploy/package.py --commit "$GITHUB_SHA"

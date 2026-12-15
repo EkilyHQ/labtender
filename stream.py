@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import re
+import os
+from pathlib import Path
 import subprocess
 import time
 
@@ -154,10 +156,14 @@ def video_frames(sock, printer):
         raise OSError("Oversize access unit")
 
 
+# The Windows service never resolves a binary from user PATH or a writable folder.
+FFMPEG = str(Path(__file__).with_name("ffmpeg.exe")) if os.name == "nt" else "ffmpeg"
+
+
 def decode(data):
     result = subprocess.run(
         [
-            "ffmpeg",
+            FFMPEG,
             "-loglevel",
             "error",
             "-threads",
