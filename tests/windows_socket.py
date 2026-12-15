@@ -1,5 +1,6 @@
 """Offline smoke test with two loopback-only nodes and the installed Windows runtime."""
 import asyncio
+import ipaddress
 import os
 import socket
 import tempfile
@@ -9,17 +10,27 @@ from contextlib import ExitStack
 os.environ["LABTENDER_DEMO"] = "1"
 import httpx
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from admin import management, persist
-from app import fixtures
+from app import app, fixtures, metrics
 import mesh
+import nodes
+import peer_details
+from print_history import History
+from replica_data import HISTORY, sha
+from replica_recover import restore
+from replication import Replication
+from software_update import Updates
 
 
 async def exercise():
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        machines = [mesh.Machine(f"m{index}", f"u{index}", f"127.0.0.{index}", f"Node {index}")
-                    for index in (1, 2)]
+        second = ipaddress.IPv4Address(os.getenv("LABTENDER_TEST_LOOPBACK2", "127.0.0.2"))
+        if not second.is_loopback or str(second) == "127.0.0.1":
+            raise ValueError("Use a second loopback address")
+        machines = [mesh.Machine(f"m{index}", f"u{index}", ip, f"Node {index}")
+                    for index, ip in enumerate(("127.0.0.1", str(second)), 1)]
         sockets = []
         rooms = []
         servers = []
@@ -28,19 +39,38 @@ async def exercise():
         def endpoint(machine, other, node):
             store = tmp / machine.id
             store.mkdir()
-            room = mesh.Mesh(store / "mesh.json", {"nodeId": node}, persist)
+            identity = nodes.initialize(store / "node.json", persist) | {"nodeId": node}
+            persist(store / "node.json", identity)
+            room = mesh.Mesh(store / "mesh.json", identity, persist)
             rooms.append(room)
             room.update(machine, {other.id: other}, "Running")
-            admin = management({"devices": [], "lan": "192.0.2.0/24"}, [], store,
-                               8081, dashboard_access=lambda req: True, room=room)
+            config = {"devices": [], "lan": "192.0.2.0/24"}
+            persist(store / "config.json", config)
+            history = History(store / HISTORY)
+            db = history.connection()
+            stack.callback(db.close)
+            content = (b"socket-fixture-" + node.encode()) * 26000
+            with db:
+                db.execute("INSERT INTO slice_files VALUES(?,?)", (sha(content), content))
+            def directory(private=False):
+                return [nodes.describe(identity, config, {"system":metrics(), "devices":[],
+                                      "timestamp":1770000000}, nodes.hardware(False), app.version,
+                                      {}, "Running", demo=False, private=private, online=True)]
+            admin = management(config, [], store, 8081, dashboard_access=lambda req: True,
+                               room=room, history=history, directory=directory, identity=identity)
+            updates = Updates(app.version, None, store, persist, lambda: "", private=8081)
+            replica = Replication(room, store, history, updates, config)
+            replica.install(admin)
             api = FastAPI()
             rows = [d | {"nodeId": node} for d in fixtures()]
             rows.append(dict(nodeId=node,id="climate",name="Climate",kind="generic",
                              online=True,panels=[],errors=[]))
 
             @api.get(mesh.OVERVIEW)
-            async def overview():
-                return {"devices": rows}
+            async def overview(request: Request):
+                info = peer_details.profile(directory()[0], updates.status(), replica.own,
+                                            replica.receipt(request.scope[mesh.CALLER]))
+                return {"devices": rows, "host": info}
 
             @api.get("/api/v1/materials")
             async def materials():
@@ -101,6 +131,18 @@ async def exercise():
                 data = (await web.get(url+"/api/v1/materials")).raise_for_status().json()
                 assert data["nodeId"] == "b"*32
                 assert (await web.get(url+"/manage/devices")).status_code == 404
+                assert (await web.get(url+"/manage/replica/manifest")).status_code == 404
+                await asyncio.gather(*(r.replication.scan() for r in rooms))
+                await asyncio.gather(left.pull("m2"), right.pull("m1"))
+                await asyncio.gather(*(r.replication.tick() for r in rooms))
+                for i, r in enumerate(rooms):
+                    p = r.topology()["peers"][0]
+                    assert p["detail"]["hardware"]["arch"] and p["copy"]["recoverable"]
+                    assert p["copy"]["size"] > 1024 * 1024
+                    data = r.replication.store
+                    expected = (b"socket-fixture-" + ("ba"[i]*32).encode()) * 26000
+                    assert data.original(sha(expected))[0] == expected
+                    assert not r.replication.capture().spec["slices"] == [sha(expected)]
                 left.update(None, {})
                 assert all(not d["online"] and not d["meshOnline"] for d in left.devices())
                 left.update(machines[0],{"m2":machines[1]})
@@ -108,7 +150,10 @@ async def exercise():
                 await edit(1, "remove")
                 await wait_for(lambda: not left.devices())
                 assert (await web.get(url+"/api/v1/materials")).status_code == 503
-                print("Direct TCP pairing, proxy, drop, reconnect and revoke OK")
+                received = left.replication.store
+                restore(received, received.manifest_paths()[0], tmp / "offline-restore")
+                assert (tmp / "offline-restore" / HISTORY).is_file()
+                print("Direct TCP pairing, proxy, bidirectional replicas, drop, reconnect, revoke and restore OK")
         finally:
             for task in workers[len(servers):]:
                 task.cancel()

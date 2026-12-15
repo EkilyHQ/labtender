@@ -54,6 +54,8 @@ def device_block(rows):
 def busy(state, mcp, healthy):
     if not healthy():
         return "等待设备状态刷新"
+    if getattr(state, "replication", None) and state.replication.transferring:
+        return "正在同步工作室副本"
     jobs = state.reprints
     if jobs.busy or jobs.lock.locked() or state.bed_sampler.tasks:
         return "正在发送任务或保存设备数据"
@@ -94,7 +96,7 @@ class Updates:
         self.activity, self.private = activity, private
         self.path = home / "software-update.json"
         self.save = save
-        self.data = dict(auto=False, checked=0, latest=None, scheduled=None, attempted=None, skipped=None, error="")
+        self.data = dict(source="github", auto=False, checked=0, latest=None, scheduled=None, attempted=None, skipped=None, error="")
         self.checking = False
         self.transfers = 0
         self.idle_since = None
@@ -120,6 +122,8 @@ class Updates:
                         or state.get("scheduled") == "auto" and not state["auto"]):
                     raise ValueError()
                 if type(state["auto"]) is not bool or type(state["checked"]) not in (int, float):
+                    raise ValueError()
+                if state.get("source", "github") not in release.DOWNLOAD_SOURCES:
                     raise ValueError()
                 self.data.update(state)
             if platform == "linux":
@@ -164,6 +168,7 @@ class Updates:
         else:
             phase = "available" if item else "idle"
         return dict(current=self.current, supported=bool(self.platform), auto=self.data["auto"],
+                    source=self.data["source"],
                     checked=self.data["checked"], latest=item, phase=phase,
                     reason=self.hold if phase == "waiting" else "", error=self.data["error"],
                     failed=bool(item and item["version"] == self.data["attempted"] and not pending))
@@ -193,6 +198,11 @@ class Updates:
         item = self.data["latest"]
         if body == {"action": "check"}:
             await self.check()
+        elif (set(body) == {"action", "source"} and body["action"] == "source"
+              and isinstance(body["source"], str) and body["source"] in release.DOWNLOAD_SOURCES):
+            if self.data["scheduled"] or self.lease:
+                raise HTTPException(409, "请先取消已安排的更新，再切换下载源")
+            self.write(source=body["source"])
         elif body == {"action": "cancel"} and self.data["scheduled"]:
             self.write(scheduled=None, skipped=item["version"], attempted=None)
             self.lease = None
@@ -246,7 +256,8 @@ class Updates:
             self.lease = secrets.token_hex(32)
             self.launched = time.monotonic()
             item = self.data["latest"]
-            return dict(target=item["version"], digest=item["digest"], lease=self.lease)
+            return dict(target=item["version"], digest=item["digest"], lease=self.lease,
+                        source=self.data["source"])
         if (self.platform == "windows" and body.get("action") == "switch"
                 and body.get("lease") == "manual"):
             if self.switching or self.lease or self.block():
@@ -301,7 +312,7 @@ class Updates:
             return await handler(scope, receive, send)
         path = scope["path"]
         track = (scope["method"] != "GET" or path.endswith(("/download", "/paths", "/cover", "/top"))
-                 or "/job/" in path)
+                 or "/job/" in path or "/manage/replica/" in path)
         if not track or path in (API, release.WORKER):
             return await handler(scope, receive, send)
         if self.switching:

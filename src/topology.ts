@@ -12,7 +12,105 @@ export type MappedDevice = {
   displayOnly?: boolean;
 };
 
+export type NodeInfo = {
+  nodeId: string;
+  name: string;
+  locationName: string;
+  studioName: string;
+  role: string;
+  local: boolean;
+  online: boolean;
+  updated: number;
+  version: string;
+  revision?: string;
+  hardware: {
+    model: string | null;
+    os: string | null;
+    arch: string | null;
+    cores: number | null;
+  };
+  system: {
+    uptime: number;
+    cpu: number;
+    temperature: number | null;
+    ram: number;
+    memoryUsedMB: number;
+    memoryAvailableMB: number;
+    memoryMB: number;
+    disk: number;
+    diskUsedGB: number;
+    diskFreeGB: number;
+    diskGB: number;
+  };
+  devices: {
+    configured: number;
+    online: number;
+    offline: number;
+    issues: number;
+    disabled: number;
+  };
+  sharing?: Sharing;
+  sync?: SyncStatus;
+  software?: {
+    phase:
+      "checking" | "available" | "idle" | "waiting" | "preparing" | "switching";
+    supported: boolean;
+    checked: number;
+    auto: boolean;
+    latest: string | null;
+    failed: boolean;
+  };
+  tailscale: string | null;
+  network?: {
+    hostname: string;
+    lan: string[];
+    tailscale: string[];
+    dashboardUrl?: string;
+  };
+};
+
+export type Receipt = {
+  phase:
+    | "pending"
+    | "syncing"
+    | "verifying"
+    | "current"
+    | "offline"
+    | "space"
+    | "error"
+    | "unsupported"
+    | "disabled";
+  lastSync?: number;
+  versions?: number;
+  recoverable?: boolean;
+  damaged?: boolean;
+  done?: number;
+  available?: number;
+  required?: number;
+  total?: number;
+  size?: number;
+  files?: number;
+  photos?: number;
+  private?: boolean;
+  version?: string;
+};
+export type SyncStatus = {
+  files?: number;
+  size?: number;
+  private?: boolean;
+  photos?: number;
+  version?: string;
+  sampled?: number;
+  unavailable?: boolean;
+  used?: number | null;
+  limit?: number;
+  copies?: (Receipt & { name: string; node: string })[];
+};
+
 export type SharedHost = {
+  support?: "available" | "unsupported" | "unavailable";
+  detail?: NodeInfo;
+  copy?: Receipt;
   name: string;
   node: string;
   online: boolean;

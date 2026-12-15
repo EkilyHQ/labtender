@@ -209,6 +209,13 @@ class Library:
                     current["cachedOriginal"] = True
                 else:
                     current.setdefault("cachedParts", {}).setdefault(plate, []).append(part)
+            replicas = getattr(self.room, "replication", None)
+            if replicas:
+                for sha, saved in replicas.store.index().items():
+                    current = files.setdefault(sha, dict(sha256=sha, size=saved["size"], uses=[]))
+                    current["durable"] = current["cachedOriginal"] = True
+                    present = {p for u in current["uses"] for p in plates(u)}
+                    current["uses"].extend(dict(u) for u in saved["uses"] if u["plate"] not in present)
             ordered = sorted(files.values(), key=lambda f: f["uses"][0].get("at") or 0, reverse=True)
             return ordered, stats, partial
 
@@ -298,6 +305,15 @@ class Library:
                 if raw:
                     raw_meta = raw[0]
                     local = (raw[1], raw_meta["uses"][0]["filename"])
+            replicas = getattr(self.room, "replication", None)
+            if not local and replicas:
+                # Prefer already parsed previews, then the durable original. As
+                # with a cached original this cannot serve a third host's request.
+                saved_item = replicas.store.index().get(sha)
+                if saved_item:
+                    local = await asyncio.to_thread(replicas.store.original, sha)
+                    if local:
+                        raw_meta = dict(saved_item, slices={})
             if local:
                 raw, name = local
                 if part == "download":

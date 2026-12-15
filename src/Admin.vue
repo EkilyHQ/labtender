@@ -26,6 +26,7 @@ import DeviceDiscovery from "./DeviceDiscovery.vue";
 import NodePanel from "./NodePanel.vue";
 import OptionSheet from "./OptionSheet.vue";
 import type { MappedDevice } from "./topology";
+import type { Device as LiveDevice } from "./devices";
 import AgentSetup from "./AgentSetup.vue";
 import BedSamples from "./BedSamples.vue";
 import BrandEditor from "./BrandEditor.vue";
@@ -41,7 +42,7 @@ import {
   sameIdentity,
   type TemplateRequest,
 } from "./templates";
-const props = defineProps<{ embedded?: boolean; live?: MappedDevice[] }>();
+const props = defineProps<{ embedded?: boolean; live?: LiveDevice[] }>();
 const emit = defineEmits<{ inspect: [id: string] }>();
 const network = ref<InstanceType<typeof NodePanel>>();
 const catalogOpen = ref(false);
@@ -530,6 +531,7 @@ onUnmounted(() => clearInterval(timer));
           :active="tab === 0"
           manage
           :devices="mapped"
+          :readings="live"
           :windows="windows"
           :embedded="embedded"
           @edit="editDevice"
@@ -835,7 +837,7 @@ onUnmounted(() => clearInterval(timer));
                       <p>
                         开启后，核对打印板和手动拍照可留存照片。打印到第 3
                         层，以及完成、取消或失败后约 15 秒、3 分钟和 15
-                        分钟也会自动拍照。照片仅存本机，管理员可查看和标注。关闭后保留已有照片。
+                        分钟也会自动拍照。照片默认仅存本机，管理员可查看和标注。异地加密备份需单独开启。关闭后保留已有照片和副本。
                       </p>
                       <p
                         v-if="

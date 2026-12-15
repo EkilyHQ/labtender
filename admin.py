@@ -268,8 +268,10 @@ def management(
         result = directory(private=True)
         if room is None:
             return result
-        return [row | {"sharing": room.topology()} if row.get("local") else row
-                for row in result]
+        local = {"sharing": room.topology()}
+        if room.replication:
+            local["sync"] = room.replication.local()
+        return [row | local if row.get("local") else row for row in result]
 
     @admin.post("/manage/node")
     async def edit_node(req: Request):

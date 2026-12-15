@@ -10,6 +10,7 @@ import {
 defineProps<{ summary?: boolean }>();
 type Status = {
   current: string;
+  source?: "github" | "ghfast" | "ghproxy";
   supported: boolean;
   auto: boolean;
   checked: number;
@@ -62,7 +63,16 @@ const detail = computed(() => {
 let timer: number;
 let active: AbortController | undefined;
 let disposed = false;
-async function request(action?: "check" | "configure" | "install" | "cancel") {
+async function changeSource(event: Event) {
+  const el = event.target as HTMLSelectElement;
+  const source = el.value;
+  el.value = status.value?.source || "github";
+  await request("source", source);
+}
+async function request(
+  action?: "check" | "configure" | "install" | "cancel" | "source",
+  source?: string,
+) {
   if (disposed || pending.value) return;
   clearTimeout(timer);
   active?.abort();
@@ -74,7 +84,9 @@ async function request(action?: "check" | "configure" | "install" | "cancel") {
       ? { action, version: s?.latest?.version }
       : action === "configure"
         ? { action, auto: !s?.auto }
-        : { action };
+        : action === "source"
+          ? { action, source }
+          : { action };
   try {
     const r = await fetch("/manage/software", {
       signal: current.signal,
@@ -97,9 +109,12 @@ async function request(action?: "check" | "configure" | "install" | "cancel") {
     error.value = "";
   } catch {
     if (active === current)
-      error.value = queued.value
-        ? "正在重新连接本机看板…"
-        : "未能读取更新状态，请稍后再试";
+      error.value =
+        action === "source"
+          ? "未能确认下载源变更，请稍后重试"
+          : queued.value
+            ? "正在重新连接本机看板…"
+            : "未能读取更新状态，请稍后再试";
   } finally {
     if (active === current && !disposed) {
       pending.value = false;
@@ -190,6 +205,27 @@ onBeforeUnmount(() => {
         :disabled="checking || status.phase === 'switching'"
         @click="request('configure')"
       ></button>
+    </div>
+    <div
+      v-if="!summary && status.supported && status.source"
+      class="preference source"
+    >
+      <label for="source"><strong>安装包下载源</strong></label>
+      <select
+        id="source"
+        :value="status.source"
+        @change="changeSource"
+        :disabled="checking || queued"
+        aria-describedby="scope"
+      >
+        <option value="github">GitHub 官方直连</option>
+        <option value="ghfast">GH Fast · ghfast.top</option>
+        <option value="ghproxy">GH-Proxy · gh-proxy.com</option>
+      </select>
+      <p id="scope">
+        加速源仅下载公开安装包，失败时回退到直连。版本和校验值始终从 GitHub
+        官方获取。
+      </p>
     </div>
   </section>
   <p v-else-if="!summary && error" class="problem" role="status">{{ error }}</p>
@@ -326,6 +362,30 @@ details[open] svg {
   padding-top: 14px;
   border-top: 1px solid var(--line);
   justify-content: space-between;
+}
+.source {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.source select {
+  max-width: 100%;
+  min-width: 0;
+  padding: 9px 12px;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--field-line);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.source select:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.source p {
+  flex-basis: 100%;
+  margin: 0;
 }
 .toggle {
   position: relative;

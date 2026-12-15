@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+import peer_details
 from new_jobs import read_upload
 from jobs import LIMIT
 
@@ -31,6 +32,15 @@ PREFIX = "/mesh/v1"
 OVERVIEW = "/api/v1/overview"
 TEMPLATES = "/manage/shared-templates"
 TUNNEL = "labtender.mesh"
+CALLER = "labtender.peer"
+BACKUP = "/manage/replica/manifest"
+BLOCK = re.compile(r"/manage/replica/[a-f0-9]{64}/[0-9]{1,8}")
+
+
+def replica_path(path):
+    return path == BACKUP or BLOCK.fullmatch(path) is not None
+
+
 MAX_PEERS = 12
 MAX_AGE = 25
 TOKEN = re.compile("[a-zA-Z0-9_-]{1,96}")
@@ -53,7 +63,7 @@ STAGED_PREVIEW = re.compile(r"/manage/files/staged/[a-f0-9]{64}/[1-9][0-9]{0,3}(
 def permitted(method, path):
     if method == "GET":
         return bool(READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
-                    or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES)
+                    or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES or replica_path(path))
     return bool(method == "POST" and (WRITE.fullmatch(path) or path == LOCAL_STAGE))
 
 
@@ -158,6 +168,8 @@ class Mesh:
         self.found = {}
         self.seen = {}
         self.snapshots = {}
+        self.details = {}
+        self.replication = None
         self.reachable = {}
         self.next_search = 0
         self.offset = 0
@@ -187,6 +199,7 @@ class Mesh:
         self.here, self.visible, self.last = here, visible, time.monotonic()
         if here and self.key and not self.available:
             self.snapshots.clear()
+            self.details.clear()
         for pk, link in self.links.items():
             if pk in visible and visible[pk].owner != link["owner"]:
                 self.forget(pk)
@@ -197,6 +210,7 @@ class Mesh:
     def forget(self, pk):
         self.found.pop(pk, None)
         self.snapshots.pop(pk, None)
+        self.details.pop(pk, None)
         self.reachable.pop(pk, None)
 
     def trusted(self, pk):
@@ -329,6 +343,14 @@ class Mesh:
                          openFrame=d.get("openFrame") is True)
                     for d in rows
                 ]
+            if self.replication and not peer["changed"] and not state["mismatch"]:
+                detail = self.details.get(peer["id"])
+                if detail:
+                    summary["detail"] = detail
+                if peer["id"] in self.details:
+                    summary["support"] = "available" if detail else (
+                        "unsupported" if detail is None else "unavailable")
+                summary["copy"] = self.replication.receipt(peer["id"])
             peers.append(summary)
         return dict(ready=state["ready"], enabled=state["enabled"],
                     mismatch=state["mismatch"], peers=peers)
@@ -371,6 +393,7 @@ class Mesh:
         if not key:
             self.found.clear()
             self.snapshots.clear()
+            self.details.clear()
             self.reachable.clear()
         elif data["action"] == "remove":
             self.forget(pk)
@@ -444,6 +467,7 @@ class Mesh:
         headers.append((b"content-length", str(len(raw)).encode()))
         inner = dict(scope, path=path, raw_path=path.encode(), headers=headers)
         inner[TUNNEL] = valid
+        inner[CALLER] = peer.id
         unread = True
 
         async def replay():
@@ -556,6 +580,7 @@ class Mesh:
                             if res.status_code == 403:
                                 # Explicit revocation is different from a link outage.
                                 self.snapshots.pop(pk, None)
+                                self.details.pop(pk, None)
                                 if pk in self.found:
                                     self.found[pk]["accepts"] = False
                         return
@@ -564,7 +589,16 @@ class Mesh:
                         if len(buf) + len(chunk) > 2 * 1024**2:
                             return
                         buf.extend(chunk)
-            rows = json.loads(buf)["devices"]
+            payload = json.loads(buf)
+            rows = payload["devices"]
+            details = None
+            if "host" in payload:
+                try:
+                    details = peer_details.project(payload["host"], link["node"])
+                except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
+                    # Keep receiving device rows even if this host's optional
+                    # resource data is corrupt or newer than our protocol.
+                    details = False
             if not isinstance(rows, list) or len(rows) > 256:
                 return
             ids = set()
@@ -579,6 +613,7 @@ class Mesh:
                     and self.visible.get(pk) == peer):
                 self.reachable[pk] = time.monotonic()
                 self.snapshots[pk] = rows
+                self.details[pk] = details
                 return True
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError):
             return
@@ -633,7 +668,7 @@ class Mesh:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def forward(self, node, path, req):
-        if not permitted(req.method, path) or not NODE.fullmatch(node):
+        if replica_path(path) or not permitted(req.method, path) or not NODE.fullmatch(node):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
         if not pk or not self.connected(pk):

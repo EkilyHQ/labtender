@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReplicaStatus from "./ReplicaStatus.vue";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
@@ -18,68 +19,24 @@ import MeshPanel from "./MeshPanel.vue";
 import OptionSheet from "./OptionSheet.vue";
 import NetworkIcon from "./NetworkIcon.vue";
 import { scopedId } from "./mesh";
+import { active, status, type Device } from "./devices";
 import {
   deviceStatus,
   peerStatus,
   type Host,
-  type Sharing,
+  type NodeInfo,
   type MappedDevice,
 } from "./topology";
 const props = defineProps<{
   active: boolean;
   manage?: boolean;
   devices?: MappedDevice[];
+  readings?: Device[];
   windows?: boolean;
   embedded?: boolean;
 }>();
 const emit = defineEmits<{ edit: [id: string]; inspect: [id: string] }>();
 
-type NodeInfo = {
-  nodeId: string;
-  name: string;
-  locationName: string;
-  studioName: string;
-  role: string;
-  local: boolean;
-  online: boolean;
-  updated: number;
-  version: string;
-  revision?: string;
-  hardware: {
-    model: string | null;
-    os: string | null;
-    arch: string | null;
-    cores: number | null;
-  };
-  system: {
-    uptime: number;
-    cpu: number;
-    temperature: number | null;
-    ram: number;
-    memoryUsedMB: number;
-    memoryAvailableMB: number;
-    memoryMB: number;
-    disk: number;
-    diskUsedGB: number;
-    diskFreeGB: number;
-    diskGB: number;
-  };
-  devices: {
-    configured: number;
-    online: number;
-    offline: number;
-    issues: number;
-    disabled: number;
-  };
-  sharing?: Sharing;
-  tailscale: string | null;
-  network?: {
-    hostname: string;
-    lan: string[];
-    tailscale: string[];
-    dashboardUrl?: string;
-  };
-};
 const rows = ref<NodeInfo[]>([]),
   selected = ref(""),
   failed = ref(false),
@@ -92,6 +49,13 @@ const ready = computed(() =>
     ? direct.value.ready && !direct.value.mismatch
     : local.value?.tailscale === "Running",
 );
+function platform(n?: NodeInfo): Host["platform"] {
+  const info = n?.hardware;
+  if (/raspberry pi/i.test(info?.model || info?.os || "")) return "pi";
+  if (!n || (n.local && props.windows) || /windows/i.test(info?.os || ""))
+    return "pc";
+  return "server";
+}
 const hosts = computed<Host[]>(() => {
   const ordered = [...rows.value].sort(
     (a, b) => Number(b.local) - Number(a.local),
@@ -101,11 +65,7 @@ const hosts = computed<Host[]>(() => {
     name: n.name,
     local: n.local,
     online: n.online,
-    platform: /raspberry pi/i.test(n.hardware.model || n.hardware.os || "")
-      ? "pi"
-      : (n.local && props.windows) || /windows/i.test(n.hardware.os || "")
-        ? "pc"
-        : "server",
+    platform: platform(n),
     location: n.locationName,
     address: n.network?.lan[0],
     hostname: n.network?.hostname,
@@ -119,13 +79,19 @@ const hosts = computed<Host[]>(() => {
     )
       continue;
     const connected = ready.value && peer.connected && !peer.changed;
+    const detail =
+      !peer.changed &&
+      !direct.value?.mismatch &&
+      peer.detail?.nodeId === peer.node
+        ? peer.detail
+        : undefined;
     result.push({
       id: peer.node,
       name: peer.name,
       local: false,
-      platform: "pc",
+      platform: platform(detail),
       online: connected,
-      location: "共享主机",
+      location: detail?.locationName || "共享主机",
       state: peerStatus(peer, !!direct.value?.mismatch, ready.value),
       devices:
         peer.changed || direct.value?.mismatch
@@ -141,9 +107,6 @@ const hosts = computed<Host[]>(() => {
 const via = computed(
   () => !!local.value && (ready.value || !!direct.value?.peers.length),
 );
-const current = computed(() =>
-  rows.value.find((n) => n.nodeId === selected.value),
-);
 const host = computed(() => hosts.value.find((h) => h.id === selected.value));
 const deviceId = ref("");
 const leaf = computed(() =>
@@ -152,6 +115,33 @@ const leaf = computed(() =>
 const remote = computed(() =>
   direct.value?.peers.find((p) => p.node === host.value?.id),
 );
+const identityChanged = computed(
+  () => remote.value?.changed || direct.value?.mismatch,
+);
+const current = computed<NodeInfo | undefined>(() => {
+  const row = rows.value.find((n) => n.nodeId === selected.value);
+  if (row) return row;
+  const peer = remote.value;
+  if (
+    !peer?.detail ||
+    identityChanged.value ||
+    peer.detail.nodeId !== selected.value
+  )
+    return;
+  return { ...peer.detail, local: false, online: !!host.value?.online };
+});
+const updateState = computed(() => {
+  const s = current.value?.software;
+  if (!s) return "";
+  if (!s.supported) return "未启用更新服务";
+  if (s.phase === "checking") return "检查中";
+  if (s.phase === "waiting") return "等待空闲";
+  if (s.phase === "preparing") return "准备更新";
+  if (s.phase === "switching") return "正在切换版本";
+  if (s.failed) return "检查或更新未完成";
+  if (s.latest) return "可更新至 v" + s.latest;
+  return s.checked ? "已是最新版本" : "尚未检查";
+});
 const draft =
   ref<Pick<NodeInfo, "nodeId" | "revision" | "name" | "locationName">>();
 const warning = ref(""),
@@ -269,6 +259,19 @@ function openLocal() {
   if (local.value) choose(local.value.nodeId);
 }
 defineExpose({ openLocal, localName: computed(() => local.value?.name) });
+function deviceActivity(owner: Host, d: MappedDevice) {
+  // Use the dashboard's existing telemetry. Never match two hosts by printer name.
+  if (owner.online && d.enabled !== false && d.online) {
+    const id = owner.local ? d.id : scopedId(owner.id, d.id);
+    const live = props.readings?.find((row) => row.id === id);
+    if (live?.online && live.state) {
+      return active(live) && live.progress != null
+        ? status(live) + " · " + live.progress + "%"
+        : status(live);
+    }
+  }
+  return deviceStatus(d, owner.online);
+}
 function openDevice(owner: string, d: MappedDevice) {
   if (props.manage && !d.displayOnly && local.value?.nodeId === owner) {
     emit("edit", d.id);
@@ -382,7 +385,7 @@ async function save() {
           <div class="identity">
             <h2>{{ leaf.name }}</h2>
             <div class="sub">
-              {{ host.name }} · {{ deviceStatus(leaf, host.online) }}
+              {{ host.name }} · {{ deviceActivity(host, leaf) }}
             </div>
           </div>
         </div>
@@ -404,13 +407,16 @@ async function save() {
         <div class="glyph"><Server /></div>
         <div class="identity">
           <div class="row">
-            <h2>{{ current.name }}</h2>
+            <h2>{{ remote?.name || current.name }}</h2>
             <span class="state" :class="{ stale: failed || !current.online }">{{
               failed ? "连接中断" : current.online ? "在线" : "离线"
             }}</span>
           </div>
           <div class="sub">
             {{ current.studioName }}　/　{{ current.locationName }}
+            <template v-if="remote && current.name !== remote.name">
+              · {{ current.name }}</template
+            >
           </div>
         </div>
         <button v-if="editable && !draft" class="edit" @click="edit">
@@ -465,8 +471,9 @@ async function save() {
         ><span>运行 {{ duration(current.system.uptime) }}</span>
         <span>最近上报 {{ fmt.format(current.updated * 1000) }}</span>
       </div>
-      <MeshPanel v-if="manage && current.local" @changed="load" />
-      <SoftwareUpdate v-if="manage && current.local" />
+      <p v-if="remote && !current.online && !failed" class="offline-note">
+        主机离线，资源和设备数据来自上次上报。
+      </p>
       <div class="resources">
         <div v-for="r in resources" :key="r.label">
           <div class="row">
@@ -479,6 +486,14 @@ async function save() {
           </div>
         </div>
       </div>
+      <ReplicaStatus
+        v-if="current.sync || remote?.copy"
+        :local="current.local"
+        :name="remote?.name || current.name"
+        :data="current.sync"
+        :incoming="remote?.copy"
+        :stale="failed"
+      />
       <div class="facts">
         <div>
           <h3><MonitorCog />主机信息</h3>
@@ -501,7 +516,7 @@ async function save() {
           </dl>
         </div>
         <div>
-          <h3><Network />网络连接</h3>
+          <h3><Network />{{ current.local ? "网络连接" : "连接与更新" }}</h3>
           <dl>
             <dt>Tailscale</dt>
             <dd>
@@ -515,6 +530,24 @@ async function save() {
                       : current.tailscale || "未获取"
               }}
             </dd>
+            <template v-if="!current.local && current.software">
+              <dt>程序更新</dt>
+              <dd>{{ updateState }}</dd>
+              <dt>更新方式</dt>
+              <dd>
+                {{
+                  current.software.supported
+                    ? current.software.auto
+                      ? "空闲时自动更新"
+                      : "仅提醒"
+                    : "未启用"
+                }}
+              </dd>
+              <template v-if="current.software.checked">
+                <dt>上次检查</dt>
+                <dd>{{ fmt.format(current.software.checked * 1000) }}</dd>
+              </template>
+            </template>
             <template v-if="manage && current.local && current.network">
               <dt>主机名</dt>
               <dd>{{ current.network.hostname }}</dd>
@@ -552,6 +585,31 @@ async function save() {
             {{ key }}<b>{{ value }}</b>
           </div>
         </div>
+        <div v-if="host" class="device-rows">
+          <p v-if="remote && !remote.devices" class="note">
+            尚未收到设备清单。
+          </p>
+          <p v-else-if="remote && !host.devices.length" class="note">
+            {{ host.online ? "暂无共享设备" : "上次收到的设备清单为空" }}
+          </p>
+          <button
+            v-for="d in host.devices"
+            :key="d.id"
+            class="peer-device"
+            @click="openDevice(host.id, d)"
+          >
+            <NetworkIcon :device="d" />{{ d.name
+            }}<span class="push">{{ deviceActivity(host, d) }}</span
+            ><ChevronRight />
+          </button>
+        </div>
+      </div>
+      <button v-if="remote && manage" class="edit manage" @click="openLocal">
+        管理本机共享<ChevronRight />
+      </button>
+      <div v-if="manage && current.local" class="controls">
+        <MeshPanel @changed="load" />
+        <SoftwareUpdate />
       </div>
     </div>
     <div class="details" v-else-if="host && remote">
@@ -563,17 +621,31 @@ async function save() {
         </div>
         <span class="sub">仅查看</span>
       </div>
-      <p class="note">
-        {{
-          remote.changed || direct?.mismatch
-            ? "连接身份已变化，请在本机核对配对信息。"
-            : !remote.devices
-              ? "尚未收到设备清单。"
-              : !host.online
-                ? "连接中断，以下为上次收到的设备。"
-                : "设备配置由这台主机管理。"
-        }}
+      <p v-if="identityChanged" class="offline-note">
+        连接身份已变化，请在本机核对配对信息。
       </p>
+      <template v-else>
+        <p v-if="!host.online" class="offline-note">
+          {{ remote.online ? host.state : "主机离线" }}，{{
+            remote.devices ? "以下为上次收到的设备。" : "尚未收到设备清单。"
+          }}
+        </p>
+        <p v-else-if="!remote.devices" class="note">尚未收到设备清单。</p>
+        <p v-if="remote.support === 'unsupported'" class="note">
+          对方版本暂不支持主机详情和数据同步，请在对方主机上升级 Labtender。
+        </p>
+        <p v-else-if="remote.support === 'unavailable'" class="note">
+          主机详情暂时无法读取。
+        </p>
+        <p v-else-if="host.online" class="note">正在等待主机上报详情。</p>
+        <ReplicaStatus
+          v-if="remote.copy?.recoverable || remote.copy?.damaged"
+          :local="false"
+          :incoming="remote.copy"
+          :name="remote.name"
+          :stale="failed"
+        />
+      </template>
       <button
         v-for="d in host.devices"
         :key="d.id"
@@ -582,10 +654,12 @@ async function save() {
       >
         <NetworkIcon :device="d" />{{ d.name }}
         <span class="push">{{
-          deviceStatus(d, host.online)
+          deviceActivity(host, d)
         }}</span><ChevronRight />
       </button>
-      <p v-if="remote.devices?.length === 0" class="note">暂无共享设备</p>
+      <p v-if="!identityChanged && remote.devices?.length === 0" class="note">
+        {{ host.online ? "暂无共享设备" : "上次收到的设备清单为空" }}
+      </p>
       <button v-if="manage" class="edit manage" @click="openLocal">
         管理本机共享<ChevronRight />
       </button>
@@ -643,6 +717,19 @@ svg {
 }
 .peer-device span {
   white-space: nowrap;
+}
+.offline-note {
+  background: var(--amber);
+  color: var(--alert);
+  font-size: 13px;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.device-rows {
+  margin-top: 12px;
+}
+.controls {
+  margin-top: 22px;
 }
 .manage {
   margin-top: 24px;
@@ -901,9 +988,16 @@ dd {
   }
 }
 @media (prefers-reduced-motion: no-preference) {
+  /* The sheet already slides in. Moving its full-width contents a second
+     time creates a transient horizontal scroll area on narrow screens. */
   .details,
   form {
-    animation: reveal-panel 0.22s ease-out;
+    animation: reveal-host 0.18s ease-out;
+  }
+  @keyframes reveal-host {
+    from {
+      opacity: 0.35;
+    }
   }
 }
 </style>

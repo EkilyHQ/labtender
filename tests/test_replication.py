@@ -1,0 +1,493 @@
+"""Two in-process paired hosts. No printer, cloud, camera or real queue is used."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import io
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+from cryptography.exceptions import InvalidTag
+from fastapi import FastAPI, Request
+
+from admin import persist
+from device_templates import BUILTINS, normalize
+import jobs
+from test_new_jobs import sliced
+from test_shared_files import PNG
+from bed_check import Photos
+import mesh
+import nodes
+import peer_details
+from print_history import History
+from replica_data import CHUNK, HISTORY, KEY_FILE, PHOTOS, Snapshot, sha, stats
+from replica_recover import protect, restore
+from replica_store import Store, stored_spec, retention, DAY
+import replication
+import test_mesh as fixtures
+from test_reprint import archive
+
+
+def project(host, request):
+    sync = host.room.replication
+    source = host.local | dict(locationId="1"*32, studioId="2"*32, name="Test host",
+                               locationName="Test lab", revision="3"*32)
+    system = {k: 17 for k in peer_details.METRICS}
+    sample = dict(devices=[], system=system, timestamp=1770000000)
+    row = nodes.describe(source, dict(devices=[]), sample, nodes.hardware(True), "0.23.0",
+                         {}, "Running", demo=True, private=True, online=True)
+    update = dict(checked=1700000000, latest=dict(version="0.24.1", notes="NOT SHARED"),
+                  auto=False, supported=True, phase="available", failed=False, error="")
+    return peer_details.profile(row, update, sync.own, sync.receipt(request.scope[mesh.CALLER]))
+
+
+def mount(host, folder):
+    host.dashboard = FastAPI()
+    host.capable = True
+    host.mode = "normal"
+    @host.dashboard.get(mesh.OVERVIEW)
+    async def overview(request: Request):
+        result = {"devices": []}
+        if host.capable:
+            result["host"] = project(host, request)
+            if host.mode == "bad":
+                result["host"]["nodeId"] = "e"*32
+        return result
+
+    config = dict(devices=[dict(id="test", serial="not-a-real-serial", code="sensitive",
+                                bed_photo_opt_in="epoch-1")], templates={},
+                  templateSubscriptions={"studio-" + "e"*32: dict(url="https://example.com/private.json")})
+    persist(folder / "config.json", config)
+    persist(folder / "node.json", host.local)
+    persist(folder / "materials.json", [{"id": "spool", "name": "PLA Basic", "remaining": 75}])
+    flags = SimpleNamespace(switching=False, data={"scheduled": None}, lease=None, activity=lambda: "")
+    sync = replication.Replication(host.room, folder, host.db, flags, config)
+    sync.install(host.admin)
+    return sync
+
+
+class Hardware(unittest.TestCase):
+    def test_windows_model_handles_family_or_product_without_serial(self):
+        reg = MagicMock()
+        fields = {"SystemProductName": "Model 02", "SystemFamily": "ThinkPad"}
+        def lookup(key, field):
+            if field not in fields:
+                raise FileNotFoundError()
+            return fields[field], 1
+        reg.QueryValueEx.side_effect = lookup
+        with (patch.dict("sys.modules", winreg=reg),
+              patch.object(nodes, "os", SimpleNamespace(name="nt", cpu_count=lambda: 8)),
+              patch("nodes.platform.win32_ver", return_value=("11", "10.0.22631", "", ""))):
+            profile = nodes.hardware(False)
+            self.assertEqual(profile["os"], "Windows 11 (10.0.22631)")
+            self.assertEqual(profile["model"], "ThinkPad · Model 02")
+            self.assertEqual({call.args[1] for call in reg.QueryValueEx.mock_calls}, set(fields))
+            del fields["SystemFamily"]
+            self.assertEqual(nodes.hardware(False)["model"], "Model 02")
+            fields.clear()
+            self.assertIsNone(nodes.hardware(False)["model"])
+
+
+class Replicas(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.one, self.two = self.temp / "desk", self.temp / "pi"
+        for path in [self.one, self.two]:
+            path.mkdir()
+        with patch.object(fixtures, "History", side_effect=lambda path: History(path.with_name(HISTORY))):
+            self.a = fixtures.Host(self.one, fixtures.A, "a")
+            self.b = fixtures.Host(self.two, fixtures.B, "b")
+        for host in [self.a, self.b]:
+            self.addCleanup(host.db.db.close)
+        self.a.connect(self.b)
+        self.b.connect(self.a)
+        self.left, self.right = self.a.room, self.b.room
+        self.receiver = mount(self.a, self.one)
+        self.sender = mount(self.b, self.two)
+        self.store = self.receiver.store
+        self.node = self.b.local["nodeId"]
+        self.pk = fixtures.B.id
+        self.payload = archive()
+        self.b.db.edit_queue("test", 0, add=dict(plate=self.payload.info["plate"],
+                             record=None, task="new"), upload=self.payload)
+        self.b.db.db.execute("INSERT INTO file_folders VALUES(2,0,'samples')")
+        self.b.db.db.execute("INSERT INTO file_placements VALUES(?,2)", (self.payload.info["sha256"],))
+        self.b.db.db.commit()
+        await self.sender.scan()
+        await self.receiver.scan()
+        await fixtures.MeshTests.pair(self)
+
+    async def rescan(self):
+        await self.sender.scan()
+        self.assertIsNotNone(self.sender.snapshot)
+        self.assertTrue(await self.left.pull(self.pk))
+        await self.receiver.sync(self.pk)
+
+    async def test_signed_isolated_metadata_and_on_disk_recovery_no_handoff(self):
+        await self.receiver.tick()
+        report = self.receiver.receipt(self.pk)
+        self.assertEqual(report["phase"], "current")
+        self.assertTrue(report["recoverable"])
+        self.assertTrue(await self.right.pull(fixtures.A.id))
+        self.assertTrue(self.sender.local()["copies"][0]["recoverable"])
+        async with self.a.browser() as client:
+            node = (await client.get("/manage/nodes")).json()[0]
+            detail = node["sharing"]["peers"][0]["detail"]
+            self.assertEqual(detail["system"]["cpu"], 17)
+            self.assertEqual(detail["hardware"]["arch"], "aarch64")
+            self.assertEqual(detail["software"]["latest"], "0.24.1")
+            self.assertEqual(detail["devices"]["configured"], 0)
+            self.assertNotIn("NOT SHARED", str(node))
+            self.assertNotIn("network", detail)
+            for url in (mesh.BACKUP, self.b.base + mesh.BACKUP):
+                self.assertIn((await client.get(url)).status_code, [403, 404])
+        async with self.b.raw() as client:
+            self.assertEqual((await client.get(mesh.PREFIX + mesh.BACKUP)).status_code, 403)
+        for file in self.store.objects.iterdir():
+            data = file.read_bytes()
+            for secret in (b"sensitive", b"not-a-real-serial", b"private.json"):
+                self.assertNotIn(secret, data)
+        self.left.update(fixtures.A, {})
+        self.assertEqual(self.receiver.receipt(self.pk)["phase"], "offline")
+        store = Store(self.store.root)
+        store.refresh()
+        self.assertTrue(store.copies[replication.identity(self.left.links[self.pk])]["recoverable"])
+        restored = self.temp / "standalone"
+        restore(store, store.manifest_paths()[0], restored)
+        with self.assertRaises(ValueError):
+            restore(store, store.manifest_paths()[0], restored)
+        self.assertFalse((restored / "config.json").exists())
+        self.assertFalse((restored / "mesh.json").exists())
+        self.assertEqual(json.loads((restored / "materials.json").read_bytes())[0]["remaining"], 75)
+        self.assertIn("official", json.loads((restored / "templates.json").read_bytes()))
+        recovered = History(restored / HISTORY)
+        self.addCleanup(recovered.connection().close)
+        self.assertEqual(recovered.print_queues(["test"]), {})
+        self.assertEqual(recovered.db.execute("SELECT count(*) FROM prints").fetchone()[0], 1)
+        self.assertEqual(recovered.db.execute("SELECT folder FROM file_placements").fetchone()[0], 2)
+        queue = json.loads((restored / "queue-review/records.json").read_bytes())
+        self.assertEqual(len(queue["pending"]["print_queues"]), 1)
+        file = next((restored / "queue-review").glob("*.3mf"))
+        self.assertEqual(sha(file.read_bytes()), self.payload.info["sha256"])
+        self.assertEqual(self.b.db.print_queues(["test"])["test"]["revision"], 1)
+        self.a.printer.client.publish.assert_not_called()
+        self.b.printer.client.publish.assert_not_called()
+
+    async def test_versions_dedupe_and_offline_library_survive_revocation(self):
+        await self.receiver.tick()
+        before = self.store.manifest_paths()[0]
+        base = self.store.usage()
+        with patch.object(self.left, "file_request", wraps=self.left.file_request) as transport:
+            await self.receiver.sync(self.pk)
+            self.assertEqual(transport.await_count, 1)
+        self.assertEqual(self.store.usage(), base)
+        self.assertEqual(self.store.manifest_paths(), [before])
+        self.b.db.edit_queue("test", 1, entry=1)
+        await self.rescan()
+        self.assertEqual(len(self.store.manifest_paths()), 2)
+        self.assertTrue(before.exists())
+        restore(self.store, before, self.temp / "previous")
+        self.assertTrue(list((self.temp / "previous/queue-review").glob("*.3mf")))
+        self.left.change(fixtures.choice(self.left.status()["peers"][0], "remove"))
+        self.receiver.store = Store(self.store.root)
+        self.receiver.store.refresh()
+        files, _, _ = await self.left.files.merged([])
+        self.assertTrue(files and all(f["durable"] for f in files))
+        item = files[0]
+        key = item["sha256"]
+        url = f'/manage/files/library/{key}/{item["uses"][0]["plate"]}/download'
+        for _ in range(2):
+            async with self.a.browser() as client:
+                self.assertEqual(sha((await client.get(url)).content), key)
+        self.assertEqual(self.left.topology()["peers"], [])
+        with patch.object(self.a.db, "original", return_value=None):
+            self.assertIsNone(await self.left.files.local(key, owned=True))
+
+    async def test_durable_offline_previews_reuse_cache_without_lending_another_host_our_copy(self):
+        raw = sliced(extra={"Metadata/plate_2.png": PNG})
+        content = jobs.Archive(io.BytesIO(raw), "copy.gcode.3mf", 2)
+        self.b.db.edit_queue("test", 1, add=dict(plate=2, record=None, task="retained"), upload=content)
+        await self.rescan()
+        key = sha(raw)
+        self.left.update(fixtures.A, {})
+        files, _, _ = await self.left.files.merged([])
+        item, = [f for f in files if f["sha256"] == key]
+        self.assertTrue(item["uses"][0]["device"].startswith("@" + self.node + ":"))
+        self.assertTrue(item["durable"])
+        url = f"/manage/files/library/{key}/2"
+        async with self.a.browser() as one:
+            self.assertEqual((await one.get(url)).json()["sha256"], key)
+            self.assertEqual((await one.get(url+"/cover")).content, PNG)
+            self.assertIn(b"G1 X1", (await one.get(url+"/paths")).content)
+        # A different browser can reuse the preview, even without rereading the durable object.
+        with patch.object(self.store, "original", side_effect=AssertionError("unexpected disk parse")):
+            async with self.a.browser() as two:
+                self.assertEqual((await two.get(url+"/cover")).content, PNG)
+                self.assertIn(b"G1 X1", (await two.get(url+"/paths")).content)
+        self.assertIsNone(await self.left.files.local(key, owned=True))
+        self.assertNotIn(key, self.receiver.capture().spec["slices"])
+        with self.left.files.cache.connection() as db:
+            db.execute("DELETE FROM copies")
+        self.assertEqual(self.store.original(key)[0], raw)
+        async with self.a.browser() as third:
+            self.assertEqual((await third.get(url+"/download")).content, raw)
+        self.a.printer.client.publish.assert_not_called()
+
+    async def test_deleted_original_has_a_full_week_even_during_heavy_churn(self):
+        with self.b.db.db as db:
+            extra = b"prior-only"
+            db.execute("INSERT INTO slice_files VALUES (?,?)", (sha(extra), extra))
+        await self.rescan()
+        before, = self.store.manifest_paths()
+        os.utime(before, (time.time() - 30 * DAY,) * 2)
+        with self.b.db.db as db:
+            db.execute("DELETE FROM slice_files WHERE sha=?", (sha(extra),))
+        await self.rescan()
+        for i in range(4):
+            persist(self.two / "materials.json", [{"id": str(i)}])
+            await self.rescan()
+        hold = before.with_suffix(".hold")
+        self.assertTrue(hold.exists())
+        restore(self.store, before, self.temp / "rollback")
+        self.assertTrue(self.store.blob(sha(extra)).is_file())
+        os.utime(hold, (time.time() - 8 * DAY,) * 2)
+        persist(self.two / "materials.json", [])
+        await self.rescan()
+        self.assertFalse(before.exists())
+        self.assertFalse(hold.exists())
+        self.assertFalse(self.store.blob(sha(extra)).exists())
+
+    async def test_unchanged_manifest_no_rewrite_and_version_retention(self):
+        await self.receiver.tick()
+        before = self.store.manifest_paths()[0]
+        with patch.object(self.store, "prepare", side_effect=AssertionError("rewrote snapshot")):
+            await self.receiver.sync(self.pk)
+            self.assertEqual(self.receiver.receipt(self.pk)["phase"], "current")
+        self.assertEqual(self.store.manifest_paths(), [before])
+        for i in range(5):
+            persist(self.two / "materials.json", [{"id": str(i)}])
+            await self.rescan()
+        self.assertLessEqual(len(self.store.manifest_paths()), 4)
+        self.assertGreaterEqual(len(self.store.manifest_paths()), 3)
+        for path in self.store.manifest_paths():
+            self.store.inspect(stored_spec(path), force=True)
+        snapshots = []
+        now = int(time.time()/DAY)*DAY + 60
+        for minutes in (1, 2, 3, 4, DAY+5, DAY+6, 8*DAY+7):
+            path = self.temp / str(minutes)
+            path.touch()
+            os.utime(path, (now-minutes, now-minutes))
+            snapshots.append(path)
+        with patch("replica_store.time.time", return_value=now):
+            self.assertEqual(set(retention(snapshots)), {snapshots[i] for i in (3,5,6)})
+
+    async def test_template_kit_can_be_imported_and_raw_credentials_are_not_mirrored(self):
+        cfg = json.loads((self.two / "config.json").read_bytes())
+        key = "custom-" + "d"*32
+        template = BUILTINS["bambu-a1"] | dict(name="Studio model")
+        cfg["templates"][key] = template
+        cfg["publishedTemplates"] = dict(revision=3, templates={"item-one":template})
+        persist(self.two / "config.json", cfg)
+        await self.rescan()
+        target = self.temp / "template-only"
+        restore(self.store, self.store.manifest_paths()[0], target)
+        portable = target / "templates" / (key+".json")
+        self.assertEqual(normalize(json.loads(portable.read_bytes())), normalize(template))
+        kit = json.loads((target / "templates.json").read_bytes())
+        self.assertEqual(kit["published"]["revision"], 3)
+        self.assertNotIn("private.json", str(kit))
+        cfg["templates"][key]["code"] = "sensitive"
+        persist(self.two / "config.json", cfg)
+        with self.assertRaises(ValueError):
+            self.sender.capture()
+
+    async def test_pending_update_does_not_abort_an_active_copy(self):
+        fetch = self.left.file_request
+        async def schedule(pk, path, *args):
+            self.assertTrue(self.receiver.transferring)
+            self.receiver.updates.data["scheduled"] = "manual"
+            return await fetch(pk, path, *args)
+        with patch.object(self.left, "file_request", side_effect=schedule):
+            await self.receiver.tick()
+        self.assertTrue(self.receiver.receipt(self.pk)["recoverable"])
+        self.assertFalse(self.receiver.transferring)
+        self.receiver.next_pull.clear()
+        with patch.object(self.receiver, "sync") as pull:
+            await self.receiver.tick()
+            pull.assert_not_awaited()
+
+    async def test_scheduled_update_waiting_on_long_print_keeps_replication_active(self):
+        self.receiver.updates.data["scheduled"] = "auto"
+        self.receiver.updates.activity = lambda: "有正在打印的任务"
+        await self.receiver.tick()
+        self.assertTrue(self.receiver.receipt(self.pk)["recoverable"])
+        self.receiver.updates.lease = "test"
+        self.assertTrue(self.receiver.blocked())
+        self.receiver.updates.lease = None
+        self.receiver.updates.activity = lambda: ""
+        self.assertTrue(self.receiver.blocked())
+        self.a.printer.client.publish.assert_not_called()
+
+    async def test_bad_logical_documents_are_not_promoted(self):
+        await self.receiver.tick()
+        prior, = self.store.manifest_paths()
+        snapshot = self.sender.snapshot
+        owner = replication.identity(self.left.links[self.pk])[1]
+        for part in ("history", "materials"):
+            spec = stored_spec(prior)
+            key = spec["documents"][part]
+            doc = json.loads(snapshot.payloads[key])
+            if part == "history":
+                doc["print_files"].append([999999, spec["slices"][0]])
+            else:
+                doc.append({"name": "missing ID"})
+            data = json.dumps(doc).encode()
+            digest = sha(data)
+            spec["documents"][part] = digest
+            del spec["sizes"][key]
+            spec["sizes"][digest] = len(data)
+            self.store.prepare(spec, owner)
+            self.store.append(digest, len(data), 0, data)
+            with self.assertRaises(ValueError):
+                self.store.commit(spec, owner)
+            self.assertEqual(self.store.manifest_paths(), [prior])
+        restore(self.store, prior, self.temp / "undamaged")
+
+    async def test_low_capacity_prevents_repair_but_never_gives_a_false_receipt(self):
+        await self.receiver.tick()
+        original = self.store.blob(self.sender.snapshot.spec["documents"]["materials"])
+        original.write_bytes(b"!" * original.stat().st_size)
+        with patch("replica_store.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            await self.receiver.sync(self.pk)
+        item = self.receiver.receipt(self.pk)
+        self.assertEqual(item["phase"], "space")
+        self.assertTrue(item["damaged"])
+        self.assertFalse(item["recoverable"])
+        await self.receiver.sync(self.pk)
+        self.assertTrue(self.receiver.receipt(self.pk)["recoverable"])
+        self.left.reachable.clear()
+        original.write_bytes(b"!" * original.stat().st_size)
+        self.receiver.next_verify = 0
+        await self.receiver.tick()
+        report = self.receiver.receipt(self.pk)
+        self.assertEqual(report["phase"], "offline")
+        self.assertFalse(report["recoverable"])
+
+    async def test_interrupted_resume_with_no_partial_recovery_point(self):
+        data = os.urandom(CHUNK * 2 + 15)
+        digest = sha(data)
+        with self.b.db.db as db:
+            db.execute("INSERT INTO slice_files VALUES(?,?)", (digest, data))
+        original = self.left.file_request
+        async def fail(pk, path, *args):
+            if path.endswith(f"/{digest}/{CHUNK}"):
+                self.left.reachable.clear()
+                raise ConnectionError()
+            return await original(pk, path, *args)
+        with patch.object(self.left, "file_request", side_effect=fail):
+            await self.rescan()
+        self.assertFalse(self.store.manifest_paths())
+        self.assertEqual(self.store.blob(digest).with_suffix(".part").stat().st_size, CHUNK)
+        await self.receiver.tick()
+        await self.left.pull(self.pk)
+        with patch.object(self.left, "file_request", wraps=original) as tx:
+            await self.receiver.tick()
+            paths = [a.args[1] for a in tx.await_args_list]
+            self.assertTrue(any(p.endswith(f"/{digest}/{CHUNK}") for p in paths))
+            self.assertFalse(any(p.endswith(f"/{digest}/0") for p in paths))
+        self.assertEqual(self.store.blob(digest).read_bytes(), data)
+        self.assertTrue(self.receiver.receipt(self.pk)["recoverable"])
+
+    async def test_corruption_capacity_and_failed_transfer_preserve_last_good(self):
+        await self.receiver.tick()
+        prior = self.store.manifest_paths()[0]
+        persist(self.two / "materials.json", [{"id": "spool", "name": "new"}])
+        await self.sender.scan()
+        await self.left.pull(self.pk)
+        with patch("replica_store.shutil.disk_usage", return_value=SimpleNamespace(free=1)):
+            await self.receiver.sync(self.pk)
+        report = self.receiver.receipt(self.pk)
+        self.assertEqual(report["phase"], "space")
+        self.assertTrue(report["recoverable"])
+        self.assertEqual(self.store.manifest_paths(), [prior])
+        self.store.limit = 400
+        await self.receiver.sync(self.pk)
+        self.assertEqual(self.receiver.receipt(self.pk)["phase"], "space")
+        self.store.limit = 10 * CHUNK
+        real = self.left.file_request
+        async def broken(pk, path, *args):
+            raw = await real(pk, path, *args)
+            return raw if path == mesh.BACKUP else b"!" + raw[1:]
+        with patch.object(self.left, "file_request", side_effect=broken):
+            await self.receiver.sync(self.pk)
+        self.assertEqual(self.receiver.receipt(self.pk)["phase"], "error")
+        self.assertEqual(self.store.manifest_paths(), [prior])
+        await self.receiver.sync(self.pk)
+        doc = self.store.blob(self.sender.snapshot.spec["documents"]["materials"])
+        doc.write_bytes(b"!" * doc.stat().st_size)
+        bad = self.store.manifest_paths()[0]
+        self.store.refresh()
+        self.assertTrue(self.receiver.receipt(self.pk)["damaged"])
+        with self.assertRaises(ValueError):
+            restore(self.store, bad, self.temp / "bad")
+        self.assertFalse((self.temp / "bad").exists())
+        restore(self.store, prior, self.temp / "good")
+        await self.receiver.sync(self.pk)
+        self.assertFalse(self.receiver.receipt(self.pk)["damaged"])
+
+    async def test_private_settings_photos_require_key_and_specific_consent_epoch(self):
+        cfg = json.loads((self.two / "config.json").read_bytes())
+        with Photos(self.two, cfg).database(create=True) as db:
+            for dev in ["test", "other"]:
+                db.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (dev, dev, 1, "manual", "camera", 1, "bed", "clear", 2, b"secret-photo"))
+        self.assertFalse((await asyncio.to_thread(Snapshot, self.two, self.node)).spec["photos"])
+        key = self.temp / "recovery.key"
+        protect(self.two, key, ["test"])
+        await self.rescan()
+        self.assertEqual(len(self.sender.snapshot.beds), 1)
+        for p in self.store.objects.iterdir():
+            self.assertNotIn(b"secret-photo", p.read_bytes())
+            self.assertNotIn(b"sensitive", p.read_bytes())
+        source = self.store.manifest_paths()[0]
+        wrong = self.temp / "wrong"
+        persist(wrong, dict(node=self.node, key="a"*128))
+        with self.assertRaises(InvalidTag):
+            restore(self.store, source, self.temp / "partial", wrong)
+        self.assertFalse((self.temp / "partial").exists())
+        output = self.temp / "out"
+        restore(self.store, source, output, key)
+        private = output / "private-review"
+        self.assertEqual(json.loads((private / "config.json").read_bytes()), cfg)
+        with Photos(private, cfg).database() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT device FROM samples")], ["test"])
+        photo = next(iter(self.sender.snapshot.beds))
+        cfg["devices"][0]["bed_photo_opt_in"] = "changed"
+        persist(self.two / "config.json", cfg)
+        with self.assertRaises(ValueError):
+            self.sender.snapshot.block(photo, 0)
+        await self.rescan()
+        self.assertEqual(self.sender.snapshot.spec["photos"], [])
+
+    async def test_legacy_partial_and_update_gate(self):
+        self.b.capable = False
+        await self.left.pull(self.pk)
+        peer = self.left.topology()["peers"][0]
+        self.assertEqual(peer["support"], "unsupported")
+        self.assertEqual(peer["devices"], [])
+        self.assertNotIn("detail", peer)
+        self.b.capable = True
+        self.b.mode = "bad"
+        self.assertTrue(await self.left.pull(self.pk))
+        self.assertEqual(self.left.topology()["peers"][0]["support"], "unavailable")
+        self.b.mode = "normal"
+        await self.left.pull(self.pk)
+        self.receiver.updates.data["scheduled"] = "manual"
+        await self.receiver.tick()
+        self.assertEqual(self.store.manifest_paths(), [])
+        self.receiver.updates.data["scheduled"] = None
+        await self.receiver.tick()
+        self.assertTrue(self.store.manifest_paths())

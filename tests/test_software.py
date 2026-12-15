@@ -15,7 +15,7 @@ from types import SimpleNamespace as Object
 import unittest
 from unittest.mock import Mock, patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 import httpx
 
 from admin import persist
@@ -72,6 +72,56 @@ class Releases(unittest.TestCase):
                     client.perform(platform, CURRENT, self.root, lambda *_: self.fail())
                 exchange.assert_called_with("failed", lease=claim["lease"])
             self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_opt_in_mirrors_only_fetch_verified_public_packages(self):
+        for platform in ("windows", "linux"):
+            url = client.asset_url(TARGET, platform)
+            for source, prefix in (("ghfast", "https://ghfast.top/"),
+                                   ("ghproxy", "https://gh-proxy.com/")):
+                claim = dict(lease="b"*64, digest=DIGEST, target=TARGET, source=source)
+                for failure in (None, OSError(), reply(DATA[::-1]), reply(DATA[:-1]), reply(DATA+b"!")):
+                    responses = [github(platform)]
+                    expected = [client.LATEST, prefix+url]
+                    if failure is not None:
+                        responses.append(failure)
+                        expected.append(url)
+                    responses.append(reply(DATA))
+                    install = Mock(side_effect=lambda path, *_: self.assertEqual(path.read_bytes(), DATA))
+                    with patch.object(client, "exchange", return_value=claim), patch.object(
+                        client, "fetch", side_effect=responses
+                    ) as fetch:
+                        client.perform(platform, CURRENT, self.root, install)
+                        install.assert_called_once()
+                        self.assertEqual([call.args[0] for call in fetch.call_args_list], expected)
+                        self.assertEqual(list(self.root.iterdir()), [])
+                # No official metadata => no mirror call at all. Neither transport
+                # is ever allowed to supply a replacement checksum.
+                for responses in ([OSError()], [github(platform), reply(DATA[::-1]), reply(DATA[::-1])]):
+                    with patch.object(client, "exchange", return_value=claim), patch.object(
+                        client, "fetch", side_effect=responses
+                    ) as fetch, self.assertRaises((OSError, ValueError)):
+                        client.perform(platform, CURRENT, self.root, lambda *_: self.fail())
+                    self.assertEqual(fetch.call_count, len(responses))
+                with patch.object(client, "fetch", side_effect=OSError) as fetch, self.assertRaises(InterruptedError):
+                    client.download(RELEASE, platform, self.root / "no-file", Mock(side_effect=[False, True]),
+                                    source=source)
+                self.assertEqual(fetch.call_count, 1)
+        with patch.object(client, "fetch") as fetch, self.assertRaises(ValueError):
+            client.download(RELEASE, "linux", self.root / "no-file", source="https://unknown.example/")
+        fetch.assert_not_called()
+
+    def test_mirror_request_does_not_receive_credentials_or_follow_foreign_redirects(self):
+        public = client.DOWNLOAD_SOURCES["ghfast"] + client.asset_url(TARGET, "linux")
+        with patch.object(client, "build_opener") as opener:
+            client.fetch(public)
+            proxy, redirect = opener.call_args.args
+            self.assertEqual(proxy.proxies, {})
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url, public)
+            self.assertEqual(request.header_items(), [("User-agent", "Labtender-Updater")])
+            for url in ("http://ghfast.top/test", "https://other.example/", "https://github.com@127.0.0.1/"):
+                with self.assertRaises(ValueError):
+                    redirect.redirect_request(request, None, 302, "", {}, url)
 
     def test_no_downgrade_no_untrusted_artifacts_or_redirects(self):
         with patch.object(client, "fetch", return_value=github("linux")):
@@ -140,6 +190,28 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
     def claim(self):
         self.subject.idle_since = time.monotonic() - 31
         return self.subject.worker(dict(action="claim"))
+
+    async def test_download_source_persists_without_scheduling_or_trusting_urls(self):
+        s = self.subject
+        self.assertEqual(s.status()["source"], "github")
+        for bad in ("https://any.example/", "other", [], None):
+            with self.assertRaises(HTTPException):
+                await s.change(dict(action="source", source=bad))
+        await s.change(dict(action="source", source="ghproxy"))
+        self.assertEqual(self.start().status()["source"], "ghproxy")
+        self.assertFalse(s.status()["auto"])
+        self.latest.assert_not_called()
+        await s.check()
+        await s.change(INSTALL)
+        with self.assertRaises(HTTPException):
+            await s.change(dict(action="source", source="ghfast"))
+        self.assertEqual(self.claim()["source"], "ghproxy")
+        await s.change(dict(action="cancel"))
+        await s.change(dict(action="source", source="github"))
+        data = json.loads(s.path.read_bytes())
+        data.pop("source")
+        persist(s.path, data)
+        self.assertEqual(self.start().status()["source"], "github")
 
     async def test_daily_by_default_auto_opt_in_and_cancel_survive_restart(self):
         s = self.subject

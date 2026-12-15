@@ -55,6 +55,28 @@ def hardware(demo):
         system = platform.freedesktop_os_release()["PRETTY_NAME"]
     except (OSError, KeyError):
         system = platform.system() or None
+    if os.name == "nt":
+        release, build, _, _ = platform.win32_ver()
+        system = ("Windows " + release).strip() + (f" ({build})" if build else "")
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+                # Many PCs report only an opaque part number as ProductName.
+                # Use the family too, without disclosing the serial or UUID.
+                parts = []
+                for field in ("SystemFamily", "SystemProductName"):
+                    try:
+                        raw = winreg.QueryValueEx(key, field)[0]
+                    except OSError:
+                        continue
+                    value = " ".join(raw.split()) if isinstance(raw, str) else ""
+                    if (value.isprintable() and value.lower() not in {
+                        "", "default string", "system product name", "to be filled by o.e.m.", "unknown"
+                    } and value not in parts):
+                        parts.append(value)
+                model = " · ".join(parts)[:160] or None
+        except (ImportError, OSError):
+            pass
     return dict(
         model=model, os=system, arch=platform.machine() or None, cores=os.cpu_count()
     )

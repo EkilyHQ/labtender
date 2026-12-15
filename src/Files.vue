@@ -387,13 +387,15 @@ function displayName(use: FileUse) {
             <span class="origin" v-if="use.device.startsWith('@')">
               {{ use.printer.split(" · ").at(-1) }} ·
               {{
-                file.cachedOriginal
-                  ? "原件已缓存"
-                  : use.kind === "cached"
-                    ? file.cachedParts?.[plate]?.includes("paths")
-                      ? "仅预览"
-                      : "仅缩略图"
-                    : "共享"
+                file.durable
+                  ? "恢复副本"
+                  : file.cachedOriginal
+                    ? "原件已缓存"
+                    : use.kind === "cached"
+                      ? file.cachedParts?.[plate]?.includes("paths")
+                        ? "仅预览"
+                        : "仅缩略图"
+                      : "共享"
               }}
             </span>
             <span

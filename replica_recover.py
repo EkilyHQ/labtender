@@ -1,0 +1,177 @@
+"""Offline operations only. No network, service switching or printer commands."""
+import argparse
+import base64
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from datetime import datetime
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESSIV
+
+from bed_check import Photos
+from print_history import History
+from replica_data import (HISTORY, KEY_FILE, NODE, SAMPLE, TABLES, encode, load_file,
+                          require, stats, unseal)
+from replica_store import SNAP, Store, atomic, location, stored_spec
+
+
+def protect(home, key_out, photos):
+    """A recovery kit must be kept separately from both data and replica storage."""
+    node = load_file(home, "node.json")["nodeId"]
+    require(NODE.fullmatch(node) and not key_out.resolve().is_relative_to(home.resolve()))
+    require(not key_out.resolve().is_relative_to(location(home).resolve()))
+    config = load_file(home, "config.json")
+    epochs = {r["id"]: r["bed_photo_opt_in"] for r in config["devices"]
+              if r.get("bed_photo_opt_in") and r["id"] in photos}
+    require(set(epochs) == set(photos))
+    old = load_file(home, KEY_FILE, {})
+    if old:
+        require(old["node"] == node)
+    secret = old["key"] if old else AESSIV.generate_key(bit_length=512).hex()
+    key = dict(node=node, key=secret)
+    with os.fdopen(os.open(key_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                          getattr(os, "O_BINARY", 0), 0o600), "wb") as out:
+        out.write(encode(key))
+        out.flush()
+        os.fsync(out.fileno())
+    atomic(home / KEY_FILE, encode(dict(**key, enabled=True, photos=epochs)))
+
+
+def private_files(store, spec, root, key_path):
+    require("sealed" in spec["documents"])
+    key = json.loads(key_path.read_bytes())
+    require(key["node"] == spec["node"])
+
+    def decrypt(purpose, digest):
+        return json.loads(unseal(key["key"], key["node"], purpose, store.read(spec, digest)))
+    private = root / "private-review"
+    private.mkdir(mode=0o700)
+    secrets = decrypt("config", spec["documents"]["sealed"])
+    require(secrets["identity"]["nodeId"] == spec["node"])
+    for name, field in (("node.json", "identity"), ("config.json", "config")):
+        atomic(private / name, encode(secrets[field]))
+    if spec["photos"]:
+        with Photos(private, secrets["config"]).database(create=True) as db:
+            for digest in spec["photos"]:
+                row = decrypt("bed", digest)
+                row[-1] = base64.b64decode(row[-1], validate=True)
+                db.execute(f"INSERT INTO samples({SAMPLE}) VALUES(?,?,?,?,?,?,?,?,?,?)", row)
+
+
+def reconstruct(store, spec, path):
+    """Rebuild known tables only. Keep all live queues and open jobs quarantined."""
+    docs = spec["documents"]
+    records = json.loads(store.read(spec, docs["history"]))
+    review = path / "queue-review"
+    review.mkdir(mode=0o700)
+    held = {k: records[k] for k in ("print_queues", "queued_uploads", "queued_file_info", "reprint_sends")}
+    opened = [row for row in records["prints"] if row[14]]
+    atomic(review / "records.json", encode(dict(columns=TABLES, pending=held, openJobs=opened)))
+    definitions = store.read(spec, docs["templates"])
+    atomic(path / "templates.json", definitions)
+    # The existing template import picker accepts one definition per file.
+    # Never construct paths from free-text model or template names.
+    local = json.loads(definitions)["local"]
+    if local:
+        portable = path / "templates"
+        portable.mkdir(mode=0o700)
+        for key, template in local.items():
+            atomic(portable / (key + ".json"), encode(template))
+    atomic(path / "materials.json", store.read(spec, docs["materials"]))
+    # Include every original in the recovery kit. Orphaned uploads must not become runnable.
+    queued = {row[4] for row in records["queued_uploads"]}
+    history = History(path / HISTORY)
+    with closing(history.connection()) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DELETE FROM folder_revision")
+        for k in spec["slices"]:
+            data = store.read(spec, k)
+            if k in queued:
+                atomic(review / (k + ".3mf"), data)
+            db.execute("INSERT INTO slice_files VALUES (?, ?)", (k, data))
+        for table in ("prints", "print_files", "file_folders", "folder_revision", "file_placements"):
+            cols = TABLES[table]
+            values = ",".join("?" for _ in cols.split(","))
+            if table == "prints":
+                for row in opened:
+                    row[5], row[8], row[14] = "UNKNOWN", row[7], 0
+            db.executemany(f"INSERT INTO {table}({cols}) VALUES ({values})", records[table])
+        require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+        require(not db.execute("PRAGMA foreign_key_check").fetchone())
+        require(db.execute("SELECT count(*) FROM print_queues").fetchone()[0] == 0)
+
+
+def restore(store, source, output, key=None):
+    require(not output.exists() and not output.is_symlink())
+    require(not output.resolve().is_relative_to(store.root.resolve()))
+    spec = stored_spec(source)
+    store.inspect(spec, force=True)
+    # Only publish a fully reconstructed directory. The running data directory
+    # and the backup are never replaced, even on an incorrect recovery key.
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".restore-") as temp:
+        root = Path(temp) / "recovered"
+        root.mkdir(mode=0o700)
+        if key:
+            private_files(store, spec, root, key)
+        reconstruct(store, spec, root)
+        require(not output.exists() and not output.is_symlink())
+        root.rename(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+    for action in ("protect", "unprotect"):
+        p = subs.add_parser(action)
+        p.add_argument("--data", type=Path, required=True)
+        if action == "protect":
+            p.add_argument("--key-out", type=Path, required=True)
+            p.add_argument("--photos", nargs="*", default=[], metavar="DEVICE_ID")
+    for action in ("list", "verify", "restore"):
+        p = subs.add_parser(action)
+        p.add_argument("--store", type=Path, required=True)
+        if action != "list":
+            p.add_argument("--snapshot", required=True)
+        if action == "restore":
+            p.add_argument("--output", required=True, type=Path)
+            p.add_argument("--key", type=Path)
+    args = parser.parse_args()
+    if args.command == "protect":
+        protect(args.data, args.key_out, args.photos)
+        print("已开启加密配置备份。请在其他介质上妥善保管恢复密钥。")
+    elif args.command == "unprotect":
+        key = load_file(args.data, KEY_FILE)
+        atomic(args.data / KEY_FILE, encode(dict(key, enabled=False, photos={})))
+        print("已关闭后续加密备份，旧副本按原保留策略处理。")
+    else:
+        store = Store(args.store)
+        require(store.versions.is_dir())
+        if args.command == "list":
+            for path in store.manifest_paths():
+                try:
+                    spec = stored_spec(path)
+                    print(path.name, datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
+                          json.dumps(stats(spec)))
+                except (OSError, ValueError, TypeError, RecursionError):
+                    print(path.name, "清单损坏")
+            return
+        require(SNAP.fullmatch(args.snapshot))
+        src = store.versions / args.snapshot
+        if args.command == "verify":
+            store.inspect(stored_spec(src), force=True)
+            print("清单与全部对象校验通过。")
+        else:
+            restore(store, src, args.output, args.key)
+            print("已恢复到独立目录。请核对原设备，队列及未结束记录见 queue-review，未启动任何任务。")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, InvalidTag, sqlite3.Error, RecursionError):
+        raise SystemExit("操作失败，请检查可用空间、版本完整性、密钥和输出路径。") from None

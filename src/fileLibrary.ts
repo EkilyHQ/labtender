@@ -102,6 +102,7 @@ export type PrintFile = {
   size: number;
   uses: FileUse[];
   cachedOriginal?: boolean;
+  durable?: boolean;
   cachedParts?: Record<number, string[]>;
   slices?: Record<number, SliceInfo>;
 };

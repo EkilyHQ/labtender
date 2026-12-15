@@ -4,6 +4,7 @@ import os
 import socket
 import mesh
 import software_update
+import replication
 import uvicorn
 
 from app import app, config, demo, printers, home, can_manage, identity, directory, history, room
@@ -42,6 +43,9 @@ def main(on_server=None):
         private=port,
     )
     updates.install(admin)
+    if not demo:
+        admin.state.replication = replication.Replication(room, home, history, updates, config)
+        room.replication.install(admin)
 
     async def route(scope, receive, send):
         return await updates.dispatch(scope, receive, send, dispatch)

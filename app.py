@@ -16,6 +16,7 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import nodes
+import peer_details
 import mesh
 import windows_host
 from agent_mcp.gateway import Gateway
@@ -541,6 +542,7 @@ async def lifespan(app):
                 )
         printer.start()
     mesh_task = None if demo else asyncio.create_task(room.run())
+    syncing = asyncio.create_task(room.replication.run()) if room.replication else None
     task = asyncio.create_task(collect())
     warmer = None if demo else asyncio.create_task(warm_previews())
     software = (asyncio.create_task(app.state.updates.run())
@@ -566,6 +568,10 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if syncing:
+            syncing.cancel()
+            with suppress(asyncio.CancelledError):
+                await syncing
         if mesh_task:
             mesh_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -601,7 +607,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.22.1",
+    version="0.23.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -648,7 +654,16 @@ def health():
 
 def dashboard_sample(request):
     if mesh.TUNNEL in request.scope:
-        return dict(devices=sample["devices"], timestamp=sample["timestamp"])
+        data = dict(devices=sample["devices"], timestamp=sample["timestamp"])
+        if room.replication and mesh.CALLER in request.scope:
+            # A down-level peer ignores this field. Never include other peers
+            # in it. A sensor error must not interrupt existing device rows.
+            data["host"] = None
+            with suppress(ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                data["host"] = peer_details.profile(
+                    directory()[0], app.state.updates.status(), room.replication.own,
+                    room.replication.receipt(request.scope[mesh.CALLER]))
+        return data
     # Only the local, management-capable dashboard may aggregate direct links.
     # A peer or MCP client cannot observe or route through another peer.
     if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")

@@ -1,0 +1,313 @@
+"""Durable, content-addressed replica storage. Only complete snapshots are recoverable."""
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+
+from replica_data import (CHUNK, MAX_INDEX, MIB, NODE, SHA, catalog, check_materials,
+                          check_tables, check_templates, encode, is_digest, require, sha, stats, validate)
+
+RESERVE = 512 * MIB
+DEFAULT_LIMIT = 2048 * MIB
+DAY = 86400
+SNAP = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})\.([0-9a-f]{64})\.json")
+PENDING = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{64}\.pending")
+
+
+def location(home):
+    if os.name != "nt" and home == Path.home() / ".config/labtender":
+        # A service upgrade must not create another full copy of remote backups.
+        return Path.home() / ".local/share/labtender/replicas"
+    return home / "replicas"
+
+
+class CapacityError(OSError):
+    def __init__(self, available, required):
+        super().__init__(errno.ENOSPC, "Replica quota or free space")
+        self.available, self.required = max(0, available), required
+
+
+def require_space(available, required):
+    if available < required:
+        raise CapacityError(available, required)
+
+
+def flush_directory(folder):
+    if os.name != "nt":
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def atomic(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(f.name, path)
+            flush_directory(path.parent)
+        finally:
+            f.close()
+            Path(f.name).unlink(missing_ok=True)
+
+
+def stored_spec(path):
+    require(not path.is_symlink() and path.stat().st_size <= MAX_INDEX)
+    raw = path.read_bytes()
+    current = SNAP.fullmatch(path.name)
+    if current:
+        require(sha(raw) == current[3])
+    else:
+        require(PENDING.fullmatch(path.name))
+    return validate(json.loads(raw), path.name[:32])
+
+
+def retention(paths):
+    """Always keep three latest points, plus a daily point for the past week."""
+    ordered = sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    days = set()
+    for index, path in enumerate(ordered):
+        when = path.stat().st_mtime
+        day = int(when / DAY)
+        if index >= 3 and (day in days or when < time.time() - 7 * DAY):
+            yield path
+        days.add(day)
+
+
+class Store:
+    """A single writer per host. No dependence on the source or on an active pairing."""
+    def __init__(self, root, limit=DEFAULT_LIMIT):
+        self.root = Path(root)
+        self.objects = self.root / "objects"
+        self.versions = self.root / "versions"
+        self.limit = limit
+        self.verified = {}
+        self.library = {}
+        self.copies = {}
+
+    def initialize(self):
+        for folder in (self.root, self.versions, self.objects):
+            require(not folder.is_symlink())
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def blob(self, key):
+        require(is_digest(key))
+        return self.objects / key
+
+    def check(self, key, size, *, force=False):
+        path = self.blob(key)
+        if not path.exists() or path.is_symlink():
+            return False
+        info = path.stat()
+        if info.st_size != size:
+            return False
+        signature = info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        previous, stamp = self.verified.get(key, (None, 0))
+        if not force and previous == signature and time.monotonic() - stamp < DAY:
+            return True
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != key:
+                self.verified.pop(key, None)
+                return False
+        self.verified[key] = signature, time.monotonic()
+        return True
+
+    def manifest_paths(self, node=None, owner=None):
+        paths = []
+        for p in self.versions.glob("*.json"):
+            entry = SNAP.fullmatch(p.name)
+            if entry and (not node or entry[1] == node) and (not owner or entry[2] == owner):
+                paths.append(p)
+        return sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+    def usage(self):
+        return sum(p.stat().st_size for folder in (self.objects, self.versions)
+                   for p in folder.iterdir() if p.is_file() and not p.is_symlink())
+
+    def collect(self):
+        """GC never touches unsynced local data or a referenced object."""
+        live = set()
+        for p in self.versions.iterdir():
+            if SNAP.fullmatch(p.name) or PENDING.fullmatch(p.name):
+                if PENDING.fullmatch(p.name) and p.stat().st_mtime < time.time() - 7 * DAY:
+                    p.unlink()
+                    continue
+                try:
+                    live.update(stored_spec(p)["sizes"])
+                except (ValueError, OSError, RecursionError):
+                    # Do not lose recovery data if even one index is unreadable.
+                    return
+        for p in self.objects.iterdir():
+            key = p.name.removesuffix(".part")
+            if SHA.fullmatch(key) and key not in live and not p.is_symlink():
+                p.unlink(missing_ok=True)
+                self.verified.pop(key, None)
+
+    def pending(self, spec, owner):
+        require(is_digest(owner) and NODE.fullmatch(spec["node"]))
+        return self.versions / f"{spec['node']}.{owner}.pending"
+
+    def unchanged(self, spec, owner):
+        # Reuse an identical, verified recovery point. Avoid an atomic file
+        # replacement and several fsyncs on a Pi's SD card every idle cycle.
+        current = self.copies.get((spec["node"], owner))
+        revision = sha(encode(spec))
+        if not current or current.get("damaged") or current.get("version") != revision:
+            return False
+        path = self.pending(spec, owner).with_suffix("." + revision + ".json")
+        try:
+            require(stored_spec(path) == spec)
+            require(all(self.check(k, n) for k, n in spec["sizes"].items()))
+        except (OSError, ValueError, TypeError, RecursionError):
+            return False
+        current["lastSync"] = time.time()
+        return True
+
+    def prepare(self, spec, owner):
+        self.initialize()
+        raw = encode(validate(spec, spec["node"]))
+        # Do not evict a good point to make an unverified candidate fit.
+        require_space(self.limit, sum(spec["sizes"].values()) + len(raw))
+        require_space(shutil.disk_usage(self.root).free - RESERVE, len(raw))
+        pending = self.pending(spec, owner)
+        atomic(pending, raw)
+        self.collect()
+        missing = {}
+        for key, size in spec["sizes"].items():
+            if self.check(key, size):
+                continue
+            part = self.blob(key).with_suffix(".part")
+            require(not part.is_symlink())
+            start = part.stat().st_size if part.exists() else 0
+            if start > size or (start != size and start % CHUNK):
+                part.unlink()
+                start = 0
+            missing[key] = start
+        # The pending manifest becomes the snapshot by rename, never by copying.
+        needed = sum(spec["sizes"][k] - offset for k, offset in missing.items())
+        require_space(min(self.limit - self.usage(), shutil.disk_usage(self.root).free - RESERVE), needed)
+        return missing
+
+    def append(self, key, size, offset, block):
+        dest = self.blob(key)
+        tmp = dest.with_suffix(".part")
+        require(not tmp.is_symlink() and len(block) == min(size - offset, CHUNK))
+        require_space(shutil.disk_usage(self.root).free - RESERVE, len(block))
+        if block:
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_APPEND | os.O_WRONLY |
+                                   getattr(os, "O_BINARY", 0), 0o600), "ab") as f:
+                require(os.fstat(f.fileno()).st_size == offset)
+                f.write(block)
+                f.flush()
+                os.fsync(f.fileno())
+        if offset + len(block) == size:
+            with tmp.open("rb") as f:
+                ok = hashlib.file_digest(f, "sha256").hexdigest() == key
+            if not ok:
+                tmp.unlink(missing_ok=True)
+                raise ValueError("Bad object digest")
+            os.replace(tmp, dest)
+            self.verified.pop(key, None)
+            flush_directory(self.objects)
+
+    def read(self, spec, key):
+        require(key in spec["sizes"])
+        path = self.blob(key)
+        require(not path.is_symlink() and path.stat().st_size == spec["sizes"][key])
+        value = path.read_bytes()
+        require(sha(value) == key)
+        return value
+
+    def inspect(self, spec, *, force=False):
+        for key, size in spec["sizes"].items():
+            require(self.check(key, size, force=force))
+        doc = spec["documents"]
+        history = check_tables(json.loads(self.read(spec, doc["history"])), spec)
+        check_templates(json.loads(self.read(spec, doc["templates"])))
+        check_materials(json.loads(self.read(spec, doc["materials"])))
+        return catalog(history, spec)
+
+    @staticmethod
+    def _receipt(path, spec, count, damaged=False):
+        return dict(**stats(spec), version=SNAP.fullmatch(path.name)[3],
+                    lastSync=path.stat().st_mtime, versions=count, recoverable=True, damaged=damaged)
+
+    def index(self):
+        result = {}
+        for items in self.library.values():
+            for item in items:
+                result.setdefault(item["sha256"], item)
+        return result
+
+    def original(self, key):
+        item = self.index().get(key)
+        if item:
+            try:
+                data = self.read({"sizes": {key: item["size"]}}, key)
+                return data, item["uses"][0]["filename"]
+            except (ValueError, OSError):
+                return None
+
+    def refresh(self):
+        self.initialize()
+        by_source = {}
+        for path in self.manifest_paths():
+            by_source.setdefault(SNAP.fullmatch(path.name).groups()[:2], []).append(path)
+        library, copies = {}, {}
+        for key, paths in by_source.items():
+            for i, path in enumerate(paths):
+                try:
+                    spec = stored_spec(path)
+                    items = self.inspect(spec)
+                    receipt = self._receipt(path, spec, len(paths), i > 0)
+                    last = self.copies.get(key, {})
+                    if last.get("version") == receipt["version"]:
+                        receipt["lastSync"] = max(last["lastSync"], receipt["lastSync"])
+                    copies[key] = receipt
+                    library[key] = items
+                    break
+                except (OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError):
+                    continue
+            else:
+                copies[key] = dict(recoverable=False, damaged=True, versions=len(paths))
+        # Readers keep the previous catalog throughout a potentially long disk scan.
+        self.library, self.copies = library, copies
+
+    def commit(self, spec, owner):
+        items = self.inspect(spec)
+        pending = self.pending(spec, owner)
+        require(encode(spec) == pending.read_bytes())
+        path = pending.with_suffix("." + sha(encode(spec)) + ".json")
+        # A busy printer can rotate through three revisions in a few minutes.
+        # Keep the last point containing a removed original for at least a week
+        # from the deletion, even if that point was made long before today.
+        key = spec["node"], owner
+        previous = self.copies.get(key, {})
+        if previous.get("recoverable"):
+            old = pending.with_suffix("." + previous["version"] + ".json")
+            if any(item["sha256"] not in spec["sizes"] for item in self.library.get(key, [])):
+                atomic(old.with_suffix(".hold"), b"")
+        # Identical content refreshes the timestamp, without adding another point.
+        os.utime(pending, None)
+        os.replace(pending, path)
+        flush_directory(self.versions)
+        paths = self.manifest_paths(spec["node"], owner)
+        for old in retention(paths):
+            if old != path:
+                hold = old.with_suffix(".hold")
+                if hold.exists() and hold.stat().st_mtime > time.time() - 7 * DAY:
+                    continue
+                old.unlink()
+                hold.unlink(missing_ok=True)
+        self.library = {**self.library, key: items}
+        self.copies[key] = self._receipt(path, spec, len(self.manifest_paths(*key)))
+        self.collect()

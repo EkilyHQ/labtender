@@ -70,7 +70,7 @@ async function load(
   if (busy.value) return;
   if (
     label === "delete" &&
-    !confirm("删除本机的这张清床照片和标注？删除后无法恢复。")
+    !confirm("删除本机的这张清床照片和标注？本机删除无法撤销，已备份的加密副本仍会保留。")
   )
     return;
   busy.value = true;

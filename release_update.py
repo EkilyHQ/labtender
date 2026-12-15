@@ -23,6 +23,13 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}")
 SHA = re.compile("[0-9a-f]{64}")
 WORKER = "/manage/software/worker"
 MIB = 1024 * 1024
+# Only opaque IDs cross the privileged worker boundary. Never trust a URL
+# supplied by a dashboard, a peer, a mirror, or a release note.
+DOWNLOAD_SOURCES = {
+    "github": "",
+    "ghfast": "https://ghfast.top/",
+    "ghproxy": "https://gh-proxy.com/",
+}
 KEY = "update.key"
 
 
@@ -88,11 +95,34 @@ def latest(current, platform):
     return dict(version=target, digest=digest[7:], size=size, notes=notes)
 
 
-def download(release, platform, dest, stopped=lambda: False):
+def download(release, platform, dest, stopped=lambda: False, *, source="github"):
+    if source not in DOWNLOAD_SOURCES:
+        raise ValueError("Unknown download source")
+    url = asset_url(release["version"], platform)
+    if source != "github":
+        # The mirror knows only the public binary URL. Discard any partial or
+        # mismatched response before making a fresh request to GitHub.
+        with tempfile.TemporaryDirectory(dir=dest.parent) as work:
+            tmp = Path(work) / "verified"
+            try:
+                _receive(release, DOWNLOAD_SOURCES[source] + url, tmp, stopped)
+            except (OSError, ValueError, http.client.HTTPException):
+                if stopped():
+                    raise InterruptedError() from None
+            else:
+                with tmp.open("rb") as src, dest.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+                return
+    _receive(release, url, dest, stopped)
+
+
+def _receive(release, url, dest, stopped):
+    if stopped():
+        raise InterruptedError()
     expected = release["size"]
     digest = hashlib.sha256()
     end = time.monotonic() + 900
-    with fetch(asset_url(release["version"], platform)) as response, dest.open("xb") as out:
+    with fetch(url) as response, dest.open("xb") as out:
         if response.status != 200:
             raise ValueError("Download failed")
         while True:
@@ -178,7 +208,7 @@ def perform(platform, current, work, install, stopped=lambda: False):
         with tempfile.TemporaryDirectory(dir=work, prefix="package-") as temp:
             base = Path(temp)
             package = base / asset_name(asset["version"], platform)
-            download(asset, platform, package, stopped)
+            download(asset, platform, package, stopped, source=claim.get("source", "github"))
             if stopped():
                 raise InterruptedError()
             install(package, asset["version"], lease)

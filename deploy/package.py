@@ -16,12 +16,13 @@ admin app bed_check branding camera cnc device_adapters device_templates diagnos
 discovery lan_discovery template_catalog template_sources file_cache shared_files file_folders filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info stream telemetry release_update software_update
+peer_details replica_data replica_recover replica_store replication
 """.split()
 MCP = "__init__ api gateway jobs schemas service uploads".split()
 TEMPLATES = "bambu-a1 bambu-x2d makera-cnc princiao-smart-2-pro".split()
 FILES = [
     "LICENSE", "requirements.txt", "deploy/labtender.service", "deploy/host.py",
-    "deploy/verify.py", "deploy/README.md", "dist/index.html", "dist/manage.html",
+    "deploy/verify.py", "deploy/README.md", "deploy/RECOVERY.md", "dist/index.html", "dist/manage.html",
     "dist/mark.svg", "dist/sample-cover.svg", "dist/sample-top.svg",
     "dist/assets/labtender-mcp.zip", "templates/registry/official.json",
     *(name + ".py" for name in MODULES),

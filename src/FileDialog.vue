@@ -118,11 +118,13 @@ const facts = computed<[string, string][]>(() => {
       ["文件大小", bytes(props.file.size)],
       [
         "可用内容",
-        props.file.cachedOriginal
-          ? "完整原件"
-          : props.file.cachedParts?.[selected.value]?.includes("paths")
-            ? "3D 预览"
-            : "缩略图",
+        props.file.durable
+          ? "完整原件 · 恢复副本"
+          : props.file.cachedOriginal
+            ? "完整原件"
+            : props.file.cachedParts?.[selected.value]?.includes("paths")
+              ? "3D 预览"
+              : "缩略图",
       ],
     );
   } else if (u.kind === "staged") {
