@@ -15,6 +15,9 @@ MAX_BYTES = 512 * 1024
 OFFICIAL_URL = (
     "https://raw.githubusercontent.com/EkilyHQ/labtender/main/templates/registry/official.json"
 )
+OFFICIAL_API_URL = (
+    "https://api.github.com/repos/EkilyHQ/labtender/contents/templates/registry/official.json?ref=main"
+)
 
 
 def unique_keys(items):
@@ -79,10 +82,10 @@ def studio_url(value):
     return "https://" + parsed.hostname + parsed.path
 
 
-async def download(url=OFFICIAL_URL):
+async def download(url=None):
     headers = {"Accept-Encoding": "identity"}
     extensions = {}
-    if url != OFFICIAL_URL:
+    if url is not None:
         dest = httpx.URL(studio_url(url))
         # Resolve once, require public unicast, and use that numeric address for
         # the connection. Keep the original hostname for TLS verification/SNI.
@@ -98,5 +101,19 @@ async def download(url=OFFICIAL_URL):
         headers["Host"] = dest.host
         extensions["sni_hostname"] = dest.host
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=8) as client:
+        if url is None:
+            # Reserve time for GitHub's other host inside the 18 s update deadline.
+            # A redirect or malformed document still fails the check immediately.
+            try:
+                async with asyncio.timeout(6):
+                    async with client.stream("GET", OFFICIAL_URL, headers=headers) as response:
+                        return await document(response)
+            except (TimeoutError, httpx.TransportError):
+                pass
+            except httpx.HTTPStatusError as exc:
+                if not exc.response.is_server_error:
+                    raise
+            url = OFFICIAL_API_URL
+            headers["Accept"] = "application/vnd.github.raw+json"
         async with client.stream("GET", url, headers=headers, extensions=extensions) as response:
             return await document(response)

@@ -43,4 +43,4 @@ Pi 使用配置的网卡和直连私有 IPv4 网段。新装 Windows 首次添�
 
 ## 维护官方模板
 
-四份根目录 JSON 为首版绑定的兼容基线。新定义或修改版放在 `templates/updates/<标识>.json`，相同标识覆盖新装设备的候选定义。运行 `python deploy/template_registry.py --revision N` 生成 [official.json](registry/official.json)，再运行 `python deploy/template_registry.py` 核对。将源定义与清单一起审查。主机从仓库 main 分支该文件的固定 Raw 地址获取，清单合入后才对外可用。发布前先验证新旧设备的迁移和离线恢复。
+四份根目录 JSON 为首版绑定的兼容基线。新定义或修改版放在 `templates/updates/<标识>.json`，相同标识覆盖新装设备的候选定义。运行 `python deploy/template_registry.py --revision N` 生成 [official.json](registry/official.json)，再运行 `python deploy/template_registry.py` 核对。将源定义与清单一起审查。主机从仓库 main 分支该文件的固定 Raw 地址获取，清单合入后才对外可用。从 0.22.1 起，官方库连接超时、传输失败或服务端返回 5xx 时，主机会再通过 GitHub API 读取同一仓库和分支的同一文件。两次读取都校验清单，不跟随重定向。工作室订阅只请求自己配置的来源。发布前先验证新旧设备的迁移和离线恢复。

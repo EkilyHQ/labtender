@@ -16,10 +16,10 @@ Release 提供预构建看板、设备模板、Python 服务、MCP 和客户端 
 
 已安装 Codex 插件可直接说「在我的树莓派上部署 Labtender」，告诉智能体要使用的 SSH 主机别名和普通账户。只需连接已有服务时选「设置」。
 
-手动安装可从 [正式版本](https://github.com/EkilyHQ/labtender/releases) 选定标签，下载对应的 `labtender-版本.tar.gz` 和 `SHA256SUMS`。在目标主机新建的私有目录里校验，核对 GitHub 资产的 SHA-256 后再解压。GitHub 自动生成的源码归档不含前端构建。示例使用 0.22.0，其他版本请替换版本号。
+手动安装可从 [正式版本](https://github.com/EkilyHQ/labtender/releases) 选定标签，下载对应的 `labtender-版本.tar.gz` 和 `SHA256SUMS`。在目标主机新建的私有目录里校验，核对 GitHub 资产的 SHA-256 后再解压。GitHub 自动生成的源码归档不含前端构建。示例使用 0.22.1，其他版本请替换版本号。
 
 ```sh
-version=0.22.0
+version=0.22.1
 sha256sum "labtender-$version.tar.gz"
 grep -F "  labtender-$version.tar.gz" SHA256SUMS
 # 仅在两个摘要与 GitHub 发布资产一致后继续

@@ -359,6 +359,101 @@ class UpdateAPI(unittest.TestCase):
 
 
 class UpdateLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_official_transport_fallback_is_bounded_to_the_same_catalog(self):
+        client = httpx.AsyncClient
+        calls = []
+
+        def serve(request):
+            calls.append(str(request.url))
+            self.assertEqual(request.method, "GET")
+            self.assertNotIn("authorization", request.headers)
+            self.assertEqual(request.headers["accept-encoding"], "identity")
+            if str(request.url) == sources.OFFICIAL_URL:
+                if failure == 503:
+                    return httpx.Response(503)
+                raise failure
+            self.assertEqual(
+                str(request.url),
+                "https://api.github.com/repos/EkilyHQ/labtender/contents/"
+                "templates/registry/official.json?ref=main",
+            )
+            self.assertEqual(request.headers["accept"], "application/vnd.github.raw+json")
+            return httpx.Response(200, stream=httpx.ByteStream(json.dumps(bundle()).encode()))
+
+        def factory(**kwargs):
+            self.assertFalse(kwargs["follow_redirects"])
+            self.assertFalse(kwargs["trust_env"])
+            return client(transport=httpx.MockTransport(serve), **kwargs)
+
+        for failure in (httpx.ConnectTimeout("raw"), httpx.ReadError("raw"), TimeoutError(), 503):
+            with (
+                self.subTest(error=failure),
+                patch("template_sources.httpx.AsyncClient", side_effect=factory),
+            ):
+                calls.clear()
+                cfg = copy.deepcopy(CFG)
+                await store.Updates(cfg, asyncio.Lock(), cfg.update).check()
+                self.assertEqual(calls, [sources.OFFICIAL_URL, sources.OFFICIAL_API_URL])
+                self.assertEqual(cfg["officialCatalog"], store.validate(bundle()))
+                self.assertEqual(cfg["devices"], CFG["devices"])
+
+    async def test_failed_or_invalid_fallback_retains_previous_templates(self):
+        client = httpx.AsyncClient
+        calls = []
+
+        def serve(request):
+            calls.append(str(request.url))
+            if str(request.url) == sources.OFFICIAL_URL or code == 0:
+                raise httpx.ConnectTimeout("offline")
+            return httpx.Response(code, stream=httpx.ByteStream(payload), headers=headers)
+
+        def factory(**kwargs):
+            return client(transport=httpx.MockTransport(serve), **kwargs)
+
+        valid = json.dumps(bundle(3)).encode()
+        with patch("template_sources.httpx.AsyncClient", side_effect=factory):
+            for code, payload, headers in (
+                (0, b"", {}),
+                (302, b"", {"Location": "https://other.invalid/"}),
+                (200, b" " * sources.MAX_BYTES + valid, {}),
+                (200, valid, {"Content-Encoding": "gzip"}),
+                (200, b'{"revision":1,' + valid[1:], {}),
+                (200, b'{"revision":3,"templates":{}}', {}),
+                (200, json.dumps(bundle(1)).encode(), {}),
+            ):
+                with self.subTest(code=code, size=len(payload), headers=headers):
+                    calls.clear()
+                    cfg = copy.deepcopy(CFG) | {"officialCatalog": store.validate(bundle())}
+                    save = Mock()
+                    updater = store.Updates(cfg, asyncio.Lock(), save)
+                    await updater.check()
+                    self.assertEqual(calls, [sources.OFFICIAL_URL, sources.OFFICIAL_API_URL])
+                    self.assertIn(store.OFFICIAL, updater.errors)
+                    save.assert_not_called()
+
+    async def test_failed_studio_subscription_never_calls_official_fallback(self):
+        import socket
+
+        client = httpx.AsyncClient
+        calls = []
+
+        def serve(request):
+            calls.append(request.headers["host"])
+            raise httpx.ConnectTimeout("studio")
+
+        def factory(**kwargs):
+            return client(transport=httpx.MockTransport(serve), **kwargs)
+
+        answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=answer),
+            patch("template_sources.httpx.AsyncClient", side_effect=factory),
+        ):
+            for url in ("https://studio.example/defs.json", sources.OFFICIAL_URL):
+                with self.assertRaises(httpx.ConnectTimeout):
+                    await sources.download(url)
+        self.assertEqual(calls, ["studio.example", "raw.githubusercontent.com"])
+
     async def test_disabled_before_and_during_request(self):
         cfg = copy.deepcopy(CFG) | dict(autoTemplates=False)
         save = Mock()
