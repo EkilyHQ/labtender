@@ -1,5 +1,11 @@
 import { test, expect, type Page } from "@playwright/test";
 
+// A refresh can still be fetching when the last UI assertion completes.
+// Finish intercepted requests before Playwright disposes their responses.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 const node = "e".repeat(32);
 const now = 1797320100;
 const profile = {

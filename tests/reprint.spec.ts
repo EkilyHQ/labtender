@@ -1,4 +1,10 @@
 import { test, expect, type Page } from "@playwright/test";
+// A refresh can still be fetching when the last UI assertion completes.
+// Finish intercepted requests before Playwright disposes their responses.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 const filename = "A1-Circuit04-7be84115.gcode.3mf";
 const trays = [
   {

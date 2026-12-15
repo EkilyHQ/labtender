@@ -2,6 +2,12 @@ import { test, expect, type Page } from "@playwright/test";
 
 import type { UpdateState } from "../src/templates";
 
+// A refresh can still be fetching when the last UI assertion completes.
+// Finish intercepted requests before Playwright disposes their responses.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 const a1 = {
   driver: "bambu",
   host: "192.168.31.7",
