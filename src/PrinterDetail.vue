@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DeviceConnections from "./DeviceConnections.vue";
 import { computed } from "vue";
 import {
   ChevronLeft,
@@ -33,7 +34,11 @@ const props = defineProps<{
   eta: string;
   backLabel: string;
 }>();
-defineEmits<{ back: []; queue: [device: string, queue: PrintQueue] }>();
+defineEmits<{
+  back: [];
+  connect: [id: string];
+  queue: [device: string, queue: PrintQueue];
+}>();
 function nozzleSpec(device: Device, key: string) {
   if (!device.online || !["nozzle", "tool0", "tool1"].includes(key)) return "";
   const nozzle = device.readings?.nozzles.find((n) =>
@@ -99,6 +104,7 @@ const temperatureRows = computed(() => {
       </div>
     </header>
     <div class="content" :key="device.id">
+      <DeviceConnections :device="device" @connect="$emit('connect', $event)" />
       <p
         v-for="err in deviceMessages(device)"
         :key="err"
@@ -110,7 +116,11 @@ const temperatureRows = computed(() => {
       </p>
       <p v-if="!device.online" class="error device-alert" role="alert">
         {{
-          device.meshOnline === false ? "共享主机离线，暂时无法操作这台打印机" : device.connection === "offline" ? "设备连接已断开" : "等待新鲜遥测"
+          device.meshOnline === false
+            ? "共享主机离线，暂时无法操作这台打印机"
+            : device.connection === "offline"
+              ? "设备连接已断开"
+              : "等待新鲜遥测"
         }}
       </p>
       <div

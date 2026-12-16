@@ -10,6 +10,8 @@ from contextlib import closing
 
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
+import bed_check
+import studio_data
 import jobs
 import template_catalog
 from device_templates import CUSTOM_ID, MAX_TEMPLATES, normalize
@@ -76,30 +78,36 @@ def database(path):
 
 def validate(spec, node):
     require(isinstance(node, str) and NODE.fullmatch(node))
-    require(isinstance(spec, dict) and set(spec) == {
-        "format", "node", "documents", "photos", "slices", "sizes"
-    } and spec["format"] == 1 and spec["node"] == node)
+    require(isinstance(spec, dict) and type(spec["format"]) is int and spec["format"] in (1, 2))
+    current = spec["format"] == 2
+    require(set(spec) == ({"format", "node", "documents", "photos", "slices", "sizes"}
+            | ({"images"} if current else set())) and spec["node"] == node)
+    images = spec.get("images", [])
+    require(isinstance(images, list) and len(images) <= MAX_PARTS)
     sizes = spec["sizes"]
     docs = spec["documents"]
     photos = spec["photos"]
     slices = spec["slices"]
     require(isinstance(sizes, dict) and 3 <= len(sizes) <= MAX_PARTS)
     require(isinstance(docs, dict) and {"history", "templates", "materials"} <= set(docs)
-            <= {"history", "templates", "materials", "sealed"})
+            <= ({"history", "templates", "materials", "sealed"}
+                | ({"dataset", "organization"} if current else set())))
+    require(not images or "dataset" in docs)
     # Camera retention is per device. A host can legitimately have over 500 samples.
     require(isinstance(photos, list) and len(photos) <= MAX_PARTS and (not photos or "sealed" in docs))
     require(isinstance(slices, list) and len(slices) <= MAX_PARTS)
     require(all(is_digest(k) and type(n) is int and 0 < n <= MAX_DOCUMENT for k, n in sizes.items()))
-    keys = [*slices, *photos, *docs.values()]
+    keys = [*slices, *photos, *images, *docs.values()]
     require(len(keys) == len(sizes) and all(is_digest(k) for k in keys) and set(keys) == set(sizes))
     require(all(sizes[k] <= jobs.LIMIT for k in slices) and all(sizes[k] <= MIB for k in photos))
+    require(all(sizes[k] <= 320 * 1024 for k in images))
     require(len(encode(spec)) <= MAX_INDEX)
     return spec
 
 
 def stats(spec):
     return dict(files=len(spec["slices"]), size=sum(spec["sizes"].values()),
-                private="sealed" in spec["documents"], photos=len(spec["photos"]))
+                private="sealed" in spec["documents"], photos=len(spec["photos"]) + len(spec.get("images", [])))
 
 
 def read_tables(db):
@@ -228,8 +236,8 @@ def check_templates(value):
 
 
 def photo_devices(config, key):
-    # Explicit second opt-in, bound to this exact photo-retention epoch.
-    return {d["id"] for d in config["devices"] if d.get("bed_photo_opt_in")
+    # Read only pre-studio encrypted subscriptions bound to the legacy epoch.
+    return {d["id"] for d in config["devices"] if d.get("bed_photo_opt_in") and not bed_check.epoch(d)
             and key["photos"].get(d["id"]) == d["bed_photo_opt_in"]}
 
 
@@ -252,6 +260,8 @@ class Snapshot:
         self.home, self.node = Path(home), node
         self.payloads = {}
         self.beds = {}
+        self.images = {}
+        self.organization = None
         self.key = None
         self.spec = dict(format=1, node=node, documents={}, photos=[], slices=[], sizes={})
         config = load_file(self.home, "config.json")
@@ -260,6 +270,11 @@ class Snapshot:
         self.add("templates", encode(template_data(config)))
         if (self.home / KEY_FILE).exists():
             self.capture_private(config)
+        validate(self.spec, node)
+        # Old hosts continue to back up the v1 collection. Only a paired
+        # reader that advertises studio support will request the extension.
+        self.legacy = encode(self.spec)
+        self.capture_studio()
         validate(self.spec, node)
         self.raw = encode(self.spec)
         self.revision = sha(self.raw)
@@ -280,6 +295,28 @@ class Snapshot:
                     sizes[key] = n
             self.spec["slices"] = sorted(sizes)
             self.add("history", encode(check_tables(records, self.spec)))
+            extra = dict(files=[list(r) for r in db.execute("SELECT sha,name,trashed FROM file_info ORDER BY sha")],
+                         folders=[list(r) for r in db.execute("SELECT id,trashed FROM hidden_folders ORDER BY id")])
+            if extra["files"] or extra["folders"]:
+                self.organization = encode(studio_data.organization(extra, records))
+
+    def capture_studio(self):
+        path = self.home / PHOTOS
+        if path.exists():
+            with closing(database(path)) as db:
+                db.row_factory = sqlite3.Row
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='sample_info'").fetchone():
+                    data = bed_check.dump_shared(db)
+                    if data["items"] or data["purged"]:
+                        for row in db.execute("SELECT id,digest,length(image) FROM samples JOIN sample_info USING(id) "
+                                              "WHERE shared=1 ORDER BY id"):
+                            self.images[row[1]] = row[0]
+                            self.spec["sizes"][row[1]] = row[2]
+                        self.add("dataset", encode(studio_data.validate(data, self.images)))
+        if self.organization:
+            self.add("organization", self.organization)
+        if self.organization or "dataset" in self.spec["documents"]:
+            self.spec.update(format=2, images=sorted(self.images))
 
     def capture_private(self, config):
         self.key = load_file(self.home, KEY_FILE)
@@ -293,7 +330,11 @@ class Snapshot:
         if selected and (self.home / PHOTOS).exists():
             with closing(database(self.home / PHOTOS)) as db:
                 for device in sorted(selected):
-                    for row in db.execute(f"SELECT {SAMPLE} FROM samples WHERE device=? ORDER BY id", (device,)):
+                    # Already enrolled pre-studio private copies remain encrypted.
+                    # Never include new studio captures in a second, opaque channel.
+                    modern = db.execute("SELECT 1 FROM sqlite_master WHERE name='sample_info'").fetchone()
+                    exclude = " AND id NOT IN (SELECT id FROM sample_info WHERE shared=1 OR trashed>0)" if modern else ""
+                    for row in db.execute(f"SELECT {SAMPLE} FROM samples WHERE device=?{exclude} ORDER BY id", (device,)):
                         packet = photo_packet(secret, self.node, row)
                         key = sha(packet)
                         self.beds[key] = (row[0], device)
@@ -308,6 +349,12 @@ class Snapshot:
             require(self.key == load_file(self.home, KEY_FILE))
         if key in self.payloads:
             return self.payloads[key][offset:offset + length]
+        if key in self.images:
+            with closing(database(self.home / PHOTOS)) as db:
+                row = db.execute("SELECT image FROM samples JOIN sample_info USING(id) "
+                                 "WHERE id=? AND digest=? AND shared=1", (self.images[key], key)).fetchone()
+                require(row and sha(row[0]) == key)
+                return row[0]
         if key in self.beds:
             sample, device = self.beds[key]
             require(device in photo_devices(load_file(self.home, "config.json"), self.key))

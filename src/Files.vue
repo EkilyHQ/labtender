@@ -9,9 +9,27 @@ import {
 } from "vue";
 import {
   ChevronDown,
+  ChevronRight,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ArrowDownAZ,
+  Trash2,
+  LayoutGrid,
+  List,
+  FolderPlus,
+  CheckCheck,
+  FolderInput,
+  Pencil,
+  ArchiveRestore,
+  Download,
+  X,
+  SquareArrowOutUpRight,
+  Ellipsis,
   Check,
   Folder,
   FileBox,
+  Box,
   FolderOpen,
   RefreshCw,
   Search,
@@ -25,6 +43,9 @@ import {
   filters,
   isStored,
   matches,
+  matchesMesh,
+  meshLabel,
+  type SlicedFile,
   plateNumbers,
   findPlate,
   nozzleSummary,
@@ -36,7 +57,14 @@ import {
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
 import FileFolders from "./FileFolders.vue";
-import { ALL_FILES, folderPath, type Organization } from "./fileFolders";
+import StudioPhotos from "./StudioPhotos.vue";
+import { useExplorer } from "./useExplorer";
+import {
+  folderPath,
+  type Entry,
+  type Pane,
+  type Organization,
+} from "./fileFolders";
 import FileDialog from "./FileDialog.vue";
 import type { Device, PrintQueue } from "./devices";
 import ReprintDialog from "./ReprintDialog.vue";
@@ -52,7 +80,12 @@ const emit = defineEmits<{
   queue: [id: string, queue: PrintQueue];
 }>();
 const cache = shallowRef<CacheStats>();
-const draft = ref<{ device: string; sha256: string; plate: number }>();
+const draft = ref<{
+  device: string;
+  sha256: string;
+  plate: number;
+  sliced?: SlicedFile;
+}>();
 const target = computed(() =>
   props.devices.find((d) => d.id === draft.value?.device),
 );
@@ -71,12 +104,135 @@ const busy = ref(false),
   error = ref(""),
   query = ref(""),
   filter = ref(""),
+  source = ref(""),
+  mesh = ref(""),
   device = ref("");
 const selected = ref<string>();
 const pageSize = 24;
 const organization = shallowRef<Organization>();
-const location = ref(ALL_FILES);
-const selection = ref<string[] | null>(null);
+const location = ref(0);
+const pane = ref<Pane>("studio");
+const sort = ref("recent");
+const grid = ref(true);
+const feedback = ref("");
+const album = ref<InstanceType<typeof StudioPhotos>>();
+const trash = computed(() => pane.value === "trash");
+const navigation = [
+  { id: "studio", icon: FolderOpen, label: "工作室文件" },
+  { id: "trash", icon: Trash2, label: "回收站" },
+] as const;
+const byId = computed(
+  () => new Map((organization.value?.folders ?? []).map((f) => [f.id, f])),
+);
+const trail = computed(() => folderPath(byId.value, location.value));
+const backStack = ref<number[]>([]),
+  forwardStack = ref<number[]>([]);
+const searching = computed(
+  () =>
+    !!(
+      query.value.trim() ||
+      device.value ||
+      mesh.value ||
+      source.value ||
+      filter.value
+    ),
+);
+const all = computed(() => !!(searching.value || pane.value !== "studio"));
+function hidden(id: number) {
+  return folderPath(byId.value, id).some(
+    (f) => organization.value?.hidden?.[f.id],
+  );
+}
+const children = computed(() => {
+  const result = [];
+  if (
+    !organization.value ||
+    source.value ||
+    mesh.value ||
+    device.value ||
+    filter.value
+  )
+    return [];
+  const counts = new Map<number, number>();
+  for (const f of items.value ?? []) {
+    const id = organization.value.placements[f.sha256] ?? 0;
+    if (!organization.value.trash?.[f.sha256])
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  for (const folder of byId.value.values()) {
+    if (
+      trash.value ? !organization.value.hidden?.[folder.id] : hidden(folder.id)
+    )
+      continue;
+    if (query.value.trim()) {
+      if (
+        !folder.name
+          .toLocaleLowerCase()
+          .includes(query.value.trim().toLocaleLowerCase())
+      )
+        continue;
+    } else if (!trash.value && folder.parent !== location.value) continue;
+    const directories = [...byId.value.values()].filter(
+      (f) => f.parent === folder.id && !organization.value?.hidden?.[f.id],
+    ).length;
+    const files = counts.get(folder.id) ?? 0;
+    result.push({
+      folder,
+      key: "folder-" + folder.id,
+      name: folder.name,
+      directories,
+      files,
+    });
+  }
+  return result.sort((a, b) =>
+    sort.value === "size"
+      ? b.files - a.files
+      : a.name.localeCompare(b.name, "zh", { numeric: true }),
+  );
+});
+function enter(id: number, record = true) {
+  if (record && location.value !== id) {
+    backStack.value.push(location.value);
+    forwardStack.value = [];
+  }
+  location.value = byId.value.has(id) && !hidden(id) ? id : 0;
+  pane.value = "studio";
+  reset();
+  clear();
+}
+function navigate(back: boolean) {
+  const from = back ? backStack : forwardStack,
+    to = back ? forwardStack : backStack;
+  const id = from.value.pop();
+  if (id !== undefined) {
+    to.value.push(location.value);
+    enter(id, false);
+  }
+}
+function switchPane(id: Pane) {
+  pane.value = id;
+  location.value = 0;
+  backStack.value = [];
+  forwardStack.value = [];
+  reset();
+  clear();
+}
+function openItem(e: Entry) {
+  if (e.folder) enter(e.folder.id);
+  else {
+    selected.value = e.key;
+    visited(e.key);
+  }
+}
+function gridView(enabled: boolean) {
+  grid.value = enabled;
+  try {
+    localStorage.setItem("labtender.fileGrid", enabled ? "grid" : "list");
+  } catch {}
+}
+try {
+  grid.value = localStorage.getItem("labtender.fileGrid") !== "list";
+} catch {}
 const folderNames = computed(() => {
   const folders = organization.value?.folders ?? [];
   const byId = new Map(folders.map((f) => [f.id, f]));
@@ -94,9 +250,13 @@ function updateFolders(data?: Organization) {
   if (data && organization.value && data.revision < organization.value.revision)
     return;
   organization.value = data;
-  if (!data || (location.value > 0 && !folderNames.value.has(location.value)))
-    location.value = ALL_FILES;
-  if (!data) selection.value = null;
+  if (
+    !data ||
+    (location.value > 0 &&
+      (!byId.value.has(location.value) || hidden(location.value)))
+  )
+    location.value = 0;
+  if (!data && pane.value !== "studio") switchPane("studio");
 }
 watch(
   () => props.manage,
@@ -108,7 +268,13 @@ watch(
 const limit = ref(pageSize);
 const unavailable = ref(new Set<string>());
 const controller = new AbortController();
-let timer: number;
+let timer: number, progressTimer: number;
+const detecting = computed(() => items.value?.some((f) => f.meshPending));
+function scheduleCheck() {
+  clearTimeout(progressTimer);
+  if (detecting.value && !controller.signal.aborted)
+    progressTimer = window.setTimeout(refresh, 3500);
+}
 async function load() {
   if (busy.value) return;
   busy.value = true;
@@ -134,6 +300,7 @@ async function load() {
       error.value = items.value ? "文件列表未更新" : "暂时无法读取文件列表";
   } finally {
     busy.value = false;
+    scheduleCheck();
   }
 }
 function refresh() {
@@ -146,6 +313,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
+  clearTimeout(progressTimer);
   document.removeEventListener("visibilitychange", refresh);
   controller.abort();
 });
@@ -159,7 +327,11 @@ const devices = computed(() => {
 watch(devices, (values) => {
   if (!values.has(device.value)) device.value = "";
 });
-watch([filter, query, device, location], () => (limit.value = pageSize));
+watch([filter, source, query, device, location, mesh, pane], () => {
+  limit.value = pageSize;
+  clear();
+  feedback.value = "";
+});
 watch(
   () => props.offline,
   (offline) => {
@@ -173,16 +345,33 @@ const filtered = computed(() => {
   const results = [];
   for (const file of items.value ?? []) {
     const folder = organization.value?.placements[file.sha256] ?? 0;
-    if (location.value !== ALL_FILES && folder !== location.value) continue;
+    const id = file.sha256;
+    if (
+      trash.value
+        ? !organization.value?.trash?.[id]
+        : !!organization.value?.trash?.[id] || hidden(folder)
+    )
+      continue;
+    if (!all.value && folder !== location.value) continue;
+    const alias = organization.value?.names?.[id];
     const path = folderNames.value.get(folder);
-    const search = path
-      ?.toLowerCase()
-      .includes(query.value.trim().toLowerCase())
+    const search = [path, alias].some((v) =>
+      v?.toLowerCase().includes(query.value.trim().toLowerCase()),
+    )
       ? ""
       : query.value;
-    const use = matches(file, filter.value, device.value, search);
+    const use = matches(
+      file,
+      filter.value,
+      device.value,
+      search,
+      mesh.value,
+      source.value,
+    );
     if (!use) continue;
-    const plate = findPlate(file, use, query.value) ?? plateNumbers(use)[0];
+    const plate =
+      findPlate(file, use, query.value, mesh.value) ??
+      plateNumbers(use).find((n) => matchesMesh(file, n, mesh.value))!;
     // A staged upload can include plates without a stored preview.
     const stored =
       use.kind !== "staged"
@@ -191,7 +380,9 @@ const filtered = computed(() => {
           stagedPreview(file, plate));
     const base = stored ? preview(file, stored) : "";
     const queued = file.uses.some((u) => u.kind === "queue");
-    const mcp = file.uses.some((u) => u.source === "mcp");
+    const mcp = source.value
+      ? use.source === "mcp"
+      : file.uses.some((u) => u.source === "mcp");
     const slice = file.slices?.[plate];
     const spec = nozzleSummary(slice?.nozzles);
     const colors = slice?.filaments ?? [];
@@ -205,28 +396,82 @@ const filtered = computed(() => {
       spec,
       colors,
       plate,
-      path: path ?? (folderNames.value.size ? "未归类" : ""),
+      alias,
+      path: path ?? "工作室文件",
+      stamp: trash.value ? organization.value?.trash?.[id] : use.at,
     });
   }
-  return results;
+  return results.sort((a, b) =>
+    sort.value === "name"
+      ? (a.alias || filename(a.use)).localeCompare(
+          b.alias || filename(b.use),
+          "zh",
+          { numeric: true },
+        )
+      : sort.value === "size"
+        ? b.file.size - a.file.size
+        : sort.value === "oldest"
+          ? (a.stamp ?? 0) - (b.stamp ?? 0)
+          : (b.stamp ?? 0) - (a.stamp ?? 0),
+  );
 });
 const total = computed(() =>
   bytes(filtered.value.reduce((n, item) => n + item.file.size, 0)),
 );
-function inspect(file: PrintFile, event: MouseEvent) {
-  (event.currentTarget as HTMLElement).focus({ preventScroll: true });
-  if (selection.value) {
-    const i = selection.value.indexOf(file.sha256);
-    if (i !== -1) selection.value.splice(i, 1);
-    else if (selection.value.length < 512) selection.value.push(file.sha256);
-    return;
-  }
-  selected.value = file.sha256;
+const entries = computed(() => [
+  ...children.value,
+  ...filtered.value.map((r) => ({
+    key: r.file.sha256,
+    name: r.alias || filename(r.use),
+    plate: r.plate,
+    size: r.file.size,
+  })),
+]);
+const {
+  editor,
+  selection,
+  multi,
+  menu,
+  chosen,
+  dragTarget,
+  downloading,
+  reset: clear,
+  clicked,
+  dbl,
+  command,
+  startDrag,
+  over,
+  drop,
+  endDrag,
+  context,
+  openChosen,
+  bundle,
+  downloaded,
+  visited,
+} = useExplorer(
+  entries,
+  () => props.manage && !!organization.value,
+  openItem,
+  () => trash.value,
+  feedback,
+  controller.signal,
+);
+const single = computed(() =>
+  chosen.value.length === 1 ? chosen.value[0] : undefined,
+);
+const onlyFiles = computed(
+  () => chosen.value.length && !chosen.value.some((e) => e.folder),
+);
+function selectAll() {
+  selection.value = entries.value.map((e) => e.key).slice(0, 512);
+  multi.value = true;
 }
 function reset() {
-  query.value = device.value = filter.value = "";
+  query.value = device.value = filter.value = source.value = mesh.value = "";
 }
 function retry() {
+  feedback.value = "";
+  album.value?.refresh();
   unavailable.value.clear();
   load();
 }
@@ -244,17 +489,13 @@ function displayName(use: FileUse) {
   <div class="row title">
     <h1>文件</h1>
     <span v-if="items" class="muted" aria-live="polite"
-      >{{ filtered.length }} 个文件 · {{ total }}</span
+      >{{ filtered.length }} {{ trash ? "个 3MF 文件" : "个文件" }} ·
+      {{ total }}</span
     >
-    <CacheSettings
-      v-if="manage && cache"
-      class="push"
-      :stats="cache"
-      @changed="retry"
-    />
+    <CacheSettings v-if="manage" class="push" :stats="cache" @changed="retry" />
     <button
       class="icon"
-      :class="{ push: !manage || !cache }"
+      :class="{ push: !manage }"
       type="button"
       :disabled="busy"
       aria-label="刷新文件"
@@ -263,243 +504,598 @@ function displayName(use: FileUse) {
       <RefreshCw :class="{ spin: busy }" />
     </button>
   </div>
-  <div class="library">
-    <div class="toolbar">
-      <div class="filters" role="group" aria-label="筛选文件">
-        <button
-          v-for="[key, name] in filters"
-          :key="key"
-          :aria-pressed="filter === key"
-          @click="filter = key"
-        >
-          {{ name }}
-        </button>
-      </div>
-      <div class="pickers">
-        <label class="picker"
-          ><select v-model="device" aria-label="筛选设备">
-            <option value="">全部设备</option>
-            <option v-for="[id, name] in devices" :value="id" :key="id">
-              {{ name }}
-            </option></select
-          ><ChevronDown aria-hidden="true"
-        /></label>
-        <label class="search"
-          ><Search aria-hidden="true" /><input
-            v-model="query"
-            type="search"
-            aria-label="搜索文件、设备或耗材"
-            :placeholder="
-              folderNames.size
-                ? '搜索文件、文件夹或耗材'
-                : '搜索文件、设备或耗材'
-            "
-        /></label>
-      </div>
-    </div>
-    <div class="notice" v-if="error || offline" role="alert">
-      {{ error || "看板连接中断，正在重新连接…"
-      }}<button type="button" :disabled="busy" @click="retry">重试</button>
-    </div>
-    <FileFolders
-      v-if="manage && items && organization"
-      v-model:location="location"
-      v-model:selection="selection"
-      :data="organization"
-      :files="items"
-      :offline="offline"
-      @changed="updateFolders"
-      @refresh="retry"
-    />
-    <div v-if="!items && busy" role="status" class="empty">
-      <LoaderCircle class="spin" />正在读取文件…
-    </div>
-    <div v-else-if="items && !filtered.length" role="status" class="empty">
-      <FolderOpen aria-hidden="true" /><template
-        v-if="filter || device || query"
-        >没有符合条件的文件<button @click="reset">清除筛选</button></template
-      ><template v-else-if="location === 0">所有文件均已归类</template>
-      <template v-else-if="location > 0"
-        >此文件夹中还没有文件
-        <button @click="location = ALL_FILES">查看全部文件</button></template
+  <div class="library" :class="{ rows: !grid }">
+    <nav v-if="manage" class="areas" aria-label="文件导航">
+      <button
+        v-for="nav in navigation"
+        :key="nav.id"
+        :aria-current="pane === nav.id ? 'page' : undefined"
+        @click="switchPane(nav.id)"
       >
-      <template v-else
-        >暂无文件<span>已归档的 3MF 和排队中的切片会显示在这里</span></template
-      >
-    </div>
-    <div v-else-if="items" class="file-grid" role="list" aria-label="打印文件">
-      <div
-        v-for="{
-          file,
-          use,
-          base,
-          queued,
-          mcp,
-          slice,
-          spec,
-          colors,
-          plate,
-          path,
-        } in filtered.slice(0, limit)"
-        :key="file.sha256"
-        role="listitem"
-      >
-        <button
-          class="file"
-          :title="filename(use)"
-          :aria-haspopup="selection ? undefined : 'dialog'"
-          :aria-pressed="selection?.includes(file.sha256)"
-          :disabled="
-            !!selection &&
-            selection.length >= 512 &&
-            !selection.includes(file.sha256)
-          "
-          @click="inspect(file, $event)"
-        >
-          <span class="picture">
-            <img
-              v-if="base && !unavailable.has(base)"
-              :key="base"
-              loading="lazy"
-              decoding="async"
-              alt=""
-              :src="base + '/cover'"
-              @error="unavailable.add(base)"
-            />
-            <FileBox v-else aria-hidden="true" />
-            <span class="markers" v-if="selection">
-              <span class="check" aria-hidden="true"
-                ><Check v-if="selection.includes(file.sha256)"
-              /></span>
-            </span>
-            <span v-else class="markers">
-              <span v-if="queued" class="queued"
-                ><ListOrdered aria-hidden="true" />排队中</span
-              >
-              <span v-if="!base" class="staged"
-                ><Clock3 aria-hidden="true" />暂存中</span
-              >
-              <span v-if="mcp" class="mcp">MCP</span>
-            </span>
-          </span>
-          <span class="caption">
-            <b>{{ displayName(use) }}</b>
-            <span class="origin" v-if="use.device.startsWith('@')">
-              {{ use.printer.split(" · ").at(-1) }} ·
-              {{
-                file.durable
-                  ? "恢复副本"
-                  : file.cachedOriginal
-                    ? "原件已缓存"
-                    : use.kind === "cached"
-                      ? file.cachedParts?.[plate]?.includes("paths")
-                        ? "仅预览"
-                        : "仅缩略图"
-                      : "共享"
-              }}
-            </span>
-            <span
-              v-if="path && location === ALL_FILES"
-              class="file-path"
-              :title="path"
-              ><Folder aria-hidden="true" />{{ path }}</span
-            >
-            <span class="info">
-              <span
-                :title="
-                  slice?.model ? '切片机型 · ' + slice.model : use.printer
-                "
-                >{{ slice?.model || use.printer }}</span
-              >
-              <span>{{ bytes(file.size) }}</span>
-            </span>
-            <span v-if="spec" class="nozzle" :title="'切片喷嘴 · ' + spec">{{
-              spec
-            }}</span>
-            <span
-              v-if="
-                slice && (slice.seconds || slice.grams != null || colors.length)
+        <component :is="nav.icon" />{{ nav.label }}
+      </button>
+    </nav>
+    <div class="file-browser">
+      <div class="toolbar">
+        <div class="filters" role="group" aria-label="筛选文件">
+          <button
+            v-for="[key, name] in filters"
+            :key="key"
+            :aria-pressed="filter === key"
+            @click="filter = key"
+          >
+            {{ name }}
+          </button>
+        </div>
+        <div class="pickers">
+          <label class="picker source-filter">
+            <select v-model="source" aria-label="上传来源">
+              <option value="">上传来源</option>
+              <option value="web">网页上传</option>
+              <option value="mcp">MCP 上传</option></select
+            ><ChevronDown aria-hidden="true" />
+          </label>
+          <label class="picker mesh-filter">
+            <select v-model="mesh" aria-label="筛选网格">
+              <option value="">网格状态</option>
+              <option value="yes">有网格</option>
+              <option value="no">无网格</option>
+              <option value="unknown">尚未确认</option></select
+            ><ChevronDown aria-hidden="true" />
+          </label>
+          <label class="picker"
+            ><select v-model="device" aria-label="筛选设备">
+              <option value="">全部设备</option>
+              <option v-for="[id, name] in devices" :value="id" :key="id">
+                {{ name }}
+              </option></select
+            ><ChevronDown aria-hidden="true"
+          /></label>
+          <label class="search"
+            ><Search aria-hidden="true" /><input
+              v-model="query"
+              type="search"
+              aria-label="搜索文件、设备或耗材"
+              :placeholder="
+                folderNames.size
+                  ? '搜索文件、文件夹或耗材'
+                  : '搜索文件、设备或耗材'
               "
-              class="estimates"
-              :title="'第 ' + plate + ' 盘 · 切片预估'"
+          /></label>
+        </div>
+      </div>
+      <div class="notice" v-if="error || offline" role="alert">
+        {{ error || "看板连接中断，正在重新连接…"
+        }}<button type="button" :disabled="busy" @click="retry">重试</button>
+      </div>
+      <div v-if="trash && organization?.deferred" class="notice" role="status">
+        {{ organization.deferred }} 个到期的 3MF 文件仍有任务使用，已暂缓清理。
+      </div>
+      <div v-if="feedback" class="notice" role="alert">
+        {{ feedback }} <button @click="feedback = ''">关闭</button>
+      </div>
+      <template v-if="manage && organization">
+        <FileFolders
+          ref="editor"
+          :data="organization"
+          :location="location"
+          :offline="offline"
+          @done="clear"
+          @changed="updateFolders"
+          @error="feedback = $event"
+          @refresh="retry"
+        />
+        <div class="directory">
+          <nav class="crumbs" aria-label="文件夹路径" v-if="pane === 'studio'">
+            <button
+              title="返回"
+              aria-label="返回上一个文件夹"
+              :disabled="!backStack.length"
+              @click="navigate(true)"
             >
-              <span v-if="slice.seconds" class="time"
-                ><Clock3 aria-hidden="true" />{{
-                  compactTime(slice.seconds)
-                }}</span
-              >
-              <span v-if="slice.grams != null">{{ slice.grams }} g</span>
-              <span
-                v-if="colors.length"
-                class="swatches"
-                role="list"
-                aria-label="切片耗材"
-              >
-                <span
-                  v-for="(f, i) of colors.slice(0, 4)"
-                  :key="i"
-                  role="listitem"
-                  class="swatch"
-                  :class="{ unknown: !f.color }"
-                  :style="{
-                    backgroundColor: f.color ? '#' + f.color : undefined,
-                  }"
-                  :aria-label="materialTitle(f)"
-                  :title="materialTitle(f)"
-                ></span>
-                <span
-                  v-if="colors.length > 4"
-                  class="extra"
-                  :title="colors.slice(4).map(materialTitle).join('，')"
-                  >+{{ colors.length - 4 }}</span
+              <ArrowLeft />
+            </button>
+            <button
+              title="前进"
+              aria-label="前进"
+              :disabled="!forwardStack.length"
+              @click="navigate(false)"
+            >
+              <ArrowRight />
+            </button>
+            <button
+              v-if="location"
+              aria-label="上一级"
+              @click="enter(trail.at(-1)?.parent || 0)"
+            >
+              <ArrowUp />
+            </button>
+            <button
+              class="part"
+              :class="{ drop: dragTarget === 0 }"
+              @dragover="over(0, $event)"
+              @drop="drop(0, $event)"
+              @click="enter(0)"
+            >
+              <FolderOpen />工作室文件
+            </button>
+            <template v-if="!searching">
+              <template v-for="dir in trail" :key="dir.id"
+                ><ChevronRight /><button
+                  class="part"
+                  :class="{ drop: dragTarget === dir.id }"
+                  @dragover="over(dir.id, $event)"
+                  @drop="drop(dir.id, $event)"
+                  @click="enter(dir.id)"
                 >
+                  {{ dir.name }}
+                </button></template
+              >
+            </template>
+            <template v-else
+              ><ChevronRight /><span>所有目录</span
+              ><button class="part" @click="reset" aria-label="清除文件筛选">
+                <X /></button
+            ></template>
+          </nav>
+          <div v-else class="aside-note">
+            3MF 保留 30 天，使用中的项目暂不清理
+          </div>
+          <div class="actions">
+            <button
+              v-if="trash"
+              class="warn"
+              :disabled="
+                !Object.keys(organization.trash ?? {}).length &&
+                !Object.keys(organization.hidden ?? {}).length
+              "
+              @click="command('empty', [])"
+            >
+              清空 3MF
+            </button>
+            <button
+              v-if="pane === 'studio'"
+              class="new-folder"
+              @click="command('create')"
+            >
+              <FolderPlus />新建文件夹
+            </button>
+            <button
+              :aria-pressed="multi"
+              @click="
+                multi
+                  ? clear()
+                  : ((multi = true), (selection = selection || []))
+              "
+              aria-label="选择文件"
+            >
+              <CheckCheck />{{ multi ? "取消选择" : "选择" }}
+            </button>
+            <label class="sort"
+              ><ArrowDownAZ /><select v-model="sort" aria-label="排序方式">
+                <option value="recent">最新优先</option>
+                <option value="oldest">最早优先</option>
+                <option value="name">名称</option>
+                <option value="size">大小</option>
+              </select></label
+            >
+            <div class="modes">
+              <button
+                :aria-pressed="grid"
+                aria-label="网格视图"
+                @click="gridView(true)"
+              >
+                <LayoutGrid /></button
+              ><button
+                :aria-pressed="!grid"
+                aria-label="列表视图"
+                @click="gridView(false)"
+              >
+                <List />
+              </button>
+            </div>
+          </div>
+        </div>
+        <Teleport to=".shell">
+          <div class="selected-items actions" v-if="multi || chosen.length">
+            <b>已选 {{ chosen.length }} 项</b>
+            <button @click="selectAll" :disabled="!entries.length">
+              {{ entries.length > 512 ? "选择前 512 项" : "全选" }}
+            </button>
+            <template v-if="!trash">
+              <button v-if="single" @click="openChosen">
+                <SquareArrowOutUpRight />打开
+              </button>
+              <button
+                v-if="single"
+                @click="command(single.folder ? 'edit' : 'rename')"
+              >
+                <Pencil />重命名
+              </button>
+              <button :disabled="!chosen.length" @click="command('move')">
+                <FolderInput />移动到
+              </button>
+              <button v-if="onlyFiles" :disabled="downloading" @click="bundle">
+                <Download />打包下载
+              </button>
+              <button
+                class="warn"
+                :disabled="!chosen.length"
+                @click="command('trash')"
+              >
+                <Trash2 />移入回收站
+              </button>
+            </template>
+            <button
+              v-else
+              :disabled="!chosen.length"
+              @click="command('restore')"
+            >
+              <ArchiveRestore />恢复
+            </button>
+            <button
+              v-if="trash"
+              class="warn"
+              :disabled="!chosen.length"
+              @click="command('purge')"
+            >
+              <Trash2 />永久删除
+            </button>
+            <button class="push" aria-label="取消选择" @click="clear">
+              <X />
+            </button>
+          </div>
+          <div
+            v-if="menu"
+            class="file-menu"
+            role="menu"
+            :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+          >
+            <template v-if="!trash">
+              <button v-if="single" role="menuitem" @click="openChosen">
+                <FolderOpen />打开
+              </button>
+              <button
+                v-if="single"
+                role="menuitem"
+                @click="command(single.folder ? 'edit' : 'rename')"
+              >
+                <Pencil />重命名
+              </button>
+              <button role="menuitem" @click="command('move')">
+                <FolderInput />移动到
+              </button>
+              <button
+                v-if="onlyFiles"
+                role="menuitem"
+                :disabled="downloading"
+                @click="bundle"
+              >
+                <Download />打包下载
+              </button>
+              <button class="warn" role="menuitem" @click="command('trash')">
+                <Trash2 />移入回收站
+              </button>
+            </template>
+            <template v-else>
+              <button role="menuitem" @click="command('restore')">
+                <ArchiveRestore />恢复
+              </button>
+              <button class="warn" role="menuitem" @click="command('purge')">
+                <Trash2 />永久删除
+              </button>
+            </template>
+          </div>
+        </Teleport>
+        <div class="folder-grid" v-if="children.length" aria-label="子文件夹">
+          <div
+            class="folder-tile"
+            v-for="item in children"
+            :key="item.key"
+            :class="{
+              chosen: selection?.includes(item.key),
+              drop: dragTarget === item.folder.id,
+            }"
+            @dragover="over(item.folder.id, $event)"
+            @dragleave="dragTarget = undefined"
+            @drop="drop(item.folder.id, $event)"
+            @contextmenu="context(item.key, $event)"
+          >
+            <button
+              class="folder-open"
+              :draggable="!trash"
+              @dragstart="startDrag(item.key, $event)"
+              @dragend="endDrag"
+              :aria-pressed="!!selection?.includes(item.key)"
+              @click="clicked(item.key, $event)"
+              @dblclick="dbl(item.key)"
+            >
+              <Folder /><span
+                ><b>{{ item.name }}</b
+                ><small v-if="all">{{
+                  folderNames.get(item.folder.parent) || "工作室文件"
+                }}</small>
+                <small v-else
+                  >{{ item.directories ? item.directories + " 个文件夹 · " : ""
+                  }}{{ item.files }} 个文件</small
+                ></span
+              >
+            </button>
+            <button
+              class="edit-dir"
+              v-if="!trash"
+              :aria-label="'编辑文件夹 ' + item.name"
+              @click="command('edit', [item])"
+            >
+              <Ellipsis />
+            </button>
+            <button
+              class="edit-dir"
+              v-else
+              :aria-label="'恢复 ' + item.name"
+              @click="command('restore', [item])"
+            >
+              <ArchiveRestore />
+            </button>
+          </div>
+        </div>
+      </template>
+      <div v-if="!items && busy" role="status" class="empty">
+        <LoaderCircle class="spin" />正在读取文件…
+      </div>
+      <div
+        v-else-if="items && !filtered.length && !children.length"
+        role="status"
+        class="empty"
+      >
+        <FolderOpen aria-hidden="true" /><template v-if="mesh && detecting"
+          >正在检测模型网格…</template
+        ><template v-else-if="filter || device || query || mesh || source"
+          >没有符合条件的文件<button @click="reset">清除筛选</button></template
+        ><template v-else-if="trash">回收站中没有 3MF 文件</template>
+        <template v-else-if="location > 0"
+          >此文件夹中还没有文件
+          <button @click="enter(0)">返回工作室文件</button></template
+        >
+        <template v-else
+          >暂无文件<span
+            >已归档的 3MF 和排队中的切片会显示在这里</span
+          ></template
+        >
+      </div>
+      <div
+        v-else-if="filtered.length"
+        class="file-grid"
+        role="list"
+        aria-label="打印文件"
+      >
+        <div
+          v-for="{
+            file,
+            use,
+            base,
+            queued,
+            mcp,
+            slice,
+            spec,
+            colors,
+            plate,
+            alias,
+            stamp,
+            path,
+          } in filtered.slice(0, limit)"
+          :key="file.sha256"
+          role="listitem"
+        >
+          <button
+            class="file"
+            :title="alias || filename(use)"
+            :draggable="manage && !!organization && !trash"
+            @dragstart="startDrag(file.sha256, $event)"
+            @dragend="endDrag"
+            @contextmenu="context(file.sha256, $event)"
+            :aria-haspopup="selection ? undefined : 'dialog'"
+            :aria-pressed="selection?.includes(file.sha256)"
+            :disabled="
+              !!selection &&
+              selection.length >= 512 &&
+              !selection.includes(file.sha256)
+            "
+            @click="clicked(file.sha256, $event)"
+            @dblclick="dbl(file.sha256)"
+          >
+            <span class="picture">
+              <img
+                v-if="base && !unavailable.has(base)"
+                :key="base"
+                :draggable="false"
+                loading="lazy"
+                decoding="async"
+                alt=""
+                :src="base + '/cover'"
+                @error="unavailable.add(base)"
+              />
+              <FileBox v-else aria-hidden="true" />
+              <span
+                class="mesh-state"
+                :class="{ positive: file.mesh?.[plate] === true }"
+              >
+                <LoaderCircle
+                  v-if="file.mesh?.[plate] == null && file.meshPending"
+                  class="spin"
+                  aria-hidden="true"
+                />
+                <Box v-else aria-hidden="true" />{{ meshLabel(file, plate) }}
+              </span>
+              <span
+                class="markers"
+                v-if="selection && (multi || selection.includes(file.sha256))"
+              >
+                <span class="check" aria-hidden="true"
+                  ><Check v-if="selection.includes(file.sha256)"
+                /></span>
+              </span>
+              <span v-else class="markers">
+                <span v-if="queued" class="queued"
+                  ><ListOrdered aria-hidden="true" />排队中</span
+                >
+                <span v-if="!base" class="staged"
+                  ><Clock3 aria-hidden="true" />暂存中</span
+                >
+                <span v-if="mcp" class="mcp">MCP</span>
               </span>
             </span>
-          </span>
-        </button>
+            <span class="caption">
+              <b>{{ alias || displayName(use) }}</b>
+              <span v-if="!grid" class="mesh-row">{{
+                meshLabel(file, plate)
+              }}</span>
+              <span v-if="!grid" class="origin moment">{{
+                stamp && stamp > 1
+                  ? new Date(stamp * 1000).toLocaleString("zh-CN", {
+                      month: "2-digit",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })
+                  : "—"
+              }}</span>
+              <span class="origin" v-if="use.device.startsWith('@')">
+                {{ use.printer.split(" · ").at(-1) }} ·
+                {{
+                  file.durable
+                    ? "恢复副本"
+                    : file.cachedOriginal
+                      ? "原件已缓存"
+                      : use.kind === "cached"
+                        ? file.cachedParts?.[plate]?.includes("paths")
+                          ? "仅预览"
+                          : "仅缩略图"
+                        : "共享"
+                }}
+              </span>
+              <span v-if="path && all" class="file-path" :title="path"
+                ><Folder aria-hidden="true" />{{ path }}</span
+              >
+              <span class="info">
+                <span
+                  :title="
+                    slice?.model ? '切片机型 · ' + slice.model : use.printer
+                  "
+                  >{{ slice?.model || use.printer }}</span
+                >
+                <span>{{ bytes(file.size) }}</span>
+              </span>
+              <span v-if="spec" class="nozzle" :title="'切片喷嘴 · ' + spec">{{
+                spec
+              }}</span>
+              <span
+                v-if="
+                  slice &&
+                  (slice.seconds || slice.grams != null || colors.length)
+                "
+                class="estimates"
+                :title="'第 ' + plate + ' 盘 · 切片预估'"
+              >
+                <span v-if="slice.seconds" class="time"
+                  ><Clock3 aria-hidden="true" />{{
+                    compactTime(slice.seconds)
+                  }}</span
+                >
+                <span v-if="slice.grams != null">{{ slice.grams }} g</span>
+                <span
+                  v-if="colors.length"
+                  class="swatches"
+                  role="list"
+                  aria-label="切片耗材"
+                >
+                  <span
+                    v-for="(f, i) of colors.slice(0, 4)"
+                    :key="i"
+                    role="listitem"
+                    class="swatch"
+                    :class="{ unknown: !f.color }"
+                    :style="{
+                      backgroundColor: f.color ? '#' + f.color : undefined,
+                    }"
+                    :aria-label="materialTitle(f)"
+                    :title="materialTitle(f)"
+                  ></span>
+                  <span
+                    v-if="colors.length > 4"
+                    class="extra"
+                    :title="colors.slice(4).map(materialTitle).join('，')"
+                    >+{{ colors.length - 4 }}</span
+                  >
+                </span>
+              </span>
+            </span>
+          </button>
+        </div>
       </div>
+      <button
+        v-if="filtered.length > limit"
+        class="more"
+        @click="limit += pageSize"
+      >
+        加载更多文件 <ChevronDown />
+      </button>
+      <StudioPhotos
+        v-if="manage && trash"
+        key="trash"
+        ref="album"
+        mode="trash"
+        :connections="connections"
+      />
+      <FileDialog
+        v-if="detail"
+        :alias="organization?.names?.[detail.sha256]"
+        @downloaded="downloaded([detail!.sha256])"
+        :key="detail.sha256"
+        :file="detail"
+        :devices="props.devices"
+        :offline="offline"
+        :mesh-filter="mesh"
+        @detected="refresh"
+        @resliced="
+          (device, sliced) =>
+            (draft = {
+              device,
+              plate: sliced.plate,
+              sha256: detail!.sha256,
+              sliced,
+            })
+        "
+        @create="
+          (device, plate) => (draft = { device, plate, sha256: detail!.sha256 })
+        "
+        :manage="manage"
+        :query="query"
+        :use="
+          matches(detail, filter, device, query, mesh, source) ||
+          matches(detail, filter, device, '', mesh, source) ||
+          detail.uses[0]
+        "
+        @close="
+          selected = undefined;
+          refresh();
+        "
+        @task="$emit('task', $event)"
+      />
+      <ReprintDialog
+        v-if="draft && target && manage"
+        :key="draft.device"
+        :device="target"
+        :library="draft.sliced ? undefined : draft"
+        :sliced="draft.sliced"
+        @added="queued"
+        @queue="emit('queue', draft.device, $event)"
+        @close="
+          draft = undefined;
+          refresh();
+        "
+      />
     </div>
-    <button
-      v-if="filtered.length > limit"
-      class="more"
-      @click="limit += pageSize"
-    >
-      加载更多文件 <ChevronDown />
-    </button>
-    <FileDialog
-      v-if="detail"
-      :key="detail.sha256"
-      :file="detail"
-      :devices="props.devices"
-      :offline="offline"
-      @create="
-        (device, plate) => (draft = { device, plate, sha256: detail!.sha256 })
-      "
-      :manage="manage"
-      :query="query"
-      :use="
-        matches(detail, filter, device, query) ||
-        matches(detail, filter, device, '') ||
-        detail.uses[0]
-      "
-      @close="
-        selected = undefined;
-        refresh();
-      "
-      @task="$emit('task', $event)"
-    />
-    <ReprintDialog
-      v-if="draft && target && manage"
-      :key="draft.device"
-      :device="target"
-      :library="draft"
-      @added="queued"
-      @queue="emit('queue', draft.device, $event)"
-      @close="
-        draft = undefined;
-        refresh();
-      "
-    />
   </div>
 </template>
 <style scoped>
@@ -594,6 +1190,34 @@ select:focus-visible {
 .picker {
   position: relative;
   width: 145px;
+}
+.picker.source-filter,
+.picker.mesh-filter {
+  width: 111px;
+}
+.mesh-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  position: absolute;
+  bottom: 7px;
+  right: 8px;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 3px 6px;
+  border-radius: 7px;
+  color: var(--sub);
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  border: 1px solid var(--hairline);
+}
+.mesh-state.positive {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 94%, var(--card));
+  border-color: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.mesh-state svg {
+  width: 13px;
+  height: 13px;
 }
 select {
   padding-inline: 12px 30px;
@@ -930,7 +1554,7 @@ select {
     transform: scale(1.04);
   }
 }
-@container files (max-width:775px) {
+@container files (max-width:845px) {
   .toolbar {
     gap: 10px;
   }
@@ -949,6 +1573,23 @@ select {
   }
   .picker {
     width: min(36%, 160px);
+  }
+}
+@container files (max-width:620px) {
+  .pickers {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .pickers .picker {
+    width: 100%;
+  }
+  .pickers .search {
+    grid-column: 1/-1;
+  }
+  .picker select {
+    font-size: 13px;
+    padding-left: 6px;
   }
 }
 @container files (max-width:485px) {
@@ -975,9 +1616,6 @@ select {
   .filters button {
     font-size: 12px;
   }
-  .pickers {
-    gap: 7px;
-  }
   .markers {
     inset: 6px 6px auto;
   }
@@ -985,8 +1623,24 @@ select {
     padding: 2px 5px;
     font-size: 10px;
   }
+  .mesh-state {
+    font-size: 10px;
+    padding: 2px 5px;
+    bottom: 4px;
+    right: 5px;
+  }
   .picker select {
     padding-left: 8px;
+  }
+}
+@container files (max-width:335px) {
+  .picker select {
+    padding-inline: 5px 18px;
+    font-size: 12px;
+  }
+  .picker svg {
+    right: 3px;
+    width: 13px;
   }
 }
 @container files (max-width:310px) {
@@ -994,6 +1648,476 @@ select {
     font-size: 11px;
   }
   .file-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.areas,
+.areas button,
+.directory,
+.actions,
+.actions button,
+.crumbs,
+.crumbs button,
+.modes,
+.sort,
+.folder-open,
+.folder-tile,
+.edit-dir,
+.file-menu button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.areas {
+  gap: 20px;
+  margin: -3px 0 19px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  overflow: auto;
+  scrollbar-width: none;
+}
+.areas button {
+  color: var(--sub);
+  font-size: 14px;
+  font-weight: 550;
+  padding: 10px 4px 13px;
+  border-bottom: 3px solid transparent;
+}
+.areas button[aria-current="page"],
+.areas button:hover {
+  color: var(--accent);
+}
+.areas button[aria-current="page"] {
+  border-color: var(--accent);
+}
+.areas svg,
+.actions svg,
+.file-menu svg,
+.crumbs button svg {
+  width: 16px;
+  height: 16px;
+}
+.toolbar {
+  margin-bottom: 14px;
+}
+.directory {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 15px;
+  gap: 12px;
+  font-size: 13px;
+}
+.crumbs {
+  min-width: 0;
+  max-width: 100%;
+  gap: 3px;
+  flex-wrap: wrap;
+  color: var(--sub);
+}
+.crumbs > svg {
+  width: 14px;
+  height: 14px;
+}
+.crumbs button {
+  font-size: 13px;
+  border-radius: 8px;
+  padding: 6px;
+  min-width: 0;
+  max-width: min(240px, 100%);
+  overflow-wrap: anywhere;
+}
+.crumbs button.part {
+  color: var(--ink);
+  font-weight: 550;
+}
+.crumbs button:not(:last-child) {
+  color: var(--sub);
+}
+.crumbs button:disabled {
+  opacity: 0.36;
+}
+.crumbs button:enabled:hover,
+.actions button:enabled:hover,
+.actions button[aria-pressed="true"],
+.edit-dir:hover,
+.file-menu button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.actions {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.actions button,
+.edit-dir,
+.file-menu button {
+  font-size: 13px;
+  padding: 8px 10px;
+  font-weight: 550;
+  color: var(--sub);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+.actions .new-folder {
+  color: var(--accent);
+}
+.actions .warn,
+.file-menu .warn {
+  color: var(--danger);
+}
+.sort {
+  padding-inline: 8px 3px;
+  gap: 3px;
+  font-size: 13px;
+}
+.sort select {
+  padding: 7px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+.modes {
+  gap: 1px;
+  background: color-mix(in srgb, var(--line) 62%, var(--bg));
+  border-radius: 10px;
+  padding: 3px;
+}
+.modes button {
+  padding: 6px;
+  border-radius: 8px;
+}
+.modes button[aria-pressed="true"] {
+  background: var(--card);
+  box-shadow: var(--selection-shadow);
+}
+.selected-items,
+.file-menu {
+  z-index: 12;
+  position: fixed;
+  border: 1px solid var(--field-line);
+  background: var(--card);
+  box-shadow:
+    0 9px 34px #0e224424,
+    0 2px 5px #0e224410;
+  border-radius: 16px;
+  font-size: 13px;
+}
+.selected-items {
+  bottom: max(18px, env(safe-area-inset-bottom));
+  width: max-content;
+  max-width: calc(100% - 28px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 10px;
+}
+.selected-items b {
+  color: var(--accent);
+  padding: 0 10px;
+}
+.file-menu {
+  width: 181px;
+  padding: 6px;
+}
+.file-menu button {
+  width: 100%;
+  font-size: 14px;
+  padding: 10px;
+}
+.folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+  gap: clamp(12px, 1.6cqi, 20px);
+  margin-bottom: 16px;
+}
+.folder-tile {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  box-shadow: var(--elevation);
+  min-width: 0;
+  padding-right: 8px;
+}
+.folder-open {
+  width: 100%;
+  text-align: left;
+  min-width: 0;
+  padding: 14px 0 14px 15px;
+  gap: 12px;
+  user-select: none;
+}
+.folder-open > svg {
+  width: 32px;
+  height: 32px;
+  stroke-width: 1.55;
+  color: var(--accent);
+  fill: var(--accent-soft);
+}
+.folder-open > span {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.folder-open b,
+.folder-open small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.folder-open b {
+  font-size: 14px;
+  color: var(--ink);
+}
+.folder-open small {
+  font-size: 12px;
+  color: var(--sub);
+}
+.edit-dir {
+  flex: none;
+  padding: 6px;
+}
+.folder-tile:hover,
+.folder-tile.chosen {
+  border-color: var(--accent);
+}
+.folder-tile.chosen,
+.library .drop {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.file {
+  user-select: none;
+}
+.file img {
+  -webkit-user-drag: none;
+}
+.rows .file-grid,
+.rows .folder-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.rows .folder-grid {
+  margin-bottom: 5px;
+}
+.rows .folder-tile,
+.rows .file {
+  border-radius: 12px;
+  box-shadow: none;
+}
+.rows .folder-open {
+  padding: 9px 16px;
+  gap: 23px;
+}
+.rows .folder-open > svg {
+  height: 26px;
+  margin-left: 6px;
+}
+.rows .folder-open > span {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.rows .folder-open small {
+  flex: none;
+}
+.rows .file {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 13px;
+  padding: 9px 14px;
+}
+.rows .picture {
+  height: 44px;
+  background: var(--panel);
+  border-radius: 8px;
+}
+.rows .picture > svg {
+  height: 26px;
+  width: 26px;
+}
+.rows .markers,
+.rows .mesh-state,
+.rows .picture:before {
+  display: none;
+}
+.rows .picture img {
+  padding: 1px;
+}
+.rows .caption {
+  display: grid;
+  align-items: center;
+  column-gap: 12px;
+  grid-template-columns:
+    minmax(0, 2.3fr) minmax(0, 1.4fr) minmax(0, 1fr)
+    minmax(0, 1fr);
+  padding: 0;
+  row-gap: 2px;
+}
+.rows .caption b {
+  font-size: 14px;
+  grid-row: 1;
+  grid-column: 1;
+}
+.rows .caption .info,
+.rows .caption .nozzle,
+.rows .estimates {
+  padding: 0;
+  margin: 0;
+  font-size: 12px;
+  min-width: 0;
+}
+.rows .caption .info {
+  grid-row: 1;
+  grid-column: 2;
+}
+.rows .caption .nozzle {
+  grid-row: 2;
+  grid-column: 2;
+}
+.rows .estimates {
+  border: none;
+  grid-row: 1/3;
+  grid-column: 3;
+  gap: 3px;
+}
+.rows .swatches {
+  width: 100%;
+  margin: 0;
+}
+.rows .caption > .file-path,
+.rows .caption > .origin:not(.moment) {
+  margin: 0;
+  grid-column: 1;
+  grid-row: auto;
+  font-size: 11px;
+}
+.rows .mesh-row {
+  grid-row: 1;
+  grid-column: 4;
+  font-size: 12px;
+  color: var(--sub);
+}
+.rows .moment {
+  grid-row: 2;
+  grid-column: 4;
+}
+.aside-note {
+  color: var(--sub);
+  font-size: 13px;
+}
+@media (min-width: 970px) {
+  .selected-items {
+    left: calc(50% + 115px);
+    max-width: calc(100% - 310px);
+  }
+}
+@media (max-width: 385px) {
+  .title .cache-settings.push {
+    width: auto;
+  }
+}
+@container files (max-width:740px) {
+  .areas {
+    gap: 12px;
+    margin: 0 0 14px;
+  }
+  .areas button {
+    font-size: 13px;
+    padding-inline: 2px;
+    gap: 5px;
+  }
+  .directory .actions {
+    gap: 4px;
+    justify-content: space-between;
+    flex: 1;
+  }
+  .directory {
+    gap: 5px;
+  }
+  .directory .actions > button {
+    font-size: 12px;
+    gap: 4px;
+    padding: 8px 4px;
+  }
+  .crumbs {
+    width: 100%;
+  }
+  .rows .caption {
+    grid-template-columns: minmax(0, 1fr) 85px;
+    gap: 4px;
+  }
+  .rows .caption .info {
+    grid-column: 1;
+    grid-row: 2;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .rows .caption .nozzle {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .rows .mesh-row {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .rows .moment {
+    display: none;
+  }
+  .rows .estimates {
+    grid-column: 2;
+    grid-row: 2/4;
+  }
+  .rows .file {
+    gap: 9px;
+    padding: 8px;
+    grid-template-columns: 39px minmax(0, 1fr);
+  }
+}
+@container files (max-width:485px) {
+  .areas {
+    gap: 20px;
+  }
+  .areas button {
+    font-size: clamp(12px, 3.65cqi, 13px);
+    padding-inline: 0;
+  }
+  .folder-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .folder-open {
+    gap: 7px;
+    padding: 11px 0 11px 9px;
+  }
+  .folder-open b {
+    font-size: 13px;
+  }
+  .folder-open small {
+    font-size: 11px;
+  }
+  .folder-open > svg {
+    width: 24px;
+    height: 24px;
+  }
+  .folder-tile {
+    padding-right: 3px;
+    gap: 0;
+  }
+  .sort svg,
+  .areas svg {
+    display: none;
+  }
+  .sort select {
+    font-size: 12px;
+  }
+}
+@container files (max-width: 365px) {
+  .folder-tile:only-child {
+    grid-column: 1 / -1;
+  }
+}
+@container files (max-width:310px) {
+  .folder-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

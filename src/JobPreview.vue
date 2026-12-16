@@ -29,11 +29,11 @@ import {
   surface,
   plateName,
 } from "./plateView";
-import type { PreviewInfo as Info } from "./fileLibrary";
+import type { PreviewInfo as Info, ReslicePreview } from "./fileLibrary";
 import { uploadPaths, type UploadPreview } from "./jobUpload";
 import FileDownload from "./FileDownload.vue";
 const props = defineProps<{
-  base: string | UploadPreview;
+  base: string | UploadPreview | ReslicePreview;
   download?: string;
   layer: number | null;
   archived?: boolean;
@@ -42,7 +42,9 @@ const props = defineProps<{
 }>();
 const label = computed(() =>
   typeof props.base !== "string"
-    ? "上传切片"
+    ? "motion" in props.base
+      ? "重切结果"
+      : "上传切片"
     : props.base.startsWith("/manage/files/library/")
       ? "文件预览"
       : props.queued
@@ -226,7 +228,9 @@ async function readPlot() {
     const response =
       typeof props.base === "string"
         ? await fetch(props.base + "/paths", { signal })
-        : await uploadPaths(props.base, signal);
+        : "motion" in props.base
+          ? new Response(props.base.motion)
+          : await uploadPaths(props.base, signal);
     if (response.status === 409 && typeof props.base !== "string") {
       failed();
       previewFailure.value = "暂存切片不可用，请重新选择文件";
@@ -270,6 +274,9 @@ function schedule() {
   cancelAnimationFrame(frame);
   frame = requestAnimationFrame(draw);
 }
+let lastSize = "";
+const sizeKey = (el: HTMLElement) =>
+  [el.clientWidth, el.clientHeight, window.devicePixelRatio].join("/");
 function draw() {
   const el = canvas.value;
   if (!plot || !el || !bed.value || !el.clientWidth) return;
@@ -283,6 +290,7 @@ function draw() {
     board.value,
   );
   renderPaths(el, plot, f, current.value, single.value, passes, renderer);
+  lastSize = sizeKey(el);
   el.dataset.ready = "true";
   rendered.value = true;
 }
@@ -338,7 +346,12 @@ watch([view, current, single, large], schedule, {
   deep: true,
   flush: "post",
 });
-const observer = new ResizeObserver(schedule);
+// Switching between the original and the reslice keeps both canvases.
+// A hidden canvas keeps its bitmap, camera and layer until it actually resizes.
+const observer = new ResizeObserver(() => {
+  const el = canvas.value;
+  if (el?.clientWidth && lastSize !== sizeKey(el)) schedule();
+});
 onMounted(() => {
   window.addEventListener("pointerup", hideTip, true);
   window.addEventListener("pointercancel", hideTip, true);

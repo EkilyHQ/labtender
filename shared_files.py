@@ -7,6 +7,9 @@ import math
 import re
 import sqlite3
 import struct
+import tempfile
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 import time
 import zipfile
 import zlib
@@ -18,6 +21,7 @@ from fastapi.responses import JSONResponse, Response
 
 import jobs
 import mesh
+import model_mesh
 import reprint
 from file_cache import FileCache, MAX_MIB, MIB, cache_path
 from path_cache import VERSION
@@ -36,6 +40,12 @@ def number(n, limit=2**63 - 1):
 
 def plates(use):
     return use["plates"] if use["kind"] == "staged" else [use["plate"]]
+
+
+def geometry(item, indexes):
+    flags = item.get("mesh", {})
+    return {str(p): flags[str(p)] for p in indexes
+            if isinstance(flags, dict) and str(p) in flags and type(flags[str(p)]) is bool}
 
 
 def check_use(use, link):
@@ -95,7 +105,8 @@ class Source:
         slices = {str(n): self.item.get("slices", {}).get(str(n), {}) for n in by_plate}
         if info and info.get("slice"):
             slices[str(plate)] = info["slice"]
-        return dict(size=self.item["size"], uses=list(by_plate.values()), slices=slices, info=info)
+        return dict(size=self.item["size"], uses=list(by_plate.values()), slices=slices, info=info,
+                    mesh=geometry(self.item, by_plate))
 
 
 def valid_data(part, data, sha, size):
@@ -149,7 +160,98 @@ class Library:
         self.names = {}
         self.readers = asyncio.Semaphore(3)
         self.indexing = asyncio.Lock()
+        self.geometry = None
+        self.mesh_lock = asyncio.Lock()
+        self.mesh_reader = asyncio.Lock()
+        self.pending = {}
+        self.scanner = None
         self.locks = [asyncio.Lock() for _ in range(128)]
+
+    async def close(self):
+        self.pending.clear()
+        if self.scanner:
+            await self.scanner
+
+    async def local_model(self, sha):
+        raw = await asyncio.to_thread(self.history.original, sha)
+        if raw is not None:
+            return raw
+        staged = self.staged(sha)
+        if staged:
+            return staged[0]
+        cached = await asyncio.to_thread(self.cache.get, sha, 0, "download", touch=False)
+        if cached:
+            return cached[1]
+        replicas = getattr(self.room, "replication", None)
+        if replicas:
+            saved = await asyncio.to_thread(replicas.store.original, sha)
+            if saved:
+                return saved[0]
+
+    async def remember(self, sha, data, indexes):
+        async with self.mesh_reader:
+            if await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest()) != sha:
+                raise ValueError("文件校验失败")
+            flags = await asyncio.to_thread(model_mesh.summary, data, indexes)
+            async with self.mesh_lock:
+                if self.geometry is None:
+                    self.geometry = await asyncio.to_thread(self.cache.mesh_index)
+                combined = self.geometry.get(sha, {}) | flags
+                self.geometry[sha] = combined
+                await asyncio.to_thread(self.cache.remember_mesh, sha, combined)
+        return flags
+
+    async def scan(self):
+        # Keep in-flight entries in pending. Concurrent browsers coalesce by SHA.
+        while self.pending:
+            sha = next(iter(self.pending))
+            indexes = self.pending[sha].copy()
+            try:
+                data = await self.local_model(sha)
+                if not data:
+                    raise ValueError
+                await self.remember(sha, data, indexes)
+            except (OSError, sqlite3.Error, *INVALID):
+                # Don't make the dashboards poll forever on a corrupt or expired
+                # source. A manual check can retry it; failures aren't persisted.
+                self.geometry.setdefault(sha, {}).update(dict.fromkeys(map(str, indexes)))
+            finally:
+                data = None
+                more = self.pending.pop(sha, set()) - indexes
+                if more:
+                    self.pending[sha] = more
+            await asyncio.sleep(0)
+
+    async def annotate(self, items):
+        """Answer hot lookups immediately, bound cold-list latency on a Pi."""
+        async with self.mesh_lock:
+            if self.geometry is None:
+                self.geometry = await asyncio.to_thread(self.cache.mesh_index)
+            requests = []
+            for item in items:
+                sha = item["sha256"]
+                indexes = {n for u in item["uses"] for n in plates(u)}
+                known = self.geometry.get(sha, {})
+                if not isinstance(known, dict):
+                    self.geometry.pop(sha)
+                    known = {}
+                local = item.get("cachedOriginal") or any(
+                    not u["device"].startswith("@") and u["kind"] != "cached" for u in item["uses"])
+                missing = {p for p in indexes if str(p) not in known}
+                if local and missing:
+                    self.pending.setdefault(sha, set()).update(missing)
+                requests.append((item, indexes, local))
+            if self.pending and (not self.scanner or self.scanner.done()):
+                self.scanner = asyncio.create_task(self.scan())
+        if self.scanner and not self.scanner.done():
+            await asyncio.wait([self.scanner], timeout=0.08)
+        for item, indexes, local in requests:
+            known = self.geometry.get(item["sha256"], {})
+            item["mesh"] = geometry(item, indexes) | geometry({"mesh": known}, indexes)
+            if local and any(str(p) not in known for p in indexes):
+                item["meshPending"] = True
+            elif local or all(str(p) in item["mesh"] for p in indexes):
+                item.pop("meshPending", None)
 
     async def catalog(self, pk, link):
         try:
@@ -164,7 +266,8 @@ class Library:
                     raise ValueError
                 uses = [check_use(u, link) for u in item["uses"]]
                 items.append(dict(sha256=item["sha256"], size=item["size"], uses=uses,
-                                  slices=item.get("slices", {})))
+                                  slices=item.get("slices", {}), meshPending=item.get("meshPending") is True,
+                                  mesh=geometry(item, {p for use in uses for p in plates(use)})))
             return items, bool(data.get("error"))
         except (HTTPException, *INVALID):
             return [], True
@@ -188,6 +291,9 @@ class Library:
                         partial = True
                         continue
                     current["uses"].extend(item["uses"])
+                    current.setdefault("mesh", {}).update(item["mesh"])
+                    if item["meshPending"]:
+                        current["meshPending"] = True
                     current["slices"] = item["slices"] | current.get("slices", {})
                     for u in item["uses"]:
                         src = Source(pk, link, item, u, *addresses(sha, u))
@@ -203,6 +309,8 @@ class Library:
                     continue
                 current = files.setdefault(sha, dict(sha256=sha, size=meta["size"], uses=[]))
                 current["slices"] = meta["slices"] | current.get("slices", {})
+                flags = geometry(meta, [u["plate"] for u in meta["uses"]])
+                current["mesh"] = flags | current.get("mesh", {})
                 present = {p for u in current["uses"] for p in plates(u)}
                 current["uses"].extend(u for u in meta["uses"] if u["plate"] not in present)
                 if part == "download":
@@ -358,7 +466,73 @@ class Library:
                     failure = exc
             raise failure
 
+    async def bundle(self, files):
+        if not isinstance(files, list) or not 1 <= len(files) <= 100:
+            raise HTTPException(400, "请一次选择 1 至 100 个原件")
+        work = tempfile.SpooledTemporaryFile(max_size=4 * MIB)
+        try:
+            used, keys, names = 0, set(), set()
+            with zipfile.ZipFile(work, "w") as archive:
+                for row in files:
+                    if (not isinstance(row, dict) or row.keys() != {"sha256","plate","name"}
+                            or not isinstance(row["name"], str) or not isinstance(row["sha256"], str)
+                            or row["sha256"] in keys):
+                        raise HTTPException(400, "下载参数有误")
+                    key = row["sha256"]
+                    original = await self.asset(key, row["plate"], "download")
+                    raw = original.body
+                    if hashlib.sha256(raw).hexdigest() != key:
+                        raise HTTPException(409, "文件校验失败")
+                    keys.add(key)
+                    used += len(raw)
+                    if used > 128 * MIB:
+                        raise HTTPException(413, "单次下载上限 128 MiB，请分批下载")
+                    name = re.sub(r'[^\w .()+-]', "_", row["name"])[:100].strip(". ") or key[:12]
+                    if not name.lower().endswith(".3mf"):
+                        name += ".3mf"
+                    if re.match(r"(?i)^(?:aux|prn|nul|con|com[0-9]|lpt[0-9])(?:[. ]|$)", name):
+                        name = "_" + name
+                    base = name
+                    n = 1
+                    while name.casefold() in names:
+                        n += 1
+                        name = f"{n}-{key[:12]}-" + base
+                    names.add(name.casefold())
+                    await asyncio.to_thread(archive.writestr, name, raw)
+            work.seek(0)
+            return StreamingResponse(iter(lambda: work.read(65536), b""), media_type="application/zip",
+                                     headers={"Content-Disposition": 'attachment; filename="Labtender.zip"'},
+                                     background=BackgroundTask(work.close))
+        except BaseException:
+            work.close()
+            raise
+
     def install(self, admin):
+        @admin.post("/manage/files/bundle")
+        async def download_selection(req: Request):
+            if req.scope.get("labtender.mcp"):
+                raise HTTPException(403)
+            body = await mesh.settings_body(req, limit=100 * 1024)
+            if body.keys() != {"files"}:
+                raise HTTPException(400)
+            return await self.bundle(body["files"])
+
+        @admin.post("/manage/files/library/{sha}/{plate}/mesh")
+        async def inspect_mesh(sha: str, plate: int, req: Request):
+            # Explicit action for a legacy peer that did not publish geometry flags.
+            if req.scope.get("labtender.mcp"):
+                raise HTTPException(403)
+            if await mesh.settings_body(req, limit=64):
+                raise HTTPException(400)
+            doc = await self.asset(sha, plate, "download")
+            try:
+                flags = await self.remember(sha, doc.body, [plate])
+            except ValueError:
+                raise HTTPException(409, "文件校验失败") from None
+            if flags[str(plate)] is None:
+                raise HTTPException(422, "无法确认此盘的模型网格")
+            return {"hasMesh": flags[str(plate)]}
+
         @admin.get("/manage/files/library/{sha}/{plate}")
         @admin.get("/manage/files/library/{sha}/{plate}/{part}")
         async def library_asset(sha: str, plate: int, part: str = "info"):

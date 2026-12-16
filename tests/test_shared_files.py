@@ -8,6 +8,7 @@ import struct
 import tempfile
 import time
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
@@ -76,6 +77,43 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             if part == "paths":
                 return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
             return Response(obj.cover, media_type="image/png")
+
+    async def test_mesh_legacy_peer_explicit_lookup_and_verified_zip(self):
+        from test_model_mesh import document
+        self.raw = document()
+        self.sha = hashlib.sha256(self.raw).hexdigest()
+        [item], _, _ = await self.lib.merged([])
+        await self.lib.annotate([item])
+        self.assertEqual(item["mesh"], {})
+        self.assertEqual(self.calls["download"], 0)
+        path = "/manage/files/library/" + self.sha + "/2/mesh"
+        archive = "/manage/files/bundle"
+        async with self.a.browser() as desktop:
+            row = dict(sha256=self.sha, plate=2, name="../CON")
+            self.assertEqual((await desktop.post(path, json={})).json(), {"hasMesh": True})
+            self.assertEqual(self.calls["download"], 1)
+            self.assertEqual((await desktop.post(path.replace("/2/", "/9/"), json={})).status_code, 422)
+            rows, _, _ = await self.lib.merged([])
+            await self.lib.annotate(rows)
+            await self.lib.scanner
+            await self.lib.annotate(rows)
+            self.assertEqual(rows[0]["mesh"], {"1": False, "2": True})
+            for bad in ([], [row, row], [row | dict(plate=0)], [row | dict(sha256="not-file")]):
+                response = await desktop.post(archive, json={"files": bad})
+                self.assertIn(response.status_code, (400, 404))
+            first = self.a.db.files({}, ())[0]
+            self.lib.names[first["sha256"]] = "old.gcode.3mf"
+            second = row | dict(sha256=first["sha256"])
+            response = await desktop.post(archive, json={"files": [row, second]})
+            self.assertEqual(response.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+                names = bundle.namelist()
+                self.assertEqual(len(set(names)), 2)
+                self.assertTrue(all("/" not in k and ".." not in k and k.endswith(".3mf") for k in names))
+                self.assertEqual(bundle.read(names[0]), self.raw)
+                self.assertEqual(hashlib.sha256(bundle.read(names[1])).hexdigest(), first["sha256"])
+            self.assertEqual(self.calls["download"], 1)
+            self.a.printer.client.publish.assert_not_called()
 
     async def test_cross_browser_and_restart_then_unpair(self):
         [item], stats, partial = await self.lib.merged([])

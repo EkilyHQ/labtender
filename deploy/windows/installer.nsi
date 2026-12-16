@@ -21,11 +21,11 @@ VIAddVersionKey "LegalCopyright" "Labtender contributors"
 !define MUI_UNICON "mark.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "安装 Labtender"
-!define MUI_WELCOMEPAGE_TEXT "在这台电脑上运行实验室看板，连接局域网中的 3D 打印机、照片打印机和其他设备。$\r$\n$\r$\n安装后可通过 Tailscale 与另一台主机配对。只有双方确认后才会共享设备。$\r$\n$\r$\n升级前请确认打印机空闲，文件传输结束，且没有待确认的开印操作。安装会重启看板服务，保留已有配置、打印历史和队列。"
+!define MUI_WELCOMEPAGE_TEXT "在这台电脑上运行实验室看板，连接局域网中的 3D 打印机、照片打印机和其他设备。$\r$\n$\r$\n同一局域网的主机可直接配对，跨网络可使用 Tailscale。只有双方确认后才会共享设备。$\r$\n$\r$\n升级前请确认打印机空闲，文件传输结束，且没有待确认的开印操作。安装会重启看板服务，保留已有配置、打印历史和队列。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "Labtender 已就绪"
-!define MUI_FINISHPAGE_TEXT "从开始菜单打开 Labtender，或访问 http://127.0.0.1:8080/。$\r$\n$\r$\n要加入共享实验室，请安装并登录 Tailscale，然后在「选项 → 网络拓扑 → 本机 → 共享实验室」开启发现。"
+!define MUI_FINISHPAGE_TEXT "从开始菜单打开 Labtender，或访问 http://127.0.0.1:8080/。$\r$\n$\r$\n在双方的「选项 → 网络拓扑 → 本机 → 共享实验室」开启发现，核对配对码。局域网直连请使用可信的专用网络。"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "打开 Labtender"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenDashboard

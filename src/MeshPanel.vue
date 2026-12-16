@@ -11,8 +11,10 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 
+import { transportName, type Transport } from "./topology";
 const emit = defineEmits<{ changed: [] }>();
 type Peer = {
+  transport?: Transport;
   id: string;
   name: string;
   node: string;
@@ -24,6 +26,10 @@ type Peer = {
   changed: boolean;
 };
 type Directory = {
+  lan?: boolean;
+  lanEnabled?: boolean;
+  lanError?: boolean;
+  tailscale?: boolean;
   enabled: boolean;
   ready: boolean;
   backend?: string;
@@ -85,7 +91,10 @@ function status(peer: Peer) {
 }
 let timer: number;
 let active: AbortController | undefined;
-async function update(action?: "enable" | Choice["action"], peer?: Peer) {
+async function update(
+  action?: "enable" | "lan" | Choice["action"],
+  peer?: Peer,
+) {
   if (pending.value || (!action && active)) return;
   active?.abort();
   const request = (active = new AbortController());
@@ -107,6 +116,9 @@ async function update(action?: "enable" | Choice["action"], peer?: Peer) {
             },
             body: JSON.stringify({
               action,
+              ...(action === "lan"
+                ? { enabled: !state.value?.lanEnabled }
+                : {}),
               ...(peer ? { id: peer.id, node: peer.node, key: peer.key } : {}),
             }),
           }
@@ -169,10 +181,14 @@ onBeforeUnmount(() => {
           failed
             ? "连接中断"
             : ready
-              ? "Tailscale 已连接"
+              ? state?.lan && (state?.lanEnabled || !state?.enabled)
+                ? "局域网可用"
+                : state?.tailscale === false
+                  ? "等待连接"
+                  : "Tailscale 已连接"
               : state?.mismatch
                 ? "身份有变"
-                : "Tailscale 未连接"
+                : "网络未连接"
         }}
       </span>
       <button v-if="failed" class="push" @click="update()">
@@ -204,16 +220,45 @@ onBeforeUnmount(() => {
       /></a>
     </div>
     <p v-if="failed" role="alert">暂时无法读取组网状态，正在重试。</p>
-    <p v-else-if="!state">正在检查 Tailscale…</p>
+    <p v-else-if="!state">正在检查主机网络…</p>
     <p v-else-if="state.mismatch" class="error">
       本机的 Tailscale
       身份已变更，连接已停用。请恢复原账号，或关闭共享后重新配对。
     </p>
     <p v-else-if="!state.ready">{{ tip }}</p>
     <p v-else-if="!state.enabled">
-      在两台主机上开启发现，双方确认后就能在总览里一起查看和操作设备。
+      同一局域网的两台主机开启发现后，核对配对码并分别确认。跨网络连接可使用
+      Tailscale。
     </p>
     <template v-if="state?.enabled">
+      <div
+        v-if="state.lanEnabled !== undefined && !state.mismatch"
+        class="lan-preference"
+      >
+        <div>
+          <b>局域网直连</b>
+          <p v-if="state.lanError" role="alert">
+            本机直连端口不可用，请检查 TCP 和 UDP 18742。
+          </p>
+          <p v-else-if="!state.lan">未检测到可用的局域网，连接后自动重试。</p>
+          <p v-else>
+            {{
+              state.lanEnabled
+                ? "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
+                : "开启后在本地网络发现主机，仍需双方确认配对。"
+            }}
+          </p>
+        </div>
+        <button
+          role="switch"
+          aria-label="局域网直连"
+          :aria-checked="state.lanEnabled"
+          :disabled="pending"
+          @click="update('lan')"
+        >
+          <i />
+        </button>
+      </div>
       <div v-if="ready" class="local">
         <span>本机</span><b>{{ state.name }}</b
         ><span>配对码</span><code>{{ fingerprint(state.key) }}</code>
@@ -221,7 +266,12 @@ onBeforeUnmount(() => {
       <div v-for="p in state.peers" :key="p.id" class="peer">
         <span class="symbol"><Monitor aria-hidden="true" /></span>
         <div class="peer-name">
-          <b>{{ p.name }}</b>
+          <b
+            >{{ p.name }}
+            <span v-if="p.transport" class="transport">{{
+              transportName(p.transport)
+            }}</span></b
+          >
           <code>{{ fingerprint(p.key) }}</code>
         </div>
         <span
@@ -334,6 +384,52 @@ onBeforeUnmount(() => {
   padding: 12px 16px;
   box-shadow: none;
   border-radius: 12px;
+}
+.lan-preference {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  padding: 12px 0;
+  border-top: 1px solid var(--hairline);
+  margin-top: 10px;
+}
+.lan-preference p {
+  margin: 3px 0 0;
+}
+.lan-preference button {
+  display: grid;
+  place-items: center;
+  position: relative;
+  min-width: 40px;
+  min-height: 40px;
+}
+.lan-preference button::before {
+  content: "";
+  width: 40px;
+  height: 24px;
+  background: var(--sub);
+  border-radius: 16px;
+}
+.lan-preference button[aria-checked="true"]::before {
+  background: var(--accent);
+}
+.lan-preference i {
+  position: absolute;
+  left: 3px;
+  background: white;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+}
+.lan-preference button[aria-checked="true"] i {
+  left: 19px;
+}
+.transport {
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 500;
 }
 .line,
 .local {

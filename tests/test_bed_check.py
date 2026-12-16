@@ -107,7 +107,7 @@ class BedAPI(unittest.TestCase):
         return self.client.get("/manage/devices").json()
 
     def enable(self, on=True):
-        self.ok("save", id="test", version=self.devices()["version"], saveBedPhotos=on)
+        self.ok("save", id="test", version=self.devices()["version"], saveBedPhotos=on, bedPhotoPolicy="studio-v1")
         self.assertEqual([r["saveBedPhotos"] for r in self.devices()["devices"]], [on, False])
 
     def prepare(self):
@@ -178,13 +178,13 @@ class BedAPI(unittest.TestCase):
         with Image.open(io.BytesIO(raw)) as photo:
             self.assertEqual(photo.width, 1024)
         self.assertEqual((self.home / self.db).stat().st_mode & 0o077, 0)
-        self.assertEqual(self.post("bed/edit",device="test",id=row["id"],label="pending").status_code,400)
-        self.assertEqual(self.post("bed/edit",device="other",id=row["id"],label="delete").status_code,404)
+        self.assertEqual(self.post("bed/edit",device="test",id=row["id"],revision=row["revision"],label="pending").status_code,400)
+        self.assertEqual(self.post("bed/edit",device="other",id=row["id"],revision=row["revision"],label="delete").status_code,404)
         self.enable(False)
-        self.ok("bed/edit", device="test", id=row["id"], label="clear")
+        self.ok("bed/edit", device="test", id=row["id"], revision=row["revision"], label="clear")
         self.assertEqual(self.samples()[0]["label"], "clear")
         self.assertEqual(self.post("reprint/start", **self.body(token, check)).status_code, 409)
-        self.ok("bed/edit", device="test", id=row["id"], label="delete")
+        self.ok("bed/edit", device="test", id=row["id"], revision=row["revision"]+1, label="delete")
         self.assertEqual(self.samples(), [])
         self.assertEqual(self.post("bed/photo", device="test", id=row["id"]).status_code, 404)
         self.assert_idle()
@@ -226,6 +226,23 @@ class BedAPI(unittest.TestCase):
         self.assertEqual(self.post("reprint/start", **self.body(token,valid["check"])).status_code,409)
         self.assert_idle()
         self.assertFalse(self.samples())
+
+    def test_pre_studio_consent_requires_new_disclosure_before_capturing(self):
+        self.config["devices"][0]["bed_photo_opt_in"] = "before"
+        info = self.devices()["devices"][0]
+        self.assertTrue(info["legacyBedPhotos"])
+        self.assertFalse(info["saveBedPhotos"])
+        self.assertEqual(self.post("bed/capture", device="test").status_code, 409)
+        self.assertEqual(self.post("save", id="test", version=self.devices()["version"],
+                                   saveBedPhotos=True).status_code, 409)
+        self.assertFalse(self.samples())
+        self.enable()
+        self.assertNotIn("legacyBedPhotos", self.devices()["devices"][0])
+        self.assertNotEqual(self.config["devices"][0]["bed_photo_opt_in"], "before")
+        self.ok("bed/capture", device="test")
+        self.assertTrue(self.samples()[0]["shared"])
+        self.enable(False)
+        self.assertEqual(len(self.samples()), 1)
 
     def test_user_approval_persists_one_label_and_consent_is_not_retroactive(self):
         self.assertFalse(self.devices()["devices"][0]["saveBedPhotos"])
@@ -301,7 +318,7 @@ class BedAPI(unittest.TestCase):
         self.assertEqual((row["label"],row["origin"]),("pending","manual"))
         self.assertIsNone(row["plate"])
         self.assertIsNone(row["bed"])
-        self.ok("bed/edit", device="test", id=row["id"], label="occupied")
+        self.ok("bed/edit", device="test", id=row["id"], revision=row["revision"], label="occupied")
         self.assertEqual(self.samples()[0]["label"],"occupied")
         with patch.object(bed_check, "LIMIT", 1):
             self.assertEqual(self.post("bed/capture",device="test").status_code,409)

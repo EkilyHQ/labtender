@@ -1,0 +1,842 @@
+<script setup lang="ts">
+import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
+import {
+  CheckCircle2,
+  ChevronDown,
+  Download,
+  FileBox,
+  Layers3,
+  LoaderCircle,
+  Monitor,
+  RefreshCw,
+} from "lucide-vue-next";
+import { sha256 } from "@noble/hashes/sha2.js";
+import type {
+  ResliceSource,
+  SlicedFile,
+  ReslicePreview,
+  PreviewInfo,
+} from "./fileLibrary";
+import type { Device } from "./devices";
+import type { Transport } from "./topology";
+import { transportName } from "./topology";
+import { maxFile } from "./jobUpload";
+import JobFile from "./JobFile.vue";
+
+type Worker = {
+  node: string;
+  name: string;
+  engine: string;
+  provider: string;
+  busy: boolean;
+  reslice?: boolean;
+  transport: Transport | "local";
+  presets: { model: string; diameter: string; quality: string }[];
+};
+type Result = {
+  sha256: string;
+  size: number;
+  plate: number;
+  warning: boolean;
+  preview?: boolean;
+  seconds?: number;
+  grams?: number;
+};
+type Phase =
+  | "input"
+  | "uploading"
+  | "checking"
+  | "slicing"
+  | "verifying"
+  | "interrupted"
+  | "retrieving"
+  | "ready";
+const props = defineProps<{
+  device?: Device;
+  library?: ResliceSource;
+  targets?: Device[];
+  offline?: boolean;
+}>();
+const emit = defineEmits<{
+  ready: [file: File, sha: string, plate: number];
+  resliced: [device: string, sliced: SlicedFile];
+  preview: [value?: ReslicePreview];
+  compare: [];
+  close: [];
+  active: [value: boolean];
+}>();
+const originalModel = props.library?.slice?.model?.replace(/^Bambu Lab /, "");
+const printers = computed(() =>
+  (props.targets ?? []).filter(
+    (d) => d.canReprint && d.meshOnline !== false && d.kind === "3d",
+  ),
+);
+const choice = ref(
+  printers.value.find(
+    (d) => d.model.replace(/^Bambu Lab /, "") === originalModel,
+  )?.id ??
+    printers.value[0]?.id ??
+    "",
+);
+const targetDevice = computed(
+  () => props.device ?? printers.value.find((d) => d.id === choice.value),
+);
+const model = computed(
+  () =>
+    targetDevice.value?.model.replace(/^Bambu Lab /, "") ??
+    (choice.value.startsWith("model/") ? choice.value.slice(6) : ""),
+);
+const models = computed(() =>
+  [
+    ...new Set(allWorkers.value.flatMap((w) => w.presets.map((p) => p.model))),
+  ].sort(),
+);
+const material = ref("source");
+const allWorkers = ref<Worker[]>([]);
+const workers = computed(() =>
+  allWorkers.value.filter((w) =>
+    w.presets.some((p) => p.model === model.value),
+  ),
+);
+const selected = ref(""),
+  file = ref<File>(),
+  output = ref<File>();
+const phase = ref<Phase>("input"),
+  info = ref<Result>(),
+  url = ref(""),
+  error = ref("");
+const loading = ref(false),
+  plate = ref(props.library?.plate ?? 1),
+  bed = ref(
+    /光面|高温/.test(props.library?.slice?.bed ?? "") ? "smooth" : "textured",
+  ),
+  color = ref("#00ae42");
+const known = computed(
+  () => targetDevice.value?.readings?.nozzles?.[0]?.diameter,
+);
+const diameter = ref(
+  String(known.value || props.library?.slice?.nozzles?.[0]?.diameter || 0.4),
+);
+watch(choice, () => {
+  diameter.value = String(known.value || 0.4);
+});
+watch(workers, (rows) => {
+  if (!selected.value || !worker.value) {
+    const next = rows.find((w) => !w.busy) ?? rows[0];
+    selected.value = next ? key(next) : "";
+  }
+});
+const worker = computed(() =>
+  workers.value.find((w) => key(w) === selected.value),
+);
+const profiles = computed(
+  () => worker.value?.presets.filter((p) => p.model === model.value) ?? [],
+);
+const profile = computed(() =>
+  profiles.value.find((p) => p.diameter === diameter.value),
+);
+const isStl = computed(() => /\.stl$/i.test(file.value?.name || ""));
+const busy = computed(() => phase.value !== "input" && phase.value !== "ready");
+const enabled = computed(
+  () =>
+    !props.offline &&
+    (file.value || props.library) &&
+    worker.value &&
+    !worker.value.busy &&
+    !loading.value &&
+    (isStl.value || props.library
+      ? !!profile.value
+      : Number.isInteger(plate.value) &&
+        plate.value >= 1 &&
+        plate.value <= 9999),
+);
+const note = {
+  input: "",
+  uploading: "正在发送模型",
+  checking: "正在检查模型和配置",
+  slicing: "Bambu Studio 正在切片",
+  verifying: "正在校验切片",
+  retrieving: "正在取回结果",
+  interrupted: "连接中断",
+  ready: "切片完成",
+};
+const key = (w: Worker) => w.node + "/" + w.provider;
+const via = (w: Worker) =>
+  w.transport === "local" ? "本机" : transportName(w.transport);
+const remote = ref("");
+const previewPhase = ref<"loading" | "ready" | "unavailable">();
+const lifetime = new AbortController();
+let controller: AbortController | undefined;
+watch(busy, (v) => emit("active", v));
+watch(profiles, (ps) => {
+  if (ps.length && !ps.some((p) => p.diameter === diameter.value))
+    diameter.value =
+      ps.find((p) => p.diameter === "0.4")?.diameter ?? ps[0].diameter;
+});
+async function load() {
+  if (loading.value) return;
+  loading.value = true;
+  error.value = "";
+  try {
+    const response = await fetch("/manage/slicing", {
+      cache: "no-store",
+      signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(8000)]),
+    });
+    const rows: Worker[] = await response.json();
+    if (!response.ok || !Array.isArray(rows)) throw Error();
+    allWorkers.value = rows.filter(
+      (w) =>
+        /^[0-9a-f]{32}$/.test(w.node) && (!props.library || w.reslice === true),
+    );
+    if (props.library && !choice.value && models.value.length)
+      choice.value =
+        "model/" +
+        (models.value.find((x) => x === originalModel) ?? models.value[0]);
+  } catch {
+    allWorkers.value = [];
+    selected.value = "";
+    error.value = "暂时无法读取切片主机，请重新查找。";
+  } finally {
+    loading.value = false;
+  }
+}
+function pick(input: File) {
+  error.value = "";
+  plate.value = 1;
+  if (
+    !input.size ||
+    input.size > maxFile ||
+    !/\.(3mf|stl)$/i.test(input.name) ||
+    /\.gcode\.3mf$/i.test(input.name)
+  ) {
+    file.value = undefined;
+    error.value = "请选择 24 MiB 以内的 STL 或未切片 3MF 工程。";
+    return;
+  }
+  file.value = input;
+}
+function release() {
+  const path = remote.value;
+  remote.value = "";
+  if (path)
+    void fetch(path + "/cancel", {
+      method: "POST",
+      keepalive: true,
+      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+      body: "{}",
+    }).catch(() => {});
+}
+function reset() {
+  controller?.abort();
+  release();
+  if (url.value) URL.revokeObjectURL(url.value);
+  url.value = "";
+  output.value = undefined;
+  if (previewPhase.value) emit("preview");
+  previewPhase.value = undefined;
+  info.value = undefined;
+  phase.value = "input";
+  error.value = "";
+}
+function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+async function digest(blob: Blob) {
+  // LAN dashboards often run on HTTP without Web Crypto. Read bounded
+  // chunks so the fallback yields to the UI, even on a mobile browser.
+  let bytes: Uint8Array;
+  if (crypto.subtle) {
+    bytes = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()),
+    );
+  } else {
+    const hash = sha256.create();
+    const chunk = 512 * 1024;
+    for (let offset = 0; offset < blob.size; offset += chunk) {
+      hash.update(
+        new Uint8Array(await blob.slice(offset, offset + chunk).arrayBuffer()),
+      );
+    }
+    bytes = hash.digest();
+  }
+  return Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+// Fetch only the selected result from its original worker. The verified
+// download remains usable even when the optional path preview fails.
+async function fetchPreview(
+  path: string,
+  result: Result,
+  name: string,
+  signal: AbortSignal,
+) {
+  previewPhase.value = "loading";
+  try {
+    const options = {
+      cache: "no-store" as const,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+    };
+    const reply = await fetch(path + "/preview", options);
+    if (!reply.ok) throw Error();
+    const meta: PreviewInfo = await reply.json();
+    if (
+      !meta.paths ||
+      meta.sha256 !== result.sha256 ||
+      meta.size !== result.size ||
+      meta.plate !== result.plate
+    )
+      throw Error();
+    const paths = await fetch(path + "/preview/paths", options);
+    if (!paths.ok) throw Error();
+    const motion = await paths.blob();
+    if (!motion.size || motion.size > 40 * 1024 ** 2) throw Error();
+    if (signal.aborted || remote.value !== path) return;
+    emit("preview", { info: { ...meta, filename: name }, motion });
+    previewPhase.value = "ready";
+  } catch {
+    if (!signal.aborted && remote.value === path)
+      previewPhase.value = "unavailable";
+  } finally {
+    if (remote.value === path) release();
+  }
+}
+class IntegrityError extends Error {}
+async function start(resume = false) {
+  const target = worker.value,
+    source = props.library ?? file.value;
+  if (
+    !target ||
+    !source ||
+    (resume && phase.value !== "interrupted") ||
+    (!resume && (!enabled.value || phase.value !== "input"))
+  )
+    return;
+  const c = (controller = new AbortController());
+  error.value = "";
+  if (!resume)
+    remote.value =
+      (target.transport === "local" ? "" : "/manage/mesh/peer/" + target.node) +
+      "/manage/slicing/jobs/" +
+      newId();
+  const path = remote.value;
+  const params = new URLSearchParams({
+    provider: target.provider,
+    model: model.value,
+    format: props.library ? "mesh" : isStl.value ? "stl" : "3mf",
+    plate: isStl.value ? "1" : String(plate.value),
+  });
+  if (isStl.value || props.library) {
+    params.set("diameter", diameter.value);
+    params.set("bed", bed.value);
+    if (props.library) params.set("material", material.value);
+    else params.set("color", color.value.slice(1).toUpperCase());
+  }
+  let post = !resume;
+  const ends = Date.now() + 630000;
+  try {
+    phase.value = post ? "uploading" : "checking";
+    const inputHash = "sha256" in source ? source.sha256 : await digest(source);
+    const submit = props.library
+      ? "/manage/files/reslice/" + path.split("/").pop()
+      : path;
+    while (!c.signal.aborted && Date.now() < ends) {
+      const res = await fetch(post ? submit + "?" + params.toString() : path, {
+        method: post ? "POST" : "GET",
+        cache: "no-store",
+        ...(post
+          ? {
+              headers: {
+                "Content-Type": props.library
+                  ? "application/json"
+                  : "application/octet-stream",
+                "X-Labtender": "manage",
+              },
+              body: props.library
+                ? JSON.stringify({ sha256: inputHash, node: target.node })
+                : file.value,
+            }
+          : {}),
+        signal: AbortSignal.any([
+          c.signal,
+          AbortSignal.timeout(post ? (props.library ? 145000 : 95000) : 14000),
+        ]),
+      });
+      const data = await res.json();
+      if (c.signal.aborted) return;
+      if (!res.ok || data.phase === "failed" || data.phase === "cancelled") {
+        if (res.status >= 500) throw Error();
+        phase.value = "input";
+        error.value =
+          data.detail || data.message || "切片任务已失效，请检查主机与文件。";
+        release();
+        return;
+      }
+      if (
+        !data.id ||
+        data.id !== path.split("/").pop() ||
+        data.inputSha256 !== inputHash
+      )
+        throw new IntegrityError();
+      if (data.phase === "ready") {
+        const result: Result = data.result;
+        if (
+          !result ||
+          !/^[a-f0-9]{64}$/.test(result.sha256) ||
+          !Number.isSafeInteger(result.size) ||
+          result.size < 1 ||
+          result.size > maxFile ||
+          result.plate !== Number(params.get("plate"))
+        )
+          throw new IntegrityError();
+        phase.value = "retrieving";
+        const reply = await fetch(path + "/download", {
+          cache: "no-store",
+          signal: AbortSignal.any([c.signal, AbortSignal.timeout(65000)]),
+        });
+        if (!reply.ok) throw Error();
+        const blob = await reply.blob();
+        if (c.signal.aborted) return;
+        if (!blob.size || blob.size !== result.size) throw new IntegrityError();
+        const outputHash = await digest(blob);
+        if (outputHash !== result.sha256) throw new IntegrityError();
+        if (c.signal.aborted) return;
+        const base = source.name
+          .replace(/(?:\.gcode)?\.(3mf|stl)$/i, "")
+          .slice(0, 75);
+        const stem = props.library
+          ? base + "-" + params.get("model") + "-" + diameter.value + "mm"
+          : base;
+        output.value = new File([blob], stem + ".gcode.3mf", {
+          type: "application/octet-stream",
+        });
+        info.value = result;
+        url.value = URL.createObjectURL(output.value);
+        phase.value = "ready";
+        if (props.library && result.preview === true) {
+          void fetchPreview(path, result, output.value.name, c.signal);
+        } else {
+          if (props.library && result.preview === false)
+            previewPhase.value = "unavailable";
+          release();
+        }
+        return;
+      }
+      post = false;
+      phase.value =
+        data.phase === "checking"
+          ? "checking"
+          : data.phase === "verifying"
+            ? "verifying"
+            : "slicing";
+      await new Promise((r) => setTimeout(r, 900));
+    }
+    if (!c.signal.aborted) throw Error();
+  } catch (e) {
+    if (c.signal.aborted) return;
+    if (e instanceof IntegrityError) {
+      phase.value = "input";
+      error.value = "模型、盘号或切片文件校验不一致，已停止取回。请重新切片。";
+      release();
+      return;
+    }
+    phase.value = "interrupted";
+    error.value = "暂时未取回结果。重新查询只读取原任务，不会重复切片。";
+  }
+}
+function review() {
+  if (!output.value || !info.value) return;
+  const { sha256: sha, plate } = info.value;
+  if (props.library) {
+    if (targetDevice.value)
+      emit("resliced", targetDevice.value.id, {
+        file: output.value,
+        sha,
+        plate,
+      });
+  } else emit("ready", output.value, sha, plate);
+}
+onMounted(load);
+onBeforeUnmount(() => {
+  lifetime.abort();
+  reset();
+});
+</script>
+
+<template>
+  <div class="slicing">
+    <template v-if="phase === 'input'">
+      <label class="plate" v-if="library"
+        >目标打印机
+        <select v-model="choice" aria-label="重切目标打印机">
+          <optgroup v-if="printers.length" label="工作室打印机">
+            <option v-for="d in printers" :key="d.id" :value="d.id">
+              {{ d.name }}{{ d.meshHost ? " · " + d.meshHost : "" }}
+            </option>
+          </optgroup>
+          <optgroup v-if="models.length" label="仅导出切片">
+            <option v-for="m in models" :key="m" :value="'model/' + m">
+              Bambu Lab {{ m }} · 仅导出
+            </option>
+          </optgroup>
+        </select>
+      </label>
+      <div class="row host-label">
+        <b>切片主机</b>
+        <button class="lookup" :disabled="loading" @click="load">
+          <RefreshCw :class="{ spin: loading }" />重新查找
+        </button>
+      </div>
+      <div v-if="loading && !workers.length" role="status" class="empty">
+        正在查找可用的切片主机…
+      </div>
+      <div v-else-if="!workers.length" class="empty">
+        <Monitor /><b>没有可为 {{ model || "此模型" }} 切片的主机</b>
+        <p>
+          在装有 Bambu Studio 的电脑上，打开「选项 → 网络拓扑 → 本机 →
+          主机插件」启用切片，再与当前主机配对。{{
+            library ? "重切需要支持网格的新版插件。" : ""
+          }}
+        </p>
+      </div>
+      <template v-else>
+        <div class="host-pick">
+          <Monitor />
+          <select v-model="selected" aria-label="切片主机">
+            <option v-for="w in workers" :key="key(w)" :value="key(w)">
+              {{ w.name }} · {{ via(w) }}{{ w.busy ? " · 忙碌" : "" }}
+            </option>
+          </select>
+          <ChevronDown />
+        </div>
+        <p v-if="worker?.busy" class="hint">
+          这台主机正在切片，请换一台或稍后重新查找。
+        </p>
+        <div v-if="file" class="row input-file">
+          <FileBox /><b>{{ file.name }}</b
+          ><JobFile model replace @file="pick" />
+        </div>
+        <JobFile v-else-if="!library" model @file="pick" />
+        <template v-if="library || (file && isStl)">
+          <div class="pair">
+            <label
+              >喷嘴直径<select v-model="diameter" aria-label="喷嘴直径">
+                <option
+                  v-for="p in profiles"
+                  :key="p.diameter"
+                  :value="p.diameter"
+                >
+                  {{ p.diameter }} mm
+                </option>
+              </select></label
+            >
+            <label
+              >打印板<select v-model="bed" aria-label="打印板">
+                <option value="textured">纹理 PEI</option>
+                <option value="smooth">光面 PEI</option>
+              </select></label
+            >
+          </div>
+          <label v-if="library" class="plate"
+            >耗材
+            <select v-model="material" aria-label="重切耗材">
+              <option value="source">保留耗材编号和颜色</option>
+              <option value="basic">全部改为 PLA Basic，保留原色</option>
+            </select>
+          </label>
+          <label v-else class="filament"
+            ><span>耗材颜色</span
+            ><input v-model="color" type="color" aria-label="耗材颜色" /><b
+              >PLA Basic</b
+            ><span>{{ color.toUpperCase() }}</span></label
+          >
+          <p class="hint">
+            {{ profile?.quality }} 官方预设。{{
+              library
+                ? "沿用原盘排布，重建工艺，不沿用局部层高和自定义指令。"
+                : "单件自动排布。"
+            }}{{
+              known && Number(diameter) !== known
+                ? "所选喷嘴与当前设备不同。"
+                : ""
+            }}
+          </p>
+        </template>
+        <template v-else-if="file">
+          <label class="plate"
+            >打印盘<input
+              type="number"
+              min="1"
+              max="9999"
+              v-model.number="plate"
+          /></label>
+          <p class="hint">
+            保留工程中的机型、材料、喷嘴、打印板和排布。机型不符时会停止切片。
+          </p>
+        </template>
+        <p class="hint">仅提交可信模型。切片不会加入队列或开印。</p>
+      </template>
+    </template>
+    <div v-else class="processing" role="status">
+      <CheckCircle2 v-if="phase === 'ready'" /><Layers3
+        v-else-if="phase === 'interrupted'"
+      /><LoaderCircle v-else class="spin" />
+      <b>{{ note[phase] }}</b>
+      <span>{{ library?.name || file?.name }} · {{ worker?.name }}</span>
+      <span v-if="library"
+        >{{ model }} · {{ diameter }} mm ·
+        {{ bed === "textured" ? "纹理 PEI" : "光面 PEI" }}</span
+      >
+      <span v-if="info"
+        >{{ info.grams != null ? info.grams + " g · " : ""
+        }}{{ info.seconds ? Math.ceil(info.seconds / 60) + " 分钟 · " : "" }}第
+        {{ info.plate }} 盘</span
+      >
+      <span v-if="previewPhase === 'loading'">正在读取新切片预览…</span>
+      <span v-else-if="previewPhase === 'unavailable'" class="hint"
+        >新切片暂时无法预览，可下载后在 Bambu Studio 查看。</span
+      >
+      <button
+        v-else-if="previewPhase === 'ready'"
+        class="lookup view-result"
+        @click="emit('compare')"
+      >
+        <Layers3 />查看新切片
+      </button>
+      <a v-if="output" :href="url" :download="output.name"
+        ><Download />下载切片</a
+      >
+      <p v-if="info?.warning" class="hint">
+        切片软件返回警告，请在 Bambu Studio 中核实后再使用。
+      </p>
+    </div>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <div class="actions">
+      <button v-if="busy" @click="reset">取消切片</button>
+      <button v-else-if="output" @click="reset">重新切片</button>
+      <button v-else @click="emit('close')">取消</button>
+      <button
+        v-if="phase === 'input'"
+        class="primary"
+        :disabled="!enabled"
+        @click="start()"
+      >
+        <Layers3 />开始切片
+      </button>
+      <button
+        v-else-if="phase === 'interrupted'"
+        class="primary"
+        @click="start(true)"
+      >
+        重新查询
+      </button>
+      <button
+        v-else-if="output && info && targetDevice"
+        :disabled="offline"
+        class="primary"
+        @click="review"
+      >
+        查看并核对
+      </button>
+    </div>
+  </div>
+</template>
+<style scoped>
+.slicing {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+  padding-bottom: 20px;
+}
+.slicing > * {
+  min-width: 0;
+}
+.host-label {
+  justify-content: space-between;
+  margin-bottom: -6px;
+}
+.lookup,
+.processing a,
+.actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.lookup {
+  font-size: 13px;
+  min-height: 32px;
+}
+.lookup svg,
+.processing a svg {
+  width: 15px;
+  height: 15px;
+}
+.empty,
+.processing {
+  display: grid;
+  gap: 8px;
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 24px 18px;
+  justify-items: center;
+  text-align: center;
+  line-height: 1.6;
+}
+@container (min-width: 906px) {
+  .lookup.view-result {
+    display: none;
+  }
+}
+.processing {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  min-height: 185px;
+  align-content: center;
+}
+.processing > svg,
+.empty > svg {
+  width: 30px;
+  height: 30px;
+  color: var(--accent);
+}
+.processing > span,
+.empty p,
+.hint {
+  font-size: 13px;
+  color: var(--sub);
+  margin: 0;
+  line-height: 1.55;
+}
+.host-pick {
+  position: relative;
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+}
+.host-pick svg {
+  width: 17px;
+  height: 17px;
+  position: absolute;
+  pointer-events: none;
+  left: 13px;
+}
+.host-pick svg:last-child {
+  left: auto;
+  right: 13px;
+  color: var(--sub);
+}
+select,
+input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-size: 14px;
+  color: var(--ink);
+  border: 1px solid var(--field-line);
+  border-radius: 11px;
+  padding: 10px 12px;
+  min-height: 42px;
+  background: var(--card);
+}
+.host-pick select {
+  appearance: none;
+  padding-inline: 39px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.input-file {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 11px 12px;
+  gap: 8px;
+}
+.input-file svg {
+  flex: none;
+  width: 19px;
+  height: 19px;
+  color: var(--accent);
+}
+.input-file b {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.pair label,
+.plate {
+  font-weight: 600;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.filament {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.filament span:last-child {
+  color: var(--sub);
+  font-size: 13px;
+}
+.filament input {
+  border: 1px solid var(--field-line);
+  background: var(--card);
+  padding: 2px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  cursor: pointer;
+  overflow: hidden;
+}
+.filament input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.filament input::-webkit-color-swatch {
+  border: none;
+  border-radius: 50%;
+}
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  padding-top: 6px;
+}
+.actions button {
+  font-size: 14px;
+  min-height: 42px;
+  padding: 0 15px;
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--sub);
+}
+.actions .primary {
+  background: var(--button);
+  color: var(--button-ink);
+}
+.actions .primary:disabled {
+  opacity: 0.48;
+}
+.actions button svg {
+  width: 17px;
+  height: 17px;
+}
+[role="alert"] {
+  font-size: 13px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: var(--alert);
+  background: var(--amber);
+  margin: 0;
+}
+</style>

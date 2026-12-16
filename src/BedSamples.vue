@@ -33,6 +33,7 @@ const origins = {
   after15: "结束后约 15 分钟",
 };
 type Sample = {
+  revision?: number;
   id: string;
   captured: number;
   label: keyof typeof labels | "pending";
@@ -70,7 +71,10 @@ async function load(
   if (busy.value) return;
   if (
     label === "delete" &&
-    !confirm("删除本机的这张清床照片和标注？本机删除无法撤销，已备份的加密副本仍会保留。")
+    !confirm(
+      (current.value?.label !== "pending" ? "这张照片已有标注。" : "") +
+        "移入回收站后可恢复照片和标注，30 天后永久删除，并同步清除已配对主机的副本。",
+    )
   )
     return;
   busy.value = true;
@@ -81,11 +85,18 @@ async function load(
     if (action !== "photo") {
       const data = await post(
         action,
-        label ? { id: current.value.id, label } : {},
+        label
+          ? {
+              id: current.value.id,
+              revision: current.value.revision ?? 0,
+              label,
+            }
+          : {},
       );
       items.value = data.items;
       limit.value = data.limit;
-      if (label) feedback.value = label === "delete" ? "已删除" : "标注已保存";
+      if (label)
+        feedback.value = label === "delete" ? "已移入回收站" : "标注已保存";
       if (action === "capture") feedback.value = "已保存";
       if (action === "list" && props.initialId && onlyPending.value) {
         position = pending.value.findIndex((r) => r.id === props.initialId);
@@ -165,7 +176,7 @@ onBeforeUnmount(() => controller.abort());
         </div>
         <div v-else-if="busy" class="feedback" role="status">
           <LoaderCircle class="spin" />{{
-            capturing ? "正在拍摄并保存到本机…" : "正在读取本机照片…"
+            capturing ? "正在拍摄并加入工作室数据集…" : "正在读取本机照片…"
           }}
         </div>
         <template v-else-if="current">
@@ -227,17 +238,18 @@ onBeforeUnmount(() => controller.abort());
           {{ feedback }}
         </p>
         <p v-if="items.length && items.length >= limit" class="limit">
-          已达 {{ limit }} 张上限。删除部分照片后才能继续保存。
+          已达
+          {{ limit }} 张上限。请在文件回收站确认永久删除不需要的照片后继续。
         </p>
       </div>
       <footer>
         <button
           v-if="canCapture"
-          title="拍照并保存到本机"
+          title="拍照并加入工作室数据集"
           class="capture"
           @click="load('capture')"
           :disabled="busy || (limit > 0 && items.length >= limit)"
-          aria-label="拍照并保存到本机"
+          aria-label="拍照并加入工作室数据集"
         >
           <Camera />拍照保存
         </button>

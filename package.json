@@ -1,7 +1,7 @@
 {
   "name": "labtender",
   "private": true,
-  "version": "0.23.0",
+  "version": "0.24.2",
   "type": "module",
   "scripts": {
     "build": "vue-tsc --noEmit && vite build && python3 labtender-mcp/package.py",
@@ -9,6 +9,7 @@
     "test": "playwright test"
   },
   "dependencies": {
+    "@noble/hashes": "2.5.0",
     "lucide-vue-next": "^1.0.0",
     "vue": "^3.5.47"
   },

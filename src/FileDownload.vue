@@ -3,6 +3,7 @@ import { ref, onBeforeUnmount } from "vue";
 import { Download, LoaderCircle } from "lucide-vue-next";
 
 const props = defineProps<{ href: string; name: string }>();
+const emit = defineEmits<{ requested: [] }>();
 const downloading = ref(false);
 const error = ref("");
 const controller = new AbortController();
@@ -11,7 +12,10 @@ onBeforeUnmount(() => controller.abort());
 // Archive links can stream directly. Volatile links must not save an expired
 // upload or a changed job's JSON error as a 3MF file.
 async function save(event: MouseEvent) {
-  if (!props.href.includes("/manage/files/")) return;
+  if (!props.href.includes("/manage/files/")) {
+    emit("requested");
+    return;
+  }
   event.preventDefault();
   if (downloading.value) return;
   downloading.value = true;
@@ -40,6 +44,7 @@ async function save(event: MouseEvent) {
     if (controller.signal.aborted) return;
     link.href = URL.createObjectURL(blob);
     link.click();
+    emit("requested");
     window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   } catch {
     if (!controller.signal.aborted) error.value = "下载失败，请重试";

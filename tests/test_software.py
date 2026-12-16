@@ -191,6 +191,39 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         self.subject.idle_since = time.monotonic() - 31
         return self.subject.worker(dict(action="claim"))
 
+    async def test_installed_after_device_routes_like_serve(self):
+        from admin import management
+        admin = management({"lan": "192.0.2.0/24", "devices": []}, [], self.root, 8081)
+        updates = self.subject
+        updates.install(admin)
+
+        async def dispatch(scope, receive, send):
+            return await updates.dispatch(scope, receive, send, admin)
+
+        base = "http://127.0.0.1:8081"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=dispatch),
+                                     base_url=base, headers={"origin": base, "x-labtender": "manage"}) as api:
+            source = dict(action="source", source="ghproxy")
+            self.assertEqual((await api.get(sw.API)).json()["source"], "github")
+            for headers in ({"origin": "http://other"}, {"x-labtender": "no"}):
+                self.assertEqual((await api.post(sw.API, json=source, headers=headers)).status_code, 403)
+            self.assertEqual((await api.post(sw.API, json=source)).status_code, 200)
+            self.assertEqual((await api.get(sw.API)).json()["source"], "ghproxy")
+            self.assertEqual(self.start().status()["source"], "ghproxy")
+            self.assertTrue((await api.post(sw.API, json=AUTO)).json()["auto"])
+            self.assertFalse((await api.post(sw.API, json=AUTO | {"auto": False})).json()["auto"])
+            checked = await api.post(sw.API, json={"action": "check"})
+            self.assertEqual(checked.json()["latest"]["version"], TARGET)
+            self.latest.assert_called_once()
+            self.assertEqual((await api.post(sw.API, json=INSTALL)).json()["phase"], "waiting")
+            self.assertEqual((await api.post(sw.API, json=source)).status_code, 409)
+            self.assertEqual((await api.post(sw.API, json={"action": "cancel"})).json()["phase"], "available")
+            self.assertEqual((await api.post("/manage/bogus", json={})).status_code, 404)
+            for action in ("save", "test", "enable", "disable", "remove", "confirm-address"):
+                result = await api.post("/manage/" + action, json={"id":"missing"})
+                self.assertIn(result.status_code, (400, 409))
+            self.assertFalse(mesh.permitted("POST", sw.API))
+
     async def test_download_source_persists_without_scheduling_or_trusting_urls(self):
         s = self.subject
         self.assertEqual(s.status()["source"], "github")

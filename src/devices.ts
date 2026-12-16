@@ -30,6 +30,14 @@ export type QueueItem = {
 };
 export type PrintQueue = { revision: number; items: QueueItem[] };
 export type Device = {
+  alternateOf?: string;
+  connections?: {
+    id: string;
+    host: string;
+    local: boolean;
+    online: boolean;
+    waiting: number | null;
+  }[];
   meshNode?: string;
   meshHost?: string;
   nativeName?: string;
@@ -119,11 +127,12 @@ export const status = (p: Device) =>
           : (p.calibration && calibrationLabels[p.state]) ||
             labels[p.state] ||
             p.state
-    : p.meshOnline === false ? "主机离线" : p.connection === "stale"
-      ? "数据过期"
-      : "离线";
-export const jobUrl = (p: Device) =>
-  deviceUrl(p.id) + "/job/" + p.jobId;
+    : p.meshOnline === false
+      ? "主机离线"
+      : p.connection === "stale"
+        ? "数据过期"
+        : "离线";
+export const jobUrl = (p: Device) => deviceUrl(p.id) + "/job/" + p.jobId;
 export const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);
 export function speed(p: Device) {

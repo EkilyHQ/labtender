@@ -2,28 +2,107 @@
 export type CacheStats = { used: number; limitMiB: number; originals: number };
 </script>
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { HardDrive, X } from "lucide-vue-next";
+import { computed, ref, onBeforeUnmount } from "vue";
+import {
+  HardDrive,
+  X,
+  Boxes,
+  CloudDownload,
+  DatabaseBackup,
+  Camera,
+  ListOrdered,
+  Clock3,
+} from "lucide-vue-next";
 import { bytes } from "./fileLibrary";
-const props = defineProps<{ stats: CacheStats }>();
+const props = defineProps<{ stats?: CacheStats }>();
 const emit = defineEmits<{ changed: [] }>();
 const modal = ref<HTMLDialogElement>();
 const limit = ref(0),
   saving = ref(false),
   error = ref("");
-const capacity = computed(() => props.stats.limitMiB * 1024 ** 2);
-const label = computed(() =>
-  props.stats.limitMiB % 1024
-    ? props.stats.limitMiB + " MiB"
-    : props.stats.limitMiB / 1024 + " GiB",
-);
-function open() {
-  limit.value = props.stats.limitMiB;
+type Bucket = { count: number; used: number };
+type Storage = {
+  disk?: { total: number; free: number };
+  cache?: CacheStats & Bucket;
+  archive?: Bucket;
+  queue?: Bucket;
+  temporary?: Bucket;
+  photos?: Bucket;
+  replicas?: Bucket & { files: number; limit: number };
+};
+const detail = ref<Storage>();
+const stats = computed(() => (detail.value ? detail.value.cache : props.stats));
+const reading = ref(false);
+const capacity = computed(() => (stats.value?.limitMiB ?? 0) * 1024 ** 2);
+const label = computed(() => {
+  const m = stats.value?.limitMiB ?? 0;
+  return m % 1024 ? m + " MiB" : m / 1024 + " GiB";
+});
+const groups = computed(() => [
+  {
+    title: "本机归档",
+    icon: Boxes,
+    data: detail.value?.archive,
+    unit: "个原件",
+  },
+  {
+    title: "仅队列持有",
+    icon: ListOrdered,
+    data: detail.value?.queue,
+    unit: "个原件",
+  },
+  {
+    title: "远程缓存",
+    icon: CloudDownload,
+    data: stats.value,
+    unit: "项",
+    count: detail.value?.cache?.count,
+    caption: stats.value && stats.value.originals + " 份原件",
+  },
+  {
+    title: "容灾副本",
+    icon: DatabaseBackup,
+    data: detail.value?.replicas,
+    unit: "个版本",
+    caption: detail.value?.replicas && detail.value.replicas.files + " 个 3MF",
+  },
+  { title: "清床照片", icon: Camera, data: detail.value?.photos, unit: "张" },
+  {
+    title: "临时上传",
+    icon: Clock3,
+    data: detail.value?.temporary,
+    unit: "个文件",
+    caption: "内存",
+  },
+]);
+let controller: AbortController | undefined;
+onBeforeUnmount(() => controller?.abort());
+async function open() {
+  controller?.abort();
+  const session = (controller = new AbortController());
+  detail.value = undefined;
+  limit.value = props.stats?.limitMiB ?? 2048;
   error.value = "";
+  reading.value = true;
   modal.value?.showModal();
+  try {
+    const req = await fetch("/manage/files/storage", {
+      cache: "no-store",
+      signal: AbortSignal.any([session.signal, AbortSignal.timeout(7000)]),
+    });
+    if (!req.ok) throw Error();
+    const row: Storage = await req.json();
+    if (session.signal.aborted) return;
+    detail.value = row;
+    if (row.cache) limit.value = row.cache.limitMiB;
+  } catch {
+    if (!session.signal.aborted) error.value = "部分用量暂时无法读取";
+  } finally {
+    if (!session.signal.aborted) reading.value = false;
+  }
 }
 async function save() {
-  if (saving.value) return;
+  if (saving.value || !stats.value || reading.value) return;
   saving.value = true;
   try {
     const res = await fetch("/manage/files/cache", {
@@ -43,13 +122,8 @@ async function save() {
 </script>
 <template>
   <div class="cache-settings">
-    <button
-      class="icon"
-      aria-label="本机缓存"
-      :title="'本机缓存 · ' + bytes(stats.used) + ' / ' + label"
-      @click="open"
-    >
-      <HardDrive />
+    <button class="icon" aria-label="存储管理" title="存储管理" @click="open">
+      <HardDrive /><b>存储管理</b>
     </button>
     <dialog
       ref="modal"
@@ -58,7 +132,7 @@ async function save() {
     >
       <form @submit.prevent="save">
         <header>
-          <h2 id="cache-title">本机缓存</h2>
+          <h2 id="cache-title">存储管理</h2>
           <button
             class="icon"
             type="button"
@@ -69,36 +143,65 @@ async function save() {
             <X />
           </button>
         </header>
-        <section>
+        <div class="drive">
+          <span>本机磁盘剩余空间</span>
+          <strong v-if="detail?.disk"
+            >{{ bytes(detail.disk.free) }}
+            <span>/ {{ bytes(detail.disk.total) }}</span></strong
+          >
+          <span v-else>{{ reading ? "读取中…" : "未知" }}</span>
+        </div>
+        <div class="records">
+          <div v-for="row in groups" :key="row.title" class="record">
+            <component :is="row.icon" aria-hidden="true" />
+            <div>
+              <b>{{ row.title }}</b>
+              <span v-if="row.data">
+                <template v-if="'count' in row.data"
+                  >{{ row.data.count }} {{ row.unit
+                  }}{{ row.caption ? " · " : "" }}</template
+                >{{ row.caption }}
+              </span>
+            </div>
+            <strong>{{
+              row.data ? bytes(row.data.used) : reading ? "…" : "未知"
+            }}</strong>
+          </div>
+        </div>
+        <p>
+          归档、队列与临时上传按内容依次去重。照片含回收站，副本按实际占用统计，含保留版本和传输中的文件。
+        </p>
+        <section v-if="stats">
           <div>
-            <strong>{{ bytes(stats.used) }} / {{ label }}</strong
-            ><span>{{ stats.originals }} 份原件</span>
+            <strong>远程缓存</strong
+            ><span>{{ bytes(stats.used) }} / {{ label }}</span>
           </div>
           <progress :value="stats.used" :max="capacity" aria-label="缓存占用" />
-          <p>
-            这台主机上的浏览器共用缩略图和 3D
-            预览。下载或新建任务时才缓存共享原件。断开连接或解除配对后，已缓存的内容仍可使用。
+          <label
+            >容量上限（MiB）<input
+              v-model.number="limit"
+              type="number"
+              required
+              min="1"
+              max="65536"
+              step="1"
+              :disabled="saving || reading"
+          /></label>
+          <p :class="{ warn: limit * 1024 ** 2 < stats.used }">
+            默认 2
+            GiB，仅限制远程缓存。超过上限会先清理最久未使用的共享预览和缓存原件。归档、队列、容灾副本和清床照片不参与淘汰。
           </p>
         </section>
-        <label
-          >容量上限（MiB）<input
-            v-model.number="limit"
-            type="number"
-            required
-            min="1"
-            max="65536"
-            step="1"
-            :disabled="saving"
-        /></label>
-        <p :class="{ warn: limit * 1024 ** 2 < stats.used }">
-          超过上限会自动清理最久未用的缓存。本机归档和队列不受影响。
-        </p>
+        <p v-else-if="!reading" class="warn">缓存容量暂不可编辑</p>
         <p role="alert" v-if="error">{{ error }}</p>
         <footer>
           <button type="button" :disabled="saving" @click="modal?.close()">
             取消
           </button>
-          <button class="apply" :disabled="saving || limit === stats.limitMiB">
+          <button
+            class="apply"
+            :disabled="!stats || reading || saving || limit === stats.limitMiB"
+          >
             {{ saving ? "保存中…" : "保存" }}
           </button>
         </footer>
@@ -116,7 +219,7 @@ async function save() {
   background: var(--accent-soft);
 }
 dialog {
-  width: min(430px, calc(100% - 28px));
+  width: min(520px, calc(100% - 28px));
   border: 1px solid var(--line);
   border-radius: 20px;
   background: var(--card);
@@ -207,5 +310,82 @@ footer button {
 .apply {
   background: var(--button);
   color: var(--button-ink);
+}
+.cache-settings > .icon {
+  width: auto;
+  gap: 7px;
+  padding-inline: 12px;
+  display: flex;
+  align-items: center;
+  color: var(--sub);
+  font-size: 13px;
+}
+.cache-settings > .icon b {
+  font-weight: 600;
+}
+.drive,
+.record {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.drive {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--hairline);
+  padding: 18px 0 14px;
+  flex-wrap: wrap;
+}
+.drive strong {
+  font-size: 17px;
+}
+.records {
+  display: grid;
+  gap: 12px;
+  margin-block: 16px;
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 14px;
+}
+.record {
+  font-size: 14px;
+}
+.record svg {
+  color: var(--accent);
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.record div {
+  display: flex;
+  gap: 6px 12px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.record span {
+  font-size: 12px;
+  line-height: 1.2;
+}
+.record strong {
+  margin-left: auto;
+  white-space: nowrap;
+}
+@media (max-width: 560px) {
+  .cache-settings > .icon b {
+    display: none;
+  }
+  .cache-settings > .icon {
+    width: 36px;
+    padding: 0;
+  }
+  .record div {
+    flex-direction: column;
+    gap: 2px;
+  }
+  form {
+    padding: 15px;
+  }
+  .records {
+    gap: 10px;
+  }
 }
 </style>

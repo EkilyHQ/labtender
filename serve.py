@@ -3,6 +3,7 @@
 import os
 import socket
 import mesh
+import lan_mesh
 import software_update
 import replication
 import uvicorn
@@ -58,6 +59,9 @@ def main(on_server=None):
             or scope["path"].startswith("/manage/")
         )
         await (admin if is_admin else app)(scope, receive, send)
+
+    if not demo:
+        room.direct = lan_mesh.Direct(room, config, route)
 
     with socket.socket() as dashboard, socket.socket() as private:
         for sock, addr in [

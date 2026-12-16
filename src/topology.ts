@@ -10,6 +10,8 @@ export type MappedDevice = {
   enabled?: boolean;
   confirmAddress?: boolean;
   displayOnly?: boolean;
+  alsoLocal?: string;
+  duplicate?: boolean;
 };
 
 export type NodeInfo = {
@@ -50,6 +52,7 @@ export type NodeInfo = {
     disabled: number;
   };
   sharing?: Sharing;
+  plugins?: HostPlugin[];
   sync?: SyncStatus;
   software?: {
     phase:
@@ -107,7 +110,30 @@ export type SyncStatus = {
   copies?: (Receipt & { name: string; node: string })[];
 };
 
+export type HostPlugin = {
+  id: string;
+  name: string;
+  version: string;
+  capability: string;
+  installed: boolean;
+  enabled: boolean;
+  available: boolean;
+  busy: boolean;
+  error?: boolean;
+};
+export type Transport = "lan" | "tailscale" | null;
+export function transportName(value?: Transport) {
+  if (value === "lan") return "局域网直连";
+  return value === null ? "未连接" : "Tailscale";
+}
 export type SharedHost = {
+  transport?: Transport;
+  capabilities?: {
+    id: string;
+    name: string;
+    capability: string;
+    busy: boolean;
+  }[];
   support?: "available" | "unsupported" | "unavailable";
   detail?: NodeInfo;
   copy?: Receipt;
@@ -120,12 +146,17 @@ export type SharedHost = {
   devices?: MappedDevice[];
 };
 export type Sharing = {
+  lan?: boolean;
+  lanEnabled?: boolean;
+  tailscale?: boolean;
   enabled: boolean;
   ready: boolean;
   mismatch: boolean;
   peers: SharedHost[];
 };
 export type Host = {
+  transport?: Transport;
+  slicer?: boolean;
   id: string;
   name: string;
   local: boolean;
@@ -169,9 +200,10 @@ export type Wire = {
   to: string;
   down: boolean;
   vpn: boolean;
+  direct: boolean;
 };
 
-// Layout is a tree of ownership. Tailscale links hosts only, never devices.
+// A direct peer is a child of this host. Only actual overlay routes use the relay.
 export function layout(
   hosts: Host[],
   width: number,
@@ -183,7 +215,13 @@ export function layout(
   const wires: Wire[] = [];
   const compact = width < 710;
   const local = hosts[0];
-  const others = hosts.slice(1);
+  const nearby = hosts
+    .slice(1)
+    .filter((h) => h.transport === "lan" || h.transport === null);
+  const overlay = hosts
+    .slice(1)
+    .filter((h) => h.transport !== "lan" && h.transport !== null);
+  const others = [...nearby, ...overlay];
   const paired = others.length > 0;
   const vertex = (
     host: Host,
@@ -212,7 +250,14 @@ export function layout(
     const path = compact
       ? `M ${start.x} ${branchY} V ${end.y - 12} q 0 12 12 12 H ${end.x}`
       : `M ${start.x} ${start.y} C ${start.x + offset} ${start.y} ${end.x - offset} ${end.y} ${end.x} ${end.y}`;
-    wires.push({ path, from: start.id, to: end.id, down, vpn });
+    wires.push({
+      path,
+      from: start.id,
+      to: end.id,
+      down,
+      vpn,
+      direct: !vpn && end.type === "host" && end.host.transport === "lan",
+    });
   }
   const relay = (x: number, y: number): Vertex => ({
     id: "tailscale",
@@ -224,38 +269,59 @@ export function layout(
   });
   if (compact) {
     let cy = 43;
-    const via = tail ? relay(34, cy) : null;
-    if (via) {
-      vertices.push(via);
-      cy += 78;
-    }
-    for (const h of hosts) {
-      const x = via ? 68 : 38;
-      const root = vertex(h, x, cy, width - x - 14);
+    function branch(h: Host, x: number, parent?: Vertex) {
+      const root = vertex(h, x, cy, width - x - 8);
       vertices.push(root);
-      if (via) connect(via, root, !ready || !h.online, true);
+      if (parent) {
+        const vpn = parent.type === "relay";
+        connect(parent, root, (vpn && !ready) || !h.online, vpn);
+      }
       for (const d of h.devices) {
         cy += 71;
-        const leaf = vertex(h, x + 42, cy, width - x - 56, d, "right");
+        const leaf = vertex(h, x + 36, cy, width - x - 44, d, "right");
         vertices.push(leaf);
         connect(root, leaf, !h.online || !d.online || d.enabled === false);
       }
       cy += 88;
+      return root;
+    }
+    if (nearby.length) {
+      const origin = branch(local, 34);
+      for (const h of nearby) branch(h, 68, origin);
+      if (tail && overlay.length) {
+        const via = relay(68, cy);
+        vertices.push(via);
+        connect(origin, via, !ready, true);
+        cy += 78;
+        for (const h of overlay) branch(h, 102, via);
+      }
+    } else {
+      const via = tail ? relay(34, cy) : undefined;
+      if (via) {
+        vertices.push(via);
+        cy += 78;
+      }
+      for (const h of hosts) branch(h, via ? 68 : 38, via);
     }
     return { vertices, wires, height: cy - 44, compact };
   }
   // Leave a clear lane for each group, even for asymmetric studios.
   const step = paired ? 112 : 99;
   const span = (h: Host) => Math.max(155, h.devices.length * step + 12);
-  const othersHeight = others.reduce((n, h) => n + span(h), 0);
+  const gap = nearby.length && overlay.length ? 62 : 0;
+  const othersHeight = others.reduce((n, h) => n + span(h), gap);
   const contentHeight = Math.max(height, span(local) + 18, othersHeight + 18);
   const mid = contentHeight / 2;
   const labelOffset = paired || !local.devices.length ? 21 : 0;
-  const via = tail
-    ? relay(paired ? width * 0.5 : width * 0.15, mid - labelOffset)
-    : null;
+  const relayY = nearby.length
+    ? mid + (nearby.reduce((n, h) => n + span(h), 0) + gap) / 2
+    : mid;
+  const via =
+    tail && (!nearby.length || overlay.length)
+      ? relay(paired ? width * 0.5 : width * 0.15, relayY - labelOffset)
+      : null;
   if (via) vertices.push(via);
-  function place(h: Host, center: number) {
+  function place(h: Host, center: number): Vertex {
     const edge = h.local ? 1 : -1;
     const x = paired
       ? width * (0.5 + edge * 0.178)
@@ -274,7 +340,9 @@ export function layout(
       paired ? Math.min(width * 0.206, 175) : 202,
     );
     vertices.push(root);
-    if (via) connect(via, root, !ready || !h.online, true);
+    if (h !== local && nearby.includes(h))
+      connect(origin, root, !h.online || !local.online);
+    else if (via) connect(via, root, !ready || !h.online, true);
     const limit = paired
       ? Math.min(width * 0.209, 197)
       : Math.min(width * 0.32, 292);
@@ -290,10 +358,12 @@ export function layout(
       vertices.push(leaf);
       connect(root, leaf, !h.online || !d.online || d.enabled === false);
     });
+    return root;
   }
-  place(local, mid);
+  const origin = place(local, mid);
   let top = (contentHeight - othersHeight) / 2;
   for (const h of others) {
+    if (h === overlay[0]) top += gap;
     place(h, top + span(h) / 2);
     top += span(h);
   }

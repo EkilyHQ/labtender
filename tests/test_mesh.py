@@ -33,6 +33,7 @@ class Host:
     def __init__(self, folder, machine, node):
         self.host = machine
         self.local = {"nodeId": node * 32}
+        self.extra = {}
         self.room = mesh.Mesh(folder / "mesh.json", self.local, persist)
         self.dashboard = FastAPI()
         self.db = History(folder / "history.db")
@@ -48,7 +49,8 @@ class Host:
         async def overview(request: Request):
             assert mesh.TUNNEL in request.scope
             return {"devices": [dict(id="test", name="A1", online=True, errors=[], panels=[],
-                                     printQueue=self.db.print_queues(["test"]).get("test"), **self.local)]}
+                                     printQueue=self.db.print_queues(["test"]).get("test"), **self.local, **self.extra)],
+                    **({"capabilities": self.room.plugins.capabilities()} if self.room.plugins.drivers else {})}
 
         @self.dashboard.get("/api/v1/devices/test/live")
         async def live(request: Request):
@@ -118,7 +120,7 @@ class MeshTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(status["enabled"])
             [peer] = status["peers"]
             self.assertEqual(set(peer), {"name", "node", "online", "changed", "requesting",
-                                          "connected", "devices"})
+                                          "connected", "devices", "transport"})
             self.assertEqual(peer["node"], self.b.local["nodeId"])
             self.assertTrue(peer["connected"])
             self.assertEqual(peer["devices"], [

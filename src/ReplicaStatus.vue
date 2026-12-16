@@ -147,7 +147,7 @@ const date = new Intl.DateTimeFormat("zh-CN", {
       >
       <span v-if="data?.size != null"
         >{{ data.private ? "配置已加密" : "不含私密配置" }} ·
-        {{ data.photos ? data.photos + " 张加密照片" : "不含清床照片" }}</span
+        {{ data.photos ? data.photos + " 张清床照片" : "不含清床照片" }}</span
       >
     </footer>
   </div>

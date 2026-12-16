@@ -18,7 +18,11 @@ from fastapi.staticfiles import StaticFiles
 
 import bed_check
 import file_folders
+import storage_info
+import studio_dataset
 import shared_files
+import shared_devices
+import host_plugins
 import nodes
 import mesh
 import reprint
@@ -114,9 +118,14 @@ def validate(data, existing, network, templates):
             if type(data["saveBedPhotos"]) is not bool:
                 raise HTTPException(400, "清床照片设置有误")
             if data["saveBedPhotos"]:
-                row.setdefault("bed_photo_opt_in", uuid.uuid4().hex)
+                if data.get("bedPhotoPolicy") != bed_check.POLICY:
+                    raise HTTPException(409, "清床照片共享规则已更新，请刷新页面并重新开启")
+                if not bed_check.epoch(row):
+                    row["bed_photo_opt_in"] = uuid.uuid4().hex
+                    row["bed_photo_policy"] = bed_check.POLICY
             else:
                 row.pop("bed_photo_opt_in", None)
+                row.pop("bed_photo_policy", None)
         if existing and row["serial"] != existing["serial"]:
             raise HTTPException(400, "更换实体设备请新增记录")
     elif profile.driver == "http-json":
@@ -166,6 +175,8 @@ def management(
     admin = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     if room is not None:
         room.install(admin)
+        room.plugins = admin.state.plugins = host_plugins.Plugins(home, room, persist, demo=demo)
+        room.plugins.install(admin)
     lock = asyncio.Lock()
     version = edit_version = uuid.uuid4().hex
     templates = prepare(config)
@@ -235,7 +246,8 @@ def management(
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
-                "application/octet-stream" if req.url.path.endswith("/manage/jobs/upload") else "application/json"
+                "application/octet-stream" if mesh.is_upload(re.sub(
+                    r"^/manage/mesh/peer/[a-f0-9]{32}", "", req.url.path)) else "application/json"
             )
         ):
             return Response(status_code=403)
@@ -251,13 +263,23 @@ def management(
     def mark():
         return FileResponse("dist/mark.svg")
 
+    @admin.get("/manage/files/storage")
+    async def storage(req: Request):
+        if demo or not history or not home or req.scope.get("labtender.mcp"):
+            raise HTTPException(403)
+        uploads = getattr(admin.state, "job_uploads", None)
+        staged = uploads.staged_files() if uploads else []
+        return await asyncio.to_thread(storage_info.report, home, history, staged, room, photos)
+
     @admin.post("/manage/files/folders")
     async def organize_files(req: Request):
         if demo or history is None:
             raise HTTPException(403, "当前看板不支持整理文件")
         data = await mesh.settings_body(req, limit=40 * 1024)
         try:
-            return await asyncio.to_thread(file_folders.change, history, data)
+            return await asyncio.to_thread(file_folders.change, history, data, references=True)
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(503, "暂时无法核对任务引用，请稍后重试") from None
         except sqlite3.Error:
             raise HTTPException(503, "暂时无法保存文件夹，请稍后重试") from None
 
@@ -268,7 +290,7 @@ def management(
         result = directory(private=True)
         if room is None:
             return result
-        local = {"sharing": room.topology()}
+        local = {"sharing": room.topology(), "plugins": room.plugins.catalog()}
         if room.replication:
             local["sync"] = room.replication.local()
         return [row | local if row.get("local") else row for row in result]
@@ -379,7 +401,9 @@ def management(
                 address=recovery.describe(d, state.get("online", False)),
             )
             if d.get("serial"):
-                item["saveBedPhotos"] = bool(d.get("bed_photo_opt_in"))
+                item["saveBedPhotos"] = bool(bed_check.epoch(d))
+                if d.get("bed_photo_opt_in") and not item["saveBedPhotos"]:
+                    item["legacyBedPhotos"] = True
             rows.append(item)
         return dict(
             devices=rows,
@@ -531,9 +555,16 @@ def management(
                 raise HTTPException(503, "无法保存，原模板已保留") from None
 
     photos = bed_check.Photos(None if demo else home, config)
+    photos.room = room
+    admin.state.photos = photos
     admin.state.bed_sampler = bed_check.Sampler(photos, printers, lock)
     reprint.register(admin, printers, history, lock, demo, photos)
     if not demo and room is not None and history is not None and home is not None:
+        admin.state.dataset = studio_dataset.Dataset(room, photos)
+        admin.state.dataset.install(admin)
+        room.shared = shared_devices.SharedDevices(room, config, admin.state.reprints)
+        room.shared.install(admin)
+        admin.state.reprints.shared = room.shared
         room.files = shared_files.Library(home, room, history, admin.state.reprints)
         room.files.install(admin)
 
@@ -592,11 +623,16 @@ def management(
             return dict(devices=[], scanning=False, unavailable=[])
         return await nearby.search(config, active_templates(), data.get("refresh", False))
 
-    @admin.post("/manage/{action}")
-    async def change(action: str, req: Request):
+    # Never capture endpoints installed by the update service or other host modules.
+    @admin.post("/manage/save")
+    @admin.post("/manage/test")
+    @admin.post("/manage/enable")
+    @admin.post("/manage/disable")
+    @admin.post("/manage/remove")
+    @admin.post("/manage/confirm-address")
+    async def change(req: Request):
         nonlocal version, edit_version
-        if action not in {"save", "test", "enable", "disable", "remove", "confirm-address"}:
-            raise HTTPException(404)
+        action = req.url.path.rsplit("/", 1)[-1]
         if lock.locked():
             raise HTTPException(409, "正在处理另一项操作，请稍后重试")
         async with lock:

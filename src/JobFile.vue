@@ -2,7 +2,7 @@
 import { ref } from "vue";
 import { FileBox, ImagePlus, Replace } from "lucide-vue-next";
 
-defineProps<{ photo?: boolean; replace?: boolean }>();
+defineProps<{ photo?: boolean; model?: boolean; replace?: boolean }>();
 const emit = defineEmits<{ file: [file: File] }>();
 const drag = ref(false);
 function pick(input: HTMLInputElement) {
@@ -26,18 +26,26 @@ function drop(event: DragEvent) {
   >
     <input
       type="file"
-      :accept="photo ? 'image/jpeg,image/png,image/webp' : '.3mf'"
-      :aria-label="photo ? '选择照片' : '选择 3MF 文件'"
+      :accept="
+        photo ? 'image/jpeg,image/png,image/webp' : model ? '.3mf,.stl' : '.3mf'
+      "
+      :aria-label="
+        photo ? '选择照片' : model ? '选择模型文件' : '选择 3MF 文件'
+      "
       @change="pick($event.target as HTMLInputElement)"
     />
     <template v-if="replace"><Replace aria-hidden="true" />重新选择</template>
     <template v-else>
       <span class="mark"><ImagePlus v-if="photo" /><FileBox v-else /></span>
-      <strong>{{ photo ? "选择照片" : "选择已切片的 3MF 文件" }}</strong>
+      <strong>{{
+        photo ? "选择照片" : model ? "选择模型文件" : "选择已切片的 3MF 文件"
+      }}</strong>
       <span class="detail">{{
         photo
           ? "JPEG、PNG 或 WebP · 最大 24 MiB"
-          : "支持 .gcode.3mf 和已切片的 .3mf · 最大 24 MiB"
+          : model
+            ? "STL 或未切片的 3MF 工程 · 最大 24 MiB"
+            : "支持 .gcode.3mf 和已切片的 .3mf · 最大 24 MiB"
       }}</span>
     </template>
   </label>

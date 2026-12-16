@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 import nodes
 import peer_details
 import mesh
+import shared_devices
 import windows_host
 from agent_mcp.gateway import Gateway
 from admin import persist
@@ -471,8 +472,16 @@ async def collect():
 
 
 async def warm_previews():
+    next_cleanup = time.monotonic() + 60
     while True:
         await asyncio.sleep(5)
+        if time.monotonic() >= next_cleanup and not history.error:
+            next_cleanup = time.monotonic() + 3600
+            try:
+                await asyncio.to_thread(file_folders.expire, history)
+            except (sqlite3.Error, ValueError, KeyError, TypeError):
+                import logging
+                logging.exception("Could not collect expired 3MF files")
         stats = sample.get("system", {})
         if (history.previews and not history.error and stats.get("cpu", 100) < 60
                 and stats.get("memoryAvailableMB", 0) >= 128 and stats.get("diskFreeGB", 0) >= 0.6):
@@ -568,6 +577,10 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if room.files:
+            await room.files.close()
+        if room.plugins:
+            await room.plugins.close()
         if syncing:
             syncing.cancel()
             with suppress(asyncio.CancelledError):
@@ -607,7 +620,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.23.0",
+    version="0.24.2",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -655,6 +668,10 @@ def health():
 def dashboard_sample(request):
     if mesh.TUNNEL in request.scope:
         data = dict(devices=sample["devices"], timestamp=sample["timestamp"])
+        if room.plugins and mesh.CALLER in request.scope:
+            data["capabilities"] = room.plugins.capabilities()
+        if room.shared and mesh.CALLER in request.scope:
+            data["devices"] = shared_devices.shared_rows(sample["devices"], room.shared.identities())
         if room.replication and mesh.CALLER in request.scope:
             # A down-level peer ignores this field. Never include other peers
             # in it. A sensor error must not interrupt existing device rows.
@@ -669,7 +686,9 @@ def dashboard_sample(request):
     if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
             and can_manage(request)):
         return sample | dict(
-            devices=[*sample["devices"], *room.devices()],
+            devices=shared_devices.aggregate(sample["devices"], room.devices(),
+                                              room.shared.identities() if room.shared else {},
+                                              identity.get("name", "本机")),
             sharedNodes=[dict(nodeId=v["node"], name=v["name"])
                          for pk, v in room.links.items() if room.connected(pk)],
         )
@@ -888,11 +907,13 @@ async def files(request: Request):
     staged = uploads.staged_files() if uploads and (manager or peer) else ()
     extra = {}
     try:
-        items = await asyncio.to_thread(history.files, names, staged)
+        items = await asyncio.to_thread(history.files, names, staged, retained=manager)
         if manager:
-            extra["organization"] = await asyncio.to_thread(file_folders.read, history)
+            extra["organization"] = await asyncio.to_thread(file_folders.read, history, references=True)
             if room.files:
                 items, extra["cache"], extra["partial"] = await room.files.merged(items)
+        if room.files:
+            await room.files.annotate(items)
     except (sqlite3.Error, ValueError, KeyError):
         raise HTTPException(503, "暂时无法读取文件列表") from None
     return dict(items=items, error=history.error, **extra) | nodes.source(identity)

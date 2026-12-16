@@ -20,7 +20,12 @@ export function uploadPaths(source: UploadPreview, signal: AbortSignal) {
   });
 }
 
-export type Upload = { upload: string; model: string; plates: number[] };
+export type Upload = {
+  sha256?: string;
+  upload: string;
+  model: string;
+  plates: number[];
+};
 export const maxFile = 24 * 1024 ** 2;
 
 export function uploadFile(

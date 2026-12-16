@@ -36,6 +36,10 @@ def binary(name):
 RULES = {
     "Labtender - Tailscale": ("protocol=TCP", "localport=8080", "profile=any",
                              "localip=100.64.0.0/10", "remoteip=100.64.0.0/10"),
+    "Labtender - Direct HTTPS": ("protocol=TCP", "localport=18742", "profile=private",
+                                  "remoteip=LocalSubnet"),
+    "Labtender - Direct discovery": ("protocol=UDP", "localport=18742", "profile=private",
+                                      "remoteip=LocalSubnet"),
     "Labtender - LAN discovery": ("protocol=UDP", "localport=1990,2021,3333,5353", "profile=private",
                             "remoteip=LocalSubnet"),
 }

@@ -1,5 +1,6 @@
 """Durable, content-addressed replica storage. Only complete snapshots are recoverable."""
 import errno
+import studio_data
 import hashlib
 import json
 import os
@@ -91,8 +92,10 @@ class Store:
         self.versions = self.root / "versions"
         self.limit = limit
         self.verified = {}
+        self.checked_images = {}
         self.library = {}
         self.copies = {}
+        self.datasets = {}
 
     def initialize(self):
         for folder in (self.root, self.versions, self.objects):
@@ -227,6 +230,119 @@ class Store:
         require(sha(value) == key)
         return value
 
+    def deleted(self, node):
+        require(NODE.fullmatch(node))
+        path = self.versions / (node + ".purged")
+        if not path.exists():
+            return {}
+        require(not path.is_symlink())
+        return studio_data.check_tombstones(json.loads(path.read_bytes()))
+
+    def dataset(self, spec):
+        digest = spec["documents"].get("dataset")
+        if digest is None:
+            return {"items": [], "purged": {}}
+        data = studio_data.validate(json.loads(self.read(spec, digest)), spec["images"])
+        return data
+
+    def check_incoming(self, spec, owner):
+        """Read the metadata before new media. Never fetch from a resurrected index."""
+        if "dataset" not in spec["documents"]:
+            return
+        pending = self.pending(spec, owner)
+        try:
+            deleted = self.deleted(spec["node"])
+            data = self.dataset(spec)
+            require(not any(row["id"] in deleted for row in data["items"]))
+        except (ValueError, KeyError, OSError, TypeError, RecursionError):
+            if pending.exists() and pending.read_bytes() == encode(spec):
+                pending.unlink(missing_ok=True)
+                self.collect()
+            raise
+
+    def scrub(self, node, tombstones):
+        """Revoke before GC. Rewrite historical photo indexes, retaining each
+        non-photo recovery point. Power loss can never republish a removed id."""
+        require(NODE.fullmatch(node))
+        self.initialize()
+        saved = self.deleted(node)
+        deleted = studio_data.check_tombstones(tombstones) | saved
+        if deleted == saved:
+            return
+        atomic(self.versions / (node + ".purged"), encode(deleted))
+        self.rewrite(node, deleted)
+        self.collect()
+
+    def rewrite(self, node, deleted):
+        if not deleted:
+            return
+        # Also replace an interrupted transfer. A stale pending index must
+        # not pin media or metadata after a permanent deletion.
+        paths = self.manifest_paths(node) + list(self.versions.glob(node + ".*.pending"))
+        for path in paths:
+            if not (SNAP.fullmatch(path.name) or PENDING.fullmatch(path.name)):
+                continue
+            try:
+                spec = stored_spec(path)
+            except (ValueError, OSError, KeyError):
+                continue
+            digest = spec["documents"].get("dataset")
+            if not digest:
+                continue
+            pending = PENDING.fullmatch(path.name)
+            try:
+                data = self.dataset(spec)
+            except (OSError, ValueError, KeyError, TypeError):
+                # An index that predates the journal and cannot be checked
+                # must not pin revoked data. Preserve newer partial downloads.
+                journal = self.versions / (node + ".purged")
+                if pending and path.stat().st_mtime_ns <= journal.stat().st_mtime_ns:
+                    path.unlink(missing_ok=True)
+                continue
+            retained = [r for r in data["items"] if r["id"] not in deleted]
+            if len(retained) == len(data["items"]):
+                continue
+            if pending:
+                path.unlink(missing_ok=True)
+                continue
+            data.update(items=retained, purged=deleted | data["purged"])
+            keep = sorted({r["sha256"] for r in retained})
+            for k in [digest, *spec["images"]]:
+                if k not in keep:
+                    del spec["sizes"][k]
+            raw = encode(data)
+            key = sha(raw)
+            spec.update(images=keep)
+            spec["documents"]["dataset"] = key
+            spec["sizes"][key] = len(raw)
+            validate(spec, node)
+            body = encode(spec)
+            target = self.pending(spec, SNAP.fullmatch(path.name)[2]).with_suffix("." + sha(body) + ".json")
+            if not target.exists():
+                stamp = path.stat().st_mtime_ns
+                atomic(self.blob(key), raw)
+                atomic(target, body)
+                os.utime(target, ns=(stamp, stamp))
+            if target != path:
+                hold, new_hold = path.with_suffix(".hold"), target.with_suffix(".hold")
+                if hold.exists():
+                    if not new_hold.exists() or hold.stat().st_mtime_ns > new_hold.stat().st_mtime_ns:
+                        os.replace(hold, new_hold)
+                    else:
+                        hold.unlink()
+                path.unlink(missing_ok=True)
+
+    def offline(self, identity):
+        spec = self.datasets.get(identity)
+        if not spec:
+            return None
+        deleted = self.deleted(identity[0])
+        data = self.dataset(spec)
+        data["items"] = [r for r in data["items"] if r["id"] not in deleted
+                         and not studio_data.expired(r)]
+        data["purged"].update(deleted)
+        return data
+
     def inspect(self, spec, *, force=False):
         for key, size in spec["sizes"].items():
             require(self.check(key, size, force=force))
@@ -234,11 +350,24 @@ class Store:
         history = check_tables(json.loads(self.read(spec, doc["history"])), spec)
         check_templates(json.loads(self.read(spec, doc["templates"])))
         check_materials(json.loads(self.read(spec, doc["materials"])))
+        if "organization" in doc:
+            studio_data.organization(json.loads(self.read(spec, doc["organization"])), history)
+        if "dataset" in doc:
+            data = self.dataset(spec)
+            deleted = self.deleted(spec["node"])
+            require(not any(r["id"] in deleted for r in data["items"]))
+            for digest in spec["images"]:
+                if force or digest not in self.checked_images or self.checked_images[digest] != self.verified.get(digest):
+                    studio_data.check_image(self.read(spec, digest))
+                    self.checked_images[digest] = self.verified[digest]
         return catalog(history, spec)
 
     @staticmethod
     def _receipt(path, spec, count, damaged=False):
-        return dict(**stats(spec), version=SNAP.fullmatch(path.name)[3],
+        details = {}
+        if "dataset" in spec["documents"]:
+            details["datasetDigest"] = spec["documents"]["dataset"]
+        return dict(**stats(spec), **details, version=SNAP.fullmatch(path.name)[3],
                     lastSync=path.stat().st_mtime, versions=count, recoverable=True, damaged=damaged)
 
     def index(self):
@@ -259,10 +388,13 @@ class Store:
 
     def refresh(self):
         self.initialize()
+        for journal in self.versions.glob("*.purged"):
+            if NODE.fullmatch(journal.stem):
+                self.rewrite(journal.stem, self.deleted(journal.stem))
         by_source = {}
         for path in self.manifest_paths():
             by_source.setdefault(SNAP.fullmatch(path.name).groups()[:2], []).append(path)
-        library, copies = {}, {}
+        library, copies, datasets = {}, {}, {}
         for key, paths in by_source.items():
             for i, path in enumerate(paths):
                 try:
@@ -274,13 +406,15 @@ class Store:
                         receipt["lastSync"] = max(last["lastSync"], receipt["lastSync"])
                     copies[key] = receipt
                     library[key] = items
+                    if "dataset" in spec["documents"]:
+                        datasets[key] = spec
                     break
                 except (OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError):
                     continue
             else:
                 copies[key] = dict(recoverable=False, damaged=True, versions=len(paths))
         # Readers keep the previous catalog throughout a potentially long disk scan.
-        self.library, self.copies = library, copies
+        self.library, self.copies, self.datasets = library, copies, datasets
 
     def commit(self, spec, owner):
         items = self.inspect(spec)
@@ -291,6 +425,12 @@ class Store:
         # Keep the last point containing a removed original for at least a week
         # from the deletion, even if that point was made long before today.
         key = spec["node"], owner
+        tombstones = self.dataset(spec)["purged"]
+        if tombstones:
+            deleted = self.deleted(key[0])
+            require(deleted.keys() <= tombstones.keys())
+            if tombstones != deleted:
+                atomic(self.versions / (key[0] + ".purged"), encode(tombstones))
         previous = self.copies.get(key, {})
         if previous.get("recoverable"):
             old = pending.with_suffix("." + previous["version"] + ".json")
@@ -300,6 +440,8 @@ class Store:
         os.utime(pending, None)
         os.replace(pending, path)
         flush_directory(self.versions)
+        if tombstones:
+            self.rewrite(key[0], tombstones)
         paths = self.manifest_paths(spec["node"], owner)
         for old in retention(paths):
             if old != path:
@@ -309,5 +451,9 @@ class Store:
                 old.unlink()
                 hold.unlink(missing_ok=True)
         self.library = {**self.library, key: items}
+        if "dataset" in spec["documents"]:
+            self.datasets[key] = spec
+        else:
+            self.datasets.pop(key, None)
         self.copies[key] = self._receipt(path, spec, len(self.manifest_paths(*key)))
         self.collect()

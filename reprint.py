@@ -397,7 +397,11 @@ class Reprints:
         self.lock = lock
         self.tickets = {}
         self.uploads = new_jobs.Uploads()
+        self.shared = None
         self.busy = set()
+        self.dispatching = {}
+        if history is not None:
+            history.launches = self
         self.readers = asyncio.Semaphore(2)
 
     def device(self, device):
@@ -561,6 +565,12 @@ class Reprints:
             self.tickets[token] = Ticket(record, p, obj.info["sha256"], obj.info["plate"],
                                          obj.info["filename"], stamp, now + 180, plan, mcp, consent,
                                          entry=entry, upload=upload)
+            ticket = self.tickets[token]
+            if not await asyncio.to_thread(self.history.valid_ticket_source, device, ticket):
+                self.tickets.pop(token, None)
+                raise HTTPException(409, EXPIRED)
+            if self.tickets.get(token) is not ticket:
+                raise HTTPException(409, EXPIRED)
         image = None
         if record is None and obj.cover:
             image = "data:image/png;base64," + base64.b64encode(obj.cover).decode("ascii")
@@ -644,6 +654,7 @@ class Reprints:
                 warning = await asyncio.to_thread(
                     self.photos.add, ticket.printer.info["id"], check, label,
                     "mcp" if ticket.mcp else "web", origin, ticket.plate, ticket.plan["bed"],
+                    dict(record=ticket.record, entry=ticket.entry, sha256=ticket.digest),
                 )
             except (sqlite3.Error, OSError):
                 warning = bed_check.NOT_SAVED
@@ -669,13 +680,15 @@ class Reprints:
         inspection = ticket.check
         if not inspection or not inspection.valid(check):
             raise HTTPException(409, bed_check.EXPIRED)
-        self.tickets.pop(token)
         p = ticket.printer
         device = p.info["id"]
+        lease = None
+        self.dispatching[device] = ticket
         self.busy.add(device)
         # Invalidate other tabs' confirmations before the first await.
         self.tickets = {k: v for k, v in self.tickets.items() if v.printer is not p}
         try:
+            lease = self.shared.lease(device) if self.shared else None
             if ticket.entry is not None:
                 await asyncio.to_thread(self.history.check_first, device, ticket.entry, ticket.record)
             async with self.readers:
@@ -692,6 +705,8 @@ class Reprints:
             sample = await self.save_sample(ticket, inspection, "pending" if mcp else "clear")
             if mcp and self.saving(ticket) and not inspection.image:
                 sample["sampleWarning"] = "未取得新画面，未保存清床照片"
+            if lease:
+                await lease.check("reserve")
             with p.lock:
                 self.recheck(ticket, device, plan, slots)
             try:
@@ -702,7 +717,12 @@ class Reprints:
             except jobs.TransferError as exc:
                 # Only this phase can prove that the start command was never sent.
                 return transfer_response(exc)
+            if lease:
+                await lease.check("check")
             await self.refresh_if_needed(ticket, device, plan, slots)
+            if lease:
+                # Don't reserve a queue item if a connection changed during the refresh.
+                lease.ensure_peers()
             if self.lock.locked():
                 raise HTTPException(409, EXPIRED)
             async with self.lock:
@@ -712,9 +732,14 @@ class Reprints:
                 command = command_for(plan, slots, obj.path, name, url, sequence)
                 receipt = dict(sequence=sequence, status="sent")
                 if not await asyncio.to_thread(self.history.reserve_reprint, device,
-                                               ticket.entry, ticket.record):
+                                               ticket.entry, ticket.record, digest=ticket.digest,
+                                               task=command["subtask_name"]):
                     raise HTTPException(409, HOLD)
                 try:
+                    # The peer set can change while we await fresh telemetry
+                    # and the local queue reservation. No await before publish.
+                    if lease:
+                        lease.ensure_peers()
                     with p.lock:
                         self.recheck(ticket, device, plan, slots)
                         if time.time() - p.state_updated >= 5:
@@ -724,6 +749,8 @@ class Reprints:
                         if ticket.record is None:
                             p.job.remember_upload(obj, name)
                         p.dispatch = receipt
+                        if lease:
+                            lease.sent = True
                         try:
                             sent = p.client.publish(f"device/{p.client.serial}/request",
                                                     json.dumps({"print": command}), qos=0, retain=False)
@@ -731,11 +758,14 @@ class Reprints:
                         except Exception:
                             sent_ok = False
                 except HTTPException:
+                    await asyncio.to_thread(self.history.reject_dispatch, device, ticket.digest)
                     if ticket.entry is not None:
                         await asyncio.to_thread(self.history.resolve_reprint, device,
                                                 ticket.entry, "rejected")
                     raise
             status = await self.observe(p, receipt, command["subtask_name"]) if sent_ok else "uncertain"
+            if status == "rejected":
+                await asyncio.to_thread(self.history.reject_dispatch, device, ticket.digest)
             if ticket.record is None and status == "rejected":
                 p.job.submitted = None
             result = dict(status=status, **sample)
@@ -748,7 +778,12 @@ class Reprints:
                     result["queueError"] = True
             return result
         finally:
-            self.busy.discard(device)
+            try:
+                if lease:
+                    await lease.close()
+            finally:
+                self.dispatching.pop(device, None)
+                self.busy.discard(device)
 
     async def refresh_if_needed(self, ticket, device, plan, slots):
         # Long transfers must not rely on a pre-upload idle report. Only request

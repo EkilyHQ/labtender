@@ -85,6 +85,7 @@ type Device = {
   online?: boolean;
   camera?: boolean | null;
   saveBedPhotos?: boolean;
+  legacyBedPhotos?: boolean;
   pinned?: boolean;
   certificate_sha256?: string;
 };
@@ -379,7 +380,7 @@ function devicePayload() {
     name: d.name,
     templateId: d.templateId,
     ...(hasInput("serial") && !demo.value
-      ? { saveBedPhotos: !!d.saveBedPhotos }
+      ? { saveBedPhotos: !!d.saveBedPhotos, bedPhotoPolicy: "studio-v1" }
       : {}),
     version,
     ...values,
@@ -394,7 +395,9 @@ async function action(a: string) {
       "从 Labtender 移除 " +
         form.value.name +
         "？这会删除本机保存的连接配置" +
-        (hasInput("serial") ? "和该设备的清床照片及标注。" : "。"),
+        (hasInput("serial")
+          ? "，该设备的清床照片及标注会移入回收站，30 天后永久删除。"
+          : "。"),
     )
   )
     return;
@@ -837,7 +840,10 @@ onUnmounted(() => clearInterval(timer));
                       <p>
                         开启后，核对打印板和手动拍照可留存照片。打印到第 3
                         层，以及完成、取消或失败后约 15 秒、3 分钟和 15
-                        分钟也会自动拍照。照片默认仅存本机，管理员可查看和标注。异地加密备份需单独开启。关闭后保留已有照片和副本。
+                        分钟也会自动拍照。新照片将加入工作室数据集，成员可查看和标注，并自动备份到已配对的兼容主机。关闭后停止采集，已有照片和副本保留。
+                      </p>
+                      <p v-if="activeDevice?.legacyBedPhotos" class="pending">
+                        旧版只在本机留存。升级后已暂停采集，重新开启仅共享之后的新照片，旧照片仍留在本机。
                       </p>
                       <p
                         v-if="

@@ -15,6 +15,7 @@ import {
   Box,
 } from "lucide-vue-next";
 import NetworkMap from "./NetworkMap.vue";
+import HostPlugins from "./HostPlugins.vue";
 import MeshPanel from "./MeshPanel.vue";
 import OptionSheet from "./OptionSheet.vue";
 import NetworkIcon from "./NetworkIcon.vue";
@@ -23,6 +24,7 @@ import { active, status, type Device } from "./devices";
 import {
   deviceStatus,
   peerStatus,
+  transportName,
   type Host,
   type NodeInfo,
   type MappedDevice,
@@ -64,6 +66,9 @@ const hosts = computed<Host[]>(() => {
     id: n.nodeId,
     name: n.name,
     local: n.local,
+    slicer: n.plugins?.some(
+      (p) => p.capability === "slice" && p.enabled && p.available,
+    ),
     online: n.online,
     platform: platform(n),
     location: n.locationName,
@@ -92,7 +97,13 @@ const hosts = computed<Host[]>(() => {
       platform: platform(detail),
       online: connected,
       location: detail?.locationName || "共享主机",
-      state: peerStatus(peer, !!direct.value?.mismatch, ready.value),
+      transport: peer.transport,
+      slicer:
+        connected && peer.capabilities?.some((p) => p.capability === "slice"),
+      state:
+        connected && peer.transport
+          ? transportName(peer.transport)
+          : peerStatus(peer, !!direct.value?.mismatch, ready.value),
       devices:
         peer.changed || direct.value?.mismatch
           ? []
@@ -104,9 +115,14 @@ const hosts = computed<Host[]>(() => {
   }
   return result;
 });
-const via = computed(
-  () => !!local.value && (ready.value || !!direct.value?.peers.length),
-);
+const via = computed(() => {
+  if (!local.value) return false;
+  if (direct.value?.peers.length)
+    return direct.value.peers.some(
+      (p) => p.transport === undefined || p.transport === "tailscale",
+    );
+  return direct.value?.tailscale ?? local.value.tailscale === "Running";
+});
 const host = computed(() => hosts.value.find((h) => h.id === selected.value));
 const deviceId = ref("");
 const leaf = computed(() =>
@@ -338,7 +354,7 @@ async function save() {
     v-if="hosts.length"
     :hosts="hosts"
     :tail="via"
-    :ready="ready"
+    :ready="direct?.tailscale ?? ready"
     :stale="failed"
     @host="choose"
     @device="openDevice"
@@ -518,6 +534,12 @@ async function save() {
         <div>
           <h3><Network />{{ current.local ? "网络连接" : "连接与更新" }}</h3>
           <dl>
+            <template v-if="remote">
+              <dt>当前连接</dt>
+              <dd>
+                {{ host?.online ? transportName(remote.transport) : "未连接" }}
+              </dd>
+            </template>
             <dt>Tailscale</dt>
             <dd>
               {{
@@ -604,11 +626,20 @@ async function save() {
           </button>
         </div>
       </div>
+      <HostPlugins
+        v-if="remote?.capabilities && host?.online"
+        :capabilities="remote.capabilities"
+      />
       <button v-if="remote && manage" class="edit manage" @click="openLocal">
         管理本机共享<ChevronRight />
       </button>
       <div v-if="manage && current.local" class="controls">
         <MeshPanel @changed="load" />
+        <HostPlugins
+          v-if="current.plugins"
+          :plugins="current.plugins"
+          @changed="load"
+        />
         <SoftwareUpdate />
       </div>
     </div>
@@ -617,10 +648,14 @@ async function save() {
         <NetworkIcon class="hardware" :platform="host.platform" />
         <div class="identity">
           <h2>{{ host.name }}</h2>
-          <div class="sub">Tailscale · {{ host.state }}</div>
+          <div class="sub">{{ host.state }}</div>
         </div>
         <span class="sub">仅查看</span>
       </div>
+      <HostPlugins
+        v-if="remote.capabilities && host.online"
+        :capabilities="remote.capabilities"
+      />
       <p v-if="identityChanged" class="offline-note">
         连接身份已变化，请在本机核对配对信息。
       </p>
@@ -653,9 +688,7 @@ async function save() {
         @click="openDevice(host.id, d)"
       >
         <NetworkIcon :device="d" />{{ d.name }}
-        <span class="push">{{
-          deviceActivity(host, d)
-        }}</span><ChevronRight />
+        <span class="push">{{ deviceActivity(host, d) }}</span><ChevronRight />
       </button>
       <p v-if="!identityChanged && remote.devices?.length === 0" class="note">
         {{ host.online ? "暂无共享设备" : "上次收到的设备清单为空" }}

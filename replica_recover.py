@@ -12,22 +12,18 @@ from datetime import datetime
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
-from bed_check import Photos
+from bed_check import Photos, restore_samples
 from print_history import History
 from replica_data import (HISTORY, KEY_FILE, NODE, SAMPLE, TABLES, encode, load_file,
                           require, stats, unseal)
 from replica_store import SNAP, Store, atomic, location, stored_spec
 
 
-def protect(home, key_out, photos):
+def protect(home, key_out):
     """A recovery kit must be kept separately from both data and replica storage."""
     node = load_file(home, "node.json")["nodeId"]
     require(NODE.fullmatch(node) and not key_out.resolve().is_relative_to(home.resolve()))
     require(not key_out.resolve().is_relative_to(location(home).resolve()))
-    config = load_file(home, "config.json")
-    epochs = {r["id"]: r["bed_photo_opt_in"] for r in config["devices"]
-              if r.get("bed_photo_opt_in") and r["id"] in photos}
-    require(set(epochs) == set(photos))
     old = load_file(home, KEY_FILE, {})
     if old:
         require(old["node"] == node)
@@ -38,7 +34,7 @@ def protect(home, key_out, photos):
         out.write(encode(key))
         out.flush()
         os.fsync(out.fileno())
-    atomic(home / KEY_FILE, encode(dict(**key, enabled=True, photos=epochs)))
+    atomic(home / KEY_FILE, encode(dict(**key, enabled=True, photos={})))
 
 
 def private_files(store, spec, root, key_path):
@@ -100,6 +96,17 @@ def reconstruct(store, spec, path):
                 for row in opened:
                     row[5], row[8], row[14] = "UNKNOWN", row[7], 0
             db.executemany(f"INSERT INTO {table}({cols}) VALUES ({values})", records[table])
+        if "organization" in docs:
+            extras = json.loads(store.read(spec, docs["organization"]))
+            db.executemany("INSERT INTO file_info VALUES (?,?,?)", extras["files"])
+            db.executemany("INSERT INTO hidden_folders VALUES (?,?)", extras["folders"])
+        dataset = store.dataset(spec)
+        dataset["purged"].update(store.deleted(spec["node"]))
+        if dataset["items"] or dataset["purged"]:
+            photos = Photos(path, {"devices": []})
+            with photos.database(create=True) as target:
+                restore_samples(target, dataset, lambda key: store.read(spec, key))
+            photos.expire()
         require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
         require(not db.execute("PRAGMA foreign_key_check").fetchone())
         require(db.execute("SELECT count(*) FROM print_queues").fetchone()[0] == 0)
@@ -130,7 +137,6 @@ def main():
         p.add_argument("--data", type=Path, required=True)
         if action == "protect":
             p.add_argument("--key-out", type=Path, required=True)
-            p.add_argument("--photos", nargs="*", default=[], metavar="DEVICE_ID")
     for action in ("list", "verify", "restore"):
         p = subs.add_parser(action)
         p.add_argument("--store", type=Path, required=True)
@@ -141,7 +147,7 @@ def main():
             p.add_argument("--key", type=Path)
     args = parser.parse_args()
     if args.command == "protect":
-        protect(args.data, args.key_out, args.photos)
+        protect(args.data, args.key_out)
         print("已开启加密配置备份。请在其他介质上妥善保管恢复密钥。")
     elif args.command == "unprotect":
         key = load_file(args.data, KEY_FILE)

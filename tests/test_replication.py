@@ -182,7 +182,7 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         base = self.store.usage()
         with patch.object(self.left, "file_request", wraps=self.left.file_request) as transport:
             await self.receiver.sync(self.pk)
-            self.assertEqual(transport.await_count, 1)
+            self.assertEqual([call.args[1] for call in transport.await_args_list], [mesh.PURGED, mesh.BACKUP])
         self.assertEqual(self.store.usage(), base)
         self.assertEqual(self.store.manifest_paths(), [before])
         self.b.db.edit_queue("test", 1, entry=1)
@@ -446,7 +446,13 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
                            (dev, dev, 1, "manual", "camera", 1, "bed", "clear", 2, b"secret-photo"))
         self.assertFalse((await asyncio.to_thread(Snapshot, self.two, self.node)).spec["photos"])
         key = self.temp / "recovery.key"
-        protect(self.two, key, ["test"])
+        protect(self.two, key)
+        key_file = self.two / KEY_FILE
+        settings = json.loads(key_file.read_bytes())
+        self.assertEqual(settings["photos"], {})
+        # An existing 0.23 installation with explicit encrypted photo backup.
+        settings["photos"]["test"] = "epoch-1"
+        persist(key_file, settings)
         await self.rescan()
         self.assertEqual(len(self.sender.snapshot.beds), 1)
         for p in self.store.objects.iterdir():

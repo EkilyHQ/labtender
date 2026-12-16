@@ -10,7 +10,9 @@ from fastapi import HTTPException, Request
 from starlette.responses import Response
 
 import mesh
-from replica_data import (CHUNK, MAX_INDEX, MIB, Snapshot, encode, require, sha, stats, validate)
+from bed_check import Photos
+import studio_data
+from replica_data import (CHUNK, MAX_DOCUMENT, MAX_INDEX, MIB, Snapshot, encode, require, sha, stats, validate)
 from replica_store import CapacityError, DEFAULT_LIMIT, Store, location
 
 INTERVAL = 180
@@ -20,6 +22,11 @@ log = logging.getLogger("uvicorn.error")
 
 def identity(link):
     return link["node"], sha(link["key"].encode())
+
+
+def revision_of(detail):
+    sync = (detail or {}).get("sync", {})
+    return sync.get("studioVersion", sync.get("version"))
 
 
 class Replication:
@@ -34,6 +41,8 @@ class Replication:
         self.state = {}
         self.next_pull = {}
         self.next_scan = 0
+        self.generation = 0
+        self.photos = Photos(home, config)
         self.transferring = False
         self.used = None
         self.serving = asyncio.Semaphore(2)
@@ -61,7 +70,7 @@ class Replication:
             return report | dict(phase="unsupported")
         detail = self.room.details.get(pk)
         if progress.get("phase") == "current" and (
-            not detail or detail["sync"].get("version") != report.get("version")
+            not detail or revision_of(detail) != report.get("version")
         ):
             return report | dict(phase="pending")
         return report | (progress or dict(phase="pending"))
@@ -79,22 +88,33 @@ class Replication:
                 receipt["phase"] = "unsupported"
             elif not receipt:
                 receipt["phase"] = "pending"
-            elif receipt.get("phase") == "current" and receipt.get("version") != self.own.get("version"):
+            elif receipt.get("phase") == "current" and receipt.get("version") != (
+                    self.own.get("studioVersion") if detail["sync"].get("dataset") else self.own.get("version")):
                 receipt["phase"] = "pending"
+            receipt["dataset"] = bool(detail and detail["sync"].get("dataset"))
             targets.append(dict(receipt, name=link["name"], node=link["node"]))
         return dict(self.own, copies=targets, used=self.used, limit=self.store.limit)
+
+    def invalidate(self):
+        self.next_scan = 0
+        self.generation += 1
 
     def capture(self):
         with self.history.lock:
             self.history.connection()  # migrations, including on an empty host
+        self.photos.expire()
         return Snapshot(self.home, self.room.identity["nodeId"])
 
     async def scan(self):
         try:
+            generation = self.generation
             self.snapshot = await asyncio.to_thread(self.capture)
-            self.own = dict(**stats(self.snapshot.spec), version=self.snapshot.revision,
-                            sampled=time.time())
-            self.next_scan = time.monotonic() + INTERVAL
+            spec = self.snapshot.spec
+            self.own = dict(**stats(spec), version=sha(self.snapshot.legacy),
+                            studioVersion=self.snapshot.revision, dataset=True, sampled=time.time())
+            if "dataset" in spec["documents"]:
+                self.own["datasetDigest"] = spec["documents"]["dataset"]
+            self.next_scan = time.monotonic() + INTERVAL if generation == self.generation else 0
         except Exception as exc:
             self.snapshot = None
             self.own = dict(unavailable=True)
@@ -116,8 +136,24 @@ class Replication:
 
         try:
             valid()
-            revision = self.room.details[pk]["sync"].get("version")
-            raw = await self.room.file_request(pk, mesh.BACKUP, MAX_INDEX)
+            detail = self.room.details[pk]
+            revision = revision_of(detail)
+            if detail["sync"].get("dataset"):
+                # Exchange only ids belonging to this pair, even if there is
+                # insufficient room for a full snapshot on either side.
+                raw = await self.room.file_request(pk, mesh.PURGED, MAX_DOCUMENT)
+                valid()
+                deletions = json.loads(raw)
+                ours = studio_data.check_tombstones(deletions["stored"])
+                theirs = studio_data.check_tombstones(deletions["own"])
+                if ours and await asyncio.to_thread(self.photos.reconcile, ours):
+                    self.invalidate()
+                if theirs and not theirs.keys() <= (await asyncio.to_thread(self.store.deleted, node)).keys():
+                    await asyncio.to_thread(self.store.scrub, node, theirs)
+                    await asyncio.to_thread(self.store.refresh)
+                valid()
+            path = mesh.STUDIO if revision != detail["sync"]["version"] else mesh.BACKUP
+            raw = await self.room.file_request(pk, path, MAX_INDEX)
             valid()
             require(sha(raw) == revision)
             spec = validate(json.loads(raw), node)
@@ -132,8 +168,12 @@ class Replication:
             total = sum(sizes.values())
             done = total - sum(sizes[k] - n for k, n in offsets.items())
             report.update(phase="syncing", total=total, done=done)
-            for digest, start in offsets.items():
+            metadata = spec["documents"].get("dataset")
+            if metadata and metadata not in offsets:
+                await asyncio.to_thread(self.store.check_incoming, spec, owner)
+            for digest in sorted(offsets, key=lambda k: k != metadata):
                 valid()
+                start = offsets[digest]
                 size = sizes[digest]
                 if start == size:  # crash between the final fsync and rename
                     await asyncio.to_thread(self.store.append, digest, size, start, b"")
@@ -146,6 +186,8 @@ class Replication:
                     report["done"] += len(chunk)
                     # Leave the event loop and link available to live device traffic.
                     await asyncio.sleep(0.03)
+                if digest == metadata:
+                    await asyncio.to_thread(self.store.check_incoming, spec, owner)
             valid()
             report["phase"] = "verifying"
             await asyncio.to_thread(self.store.commit, spec, owner)
@@ -184,7 +226,11 @@ class Replication:
         if time.monotonic() >= self.next_scan:
             await self.scan()
         active = set()
-        for pk, link in list(self.room.links.items()):
+        def priority(entry):
+            location = (self.room.details.get(entry[0]) or {}).get("locationName")
+            return not location or location == self.room.identity.get("locationName", "本地工作室")
+
+        for pk, link in sorted(list(self.room.links.items()), key=priority):
             if self.room.links.get(pk) is not link or not self.room.connected(pk):
                 continue
             detail = self.room.details.get(pk)
@@ -197,7 +243,7 @@ class Replication:
                 self.next_pull.pop(key, None)
             # A changed complete source index need not wait another entire cycle.
             if (self.state.get(key, {}).get("phase") == "current"
-                    and self.store.copies.get(key, {}).get("version") != detail["sync"]["version"]):
+                    and self.store.copies.get(key, {}).get("version") != revision_of(detail)):
                 self.next_pull.pop(key, None)
             if time.monotonic() >= self.next_pull.get(key, 0) and not self.blocked():
                 await self.sync(pk)
@@ -221,10 +267,21 @@ class Replication:
             if self.snapshot is None or self.updates.switching:
                 raise HTTPException(503)
 
+        @admin.get(mesh.PURGED)
+        async def deletions(req: Request):
+            check(req)
+            node = self.room.links[req.scope[mesh.CALLER]]["node"]
+            stored = await asyncio.to_thread(self.store.deleted, node)
+            own = await asyncio.to_thread(self.photos.tombstones)
+            check(req)
+            return {"own": own, "stored": stored}
+
         @admin.get(mesh.BACKUP)
+        @admin.get(mesh.STUDIO)
         async def manifest(req: Request):
             check(req)
-            return Response(self.snapshot.raw, media_type="application/json")
+            raw = self.snapshot.legacy if req.url.path == mesh.BACKUP else self.snapshot.raw
+            return Response(raw, media_type="application/json")
 
         @admin.get("/manage/replica/{digest}/{offset}")
         async def read(req: Request, digest: str, offset: int):

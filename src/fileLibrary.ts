@@ -103,10 +103,32 @@ export type PrintFile = {
   uses: FileUse[];
   cachedOriginal?: boolean;
   durable?: boolean;
+  mesh?: Record<number, boolean>;
+  meshPending?: boolean;
   cachedParts?: Record<number, string[]>;
   slices?: Record<number, SliceInfo>;
 };
 
+// Mesh outputs live only as long as the file drawer. They must not appear
+// in the archive, upload pool or persistent browser path cache.
+export type ReslicePreview = { info: PreviewInfo; motion: Blob; image?: never };
+export type ResliceSource = {
+  sha256: string;
+  name: string;
+  plate: number;
+  slice?: SliceInfo;
+};
+export type SlicedFile = { file: File; sha: string; plate: number };
+export function meshLabel(file: PrintFile, n: number) {
+  const status = file.mesh?.[n];
+  return status === true
+    ? "有网格"
+    : status === false
+      ? "无网格"
+      : file.meshPending
+        ? "检测中"
+        : "未检测";
+}
 export const materialTitle = (f: SliceFilament) =>
   [
     colorName(f),
@@ -152,9 +174,14 @@ export function nozzleSummary(nozzles: NozzleSpec[] = []) {
 }
 export const plateNumbers = (u: FileUse) =>
   u.kind === "staged" ? u.plates : [u.plate];
-export function findPlate(file: PrintFile, use: FileUse, query: string) {
+export function findPlate(
+  file: PrintFile,
+  use: FileUse,
+  query: string,
+  mesh = "",
+) {
   const search = query.trim().toLowerCase();
-  const plates = plateNumbers(use);
+  const plates = plateNumbers(use).filter((n) => matchesMesh(file, n, mesh));
   if (search)
     for (const n of plates) {
       const s = file.slices?.[n];
@@ -184,9 +211,7 @@ export function findPlate(file: PrintFile, use: FileUse, query: string) {
 }
 export const filters = [
   ["", "全部"],
-  ["archive", "任务归档"],
   ["queue", "排队中"],
-  ["mcp", "MCP 上传"],
 ] as const;
 export const filename = (u: FileUse) => u.original || u.filename;
 export const label = (u: FileUse) =>
@@ -258,16 +283,27 @@ export function target(u: StoredUse): TaskTarget {
     ? { kind: "queue", device, task, entry: u.entry }
     : { kind: "record", device, task, record: u.record };
 }
+export function matchesMesh(f: PrintFile, n: number, filter: string) {
+  if (!filter) return true;
+  const status = f.mesh?.[n];
+  return filter === "unknown"
+    ? typeof status !== "boolean"
+    : status === (filter === "yes");
+}
 export function matches(
   f: PrintFile,
   filter: string,
   device: string,
   query: string,
+  mesh = "",
+  source = "",
 ) {
   const search = query.trim().toLowerCase();
   return f.uses.find(
     (u) =>
-      (!filter || filter === u.kind || filter === u.source) &&
+      (!filter || filter === u.kind) &&
+      (!source || source === u.source) &&
+      plateNumbers(u).some((n) => matchesMesh(f, n, mesh)) &&
       (!device || device === u.device) &&
       (!search ||
         [
@@ -282,6 +318,6 @@ export function matches(
           .join(" ")
           .toLowerCase()
           .includes(search) ||
-        findPlate(f, u, search) != null),
+        findPlate(f, u, search, mesh) != null),
   );
 }

@@ -1,64 +1,79 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import {
-  CheckCheck,
-  ChevronRight,
   Folder,
-  FolderInput,
+  ShieldCheck,
   FolderPlus,
   Inbox,
   LoaderCircle,
-  Pencil,
   Trash2,
   X,
 } from "lucide-vue-next";
 import {
-  ALL_FILES,
   folderPath,
-  type Folder as Directory,
+  type EditMode,
+  type Entry,
   type Organization,
 } from "./fileFolders";
-import type { PrintFile } from "./fileLibrary";
-
 const props = defineProps<{
   data: Organization;
-  files: PrintFile[];
   offline: boolean;
+  location: number;
 }>();
-const emit = defineEmits<{ changed: [data: Organization]; refresh: [] }>();
-const location = defineModel<number>("location", { required: true });
-const selection = defineModel<string[] | null>("selection", { required: true });
+const emit = defineEmits<{
+  changed: [data: Organization];
+  refresh: [];
+  done: [];
+  error: [text: string];
+}>();
 const byId = computed(() => new Map(props.data.folders.map((f) => [f.id, f])));
-const trail = computed(() => folderPath(byId.value, location.value));
-const children = computed(() =>
-  location.value === 0
-    ? []
-    : props.data.folders.filter(
-        (f) => f.parent === Math.max(0, location.value),
-      ),
-);
-const childCounts = computed(() => {
-  const counts = new Map<number, number>();
-  for (const { parent } of props.data.folders)
-    counts.set(parent, (counts.get(parent) ?? 0) + 1);
-  return counts;
-});
-const stats = computed(() => {
-  const counts = new Map<number, number>();
-  for (const file of props.files) {
-    const id = props.data.placements[file.sha256] ?? 0;
-    counts.set(id, (counts.get(id) ?? 0) + 1);
-  }
-  return counts;
-});
-const mode = ref<"create" | "edit" | "move" | "remove">("create");
+const mode = ref<EditMode>("create");
+const entries = ref<Entry[]>([]);
+const folder = computed(() => entries.value[0]?.folder);
 const titles = {
   create: "新建文件夹",
   edit: "编辑文件夹",
   move: "移动到",
   remove: "删除文件夹",
+  rename: "重命名",
+  trash: "移入回收站",
+  restore: "恢复项目",
+  purge: "永久删除",
+  empty: "清空 3MF 回收站",
 };
-const folder = ref<Directory>();
+const deleting = computed(
+  () => mode.value === "purge" || mode.value === "empty",
+);
+const protection = computed(() => {
+  const all = mode.value === "empty";
+  const selected = new Set(entries.value.map((e) => e.key));
+  const folders = new Set(entries.value.map((e) => e.folder?.id));
+  let queue = 0,
+    pending = 0,
+    printing = 0;
+  for (const [sha, refs] of Object.entries(props.data.references ?? {})) {
+    const parents = folderPath(byId.value, props.data.placements[sha] ?? 0);
+    const hidden =
+      props.data.trash?.[sha] || parents.some((f) => props.data.hidden?.[f.id]);
+    if (
+      all
+        ? !hidden
+        : !selected.has(sha) &&
+          (!parents.some((f) => folders.has(f.id)) || !!props.data.trash?.[sha])
+    )
+      continue;
+    queue += refs.queue ?? 0;
+    pending += refs.pending ?? 0;
+    printing += refs.printing ?? 0;
+  }
+  return [
+    queue && queue + " 个排队任务",
+    pending && pending + " 个待开印任务",
+    printing && printing + " 个正在打印的任务",
+  ]
+    .filter(Boolean)
+    .join("、");
+});
 const name = ref("");
 const parent = ref(0);
 const modal = ref<HTMLDialogElement>();
@@ -74,7 +89,13 @@ const destinations = computed(() =>
   props.data.folders
     .flatMap((f) => {
       const path = folderPath(byId.value, f.id);
-      if (folder.value && path.some((p) => p.id === folder.value!.id))
+      if (
+        path.some(
+          (p) =>
+            props.data.hidden?.[p.id] ||
+            entries.value.some((e) => e.folder?.id === p.id),
+        )
+      )
         return [];
       return [{ id: f.id, name: path.map((p) => p.name).join(" / ") }];
     })
@@ -85,28 +106,40 @@ const canRemove = computed(
 );
 const canSave = computed(() => {
   if (busy.value || props.offline || changedElsewhere.value) return false;
+  if (deleting.value) return !props.data.referenceError;
   if (mode.value === "move")
-    return selection.value?.some(
-      (key) => (props.data.placements[key] ?? 0) !== parent.value,
+    return entries.value.some(
+      (e) =>
+        (e.folder?.parent ?? props.data.placements[e.key] ?? 0) !==
+        parent.value,
     );
+  if (mode.value === "trash" || mode.value === "restore")
+    return !!entries.value.length;
   if (mode.value === "remove") return canRemove.value;
   return !!name.value.trim();
 });
-async function open(action: "create" | "edit" | "move", item?: Directory) {
-  folder.value = item;
+async function open(action: EditMode, items: Entry[] = [], drop?: number) {
+  if (busy.value) return;
+  entries.value = items;
   returnToMove.value = false;
   revision = props.data.revision;
   mode.value = action;
-  name.value = item?.name ?? "";
+  name.value = items[0]?.name ?? "";
   error.value = "";
   changedElsewhere.value = false;
   parent.value =
-    item?.parent ?? (action === "move" ? 0 : Math.max(0, location.value));
+    drop ?? (action === "move" ? 0 : (folder.value?.parent ?? props.location));
+  if (drop !== undefined) {
+    if (canSave.value) await save();
+    if (error.value) emit("error", error.value);
+    return;
+  }
   await nextTick();
   modal.value?.showModal();
   input.value?.focus();
   input.value?.select();
 }
+defineExpose({ open });
 async function createDestination() {
   returnToMove.value = true;
   mode.value = "create";
@@ -120,24 +153,38 @@ function close() {
 async function save() {
   if (!canSave.value) return;
   const action = mode.value;
-  const values =
+  const files = entries.value.filter((e) => !e.folder).map((e) => e.key);
+  const folders = entries.value.flatMap((e) => (e.folder ? [e.folder.id] : []));
+  const payload =
     action === "move"
-      ? { files: selection.value, parent: parent.value }
-      : action === "remove"
-        ? { id: folder.value!.id }
-        : {
-            id: folder.value?.id,
-            name: name.value.trim(),
-            parent: parent.value,
-          };
-  error.value = "";
+      ? {
+          action: folders.length ? "relocate" : "move",
+          files,
+          parent: parent.value,
+          ...(folders.length ? { folders } : {}),
+        }
+      : action === "empty"
+        ? { action }
+        : action === "trash" || action === "restore" || action === "purge"
+          ? { action, folders, files }
+          : action === "rename"
+            ? { action, sha: entries.value[0].key, name: name.value.trim() }
+            : action === "remove"
+              ? { action, id: folder.value?.id }
+              : {
+                  action,
+                  id: action === "edit" ? folder.value?.id : undefined,
+                  name: name.value.trim(),
+                  parent: parent.value,
+                };
   busy.value = true;
+  error.value = "";
   try {
     const response = await fetch("/manage/files/folders", {
       method: "POST",
       signal: controller.signal,
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ action, revision, ...values }),
+      body: JSON.stringify({ revision, ...payload }),
     });
     if (response.status === 409 || response.status === 404) {
       changedElsewhere.value = true;
@@ -153,15 +200,41 @@ async function save() {
           : "未能保存，请检查管理权限";
       return;
     }
-    emit("changed", data);
     if (action === "create" && returnToMove.value) {
-      // The server assigns the new folder its creation revision.
-      parent.value = revision = data.revision;
+      const created = (data as Organization).folders.find(
+        (f) => !byId.value.has(f.id),
+      );
+      emit("changed", data);
+      if (!created) {
+        error.value = "无法确认新文件夹，请刷新";
+        return;
+      }
+      parent.value = created.id;
+      revision = data.revision;
       returnToMove.value = false;
       mode.value = "move";
       return;
     }
-    if (action === "move") selection.value = null;
+    emit("changed", data);
+    if (data.cleanup) {
+      emit("refresh");
+      const { deleted, skipped, protected: refs } = data.cleanup;
+      emit(
+        "error",
+        "已清理 " +
+          deleted +
+          " 个文件" +
+          (skipped
+            ? "，跳过 " +
+              skipped +
+              " 项。" +
+              (Object.keys(refs).length
+                ? "任务仍在使用相关文件，请在任务结束后重试。"
+                : "请先处理已单独移入回收站的子项。")
+            : ""),
+      );
+    }
+    emit("done");
     modal.value?.close();
   } catch {
     if (!controller.signal.aborted) error.value = "未能保存，请检查连接后重试";
@@ -171,89 +244,6 @@ async function save() {
 }
 </script>
 <template>
-  <div class="organization" role="region" aria-label="文件夹">
-    <div class="folder-bar" :class="{ selecting: selection }">
-      <nav aria-label="文件夹路径">
-        <button
-          :aria-current="location === ALL_FILES ? 'page' : undefined"
-          @click="location = ALL_FILES"
-        >
-          全部文件
-        </button>
-        <template v-for="item of trail" :key="item.id">
-          <ChevronRight aria-hidden="true" />
-          <button
-            :aria-current="location === item.id ? 'page' : undefined"
-            @click="location = item.id"
-          >
-            {{ item.name }}
-          </button>
-        </template>
-        <template v-if="location === 0"
-          ><ChevronRight aria-hidden="true" /><b>未归类</b></template
-        >
-      </nav>
-      <div class="actions" v-if="selection">
-        <span aria-live="polite">已选 {{ selection.length }} 项</span>
-        <button
-          class="move"
-          :disabled="!selection.length || offline"
-          @click="open('move')"
-        >
-          <FolderInput />移动到
-        </button>
-        <button class="cancel" @click="selection = null">取消</button>
-      </div>
-      <div class="actions" v-else>
-        <button :disabled="offline" @click="open('create')">
-          <FolderPlus />新建文件夹
-        </button>
-        <button v-if="files.length" :disabled="offline" @click="selection = []">
-          <CheckCheck />选择文件
-        </button>
-      </div>
-    </div>
-    <div class="folder-grid" v-if="children.length">
-      <div v-for="item in children" :key="item.id" class="folder-tile">
-        <button
-          class="folder-open"
-          :title="item.name"
-          @click="location = item.id"
-        >
-          <Folder aria-hidden="true" />
-          <span
-            ><b>{{ item.name }}</b
-            ><span class="count"
-              ><template v-if="childCounts.has(item.id)"
-                >子目录 {{ childCounts.get(item.id) }} · 文件
-                {{ stats.get(item.id) ?? 0 }}</template
-              ><template v-else
-                >{{ stats.get(item.id) ?? 0 }} 个文件</template
-              ></span
-            ></span
-          >
-        </button>
-        <button
-          class="edit"
-          :disabled="offline"
-          :aria-label="'编辑文件夹 ' + item.name"
-          title="编辑文件夹"
-          @click="open('edit', item)"
-        >
-          <Pencil />
-        </button>
-      </div>
-      <div v-if="location === ALL_FILES" class="folder-tile">
-        <button class="folder-open unfiled" @click="location = 0">
-          <Inbox aria-hidden="true" />
-          <span
-            ><b>未归类</b
-            ><span class="count">{{ stats.get(0) ?? 0 }} 个文件</span></span
-          >
-        </button>
-      </div>
-    </div>
-  </div>
   <dialog
     ref="modal"
     aria-labelledby="folder-title"
@@ -272,17 +262,67 @@ async function save() {
           <X />
         </button>
       </div>
-      <template v-if="mode === 'remove'">
+      <p v-if="data.referenceError" role="alert">
+        任务引用暂时无法核对，已暂停永久删除。
+      </p>
+      <div
+        v-if="(mode === 'trash' || deleting) && protection"
+        class="protection"
+        role="status"
+      >
+        <ShieldCheck aria-hidden="true" />
+        <div>
+          <strong
+            >{{
+              entries.length === 1 && !folder && mode !== "empty"
+                ? "该文件"
+                : "所选文件"
+            }}正在被 {{ protection }} 使用</strong
+          >
+          <span>{{
+            deleting
+              ? "清理会跳过仍在使用的文件和所在文件夹。"
+              : "移入回收站不会影响打印。所有相关任务结束或移除后才能永久删除。"
+          }}</span>
+        </div>
+      </div>
+      <p v-if="deleting">
+        {{
+          mode === "empty"
+            ? "清理回收站中的所有 3MF 文件和文件夹？"
+            : "永久删除选中的 " + entries.length + " 项？"
+        }}本机归档原件将无法恢复，历史记录保留。不会删除照片、其他主机的文件和容灾副本。
+      </p>
+      <p v-else-if="mode === 'trash'">
+        将选中的
+        {{ entries.length }}
+        项移入回收站？文件夹内的内容会一起隐藏。本机归档保留 30
+        天，到期仅清理没有任务引用的项目。
+      </p>
+      <p v-else-if="mode === 'restore'">
+        恢复
+        {{ entries.length }}
+        项到原目录。原目录仍在回收站时，文件将回到工作室文件根目录。
+      </p>
+      <label v-else-if="mode === 'rename'"
+        >文件名称<input
+          v-model="name"
+          ref="input"
+          maxlength="180"
+          required
+          :disabled="busy"
+      /></label>
+      <template v-else-if="mode === 'remove'">
         <p>
           确定删除「{{ folder?.name }}」？其中的文件会{{
-            folder?.parent ? "移到上一级文件夹" : "回到「未归类」"
+            folder?.parent ? "移到上一级文件夹" : "回到工作室文件根目录"
           }}，原文件和打印任务都会保留。
         </p>
       </template>
       <template v-else>
         <p v-if="mode === 'move'">
           将选中的
-          {{ selection?.length }} 个文件移至本看板的文件夹，打印队列不变。
+          {{ entries.length }} 项移至本机文件夹，打印队列不变。
         </p>
         <label v-else
           >文件夹名称<input
@@ -296,7 +336,7 @@ async function save() {
         <label v-if="mode !== 'move'"
           >上级文件夹
           <select v-model="parent" :disabled="busy">
-            <option :value="0">全部文件</option>
+            <option :value="0">工作室文件</option>
             <option
               v-for="target in destinations"
               :key="target.id"
@@ -313,7 +353,7 @@ async function save() {
           aria-label="目标文件夹"
         >
           <label
-            v-for="target in [{ id: 0, name: '未归类' }, ...destinations]"
+            v-for="target in [{ id: 0, name: '工作室文件' }, ...destinations]"
             :key="target.id"
             :class="{ chosen: parent === target.id }"
           >
@@ -363,17 +403,25 @@ async function save() {
         </button>
         <button
           type="submit"
-          :class="mode === 'remove' ? 'danger' : 'move'"
+          :class="mode === 'remove' || deleting ? 'danger' : 'move'"
           :disabled="!canSave"
         >
           <LoaderCircle class="spin" v-if="busy" />{{
-            mode === "remove"
-              ? "确认删除"
-              : mode === "move"
-                ? "移动"
-                : mode === "create"
-                  ? "创建"
-                  : "保存"
+            deleting
+              ? mode === "empty"
+                ? "确认清空"
+                : "永久删除"
+              : mode === "trash"
+                ? "移入回收站"
+                : mode === "restore"
+                  ? "恢复"
+                  : mode === "remove"
+                    ? "确认删除"
+                    : mode === "move"
+                      ? "移动"
+                      : mode === "create"
+                        ? "创建"
+                        : "保存"
           }}
         </button>
       </footer>
@@ -381,156 +429,48 @@ async function save() {
   </dialog>
 </template>
 <style scoped>
-.organization {
-  display: contents;
+.protection {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--card));
+  border: 1px solid var(--line);
+  line-height: 1.6;
+  font-size: 14px;
 }
-.folder-bar.selecting {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  padding-block: 8px;
-  background: var(--bg);
+.protection svg {
+  flex: none;
+  width: 19px;
+  height: 19px;
+  margin-top: 2px;
+  color: var(--accent);
 }
-.folder-bar,
-nav,
-.actions,
+.protection span {
+  display: block;
+  color: var(--sub);
+  font-size: 13px;
+  margin-top: 3px;
+}
+
 button,
 .heading,
 footer,
-.folder-tile,
 .destinations label {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.folder-bar,
-nav,
-.actions {
-  flex-wrap: wrap;
-}
-.folder-bar,
 .heading {
   justify-content: space-between;
 }
-.folder-bar {
-  margin-bottom: 12px;
+button {
+  font-size: 14px;
 }
-nav {
-  gap: 4px;
-  font-size: 15px;
-  min-width: 0;
-}
-nav button {
-  color: var(--sub);
-  font-weight: 500;
-  padding: 4px 0;
-  overflow-wrap: anywhere;
-}
-nav button[aria-current],
-nav b {
-  color: var(--ink);
-  font-weight: 650;
-}
-nav button:hover {
-  color: var(--accent);
-}
-nav svg {
-  color: var(--sub);
-}
-svg {
+button svg {
   width: 16px;
   height: 16px;
-  flex: none;
-}
-.actions,
-footer {
-  color: var(--sub);
-  font-size: 13px;
-}
-.actions button,
-footer button {
-  min-height: 34px;
-  padding: 6px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  color: var(--accent);
-  background: var(--card);
-  font-weight: 600;
-}
-.actions button:hover:enabled,
-footer button:hover:enabled {
-  border-color: var(--accent);
-}
-button:disabled {
-  opacity: 0.52;
-  cursor: default;
-}
-.folder-grid {
-  margin-bottom: 18px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
-  gap: clamp(12px, 1.6cqi, 20px);
-}
-.folder-tile {
-  background: var(--card);
-  border: 1px solid var(--line);
-  box-shadow: var(--elevation);
-  border-radius: 15px;
-  padding-right: 7px;
-  gap: 0;
-}
-.folder-tile:hover {
-  border-color: var(--field-focus);
-}
-.folder-open {
-  gap: 11px;
-  flex: 1;
-  min-width: 0;
-  text-align: left;
-  padding: 13px 0 13px 14px;
-}
-.folder-open svg {
-  width: 29px;
-  height: 29px;
-  fill: var(--accent-soft);
-  stroke: var(--accent);
-  stroke-width: 1.65;
-}
-.unfiled svg {
-  fill: none;
-  stroke: var(--sub);
-}
-.folder-open span {
-  min-width: 0;
-}
-.folder-open b {
-  display: block;
-  font-size: 14px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.folder-open .count {
-  display: block;
-  font-size: 12px;
-  color: var(--sub);
-  margin-top: 3px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.edit {
-  padding: 8px;
-  border-radius: 8px;
-  color: var(--sub);
-}
-.edit svg {
-  width: 14px;
-  height: 14px;
-}
-.edit:hover:enabled {
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 dialog {
   border: none;
@@ -668,40 +608,5 @@ button.move:hover:enabled {
 button.danger {
   background: #b52831;
   color: white;
-}
-@container files (max-width:485px) {
-  .folder-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .folder-open {
-    padding: 11px 0 11px 10px;
-    gap: 7px;
-  }
-  .folder-open svg {
-    width: 22px;
-    height: 22px;
-  }
-  .folder-open b {
-    font-size: 13px;
-  }
-  .folder-open .count {
-    font-size: 11px;
-  }
-  .folder-tile {
-    padding-right: 3px;
-  }
-  .actions button {
-    padding: 6px 8px;
-    gap: 5px;
-  }
-}
-@container files (max-width:310px) {
-  .folder-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .actions {
-    gap: 5px;
-  }
 }
 </style>

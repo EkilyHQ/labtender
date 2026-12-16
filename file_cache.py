@@ -56,6 +56,8 @@ class FileCache:
                         used INTEGER, size INTEGER, digest BLOB, meta BLOB, data BLOB,
                         PRIMARY KEY(sha,plate,version,part))""")
                     db.execute("CREATE INDEX IF NOT EXISTS recency ON copies(used)")
+                    db.execute("""CREATE TABLE IF NOT EXISTS geometry(
+                        sha TEXT PRIMARY KEY, version INTEGER, plates TEXT, checked INTEGER)""")
                     db.execute("DELETE FROM copies WHERE version NOT IN (0,?)", (VERSION,))
                     db.commit()
                     self.initialized = True
@@ -107,7 +109,26 @@ class FileCache:
             log.warning("Shared file cache index unavailable")
             return None, []
 
-    def get(self, sha, plate, part):
+    def mesh_index(self):
+        try:
+            with self.connection() as db:
+                return {sha: json.loads(plates) for sha, plates in
+                        db.execute("SELECT sha,plates FROM geometry WHERE version=1")}
+        except STORAGE_ERRORS:
+            return {}
+
+    def remember_mesh(self, sha, values):
+        # Derived booleans only. Losing these never affects the source file.
+        try:
+            with self.connection() as db:
+                db.execute("INSERT OR REPLACE INTO geometry VALUES (?,1,?,?)",
+                           (sha, json.dumps(values), time.time_ns()))
+                db.execute("""DELETE FROM geometry WHERE rowid IN
+                    (SELECT rowid FROM geometry ORDER BY checked DESC LIMIT -1 OFFSET 8192)""")
+        except STORAGE_ERRORS:
+            log.warning("Unable to persist model availability")
+
+    def get(self, sha, plate, part, *, touch=True):
         try:
             with self.connection() as db:
                 row = db.execute("""SELECT rowid,meta,data,digest FROM copies
@@ -118,7 +139,8 @@ class FileCache:
                             (part == "download" and digest.hex() != sha)):
                         db.execute("DELETE FROM copies WHERE rowid=?", (rid,))
                         return None
-                    db.execute("UPDATE copies SET used=? WHERE rowid=?", (time.time_ns(), rid))
+                    if touch:
+                        db.execute("UPDATE copies SET used=? WHERE rowid=?", (time.time_ns(), rid))
                     return json.loads(meta), data
         except STORAGE_ERRORS:
             log.warning("Shared file cache miss after read failure")

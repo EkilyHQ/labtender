@@ -1,0 +1,1301 @@
+<script setup lang="ts">
+import {
+  ref,
+  shallowRef,
+  computed,
+  onMounted,
+  onBeforeUnmount,
+  watch,
+  nextTick,
+} from "vue";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Folder,
+  ArchiveRestore,
+  RefreshCw,
+  ArrowUpRight,
+  Check,
+  AlertCircle,
+  CircleHelp,
+  Database,
+  CloudCheck,
+  Download,
+  Trash2,
+  X,
+  Camera,
+  LoaderCircle,
+  FolderMinus,
+  FolderPlus,
+  Image as Photo,
+  ChevronDown,
+} from "lucide-vue-next";
+import {
+  labels,
+  origins,
+  date,
+  post,
+  identity,
+  saveBlob,
+  phases,
+  type Action,
+  type DatasetRow,
+  type BedLabel,
+  type Source,
+} from "./dataset";
+import StudioImage from "./StudioImage.vue";
+const props = defineProps<{
+  mode: "studio" | "files" | "trash";
+  initial?: string;
+  connections: string;
+}>();
+const emit = defineEmits<{ folders: []; dataset: [key?: string] }>();
+const studio = computed(() => props.mode === "studio");
+const files = computed(() => props.mode === "files");
+const trash = computed(() => props.mode === "trash");
+const sources = shallowRef<Source[]>([]),
+  days = ref(30);
+const phase = ref<"read" | "write" | "export" | "">(""),
+  error = ref(""),
+  notice = ref("");
+const location = ref(""),
+  device = ref(""),
+  status = ref(""),
+  page = ref(0);
+const choice = ref<string[]>([]),
+  current = ref(""),
+  ready = ref(""),
+  modal = ref<HTMLDialogElement>();
+const controller = new AbortController();
+const count = 24;
+const batch = ref(0);
+const actions = [
+  { id: "clear", icon: Check },
+  { id: "occupied", icon: AlertCircle },
+  { id: "uncertain", icon: CircleHelp },
+] as const;
+const rows = computed(() =>
+  sources.value
+    .flatMap((host) =>
+      host.items.map((r) => ({ ...r, key: host.node + "-" + r.id, host })),
+    )
+    .filter((r) =>
+      trash.value ? !!r.trashed : !r.trashed && (!studio.value || !r.excluded),
+    )
+    .sort((a, b) =>
+      trash.value ? b.trashed - a.trashed : b.captured - a.captured,
+    ),
+);
+const place = (r: DatasetRow) => r.host.place || r.host.name;
+const deviceKey = (r: DatasetRow) => r.host.node + "/" + r.device;
+const locations = computed(() => [...new Set(rows.value.map(place))]);
+const devices = computed(() => {
+  const result = new Map<string, { count: number; row: DatasetRow }>();
+  for (const r of rows.value)
+    if (!location.value || place(r) === location.value) {
+      const k = deviceKey(r),
+        old = result.get(k);
+      if (old) old.count++;
+      else result.set(k, { count: 1, row: r });
+    }
+  return result;
+});
+const local = computed(() => sources.value.find((s) => s.local));
+const pending = computed(
+  () => rows.value.filter((r) => r.label === "pending").length,
+);
+const opened = computed(() => rows.value.find((r) => r.key === current.value));
+const visible = computed(() =>
+  rows.value.filter(
+    (r) =>
+      (!location.value || place(r) === location.value) &&
+      (!device.value || deviceKey(r) === device.value) &&
+      (!status.value ||
+        (status.value === "excluded" ? r.excluded : r.label === status.value)),
+  ),
+);
+const chunk = computed(() =>
+  visible.value.slice(page.value * count, (page.value + 1) * count),
+);
+const checked = computed(() =>
+  visible.value.filter((r) => choice.value.includes(r.key)),
+);
+const folders = computed(() => files.value && !device.value);
+const incomplete = computed(() => sources.value.filter((s) => !s.writable));
+const allSelected = computed(
+  () =>
+    chunk.value.length &&
+    chunk.value.every((r) => choice.value.includes(r.key)),
+);
+watch([device, status, location, () => props.mode], () => {
+  page.value = batch.value = 0;
+  choice.value = [];
+  notice.value = "";
+});
+watch(location, () => (device.value = ""));
+watch(visible, (list) => {
+  if (batch.value * 100 >= list.length) batch.value = 0;
+  if (page.value * count >= list.length)
+    page.value = Math.max(0, Math.ceil(list.length / count) - 1);
+});
+function choose(item: DatasetRow) {
+  const selected = choice.value;
+  if (selected.includes(item.key))
+    choice.value = selected.filter((k) => k !== item.key);
+  else if (selected.length < 100) choice.value = [...selected, item.key];
+  else notice.value = "一次最多选择 100 张照片";
+}
+function selectPage() {
+  const keys = chunk.value.map((r) => r.key);
+  if (allSelected.value)
+    choice.value = choice.value.filter((k) => !keys.includes(k));
+  else choice.value = [...new Set(choice.value.concat(keys))].slice(0, 100);
+}
+async function close() {
+  modal.value?.close();
+  current.value = "";
+  ready.value = "";
+}
+async function open(key: string) {
+  if (!key || !rows.value.some((r) => r.key === key)) return close();
+  if (key !== current.value) ready.value = "";
+  current.value = key;
+  error.value = "";
+  await nextTick();
+  if (modal.value && !modal.value.open) modal.value.showModal();
+  // A disabled action button loses keyboard focus between two labels.
+  modal.value?.focus({ preventScroll: true });
+}
+function next(offset: number) {
+  const i = visible.value.findIndex((r) => r.key === current.value);
+  const item = visible.value[i + offset];
+  if (item) open(item.key);
+}
+const pos = computed(() =>
+  visible.value.findIndex((r) => r.key === current.value),
+);
+function shortcuts(event: KeyboardEvent) {
+  if (
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    phase.value ||
+    (event.target as Element)?.closest?.("dialog") !== modal.value
+  )
+    return;
+  if (event.key === "ArrowLeft") next(-1);
+  if (event.key === "ArrowRight") next(1);
+  if (
+    studio.value &&
+    !event.repeat &&
+    opened.value?.host.writable &&
+    ready.value === current.value &&
+    ["1", "2", "3"].includes(event.key)
+  ) {
+    const value = actions[Number(event.key) - 1].id;
+    if (opened.value.label !== value) change(value, [opened.value]);
+  }
+}
+async function read() {
+  const body = await (await post("list", {}, controller.signal)).json();
+  sources.value = body.sources;
+  days.value = body.retentionDays ?? 30;
+  if (!devices.value.has(device.value) && device.value) device.value = "";
+  if (current.value && !opened.value) close();
+}
+const failure = (e: unknown) =>
+  e instanceof Error ? e.message : "读取失败，请刷新后重试";
+async function refresh() {
+  if (phase.value) return;
+  error.value = "";
+  phase.value = "read";
+  try {
+    await read();
+    choice.value = [];
+  } catch (e) {
+    error.value = failure(e);
+  } finally {
+    phase.value = "";
+  }
+}
+function confirmAction(action: Action, list: DatasetRow[]) {
+  const n = list.length,
+    labeled = list.filter((r) => r.label !== "pending").length;
+  if (action === "trash")
+    return confirm(
+      "将 " +
+        n +
+        " 张照片移入回收站？" +
+        (labeled ? "其中 " + labeled + " 张已有标注。" : "") +
+        "文件和数据集会同时隐藏这些照片，" +
+        days.value +
+        " 天内可恢复照片和标注。",
+    );
+  if (action === "purge")
+    return confirm(
+      "永久删除 " +
+        n +
+        " 张照片和标注历史？其中 " +
+        labeled +
+        " 张已有标注。已配对主机将在同步时清除相关副本，离线主机需等重新连接。此操作无法撤销。",
+    );
+  if (action === "exclude")
+    return confirm(
+      "将 " + n + " 张照片移出数据集？文件和标注记录保留，不再参与标注和训练。",
+    );
+  return true;
+}
+async function change(action: Action, list: DatasetRow[]) {
+  if (
+    !list.length ||
+    phase.value ||
+    list.some((r) => !r.host.writable) ||
+    !confirmAction(action, list)
+  )
+    return;
+  const before = current.value,
+    queue = visible.value.slice(pos.value + 1).map((r) => r.key);
+  const grouped = new Map<string, DatasetRow[]>();
+  for (const r of list)
+    grouped.set(r.host.node, [...(grouped.get(r.host.node) ?? []), r]);
+  phase.value = "write";
+  error.value = notice.value = "";
+  let saved = 0;
+  try {
+    for (const [node, items] of grouped) {
+      await post(
+        "edit",
+        { node, value: action, changes: items.map(identity) },
+        controller.signal,
+      );
+      saved += items.length;
+    }
+    choice.value = [];
+    await read();
+    notice.value =
+      action === "trash"
+        ? "已移入回收站"
+        : action === "restore"
+          ? "已恢复原照片及标注"
+          : action === "purge"
+            ? "来源记录已永久删除，副本将在同步时清除"
+            : action === "exclude"
+              ? "已移出数据集，可在「按设备浏览」中重新加入"
+              : action === "include"
+                ? "已加入数据集"
+                : "标注已保存";
+    if (before && action in labels) {
+      // A label may remove this photo from the active filter. Advance by
+      // stable identity so a change in the list never skips the next photo.
+      const keys = new Set(visible.value.map((r) => r.key));
+      const n = queue.find((key) => keys.has(key));
+      if (n) await open(n);
+      else if (!keys.has(before)) close();
+    } else if (before) close();
+  } catch (e) {
+    const msg = (saved ? "已处理 " + saved + " 张。" : "") + failure(e);
+    choice.value = [];
+    await read().catch(() => {});
+    error.value = msg;
+  } finally {
+    phase.value = "";
+    await nextTick();
+    if (modal.value?.open && !modal.value.contains(document.activeElement))
+      modal.value.focus({ preventScroll: true });
+  }
+}
+async function download(list: DatasetRow[]) {
+  if (!list.length || phase.value) return;
+  phase.value = "export";
+  error.value = "";
+  try {
+    if (files.value && list.length === 1) {
+      const r = list[0],
+        res = await post(
+          "image",
+          { node: r.host.node, id: r.id },
+          controller.signal,
+        );
+      saveBlob(await res.blob(), "bed-" + r.id + ".jpg");
+    } else {
+      const res = await post(
+        "export",
+        {
+          files: files.value,
+          selection: list.map((r) => ({ ...identity(r), node: r.host.node })),
+        },
+        controller.signal,
+      );
+      saveBlob(await res.blob(), "bed-samples.zip");
+    }
+  } catch (e) {
+    error.value = failure(e);
+  } finally {
+    phase.value = "";
+  }
+}
+const manualWritable = computed(() =>
+  checked.value.every((r) => r.host.writable),
+);
+let timer: number;
+watch(
+  () => props.connections,
+  () => {
+    if (!choice.value.length && !current.value) refresh();
+  },
+);
+onMounted(async () => {
+  await refresh();
+  if (props.initial) {
+    if (rows.value.some((r) => r.key === props.initial))
+      await open(props.initial);
+    else if (!error.value) notice.value = "照片已移出数据集或来源不可用";
+  }
+  if (controller.signal.aborted) return;
+  timer = window.setInterval(() => {
+    if (!document.hidden && !choice.value.length && !current.value) refresh();
+  }, 45000);
+});
+onBeforeUnmount(() => {
+  controller.abort();
+  clearInterval(timer);
+});
+defineExpose({ refresh });
+</script>
+<template>
+  <section class="photos">
+    <div v-if="studio" class="row title">
+      <h1>数据集</h1>
+      <button class="push" :disabled="!!phase" @click="emit('folders')">
+        按设备浏览</button
+      ><button
+        class="icon"
+        :disabled="!!phase"
+        aria-label="刷新数据集"
+        @click="refresh"
+      >
+        <RefreshCw :class="{ spin: phase === 'read' }" />
+      </button>
+    </div>
+    <div v-if="studio && local" class="summary">
+      <div>
+        <Camera /><strong>{{ rows.length }}</strong
+        ><span>全部照片</span>
+      </div>
+      <button
+        @click="status = status === 'pending' ? '' : 'pending'"
+        :aria-pressed="status === 'pending'"
+      >
+        <AlertCircle /><strong>{{ pending }}</strong
+        ><span>待标注</span>
+      </button>
+      <div>
+        <Check /><strong>{{ rows.length - pending }}</strong
+        ><span>已标注</span>
+      </div>
+      <div>
+        <Database /><strong
+          >{{ sources.filter((s) => s.writable).length
+          }}<small> / {{ sources.length }}</small></strong
+        ><span>在线来源</span>
+      </div>
+    </div>
+    <details class="health" v-if="studio && local">
+      <summary>
+        <CloudCheck /><strong>数据备份</strong>
+        <span
+          v-if="
+            !local.items.some((r) => r.shared) &&
+            local.purged &&
+            local.copies?.length &&
+            local.copies.every((c) => c.status === 'verified')
+          "
+          >本机删除记录已同步</span
+        >
+        <span
+          v-else-if="
+            local.items.some((r) => r.shared) &&
+            local.copies?.some((c) => c.status === 'verified' && c.different)
+          "
+          class="safe"
+          >本机照片已在异地备份</span
+        >
+        <span
+          v-else-if="
+            local.items.some((r) => r.shared) &&
+            local.copies?.some((c) => c.status === 'verified')
+          "
+          class="safe"
+          >本机照片已备份</span
+        >
+        <span v-else-if="!local.items.some((r) => r.shared)">{{
+          local.purged ? "请核对删除记录同步状态" : "本机暂无共享照片"
+        }}</span>
+        <span v-else-if="!local.copies?.length">尚无配对备份主机</span>
+        <span v-else>本机照片尚未确认备份</span>
+        <ChevronDown class="push" />
+      </summary>
+      <div v-for="copy in local.copies" :key="copy.node" class="copy">
+        <b>{{ local.name }} → {{ copy.name }}</b>
+        <span>{{ copy.place }}{{ copy.different ? " · 异地" : "" }}</span>
+        <span :class="{ safe: copy.status === 'verified' }"
+          >{{ phases[copy.status]
+          }}{{
+            !copy.online && copy.status !== "offline" ? " · 离线" : ""
+          }}</span
+        >
+        <span v-if="copy.lastSync">{{ date(copy.lastSync) }}</span>
+      </div>
+      <div class="copy" v-for="source in sources.slice(1)" :key="source.node">
+        <b>{{ source.name }} → 本机</b>
+        <span>{{
+          source.backup
+            ? phases[source.backup]
+            : source.status && source.status !== "live"
+              ? phases[source.status]
+              : "等待同步"
+        }}</span>
+        <span v-if="source.lastSync">{{ date(source.lastSync) }}</span>
+      </div>
+      <p>
+        开启「保存清床照片」后，新照片自动共享和备份。升级前的照片只在原主机上显示，旧采集开关需重新开启。恢复点由兼容主机校验，照片标注不代替本人开印确认。
+      </p>
+    </details>
+    <div v-if="!studio" class="crumb">
+      <button v-if="device" aria-label="返回照片目录" @click="device = ''">
+        <ChevronLeft />
+      </button>
+      <button @click="device = ''">
+        <Camera />{{ trash ? "回收站中的清床照片" : "清床照片" }}
+      </button>
+      <template v-if="device"
+        ><ChevronRight /><b>{{ devices.get(device)?.row.printer }}</b></template
+      >
+      <span>{{ visible.length }} 张</span
+      ><button v-if="files" class="push" @click="emit('dataset')">
+        在数据集中打开 <ArrowUpRight />
+      </button>
+    </div>
+    <p v-if="trash" class="hint">
+      照片移入回收站
+      {{ days }}
+      天后永久删除，已配对主机会在同步时清除相应副本。离线主机在重新连接后处理。
+    </p>
+    <p v-for="s in incomplete" :key="s.node" class="warning">
+      {{ s.name }} ·
+      {{ s.status && s.status !== "live" ? phases[s.status] : "暂不可用"
+      }}{{ s.replica ? "，显示只读恢复点" : "，暂未读取照片" }}
+    </p>
+    <div class="notice" v-if="error && !current" role="alert">
+      {{ error }}<button @click="refresh">刷新</button>
+    </div>
+    <div class="notice success" v-if="notice && !current" role="status">
+      {{ notice }}
+    </div>
+    <div class="filters" v-if="studio">
+      <select v-model="location" aria-label="筛选地点">
+        <option value="">所有地点</option>
+        <option v-for="name in locations" :key="name" :value="name">
+          {{ name }}
+        </option>
+      </select>
+      <select v-model="device" aria-label="筛选照片设备">
+        <option value="">全部设备</option>
+        <option v-for="[key, dev] of devices" :key="key" :value="key">
+          {{ dev.row.printer }} · {{ dev.row.host.name }}
+        </option>
+      </select>
+      <select v-model="status" aria-label="标注状态">
+        <option value="">全部状态</option>
+        <option v-for="(name, label) in labels" :value="label" :key="label">
+          {{ name }}
+        </option>
+      </select>
+      <span class="push">共 {{ visible.length }} 张</span>
+      <select
+        v-if="visible.length > 100 && !choice.length"
+        v-model="batch"
+        aria-label="导出范围"
+      >
+        <option
+          v-for="n in Math.ceil(visible.length / 100)"
+          :key="n"
+          :value="n - 1"
+        >
+          第 {{ (n - 1) * 100 + 1 }}–{{ Math.min(n * 100, visible.length) }} 张
+        </option>
+      </select>
+      <button
+        v-if="!choice.length"
+        :disabled="!visible.length || !!phase"
+        @click="download(visible.slice(batch * 100, (batch + 1) * 100))"
+      >
+        <Download />导出
+      </button>
+    </div>
+    <div v-if="folders && devices.size" class="dirs">
+      <button v-for="[key, d] of devices" :key="key" @click="device = key">
+        <Folder />
+        <div>
+          <b>{{ d.row.printer }}</b><span
+            >{{ d.row.host.name }} · {{ d.count }} 张</span
+          >
+        </div>
+        <ChevronRight class="push" />
+      </button>
+    </div>
+    <template v-else-if="!folders && visible.length">
+      <div class="bulk">
+        <label
+          ><input
+            type="checkbox"
+            :checked="!!allSelected"
+            @change="selectPage"
+          />
+          {{
+            checked.length ? "已选 " + checked.length + " 张" : "选择本页"
+          }}</label
+        >
+        <template v-if="checked.length">
+          <button v-if="!trash" :disabled="!!phase" @click="download(checked)">
+            <Download />{{ studio ? "导出" : "下载" }}
+          </button>
+          <template v-if="manualWritable">
+            <template v-if="!trash">
+              <button
+                v-if="checked.some((r) => !r.excluded)"
+                :disabled="!!phase"
+                @click="
+                  change(
+                    'exclude',
+                    checked.filter((r) => !r.excluded),
+                  )
+                "
+              >
+                <FolderMinus />移出数据集
+              </button>
+              <button
+                v-if="checked.some((r) => r.excluded)"
+                :disabled="!!phase"
+                @click="
+                  change(
+                    'include',
+                    checked.filter((r) => r.excluded),
+                  )
+                "
+              >
+                <FolderPlus />加入数据集
+              </button>
+              <button
+                class="remove"
+                :disabled="!!phase"
+                @click="change('trash', checked)"
+              >
+                <Trash2 />移入回收站
+              </button>
+            </template>
+            <template v-else>
+              <button :disabled="!!phase" @click="change('restore', checked)">
+                <ArchiveRestore />恢复
+              </button>
+              <button
+                class="remove"
+                :disabled="!!phase"
+                @click="change('purge', checked)"
+              >
+                <Trash2 />永久删除
+              </button>
+            </template>
+          </template>
+          <span v-else>只读副本</span>
+          <button class="push" :disabled="!!phase" @click="choice = []">
+            取消
+          </button>
+        </template>
+      </div>
+      <div class="gallery">
+        <article
+          v-for="r in chunk"
+          :key="r.key"
+          :class="{ selected: choice.includes(r.key) }"
+        >
+          <input
+            class="pick"
+            type="checkbox"
+            :aria-label="'选择 ' + r.printer + ' ' + date(r.captured)"
+            :checked="choice.includes(r.key)"
+            @change="choose(r)"
+          />
+          <button class="shot" @click="choice.length ? choose(r) : open(r.key)">
+            <span class="screen"
+              ><StudioImage :item="r" /><span class="tag" :class="r.label">{{
+                r.excluded ? "已移出" : labels[r.label]
+              }}</span></span
+            >
+            <span class="body">
+              <b>{{ r.printer }}</b><span
+                >{{ r.host.name
+                }}{{
+                  !r.shared ? " · 仅本机" : !r.host.writable ? " · 只读" : ""
+                }}</span
+              >
+              <span>{{ date(r.captured) }}</span>
+              <span v-if="r.trashed" class="remove"
+                >{{ date(r.trashed + days * 86400) }} 后清除</span
+              >
+            </span>
+          </button>
+        </article>
+      </div>
+      <div class="pages" v-if="visible.length > count">
+        <button :disabled="!page" aria-label="上一页" @click="page--">
+          <ChevronLeft /></button
+        >{{ page + 1 }} / {{ Math.ceil(visible.length / count)
+        }}<button
+          :disabled="(page + 1) * count >= visible.length"
+          aria-label="下一页"
+          @click="page++"
+        >
+          <ChevronRight />
+        </button>
+      </div>
+    </template>
+    <div v-else-if="!error" class="placeholder" role="status">
+      <LoaderCircle v-if="phase === 'read'" class="spin" /><Photo v-else />
+      {{
+        phase === "read"
+          ? "正在读取照片…"
+          : trash
+            ? "暂无已删除照片"
+            : rows.length
+              ? "没有符合筛选条件的照片"
+              : "暂无清床照片"
+      }}
+      <span v-if="!trash && !rows.length && !phase"
+        >在设备详情中开启「保存清床照片」，之后拍摄的照片会自动加入工作室数据集。</span
+      >
+    </div>
+    <dialog
+      ref="modal"
+      aria-label="清床照片详情"
+      @cancel="phase ? $event.preventDefault() : close()"
+      @keydown="shortcuts"
+    >
+      <template v-if="opened">
+        <header>
+          <div>
+            <h2>{{ opened.printer }}</h2>
+            <span>{{ opened.host.name }} · {{ date(opened.captured) }}</span>
+          </div>
+          <button
+            class="icon push"
+            :disabled="!!phase"
+            aria-label="关闭"
+            @click="close"
+          >
+            <X />
+          </button>
+        </header>
+        <div class="viewer">
+          <StudioImage :item="opened" full @ready="ready = $event" />
+          <div class="strip">
+            <button
+              :disabled="pos <= 0 || !!phase"
+              aria-label="上一张"
+              @click="next(-1)"
+            >
+              <ChevronLeft />
+            </button>
+            <span>{{ pos + 1 }} / {{ visible.length }}</span>
+            <button
+              :disabled="pos >= visible.length - 1 || !!phase"
+              aria-label="下一张"
+              @click="next(1)"
+            >
+              <ChevronRight />
+            </button>
+            <span class="push">{{
+              origins[opened.origin] || opened.origin
+            }}</span>
+            <b class="tag" :class="opened.label">{{ labels[opened.label] }}</b>
+          </div>
+          <p
+            v-if="
+              opened.task?.record ||
+              opened.task?.entry ||
+              opened.bed ||
+              opened.plate
+            "
+            class="hint"
+          >
+            {{
+              [
+                opened.task.record ? "历史任务 #" + opened.task.record : "",
+                opened.task.entry ? "队列项 #" + opened.task.entry : "",
+                opened.plate ? "第 " + opened.plate + " 盘" : "",
+                opened.bed,
+                opened.task.sha256?.slice(0, 12),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            }}
+          </p>
+          <div v-if="studio && opened.host.writable" class="choices">
+            <button
+              v-for="(a, i) in actions"
+              :key="a.id"
+              :disabled="!!phase || ready !== current || opened.label === a.id"
+              :aria-pressed="opened.label === a.id"
+              @click="change(a.id, [opened])"
+            >
+              <component :is="a.icon" />{{ labels[a.id] }}<kbd>{{ i + 1 }}</kbd>
+            </button>
+          </div>
+          <p v-if="!opened.host.writable" class="hint">
+            来源主机不可用，当前照片只读。
+          </p>
+          <details v-if="opened.history.length" :key="opened.id">
+            <summary>
+              标注历史 · {{ opened.history.length }} 条
+              <ChevronDown class="push" />
+            </summary>
+            <div
+              v-for="(entry, i) in [...opened.history].reverse()"
+              :key="i"
+              class="copy"
+            >
+              <b>{{ labels[entry.label] }}</b><span>{{ entry.actor }}</span
+              ><span>{{ date(entry.at) }}</span>
+            </div>
+          </details>
+          <p v-if="error" role="alert" class="warning">
+            {{ error }}<button @click="refresh">刷新</button>
+          </p>
+          <p v-else-if="notice" role="status" class="success">{{ notice }}</p>
+        </div>
+        <footer>
+          <template v-if="!trash">
+            <button
+              v-if="files && !opened.excluded"
+              class="accent"
+              @click="emit('dataset', opened.key)"
+            >
+              在数据集中打开 <ArrowUpRight />
+            </button>
+            <button :disabled="!!phase" @click="download([opened])">
+              <Download />{{ studio ? "导出" : "下载" }}
+            </button>
+            <template v-if="opened.host.writable">
+              <button
+                :disabled="!!phase"
+                @click="
+                  change(opened.excluded ? 'include' : 'exclude', [opened])
+                "
+              >
+                {{ opened.excluded ? "加入数据集" : "移出数据集" }}
+              </button>
+              <button
+                class="remove"
+                :disabled="!!phase"
+                @click="change('trash', [opened])"
+              >
+                <Trash2 />删除
+              </button>
+            </template>
+          </template>
+          <template v-else-if="opened.host.writable">
+            <button
+              class="accent"
+              :disabled="!!phase"
+              @click="change('restore', [opened])"
+            >
+              <ArchiveRestore />恢复
+            </button>
+            <button
+              class="remove"
+              :disabled="!!phase"
+              @click="change('purge', [opened])"
+            >
+              <Trash2 />永久删除
+            </button>
+          </template>
+        </footer>
+      </template>
+    </dialog>
+  </section>
+</template>
+<style scoped>
+.photos {
+  container: photos / inline-size;
+  color: var(--ink);
+  font-size: 14px;
+  min-width: 0;
+}
+.photos
+  :is(
+    button:not(.icon),
+    label,
+    summary,
+    .filters,
+    .strip,
+    .bulk,
+    .copy,
+    .crumb,
+    .pages,
+    header,
+    footer,
+    .choices,
+    .notice
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.photos :is(.copy, .filters, .bulk, .crumb, footer, .notice) {
+  flex-wrap: wrap;
+}
+button {
+  font-size: inherit;
+  color: inherit;
+}
+.photos button:not(.shot, .icon):enabled:hover,
+summary:hover {
+  color: var(--accent);
+}
+.photos svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+.summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  padding: 17px 0;
+  box-shadow: var(--elevation);
+}
+.summary > div,
+.photos .summary > button:not(.icon) {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+  align-items: center;
+  padding: 0 clamp(10px, 2.4cqi, 26px);
+  text-align: left;
+}
+.summary > * + * {
+  border-left: 1px solid var(--line);
+}
+.summary svg {
+  grid-row: 1/3;
+  width: 35px;
+  height: 35px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 11px;
+  padding: 8px;
+}
+.summary > :nth-child(2) svg {
+  background: var(--amber);
+  color: var(--alert);
+}
+.summary > :nth-child(3) svg {
+  background: var(--positive-soft);
+  color: var(--positive);
+}
+.summary > :nth-child(4) svg {
+  background: var(--queue-soft);
+  color: var(--queue-ink);
+}
+.summary strong {
+  font-size: 23px;
+  line-height: 1.1;
+}
+.summary small,
+.summary span,
+.copy span,
+.filters span,
+.hint,
+.crumb span,
+.strip span,
+header span,
+.placeholder span {
+  font-size: 13px;
+  color: var(--sub);
+}
+.summary button[aria-pressed="true"] span {
+  color: var(--accent);
+  font-weight: 600;
+}
+.health {
+  margin-top: 14px;
+}
+details {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--card);
+  padding: 0 16px;
+  font-size: 13px;
+}
+details summary {
+  list-style: none;
+  cursor: pointer;
+  min-height: 45px;
+  color: var(--sub);
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+details[open] summary > svg:last-child {
+  transform: rotate(180deg);
+}
+summary :is(strong, svg:first-child) {
+  color: var(--ink);
+  flex: none;
+}
+details p,
+.hint {
+  color: var(--sub);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.photos .copy {
+  border-top: 1px solid var(--hairline);
+  gap: 7px 16px;
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+.copy span:last-child {
+  margin-left: auto;
+}
+.safe,
+.copy span.safe,
+.success {
+  color: var(--positive);
+}
+.crumb,
+.filters,
+.bulk,
+.pages,
+.choices {
+  margin-block: 15px;
+}
+.crumb button {
+  color: var(--accent);
+  font-weight: 600;
+  padding: 4px 0;
+}
+.crumb b {
+  overflow-wrap: anywhere;
+}
+.bulk {
+  min-height: 34px;
+}
+.bulk label {
+  color: var(--sub);
+  cursor: pointer;
+}
+.photos input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+  margin: 0;
+}
+.photos :is(.filters, .choices, .bulk, footer, .pages) button,
+select {
+  border-radius: 10px;
+  border: 1px solid var(--field-line);
+  background: var(--card);
+  padding: 9px 12px;
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 550;
+}
+select {
+  max-width: min(210px, 32%);
+  font-weight: 400;
+}
+.filters button,
+.photos .choices button[aria-pressed="true"],
+.photos footer .accent {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  opacity: 1;
+}
+.photos .remove,
+.photos button.remove:enabled:hover {
+  color: var(--danger);
+}
+.warning,
+.notice {
+  color: var(--alert);
+  background: var(--amber);
+  border-radius: 10px;
+  padding: 11px 14px;
+  margin: 12px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.notice.success {
+  color: var(--positive);
+  background: var(--positive-soft);
+}
+.gallery,
+.dirs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(222px, 100%), 1fr));
+  gap: 14px;
+}
+.dirs button,
+article {
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  background: var(--card);
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: var(--elevation);
+  position: relative;
+}
+.dirs button {
+  padding: 16px;
+}
+.dirs button > svg:first-child {
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+  fill: var(--accent-soft);
+}
+.dirs div {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+.dirs div span,
+.body span {
+  font-size: 12px;
+  color: var(--sub);
+}
+.photos .shot:not(.icon) {
+  display: block;
+  text-align: left;
+  width: 100%;
+  padding: 0;
+}
+article:hover,
+.dirs button:hover,
+article.selected {
+  border-color: var(--accent);
+}
+article.selected {
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+article:focus-within {
+  outline: 2px solid var(--accent);
+}
+.pick {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  z-index: 1;
+  box-shadow: 0 1px 4px #08133030;
+  border-radius: 4px;
+}
+.screen {
+  display: block;
+  aspect-ratio: 16/10;
+  position: relative;
+}
+.screen .tag {
+  position: absolute;
+  right: 9px;
+  top: 9px;
+}
+.tag {
+  background: var(--panel);
+  color: var(--sub);
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+}
+.tag.pending {
+  background: var(--amber);
+  color: var(--alert);
+}
+.tag.clear {
+  background: var(--positive-soft);
+  color: var(--positive);
+}
+.tag.occupied {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.body {
+  padding: 12px 14px;
+  display: grid;
+  gap: 4px;
+}
+.body > *,
+.dirs div > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.body .remove {
+  color: var(--danger);
+}
+.pages {
+  justify-content: center;
+}
+.placeholder {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--sub);
+  padding: 42px 12px;
+}
+.placeholder svg {
+  width: 32px;
+  height: 32px;
+}
+dialog {
+  max-width: none;
+  padding: 0;
+  width: min(690px, calc(100vw - 24px));
+  max-height: 94dvh;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  box-shadow: 0 16px 60px #0813323a;
+}
+dialog::backdrop {
+  background: #0d1e3a60;
+  backdrop-filter: blur(4px);
+}
+header,
+footer,
+.viewer {
+  padding: 16px 20px;
+}
+header {
+  border-bottom: 1px solid var(--line);
+}
+header div {
+  min-width: 0;
+}
+h2 {
+  font-size: 18px;
+  margin: 0 0 5px;
+  overflow-wrap: anywhere;
+}
+.strip {
+  margin-top: 12px;
+}
+.strip button {
+  padding: 7px;
+  border-radius: 9px;
+  background: var(--panel);
+}
+.choices button {
+  flex: 1;
+  justify-content: center;
+}
+kbd {
+  font: inherit;
+  color: var(--sub);
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--panel);
+}
+footer {
+  border-top: 1px solid var(--line);
+  justify-content: flex-end;
+}
+@container photos (max-width:655px) {
+  .photos .summary > * svg {
+    display: none;
+  }
+  .summary > div,
+  .photos .summary > button:not(.icon) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding-inline: 10px;
+  }
+  .summary strong {
+    font-size: 20px;
+  }
+  .summary span {
+    font-size: 12px;
+  }
+  .summary small {
+    font-size: 11px;
+  }
+  .photos .filters {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  select {
+    max-width: 100%;
+    padding-inline: 5px;
+  }
+  .filters span {
+    grid-column: span 2;
+    margin-left: 0;
+  }
+  .filters button {
+    justify-content: center;
+  }
+  .gallery {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .body {
+    padding: 10px;
+  }
+  .body span {
+    font-size: 11px;
+  }
+  .tag {
+    font-size: 11px;
+  }
+  .dirs {
+    grid-template-columns: 1fr;
+  }
+  .photos .choices button {
+    padding: 10px 4px;
+    gap: 4px;
+  }
+  .choices kbd {
+    display: none;
+  }
+  header,
+  footer,
+  .viewer {
+    padding: 13px;
+  }
+  .strip span,
+  .strip .tag {
+    font-size: 11px;
+  }
+  .strip svg {
+    width: 15px;
+    height: 15px;
+  }
+  .copy span:last-child {
+    margin-left: 0;
+  }
+}
+</style>

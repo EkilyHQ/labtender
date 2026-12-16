@@ -100,7 +100,7 @@ async function request(label?: "occupied" | "uncertain") {
     if (label)
       notice.value =
         data.sampleWarning ||
-        (data.sampleSaved ? "已保存本机标注" : "未保存照片");
+        (data.sampleSaved ? "标注已保存到工作室数据集" : "未保存照片");
     if (label === "occupied") {
       current.value = undefined;
       status.value = "occupied";
@@ -135,7 +135,7 @@ onBeforeUnmount(() => {
   clearTimeout(expiry);
   if (submitted || !current.value) return;
   // Best-effort disposal when leaving the review. The server also expires checks.
-  void fetch(route(props.deviceId,"/manage/reprint/bed/discard"), {
+  void fetch(route(props.deviceId, "/manage/reprint/bed/discard"), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
     body: JSON.stringify({ token: props.token, check: current.value.check }),
@@ -191,7 +191,7 @@ onBeforeUnmount(() => {
         <p class="hint">
           {{
             current.saving
-              ? "本机留存已开启。「已清空」在开印确认时保存，其他标注立即保存。"
+              ? "照片会加入工作室数据集。「已清空」在开印确认时保存，其他标注立即保存。"
               : "画面仅供本次核对，不保存照片。"
           }}
         </p>

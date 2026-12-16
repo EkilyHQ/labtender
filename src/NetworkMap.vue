@@ -53,7 +53,10 @@ const scale = computed(() => {
   );
 });
 const total = computed(() =>
-  props.hosts.reduce((n, h) => n + h.devices.length, 0),
+  props.hosts.reduce(
+    (n, h) => n + h.devices.filter((d) => !d.alsoLocal && !d.duplicate).length,
+    0,
+  ),
 );
 const term = computed(() => query.value.trim().toLowerCase());
 const includes = (v?: string) => v?.toLowerCase().includes(term.value);
@@ -89,7 +92,15 @@ function title(v: Vertex) {
 function caption(v: Vertex) {
   if (props.stale) return "上次读取";
   if (v.type === "relay") return props.ready ? "已连接" : "未连接";
-  if (v.device) return deviceStatus(v.device, v.host.online);
+  if (v.device)
+    return (
+      deviceStatus(v.device, v.host.online) +
+      (v.device.alsoLocal
+        ? " · 本机也已添加"
+        : v.device.duplicate
+          ? " · 多端连接"
+          : "")
+    );
   return v.host.state;
 }
 function activate(v: Vertex) {
@@ -239,6 +250,7 @@ watch(
           <span class="name"
             ><b>{{ h.name }}</b
             ><small v-if="h.local">本机</small
+            ><small v-if="h.slicer">切片</small
             ><span>{{ h.location }}</span></span
           >
           <span class="ip">{{ h.address }}</span>
@@ -303,6 +315,7 @@ watch(
               :key="wire.to"
               :class="{
                 vpn: wire.vpn,
+                direct: wire.direct,
                 down: wire.down || stale,
                 hot: wire.from === hovered || wire.to === hovered,
                 faded: hovered && wire.from !== hovered && wire.to !== hovered,
@@ -371,8 +384,9 @@ watch(
             <span class="caption">
               <span class="point-title"
                 ><b>{{ title(v) }}</b
-                ><small v-if="v.type === 'host' && v.host.local"
-                  >本机</small
+                ><small v-if="v.type === 'host' && v.host.local">本机</small>
+                <small v-if="v.type === 'host' && v.host.slicer" class="slicer"
+                  >切片</small
                 ></span
               >
               <span class="meta"
@@ -391,7 +405,10 @@ watch(
     </div>
     <div v-if="!listing && graph.wires.length" class="foot">
       <div class="legend">
-        <span>局域网</span><span v-if="tail" class="vpn">Tailscale</span
+        <span>局域网</span
+        ><span v-if="hosts.some((h) => h.transport === 'lan')" class="direct"
+          >主机直连</span
+        ><span v-if="tail" class="vpn">Tailscale</span
         ><span class="down">未连接</span>
       </div>
       <div
@@ -582,6 +599,16 @@ watch(
   stroke-width: 1.7px;
   stroke-linecap: round;
   pointer-events: none;
+}
+.direct {
+  stroke: var(--ready-ink, #0a998c);
+}
+.slicer {
+  color: var(--ready-ink, #0a998c);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.legend .direct:before {
+  border-color: var(--ready-ink, #0a998c);
 }
 .vpn {
   stroke: var(--vpn-link);

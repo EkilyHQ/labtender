@@ -82,7 +82,7 @@ class Plan:
             lines.append(info.get("bedGuidance", "请现场确认打印板已清空并装好，核对板型、喷嘴和供料位置。")
                          + "确认后机器将开印。")
             if info.get("saveBedPhotos"):
-                lines.append("已开启清床照片留存。确认后将在看板本机拍摄一张，等待人工标注。")
+                lines.append("已开启清床照片留存。确认后会拍照，加入工作室共享数据集，并备份到已配对的兼容主机，等待人工标注。")
         return "\n".join(lines)
 
 

@@ -1,15 +1,29 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, onBeforeUnmount, nextTick } from "vue";
 import type { Device } from "./devices";
 import FileDownload from "./FileDownload.vue";
-import { ChevronRight, History, ListOrdered } from "lucide-vue-next";
+import {
+  ChevronRight,
+  History,
+  ListOrdered,
+  Layers3,
+  Box,
+  LoaderCircle,
+} from "lucide-vue-next";
 import FileSlice from "./FileSlice.vue";
+import HostSlice from "./HostSlice.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDialog from "./TaskDialog.vue";
 import { date, type TaskTarget } from "./taskDetails";
 import {
   bytes,
   findPlate,
+  matchesMesh,
+  libraryUrl,
+  meshLabel,
+  type SlicedFile,
+  type ResliceSource,
+  type ReslicePreview,
   fileDownload,
   plateNumbers,
   filename,
@@ -28,6 +42,8 @@ const props = defineProps<{
   file: PrintFile;
   use: FileUse;
   query: string;
+  meshFilter: string;
+  alias?: string;
   manage: boolean;
   devices: Device[];
   offline: boolean;
@@ -35,7 +51,10 @@ const props = defineProps<{
 const download = computed(() =>
   fileDownload(props.file, props.use, props.manage),
 );
-defineEmits<{
+const emit = defineEmits<{
+  detected: [];
+  downloaded: [];
+  resliced: [device: string, sliced: SlicedFile];
   close: [];
   task: [target: TaskTarget];
   create: [device: string, plate: number];
@@ -68,7 +87,11 @@ const options = computed(() =>
   ),
 );
 const plate = ref(
-  findPlate(props.file, props.use, props.query) ?? plateNumbers(props.use)[0],
+  findPlate(props.file, props.use, props.query, props.meshFilter) ??
+    plateNumbers(props.use).find((n) =>
+      matchesMesh(props.file, n, props.meshFilter),
+    ) ??
+    plateNumbers(props.use)[0],
 );
 const selected = computed(() =>
   options.value.includes(plate.value) ? plate.value : options.value[0],
@@ -82,6 +105,70 @@ const spec = computed(() => {
   const info = props.file.slices?.[selected.value];
   return info && Object.keys(info).length ? info : undefined;
 });
+const redoing = ref<ResliceSource>();
+const generated = ref<ReslicePreview>();
+const displayingResult = ref(false);
+const compare = ref<HTMLElement>();
+function receivePreview(value?: ReslicePreview) {
+  generated.value = value;
+  displayingResult.value =
+    !!value && !pane.value?.parentElement?.querySelector(".job.large");
+}
+function showResult() {
+  displayingResult.value = true;
+  compare.value?.scrollIntoView({ block: "start" });
+}
+watch(redoing, () => receivePreview());
+const pane = ref<HTMLElement>();
+const checking = ref(false),
+  message = ref("");
+const lifetime = new AbortController();
+onBeforeUnmount(() => lifetime.abort());
+watch(selected, () => {
+  message.value = "";
+  redoing.value = undefined;
+});
+async function inspectMesh() {
+  if (checking.value || !download.value || props.offline) return;
+  const number = selected.value;
+  checking.value = true;
+  message.value = "";
+  try {
+    const res = await fetch(libraryUrl(props.file.sha256, number) + "/mesh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+      body: "{}",
+      signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(95000)]),
+    });
+    const data = await res.json();
+    if (number !== selected.value || lifetime.signal.aborted) return;
+    if (!res.ok || typeof data.hasMesh !== "boolean") throw Error();
+    emit("detected");
+  } catch {
+    if (number === selected.value)
+      message.value = "无法确认网格，请检查来源主机和原件。";
+  } finally {
+    checking.value = false;
+  }
+}
+async function reslice() {
+  if (
+    !props.manage ||
+    !download.value ||
+    !props.file.mesh?.[selected.value] ||
+    props.offline
+  )
+    return;
+  redoing.value = {
+    name: filename(props.use),
+    plate: selected.value,
+    sha256: props.file.sha256,
+    slice: spec.value,
+  };
+  await nextTick();
+  pane.value?.querySelector("select")?.focus({ preventScroll: true });
+  pane.value?.scrollIntoView({ block: "nearest" });
+}
 const chosen = ref("");
 const compatible = computed(() => {
   const model = spec.value?.model?.replace(/^Bambu Lab /, "");
@@ -113,6 +200,7 @@ const kind = computed(() =>
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
   const rows: [string, string][] = [["来源", label(u)]];
+  if (props.alias) rows.push(["原文件", filename(u)]);
   if (u.kind === "cached") {
     rows.push(
       ["文件大小", bytes(props.file.size)],
@@ -143,23 +231,24 @@ const facts = computed<[string, string][]>(() => {
 </script>
 <template>
   <TaskDialog
-    :class="{ 'with-slice': !!(spec && view) }"
+    :class="{ 'with-slice': !!((spec && view) || redoing) }"
     kind="文件"
-    :title="filename(use)"
+    :title="alias || filename(use)"
     :device="use.printer"
     :state="kind"
     :tone="archive ? 'ready' : stored.length ? 'queue' : 'neutral'"
     :facts="facts"
     @close="$emit('close')"
   >
-    <div class="layout" :class="{ split: spec && view }">
+    <div class="layout" :class="{ split: (spec && view) || redoing }">
       <div class="preview">
         <div
-          v-if="options.length > 1 || download || (spec && view)"
+          v-if="options.length > 1 || download || (spec && view) || file.mesh"
           class="actions"
         >
           <select
             v-if="options.length > 1"
+            :disabled="!!redoing || checking"
             :value="selected"
             @change="plate = Number(($event.target as HTMLSelectElement).value)"
             aria-label="预览打印盘"
@@ -170,39 +259,129 @@ const facts = computed<[string, string][]>(() => {
           </select>
           <span v-else-if="spec && view">第 {{ selected }} 盘</span>
           <span v-if="spec && view">{{ bytes(file.size) }}</span>
+          <span class="geometry" :class="{ found: file.mesh?.[selected] }"
+            ><Box />{{ meshLabel(file, selected) }}</span
+          >
           <FileDownload
             v-if="download"
             class="original-download"
+            @requested="emit('downloaded')"
             :href="download"
             :name="filename(archive ?? use)"
           />
         </div>
-        <div class="dispatch" v-if="manage && download && compatible.length">
-          <select v-model="chosen" aria-label="目标打印机">
-            <option disabled value="">选择打印机</option>
-            <option v-for="d in compatible" :key="d.id" :value="d.id">
-              {{ d.name }}
-            </option>
-          </select>
+        <template v-if="!redoing">
+          <div class="dispatch" v-if="manage && download">
+            <template v-if="compatible.length">
+              <select v-model="chosen" aria-label="目标打印机">
+                <option disabled value="">选择打印机</option>
+                <option v-for="d in compatible" :key="d.id" :value="d.id">
+                  {{ d.name }}
+                </option>
+              </select>
+              <button
+                type="button"
+                :disabled="!chosen || offline"
+                @click="$emit('create', chosen, selected)"
+              >
+                新建任务
+              </button>
+            </template>
+            <button
+              v-if="file.mesh?.[selected]"
+              class="redo"
+              :disabled="offline"
+              @click="reslice"
+            >
+              <Layers3 />重新切片
+            </button>
+            <button
+              v-else-if="file.mesh?.[selected] == null && !file.meshPending"
+              class="redo"
+              :disabled="offline || checking"
+              @click="inspectMesh"
+              title="取回原件，检查是否含可打印模型"
+            >
+              <LoaderCircle v-if="checking" class="spin" /><Box v-else />{{
+                checking ? "检测中" : "检测网格"
+              }}
+            </button>
+          </div>
+          <p v-if="message" class="unmatched" role="alert">{{ message }}</p>
+          <p v-if="use.kind === 'cached' && !download" class="staged">
+            本机没有原件，来源主机连接后可下载或新建任务。
+          </p>
+          <p
+            v-else-if="manage && download && file.mesh?.[selected] === false"
+            class="unmatched"
+          >
+            此盘没有完整模型网格。可使用原切片，换机型或喷嘴请提供含网格的 3MF。
+          </p>
+          <p
+            v-else-if="manage && download && !compatible.length && view"
+            class="unmatched"
+          >
+            当前没有匹配此切片的打印机。{{
+              file.mesh?.[selected] ? "可重新切片以更换机型。" : ""
+            }}
+          </p>
+        </template>
+        <div
+          v-else-if="generated"
+          class="compare"
+          ref="compare"
+          role="group"
+          aria-label="对照切片"
+        >
           <button
             type="button"
-            :disabled="!chosen || offline"
-            @click="$emit('create', chosen, selected)"
+            :aria-pressed="!displayingResult"
+            @click="displayingResult = false"
           >
-            新建任务
+            原切片
           </button>
+          <button
+            type="button"
+            :aria-pressed="displayingResult"
+            @click="displayingResult = true"
+          >
+            新切片
+          </button>
+          <span v-if="displayingResult"
+            >{{ generated.info.slice?.model || generated.info.printerModel
+            }}{{
+              generated.info.slice?.nozzles?.[0]?.diameter
+                ? " · " + generated.info.slice.nozzles[0].diameter + " mm"
+                : ""
+            }}</span
+          >
+          <span v-else
+            >{{ spec?.model || use.printer
+            }}{{
+              spec?.nozzles?.[0]?.diameter
+                ? " · " + spec.nozzles[0].diameter + " mm"
+                : ""
+            }}</span
+          >
         </div>
-        <p
-          v-else-if="manage && download && !compatible.length && view"
-          class="unmatched"
-        >
-          当前没有匹配此切片的打印机。
-        </p>
-        <p v-else-if="use.kind === 'cached' && !download" class="staged">
-          本机没有原件，来源主机连接后可下载或新建任务。
+        <p v-else class="source-note">
+          原切片 · {{ spec?.model || use.printer
+          }}{{
+            spec?.nozzles?.[0]?.diameter
+              ? " · " + spec.nozzles[0].diameter + " mm"
+              : ""
+          }}
         </p>
         <JobPreview
+          v-if="generated"
+          v-show="displayingResult"
+          :key="'output/' + generated.info.sha256"
+          :base="generated"
+          :layer="null"
+        />
+        <JobPreview
           v-if="view"
+          v-show="!displayingResult"
           :key="preview(file, view)"
           :base="preview(file, view)"
           :queued="view.kind === 'queue' && view.record === null"
@@ -212,15 +391,32 @@ const facts = computed<[string, string][]>(() => {
           "
           :layer="null"
         />
-        <p class="staged" v-else-if="staged">
+        <p class="staged" v-else-if="staged && !displayingResult">
           已识别
           {{ staged.plates.length }}
           个打印盘。本盘入队或归档后可预览。
         </p>
       </div>
-      <FileSlice v-if="spec" :info="spec" />
+      <section
+        class="slice redo-pane"
+        v-if="redoing && manage"
+        ref="pane"
+        aria-label="重新切片"
+      >
+        <h3><Layers3 />重新切片</h3>
+        <HostSlice
+          :library="redoing"
+          :targets="devices"
+          :offline="offline"
+          @close="redoing = undefined"
+          @preview="receivePreview"
+          @compare="showResult"
+          @resliced="(d, s) => emit('resliced', d, s)"
+        />
+      </section>
+      <FileSlice v-else-if="spec" :info="spec" />
       <div
-        v-if="stored.length"
+        v-if="stored.length && !redoing"
         class="related"
         role="group"
         aria-label="关联任务"
@@ -257,12 +453,19 @@ const facts = computed<[string, string][]>(() => {
       </div>
     </div>
     <div class="hash">
-      <span>SHA-256</span><code>{{ file.sha256 }}</code>
+      <span
+        >{{
+          generated ? (displayingResult ? "新切片 · " : "原切片 · ") : ""
+        }}SHA-256</span
+      ><code>{{
+        displayingResult ? generated?.info.sha256 : file.sha256
+      }}</code>
     </div>
   </TaskDialog>
 </template>
 <style scoped>
 .dispatch {
+  flex-wrap: wrap;
   display: flex;
   gap: 8px;
   align-items: center;
@@ -289,6 +492,59 @@ const facts = computed<[string, string][]>(() => {
   padding: 9px 14px;
   font-weight: 600;
   font-size: 13px;
+}
+.dispatch .redo,
+.geometry,
+.redo-pane h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dispatch .redo {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.dispatch .redo:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--card));
+}
+.geometry.found,
+.redo-pane h3 svg {
+  color: var(--accent);
+}
+.redo-pane h3 {
+  margin: 0 0 16px;
+  font-size: 16px;
+}
+.compare {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--sub);
+  margin: 8px 0 0;
+  scroll-margin-top: 12px;
+}
+.compare button {
+  min-height: 32px;
+  color: inherit;
+  border-radius: 8px;
+  font-weight: 600;
+  padding: 6px 10px;
+  background: var(--panel);
+}
+.compare button[aria-pressed="true"] {
+  background: var(--button);
+  color: var(--button-ink);
+}
+.compare span {
+  margin-inline-start: auto;
+}
+.source-note {
+  font-weight: 600;
+  color: var(--sub);
+  font-size: 13px;
+  margin: 8px 0 0;
 }
 .dispatch button:disabled {
   opacity: 0.45;
@@ -417,6 +673,26 @@ code {
   color: var(--sub);
   line-height: 1.8;
   margin: 14px 0 0;
+}
+@container (max-width:540px) {
+  .dispatch {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .dispatch select {
+    grid-column: 1/-1;
+    width: 100%;
+  }
+  .dispatch button {
+    justify-content: center;
+    padding-inline: 6px;
+  }
+  .dispatch button:only-child {
+    grid-column: 1/-1;
+  }
+  .actions {
+    gap: 7px;
+  }
 }
 @container (max-width:440px) {
   .related button {

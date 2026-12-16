@@ -56,6 +56,8 @@ def busy(state, mcp, healthy):
         return "等待设备状态刷新"
     if getattr(state, "replication", None) and state.replication.transferring:
         return "正在同步工作室副本"
+    if getattr(state, "plugins", None) and state.plugins.pending:
+        return "正在接收、切片或等待取回模型"
     jobs = state.reprints
     if jobs.busy or jobs.lock.locked() or state.bed_sampler.tasks:
         return "正在发送任务或保存设备数据"

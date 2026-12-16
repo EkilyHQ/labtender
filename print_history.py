@@ -142,6 +142,7 @@ class History:
         self.db = None
         self.lock = Lock()
         self.paths = PathCache(path)
+        self.launches = None
         self.previews = deque(maxlen=32)
         self.spec_lock = Lock()
         self.slice_specs = {}
@@ -172,6 +173,10 @@ class History:
                 id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS file_placements (
                 sha TEXT PRIMARY KEY, folder INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS file_info (
+                sha TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', trashed INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS hidden_folders (
+                id INTEGER PRIMARY KEY, trashed INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS print_queues (
                 device TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS queued_uploads (
@@ -185,6 +190,10 @@ class History:
                 BEGIN
                     DELETE FROM queued_file_info WHERE device=OLD.device AND entry=OLD.entry;
                 END;
+             CREATE TABLE IF NOT EXISTS dispatched_files (
+                device TEXT PRIMARY KEY,sha TEXT NOT NULL,task TEXT NOT NULL,entry INTEGER,sent REAL NOT NULL);
+             CREATE TABLE IF NOT EXISTS recycled_files (
+                sha TEXT PRIMARY KEY,last_print INTEGER NOT NULL,device TEXT,filename TEXT,plate INTEGER,stamp INTEGER);
              CREATE TABLE IF NOT EXISTS reprint_sends (
                 device TEXT PRIMARY KEY, sent REAL NOT NULL);
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
@@ -233,6 +242,15 @@ class History:
                 with self.connection() as db:
                     for event in self.pending:
                         self.apply(db, event)
+                        if "photoJobs" not in event:
+                            # The send may precede the first archived layer by minutes.
+                            # Keep it through pauses, restarts and lost replies.
+                            device = event["device"]
+                            if event["state"] in ENDED or event["state"] == "IDLE":
+                                db.execute("""DELETE FROM dispatched_files WHERE device=?
+                                   AND sent<=? AND CASE WHEN ?='IDLE' THEN sent<=? ELSE task=? END""",
+                                           (device, event["seen"], event["state"],
+                                            event["seen"] - 120, event["task"]))
                 self.pending.clear()
                 self.error = False
             except (OSError, sqlite3.Error):
@@ -598,6 +616,8 @@ class History:
                     raise QueueConflict("每台打印机最多可排 100 项任务")
                 if upload is not None:
                     self._store_upload(db, device, current + 1, upload)
+                elif not self._queue_item(db, device, add):
+                    raise QueueConflict("原归档已删除，请刷新后重试")
                 items.append(dict(id=current + 1, **add))
             else:
                 i = next((i for i, item in enumerate(items) if item["id"] == entry), None)
@@ -638,7 +658,24 @@ class History:
                 items[0].pop("review", None)
             return self._save_queue(db, device, revision, items)
 
-    def reserve_reprint(self, device, entry=None, record=None):
+    def valid_ticket_source(self, device, ticket):
+        # A purge may have won the write lock while the slicer was reading.
+        with self.lock:
+            db = self.connection()
+            if ticket.entry is not None:
+                _, items = self._queue(db, device)
+                if not items or items[0]["id"] != ticket.entry:
+                    return False
+            if ticket.record is None and ticket.entry is None:
+                return True
+            return self._queue_item(db, device, dict(id=ticket.entry, record=ticket.record,
+                                                     plate=ticket.plate)) == ticket.digest
+
+    def reject_dispatch(self, device, digest):
+        with self.lock, self.connection() as db:
+            db.execute("DELETE FROM dispatched_files WHERE device=? AND sha=?", (device, digest))
+
+    def reserve_reprint(self, device, entry=None, record=None, *, digest=None, task=None):
         """One process-independent hold per machine, including uncertain sends."""
         now = time.time()
         with self.lock, self.connection() as db:
@@ -651,6 +688,9 @@ class History:
                    ON CONFLICT(device) DO UPDATE SET sent=excluded.sent
                    WHERE reprint_sends.sent<=?""", (device, now, now - 120),
             ).rowcount == 1
+            if reserved and digest:
+                db.execute("INSERT OR REPLACE INTO dispatched_files VALUES(?,?,?,?,?)",
+                           (device, digest, task, entry, now))
             if reserved and entry is not None:
                 items[0]["review"] = True
                 self._save_queue(db, device, revision, items)
@@ -726,7 +766,7 @@ class History:
                 item.setdefault("slices", {}).update(cached[sha])
             self.slice_specs = cached
 
-    def files(self, device_names, staged=()):
+    def files(self, device_names, staged=(), *, retained=False):
         """Index only backed print files. Keep BLOBs and credentials out of the listing."""
         with self.lock:
             db = self.connection()
@@ -739,6 +779,8 @@ class History:
                 SELECT q.device,q.entry,q.filename,q.plate,q.sha,length(q.content) size,s.info
                 FROM queued_uploads q LEFT JOIN queued_file_info s USING(device,entry)""").fetchall()
             plans = db.execute("SELECT device,items FROM print_queues").fetchall()
+            saved = db.execute("""SELECT r.*,length(f.content) size FROM recycled_files r
+                                  JOIN slice_files f USING(sha) WHERE r.filename IS NOT NULL""").fetchall() if retained else ()
 
         files, records = {}, {}
 
@@ -780,6 +822,12 @@ class History:
                 ref["printer"] = device_names.get(device, device)
                 add(sha, size, ref)
 
+        for row in saved:
+            if row["sha"] not in files:
+                add(row["sha"], row["size"], dict(kind="cached", device=row["device"],
+                    printer=device_names.get(row["device"], row["device"]), plate=row["plate"],
+                    filename=row["filename"], at=row["stamp"]))
+                files[row["sha"]]["cachedOriginal"] = True
         for doc in staged:
             add(doc["sha256"], doc["size"], dict(
                 kind="staged", downloadable=True, device=doc["device"], printer=doc["printer"],

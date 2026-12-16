@@ -15,7 +15,7 @@ class SamplerTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.device = dict(id="p", serial="A", bed_photo_opt_in="one")
+        self.device = dict(id="p", serial="A", bed_photo_opt_in="one", bed_photo_policy="studio-v1")
         self.photos = bed_check.Photos(Path(tmp.name), dict(devices=[self.device]))
         self.p = SimpleNamespace(
             info={"id": "p"}, client=SimpleNamespace(verified=True, serial="A"),

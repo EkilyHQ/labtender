@@ -1,15 +1,18 @@
-"""Private, opt-in bed photos. A sample or a label never grants print authority."""
+"""Opt-in studio bed photos. Legacy captures stay private. A sample or a label never grants print authority."""
 
 import asyncio
 import base64
 import io
+import hashlib
+import json
+import re
 import logging
 import os
 import secrets
 import sqlite3
 import subprocess
 import time
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 
 from fastapi import HTTPException, Request
@@ -18,9 +21,80 @@ from PIL import Image
 GUIDANCE = "请本人确认打印板已装好，旧件、擦料塔和残丝都已移除，并核对板型、喷嘴和耗材槽位。"
 TTL = 90
 LIMIT = 500
+RETENTION = 30 * 86400
+POLICY = "studio-v1"
+ITEM_ID = re.compile("[a-f0-9]{32}")
+ACTIONS = ("trash", "restore", "exclude", "include", "purge")
+
+
+def epoch(device):
+    return device.get("bed_photo_opt_in") if device.get("bed_photo_policy") == POLICY else None
+
+
+def select_samples(db, *, shared=False, device=None, active=False):
+    # No blob access. Rows from pre-studio installations have no companion
+    # row and can never be selected by a peer, even after re-enrolment.
+    filters, params = [], []
+    if shared:
+        filters.append("i.shared=1")
+    if active:
+        filters.append("coalesce(i.trashed,0)=0 AND coalesce(i.excluded,0)=0")
+    if device:
+        filters.append("s.device=?")
+        params.append(device)
+    condition = " WHERE " + " AND ".join(filters) if filters else ""
+    rows = db.execute("""SELECT s.id,s.device,s.captured,s.source,s.origin,s.plate,s.bed,s.label,s.labeled,
+        i.digest AS sha256,coalesce(i.shared,0) AS shared,coalesce(i.excluded,0) AS excluded,
+        coalesce(i.trashed,0) AS trashed,coalesce(i.revision,0) AS revision,
+        coalesce(i.printer,s.device) AS printer,coalesce(i.task,'{}') AS task,
+        coalesce(i.history,'[]') AS history FROM samples s LEFT JOIN sample_info i USING(id)"""
+        + condition + " ORDER BY s.captured DESC,s.id", params)
+    result = []
+    for row in rows:
+        item = dict(row)
+        for field in ("shared", "excluded"):
+            item[field] = bool(item[field])
+        for field in ("history", "task"):
+            item[field] = json.loads(item[field])
+        if not item["history"] and item["label"] in LABELS and item["labeled"] is not None:
+            item["history"] = [dict(label=item["label"], at=item["labeled"], actor="本机")]
+        result.append(item)
+    return result
+
+
+def dump_shared(db):
+    return dict(items=select_samples(db, shared=True),
+                purged=dict(db.execute("SELECT id,stamp FROM sample_tombstones ORDER BY id")))
+
+
+def forget(db, key, shared):
+    if shared:
+        db.execute("INSERT OR IGNORE INTO sample_tombstones VALUES(?,?)", (key, int(time.time())))
+    db.execute("DELETE FROM sample_info WHERE id=?", (key,))
+    db.execute("DELETE FROM samples WHERE id=?", (key,))
+
+
+def restore_samples(db, data, image):
+    # Recovery only: metadata and bytes are bound to a content digest, never
+    # the original device connection, credentials, job or open print ticket.
+    for row in data["items"]:
+        if row["id"] in data["purged"]:
+            continue
+        db.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   (*[row[k] for k in ("id","device","captured","source","origin","plate","bed","label","labeled")],
+                    image(row["sha256"])))
+        db.execute("INSERT INTO sample_info VALUES (?,?,?,?,?,?,?,?,?)",
+                   (row["id"], row["sha256"], 1, row["excluded"], row["trashed"], row["revision"],
+                    row["printer"], json.dumps(row["task"]), json.dumps(row["history"])))
+    db.executemany("INSERT INTO sample_tombstones VALUES(?,?)", data["purged"].items())
+
 LABELS = ("clear", "occupied", "uncertain")
 EXPIRED = "打印板核对已失效，请重新核对"
 NOT_SAVED = "清床照片未保存，请检查本机存储空间和标注记录"
+
+
+class DarkFrame(ValueError):
+    """Almost the entire image is black, even allowing for sensor noise."""
 
 
 def jpeg(raw):
@@ -29,6 +103,9 @@ def jpeg(raw):
         if image.width * image.height > 12_000_000:
             raise ValueError("image too large")
         image.thumbnail((1024, 1024))
+        luma = image.convert("L").resize((64, 64), Image.Resampling.BOX)
+        if sum(luma.histogram()[20:]) < 41:
+            raise DarkFrame
         output = io.BytesIO()
         image.convert("RGB").save(output, "JPEG", quality=85)
         if output.tell() > 320 * 1024:
@@ -38,6 +115,65 @@ def jpeg(raw):
 
 def data_url(image):
     return "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
+
+
+LIGHT_WAIT = 3.0
+EXPOSURE = 1.0
+
+
+async def wait_lit(printer, owner, seconds):
+    deadline = time.monotonic() + seconds
+    while printer.photo_light_state(owner) == "off" and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    return printer.photo_light_state(owner) == "on"
+
+
+async def restore_light(printer, owner):
+    # Even a cancelled capture may still be waiting for the first lamp report.
+    try:
+        if not await wait_lit(printer, owner, 1.5):
+            if printer.photo_light_state(owner) == "off":
+                logging.warning("Bed light: switch-on not confirmed")
+            return
+        # Respect the same one-second command cooldown as the manual switch.
+        await asyncio.sleep(printer.light_delay())
+        if printer.photo_light(owner, False):
+            deadline = time.monotonic() + 1.5
+            while printer.photo_light_state(owner) == "on" and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+        if printer.photo_light_state(owner) == "on":
+            logging.warning("Bed light: switch-off not confirmed")
+    except (OSError, RuntimeError, ValueError):
+        logging.warning("Bed light: restore failed")
+
+
+@asynccontextmanager
+async def illuminated(printer):
+    if not hasattr(printer, "photo_light"):
+        yield
+        return
+    owner = object()
+    delay = printer.light_delay()
+    if delay:
+        await asyncio.sleep(delay)
+    try:
+        switched = printer.photo_light(owner, True)
+    except (OSError, RuntimeError, ValueError):
+        switched = False
+    try:
+        if switched:
+            if not await wait_lit(printer, owner, LIGHT_WAIT):
+                raise OSError("No light confirmation")
+            await asyncio.sleep(EXPOSURE)
+        yield
+    finally:
+        if switched:
+            cleanup = asyncio.create_task(restore_light(printer, owner))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
 
 @dataclass
@@ -51,16 +187,26 @@ class Check:
         return self.key == key and time.monotonic() < self.expires
 
     async def capture(self, printer):
+        self.image = self.captured = None
         camera = getattr(printer, "camera", None)
         if camera is None:
             return
         try:
-            async with asyncio.timeout(12):
-                started = time.time()
-                raw, stamp = await camera.fresh()
-                if started <= stamp <= time.time():
-                    self.image = await asyncio.to_thread(jpeg, raw)
+            async with asyncio.timeout(12), illuminated(printer):
+                for attempt in range(2):
+                    started = time.time()
+                    raw, stamp = await camera.fresh()
+                    if not started <= stamp <= time.time():
+                        return
+                    try:
+                        self.image = await asyncio.to_thread(jpeg, raw)
+                    except DarkFrame:
+                        if attempt:
+                            return
+                        await asyncio.sleep(0.5)
+                        continue
                     self.captured = stamp
+                    return
         except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
             # A missing picture requires a physical check. Never fall back to a cached still.
             pass
@@ -80,6 +226,13 @@ class Photos:
         self.path = home / "bed-samples.sqlite3" if home else None
         self.config = config
         self.capturing = set()
+        self.exposures = {}
+        self.room = None
+
+    def changed(self):
+        sync = getattr(self.room, "replication", None)
+        if sync:
+            sync.invalidate()
 
     async def capture(self, printer, check):
         device = printer.info["id"]
@@ -87,7 +240,9 @@ class Photos:
             raise HTTPException(409, "正在核对同一台打印机，请稍后再试")
         self.capturing.add(device)
         try:
-            await check.capture(printer)
+            async with self.exposures.setdefault(device, asyncio.Lock()):
+                if check.valid(check.key):
+                    await check.capture(printer)
         finally:
             self.capturing.discard(device)
 
@@ -95,7 +250,7 @@ class Photos:
         # The epoch changes across off -> on, preventing retroactive collection.
         for row in self.config["devices"]:
             if row["id"] == printer.info["id"] and row.get("serial") == printer.client.serial:
-                return row.get("bed_photo_opt_in")
+                return epoch(row)
         return None
 
     @contextmanager
@@ -114,7 +269,48 @@ class Photos:
                 label TEXT NOT NULL, labeled REAL, image BLOB NOT NULL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS device_time ON samples(device, captured DESC)")
+            db.execute("""CREATE TABLE IF NOT EXISTS sample_info (
+                id TEXT PRIMARY KEY, digest TEXT, shared INTEGER NOT NULL, excluded INTEGER NOT NULL,
+                trashed INTEGER NOT NULL, revision INTEGER NOT NULL, printer TEXT NOT NULL,
+                task TEXT NOT NULL, history TEXT NOT NULL)""")
+            db.execute("CREATE TABLE IF NOT EXISTS sample_tombstones(id TEXT PRIMARY KEY, stamp INTEGER NOT NULL)")
             yield db
+
+    def tombstones(self):
+        with self.database() as db:
+            return dict(db.execute("SELECT id,stamp FROM sample_tombstones")) if db is not None else {}
+
+    def reconcile(self, tombstones):
+        # A recovered source can learn about previously deleted studio photos
+        # from its own verified replicas, never from another node's dataset.
+        if not tombstones:
+            return False
+        with self.database(create=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            known = dict(db.execute("SELECT id,stamp FROM sample_tombstones"))
+            unknown = tombstones.keys() - known.keys()
+            for key in unknown:
+                row = db.execute("SELECT shared FROM sample_info WHERE id=?", (key,)).fetchone()
+                if row and row[0]:
+                    forget(db, key, False)
+                db.execute("INSERT OR IGNORE INTO sample_tombstones VALUES(?,?)", (key, tombstones[key]))
+        return bool(unknown)
+
+    def expire(self):
+        with self.database() as db:
+            if db is None:
+                return
+            keys = db.execute("SELECT id FROM sample_info WHERE trashed>0 AND trashed<=?",
+                              (int(time.time()) - RETENTION,)).fetchall()
+            if not keys:
+                return
+            db.execute("BEGIN IMMEDIATE")
+            for key, in keys:
+                row = db.execute("SELECT shared FROM sample_info WHERE id=? AND trashed>0 AND trashed<=?",
+                                 (key, int(time.time()) - RETENTION)).fetchone()
+                if row:
+                    forget(db, key, row[0])
+        self.changed()
 
     def auto_space(self, device):
         with self.database() as db:
@@ -123,7 +319,7 @@ class Photos:
             count = db.execute("SELECT count(*) FROM samples WHERE device=?", (device,)).fetchone()[0]
             return count < LIMIT - 50
 
-    def add(self, device, check, label, source, origin, plate, bed):
+    def add(self, device, check, label, source, origin, plate, bed, task=None):
         with self.database(create=True) as db:
             if db is None:
                 raise OSError("no local storage")
@@ -133,48 +329,109 @@ class Photos:
                 return "保留手动采集空间"
             if count >= LIMIT:
                 return f"清床照片已达 {LIMIT} 张上限，本次未保存。请先整理标注记录"
+            key = secrets.token_hex(16)
+            row = next((d for d in self.config["devices"] if d["id"] == device), {})
+            labeled = time.time() if label in LABELS else None
+            changes = [dict(at=labeled, label=label, actor="本机")] if labeled else []
             db.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
-                       (secrets.token_hex(16), device, check.captured, source, origin, plate, bed,
-                        label, time.time() if label in LABELS else None, check.image))
+                       (key, device, check.captured, source, origin, plate, bed, label, labeled, check.image))
+            db.execute("INSERT INTO sample_info VALUES (?,?,?,?,?,?,?,?,?)",
+                       (key, hashlib.sha256(check.image).hexdigest(), int(bool(epoch(row))), 0, 0, 0,
+                        row.get("name", device), json.dumps(task or {}), json.dumps(changes)))
+        self.changed()
         return None
 
     def list(self, device):
         with self.database() as db:
+            return select_samples(db, device=device, active=True) if db is not None else []
+
+    def catalog(self, shared=False):
+        self.expire()
+        with self.database() as db:
             if db is None:
-                return []
-            return [dict(row) for row in db.execute(
-                """SELECT id, captured, source, origin, plate, bed, label, labeled
-                   FROM samples WHERE device=? ORDER BY captured DESC""", (device,))]
+                return dict(items=[], purged={})
+            db.execute("BEGIN")
+            if shared:
+                return dump_shared(db)
+            return dict(items=select_samples(db), purged=dict(db.execute("SELECT id,stamp FROM sample_tombstones")))
+
+    def raw(self, key, *, device=None, shared=False, active=False):
+        with self.database() as db:
+            if db is not None:
+                row = db.execute("""SELECT s.device,i.shared,i.trashed,i.excluded,s.image FROM samples s
+                                    LEFT JOIN sample_info i USING(id) WHERE s.id=?""", (key,)).fetchone()
+                if (row and (not device or device == row[0]) and (not shared or row[1])
+                        and not (row[2] and row[2] + RETENTION <= time.time())
+                        and not (active and (row[2] or row[3]))):
+                    return row[4]
+        raise HTTPException(404, "照片已移除，请刷新记录")
 
     def photo(self, device, key):
-        with self.database() as db:
-            if db is not None:
-                row = db.execute("SELECT image FROM samples WHERE device=? AND id=?", (device, key)).fetchone()
-                if row:
-                    return data_url(row[0])
-        raise HTTPException(404, "照片已移除，请刷新记录")
+        return data_url(self.raw(key, device=device, active=True))
 
-    def edit(self, device, key, label):
+    def edit_many(self, changes, action, actor, *, shared=False, device=None):
+        if (action not in (*LABELS, *ACTIONS) or not isinstance(changes, list) or not 1 <= len(changes) <= 100
+                or any(not isinstance(change, dict) or change.keys() != {"id", "revision"}
+                       or not isinstance(change["id"], str) or not ITEM_ID.fullmatch(change["id"])
+                       or type(change["revision"]) is not int or change["revision"] < 0 for change in changes)
+                or len({c["id"] for c in changes}) != len(changes)):
+            raise HTTPException(400, "请一次选择 1 至 100 张照片")
         with self.database() as db:
-            if db is not None:
-                if label == "delete":
-                    result = db.execute("DELETE FROM samples WHERE device=? AND id=?", (device, key))
+            if db is None:
+                raise HTTPException(404, "照片已移除，请刷新记录")
+            db.execute("BEGIN IMMEDIATE")
+            for change in changes:
+                key = change["id"]
+                row = db.execute("""SELECT s.device,s.label,s.labeled,i.shared,i.revision,i.excluded,
+                    i.trashed,i.history FROM samples s LEFT JOIN sample_info i USING(id) WHERE s.id=?""",
+                    (key,)).fetchone()
+                if not row or (device and row[0] != device) or (shared and not row["shared"]):
+                    raise HTTPException(404, "照片已移除，请刷新记录")
+                if (row["revision"] or 0) != change["revision"]:
+                    raise HTTPException(409, "照片已由其他成员更新，请刷新后核对")
+                if bool(row["trashed"]) != (action in ("purge", "restore")):
+                    raise HTTPException(409, "回收站状态已变化，请刷新")
+                if action == "purge":
+                    forget(db, key, row["shared"])
+                    continue
+                if row["trashed"] and row["trashed"] + RETENTION <= time.time():
+                    raise HTTPException(409, "已超过回收站保留期，请刷新")
+                old = json.loads(row["history"]) if row["history"] else []
+                if not old and row["labeled"] is not None and row["label"] in LABELS:
+                    old.append(dict(label=row["label"], at=row["labeled"], actor="本机"))
+                if row["revision"] is None:
+                    db.execute("INSERT INTO sample_info VALUES (?,NULL,0,0,0,0,?,'{}',?)",
+                               (key, row[0], json.dumps(old)))
+                if action in LABELS:
+                    if row["excluded"]:
+                        raise HTTPException(409, "请先将照片加入数据集")
+                    history = old
+                    stamp = time.time()
+                    history.append(dict(at=stamp, label=action, actor=actor))
+                    db.execute("UPDATE samples SET label=?, labeled=? WHERE id=?", (action, stamp, key))
+                    db.execute("UPDATE sample_info SET history=? WHERE id=?", (json.dumps(history), key))
+                elif action in ("exclude", "include"):
+                    db.execute("UPDATE sample_info SET excluded=? WHERE id=?", (action == "exclude", key))
                 else:
-                    result = db.execute("UPDATE samples SET label=?, labeled=? WHERE device=? AND id=?",
-                                        (label, time.time(), device, key))
-                if result.rowcount:
-                    return
-        raise HTTPException(404, "照片已移除，请刷新记录")
+                    db.execute("UPDATE sample_info SET trashed=? WHERE id=?",
+                               (int(time.time()) if action == "trash" else 0, key))
+                db.execute("UPDATE sample_info SET revision=revision+1 WHERE id=?", (key,))
+        self.changed()
 
     def remove_device(self, device, confirmed, save_config):
         with self.database() as db:
             if db is not None:
-                if confirmed:
-                    db.execute("DELETE FROM samples WHERE device=?", (device,))
-                elif db.execute("SELECT 1 FROM samples WHERE device=? LIMIT 1", (device,)).fetchone():
+                db.execute("BEGIN IMMEDIATE")
+                rows = db.execute("SELECT id FROM samples WHERE device=?", (device,)).fetchall()
+                if rows and not confirmed:
                     raise HTTPException(409, "此设备仍有清床照片，请刷新设置并确认移除")
-            # A failed config write must roll back any SQL deletion.
+                for key, in rows:
+                    db.execute("INSERT OR IGNORE INTO sample_info VALUES (?,NULL,0,0,0,0,?,'{}','[]')",
+                               (key, device))
+                    db.execute("UPDATE sample_info SET trashed=?,revision=revision+1 WHERE id=? AND trashed=0",
+                               (int(time.time()), key))
             save_config()
+        self.changed()
 
 
 # Only actual observed print runs arm the short post-print window.
@@ -253,9 +510,12 @@ class Sampler:
                 return
             if not self.valid(device, plan, origin) or device in self.photos.capturing:
                 return
-            # Camera.fresh serializes access. Never reserve the manual check slot.
+            # Serialize the full lighting cycle, including restoration, with manual photos.
             shot = Check(time.monotonic() + TTL)
-            await shot.capture(printer)
+            async with self.photos.exposures.setdefault(device, asyncio.Lock()):
+                if not self.valid(device, plan, origin) or device in self.photos.capturing:
+                    return
+                await shot.capture(printer)
             if not shot.image:
                 return
             async with self.lock:
@@ -284,7 +544,7 @@ def register(admin, photos, printers, lock, body):
             raise HTTPException(409, "请先开启此设备的清床照片留存并保存配置")
         if not p.connected or not p.client.verified:
             raise HTTPException(409, "设备离线，无法拍摄")
-        # No task, print token, light change or device command.
+        # Manual photos never create a task or a print confirmation.
         shot = Check(time.monotonic() + TTL)
         await photos.capture(p, shot)
         if not shot.image:
@@ -297,13 +557,13 @@ def register(admin, photos, printers, lock, body):
             if warning:
                 raise HTTPException(409, warning)
 
-    # POST only. Keep images out of public snapshots, the file library, URLs and MCP.
+    # Single-device UI. Keep images out of public snapshots, URLs and MCP.
     @admin.post("/manage/bed/{action}")
     async def samples(req: Request, action: str):
         if req.scope.get("labtender.mcp"):
             raise HTTPException(403)
         fields = {"list": {"device"}, "capture": {"device"}, "photo": {"device", "id"},
-                  "edit": {"device", "id", "label"}}
+                  "edit": {"device", "id", "label", "revision"}}
         if action not in fields:
             raise HTTPException(404)
         data = await body(req, fields[action])
@@ -321,7 +581,8 @@ def register(admin, photos, printers, lock, body):
                 if action == "photo":
                     return {"image": await asyncio.to_thread(photos.photo, device, key)}
                 if action == "edit":
-                    await asyncio.to_thread(photos.edit, device, key, label)
+                    await asyncio.to_thread(photos.edit_many, [dict(id=key, revision=data["revision"])],
+                                            "trash" if label == "delete" else label, "本机", device=device)
                 return {"items": await asyncio.to_thread(photos.list, device), "limit": LIMIT}
         except (sqlite3.Error, OSError):
             raise HTTPException(503, "无法读写本机清床照片") from None

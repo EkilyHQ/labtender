@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import secrets
 import socket
 import ssl
 import time
@@ -235,8 +236,12 @@ class Printer:
         self.updated = self.requested = self.state_updated = 0
         self.dispatch = None
         self.switch_next = {}
+        self.photo_light_owner = None
         self.connected = False
-        c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2)
+        # Two collectors can subscribe to one printer. Give each live client
+        # its own opaque, broker-compatible ID and reuse it on reconnect.
+        c = self.client = VerifiedClient(mqtt.CallbackAPIVersion.VERSION2,
+                                         client_id="lt" + secrets.token_hex(10))
         c.verified = False
         c.serial = config["serial"]
         c.context = ssl.create_default_context(cafile=str(ca))
@@ -290,6 +295,7 @@ class Printer:
     def disconnect(self, *args):
         with self.lock:
             self.connected = False
+            self.photo_light_owner = None
 
     def subscribed(self, client, userdata, mid, reasons, props):
         if not any(r.is_failure for r in reasons):
@@ -313,13 +319,32 @@ class Printer:
             json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}),
         )
 
+    def _light_mode(self):
+        modes = [item.get("mode") for item in objects(self.data.get("lights_report"))
+                 if item.get("node") == "chamber_light"]
+        return modes[0] if len(modes) == 1 else None
+
+    def photo_light(self, owner, on):
+        # Only this exposure can undo its on command. A manual switch takes priority.
+        return self._switch("light", on, owner=owner)
+
+    def light_delay(self):
+        with self.lock:
+            return max(0, getattr(self, "switch_next", {}).get("light", 0) - time.monotonic())
+
+    def photo_light_state(self, owner):
+        with self.lock:
+            if self.photo_light_owner is not owner:
+                return None
+            return self._light_mode()
+
     def set_chamber_light(self, on):
         return self._switch("light", on)
 
     def set_prompt_sound(self, on):
         return self._switch("sound", on)
 
-    def _switch(self, control, on):
+    def _switch(self, control, on, *, owner=None):
         """Send one fixed command only when telemetry confirms the opposite state."""
         if type(on) is not bool:
             raise ValueError
@@ -335,9 +360,9 @@ class Printer:
                 payload = {"print": dict(sequence_id=sequence, command="print_option",
                                          sound_enable=on)}
             elif control == "light":
-                modes = [item.get("mode") for item in objects(self.data.get("lights_report"))
-                         if item.get("node") == "chamber_light"]
-                if modes != (["off"] if on else ["on"]):
+                if owner is not None and not on and self.photo_light_owner is not owner:
+                    return False
+                if self._light_mode() != ("off" if on else "on"):
                     return False
                 payload = {"system": dict(
                     sequence_id=sequence, command="ledctrl", led_node="chamber_light",
@@ -345,7 +370,12 @@ class Printer:
                     loop_times=0, interval_time=0)}
             else:
                 raise ValueError
-            return self._send_control(control, payload)
+            sent = self._send_control(control, payload)
+            if sent and control == "light":
+                self.photo_light_owner = owner
+                if owner is not None:
+                    self.requested = 0
+            return sent
 
     def set_speed(self, level, job_id, previous):
         if (type(level) is not int or level not in MODES or
@@ -480,7 +510,10 @@ class Printer:
                 if "gcode_state" not in previous:
                     self.events.restore_cancel(merged, stamp)
                 normalized = normalize(merged, profile, prefix=family(self.client.serial))
+                was_lit = self._light_mode() == "on"
                 self.data = merged
+                if was_lit and self._light_mode() != "on":
+                    self.photo_light_owner = None
                 self.updated = stamp
                 if "gcode_state" in patch:
                     self.state_updated = stamp

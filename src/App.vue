@@ -14,6 +14,7 @@ import {
   LoaderCircle,
   LayoutGrid,
   FolderOpen,
+  Database,
   Radio,
   WifiOff,
   ListChecks,
@@ -26,6 +27,7 @@ import PendingPhotos from "./PendingPhotos.vue";
 import FoldGroup from "./FoldGroup.vue";
 import Materials from "./Materials.vue";
 import Files from "./Files.vue";
+import StudioPhotos from "./StudioPhotos.vue";
 import NodePanel from "./NodePanel.vue";
 import Admin from "./Admin.vue";
 import { dark } from "./theme";
@@ -35,6 +37,7 @@ import DeviceCard from "./DeviceCard.vue";
 import TaskGantt from "./TaskGantt.vue";
 import TaskViewer from "./TaskViewer.vue";
 import type { TaskTarget } from "./taskDetails";
+import DeviceConnections from "./DeviceConnections.vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import NewJobButton from "./NewJobButton.vue";
 import PhotoTasks from "./PhotoTasks.vue";
@@ -73,6 +76,9 @@ type Snapshot = {
   timestamp: number;
 };
 const data = ref<Snapshot>();
+const distinct = computed(
+  () => data.value?.devices.filter((d) => !d.alternateOf) ?? [],
+);
 const shared = computed(() => data.value?.sharedNodes ?? []);
 const catalogKey = computed(() => shared.value.map((n) => n.nodeId).join(","));
 const failure = ref(false);
@@ -111,8 +117,13 @@ async function syncBrand(revision: string) {
 let received = 0;
 function updateQueue(id: string, queue: PrintQueue) {
   const device = data.value?.devices.find((d) => d.id === id);
-  if (device && queue.revision > (device.printQueue?.revision ?? -1))
+  if (device && queue.revision > (device.printQueue?.revision ?? -1)) {
     device.printQueue = queue;
+    for (const row of data.value?.devices ?? []) {
+      const route = row.connections?.find((c) => c.id === id);
+      if (route) route.waiting = queue.items.length;
+    }
+  }
 }
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
@@ -162,6 +173,17 @@ function eta(p: Device) {
   );
 }
 const manage = ref<boolean | null>(null);
+const dataset = computed(() => selected.value === "dataset");
+const photoFolders = ref(false);
+watch(dataset, () => {
+  photoFolders.value = false;
+});
+const requestedPhoto = ref<string>();
+function showDataset(key?: string) {
+  photoFolders.value = false;
+  requestedPhoto.value = key;
+  show("dataset");
+}
 const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
@@ -257,20 +279,21 @@ const groups = computed(() =>
   categories.value
     .map((g) => ({
       ...g,
-      devices:
-        data.value?.devices.filter((p) => deviceGroup(p) === g.kind) ?? [],
+      devices: distinct.value.filter((p) => deviceGroup(p) === g.kind),
     }))
     .filter((g) => g.devices.length),
 );
 const visibleDevices = computed(() =>
   category.value
     ? (groups.value.find((g) => g.kind === category.value?.kind)?.devices ?? [])
-    : (data.value?.devices ?? []),
+    : distinct.value,
 );
 const current = computed(() =>
-  visibleDevices.value.find(
+  data.value?.devices.find(
     (p) =>
       !files.value &&
+      !dataset.value &&
+      (!category.value || deviceGroup(p) === category.value.kind) &&
       selected.value ===
         (category.value ? category.value.path + "/" + p.id : p.id),
   ),
@@ -281,11 +304,13 @@ const overviewTitle = computed(() =>
 watchEffect(() => {
   const page = settings.value
     ? "选项"
-    : files.value
-      ? "文件"
-      : library.value
-        ? "耗材库"
-        : (current.value?.name ?? overviewTitle.value);
+    : dataset.value
+      ? "数据集"
+      : files.value
+        ? "文件"
+        : library.value
+          ? "耗材库"
+          : (current.value?.name ?? overviewTitle.value);
   document.title = brand.value.revision
     ? brand.value.name + " · " + page
     : page;
@@ -294,10 +319,16 @@ function openDevice(p: Device) {
   show(
     category.value && category.value.kind === deviceGroup(p)
       ? category.value.path + "/" + p.id
-      : p.id === "files"
+      : p.id === "files" || p.id === "dataset"
         ? "type/" + deviceGroup(p) + "/" + p.id
         : p.id,
   );
+}
+function connectDevice(id: string) {
+  const row = data.value?.devices.find((p) => p.id === id);
+  if (row && current.value?.connections?.some((c) => c.id === id)) {
+    openDevice(row);
+  }
 }
 const folded = ref<Record<string, boolean>>({});
 watch(
@@ -330,7 +361,8 @@ const overview = computed(
     !current.value &&
     !settings.value &&
     !library.value &&
-    !files.value,
+    !files.value &&
+    !dataset.value,
 );
 const collapsedSections = ref<Record<string, boolean>>({});
 const working = (p: Device) =>
@@ -417,13 +449,22 @@ function hint(p: Device) {
         >
           <FolderOpen />文件
         </button>
+        <button
+          v-if="manage && !data?.demo"
+          class="navlink"
+          :class="{ chosen: dataset }"
+          :aria-current="dataset ? 'page' : undefined"
+          @click="showDataset()"
+        >
+          <Database />数据集
+        </button>
       </nav>
       <div v-if="data && groups.length" class="device-heading">
         <span>设备</span>
         <span v-if="failure">看板已断开</span>
         <span v-else
-          >{{ data.devices.filter((p) => p.online).length }} /
-          {{ data.devices.length }} 在线</span
+          >{{ distinct.filter((p) => p.online).length }} /
+          {{ distinct.length }} 在线</span
         >
       </div>
       <nav class="device-nav" aria-label="按类型浏览设备">
@@ -473,10 +514,14 @@ function hint(p: Device) {
                 class="navlink entry"
                 :data-tone="failure ? 'offline' : deviceTone(p)"
                 :class="{
-                  chosen: current?.id === p.id,
+                  chosen: (current?.alternateOf ?? current?.id) === p.id,
                   offline: !p.online || failure,
                 }"
-                :aria-current="current?.id === p.id ? 'page' : undefined"
+                :aria-current="
+                  (current?.alternateOf ?? current?.id) === p.id
+                    ? 'page'
+                    : undefined
+                "
                 @click="openDevice(p)"
               >
                 <b class="entry-name"
@@ -542,6 +587,7 @@ function hint(p: Device) {
       :eta="eta(current)"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
       @back="back"
+      @connect="connectDevice"
     />
     <main v-else>
       <header v-if="mobile" class="row">
@@ -556,10 +602,12 @@ function hint(p: Device) {
         <small v-if="data?.demo">模拟数据</small>
         <button
           class="icon mobile-settings"
-          :aria-label="library || files ? '返回总览' : '耗材库'"
-          @click="show(library || files ? '' : 'materials')"
+          :aria-label="library || files || dataset ? '返回总览' : '耗材库'"
+          @click="show(library || files || dataset ? '' : 'materials')"
         >
-          <ArrowLeft v-if="library || files" /><Spool v-else /></button
+          <ArrowLeft v-if="library || files || dataset" /><Spool
+            v-else
+          /></button
         ><button
           class="icon mobile-settings"
           :aria-label="settings ? '返回总览' : '选项'"
@@ -575,10 +623,28 @@ function hint(p: Device) {
           :nodes="shared"
           :offline="failure"
         />
+        <template v-else-if="dataset">
+          <StudioPhotos
+            v-if="manage && !data?.demo"
+            :key="photoFolders ? 'folders' : 'studio'"
+            :mode="photoFolders ? 'files' : 'studio'"
+            :initial="photoFolders ? undefined : requestedPhoto"
+            @folders="photoFolders = true"
+            @dataset="showDataset"
+            :connections="catalogKey"
+          />
+          <section v-else>
+            {{
+              manage === null
+                ? "正在检查管理权限…"
+                : "此连接无法访问工作室数据集"
+            }}
+          </section>
+        </template>
         <Files
           v-else-if="files"
           :manage="manage === true && !!data && !data.demo"
-          :devices="visibleDevices"
+          :devices="data?.devices ?? []"
           :connections="catalogKey"
           @queue="updateQueue"
           :offline="failure"
@@ -733,6 +799,7 @@ function hint(p: Device) {
                 >上次上报 {{ time(current.updated) }}</span
               >
             </div>
+            <DeviceConnections :device="current" @connect="connectDevice" />
             <section v-if="current.kind === 'generic'" class="generic-detail">
               <h3 class="row"><Activity />{{ current.templateName }}</h3>
               <p class="muted">

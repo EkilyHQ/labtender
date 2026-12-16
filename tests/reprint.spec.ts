@@ -732,7 +732,7 @@ test("bed capture is explicit, retakes invalidate old clearance and labels canno
   });
   await (await viewArchive(page)).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("已开启本机照片留存");
+  await expect(dialog).toContainText("照片将加入工作室数据集");
   expect(count).toBe(0);
   await dialog.getByRole("button", { name: "核对打印板" }).click();
   const start = dialog.getByRole("button", { name: "开始打印" });
@@ -829,7 +829,7 @@ test("bed review expires, rechecks on network errors and never starts on dismiss
   expect(requests).toBe(2);
 });
 
-test("bed photo consent follows the saved printer, review and delete are local actions", async ({
+test("bed photo consent follows the saved printer, capture and review respect the studio policy", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -924,7 +924,7 @@ test("bed photo consent follows the saved printer, review and delete are local a
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await page.getByRole("button", { name: "查看标注" }).click();
   const samples = page.getByRole("dialog", { name: "清床标注" });
-  await samples.getByRole("button", { name: "拍照并保存到本机" }).click();
+  await samples.getByRole("button", { name: "拍照并加入工作室数据集" }).click();
   await expect(samples).toContainText("手动采集");
   await expect(samples).toContainText("待标注 2");
   await expect(samples.getByText("拍照保存")).toBeVisible();
@@ -946,7 +946,7 @@ test("bed photo consent follows the saved printer, review and delete are local a
   const dialog = page.getByRole("dialog", { name: "清床标注" });
   await expect(dialog.getByAltText("本机保存的打印板照片")).toBeVisible();
   await expect(
-    dialog.getByRole("button", { name: "拍照并保存到本机" }),
+    dialog.getByRole("button", { name: "拍照并加入工作室数据集" }),
   ).toHaveCount(0);
   await expect(dialog).toContainText("待标注 1");
   await dialog.getByRole("button", { name: "有残留" }).click();

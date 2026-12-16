@@ -29,7 +29,7 @@ const staged = {
   source: "web" as const,
   filename: "暂存-87654321.gcode.3mf",
   original: "待确认样品.3mf",
-  at: 1760000200,
+  at: 1759999900,
   plates: [2, 3],
   expires: 1760000800,
 };
@@ -127,7 +127,7 @@ async function openFiles(
   return requests;
 }
 
-test("files is a primary page; filter by source, device, hidden task name and SHA", async ({
+test("files is a primary page; filter by queue, device, hidden task name and SHA", async ({
   page,
 }) => {
   const requests = await openFiles(page);
@@ -138,12 +138,14 @@ test("files is a primary page; filter by source, device, hidden task name and SH
   const tiles = page.locator(".file-grid .file");
   await expect(tiles).toHaveCount(3);
   await expect(page.locator(".title")).toContainText("3 个文件 · 3 MB");
-  await page.getByRole("button", { name: "任务归档", exact: true }).click();
-  await expect(tiles).toHaveCount(1);
-  await page.getByRole("button", { name: "排队中", exact: true }).click();
+  const filters = page.getByRole("group", { name: "筛选文件" });
+  await expect(filters.getByRole("button")).toHaveText(["全部", "排队中"]);
+  await filters.getByRole("button", { name: "排队中" }).click();
   await expect(tiles).toHaveCount(2);
-  await page.getByRole("button", { name: "MCP 上传" }).click();
-  await expect(tiles).toHaveText([/测试排队/]);
+  await expect(tiles.filter({ hasText: "测试排队" })).toHaveCount(1);
+  await filters.getByRole("button", { name: "全部" }).click();
+  await expect(tiles).toHaveCount(3);
+  await filters.getByRole("button", { name: "排队中" }).click();
   await page.getByLabel("筛选设备").selectOption("x2d");
   await expect(page.getByText("没有符合条件的文件")).toBeVisible();
   await page.getByRole("button", { name: "清除筛选" }).click();
@@ -551,7 +553,10 @@ test("organize files by content, navigate nested folders, move to root and keep 
   await expect(files).toHaveCount(0);
   await create("第一版");
   expect(organization.folders[1].parent).toBe(1);
-  await click("全部文件");
+  await page
+    .getByRole("navigation", { name: "文件夹路径" })
+    .getByRole("button", { name: "工作室文件", exact: true })
+    .click();
   await click("选择文件");
   await files.nth(0).click();
   await files.nth(1).click();
@@ -563,29 +568,37 @@ test("organize files by content, navigate nested folders, move to root and keep 
     [sample[0].sha256]: 2,
     [sample[1].sha256]: 2,
   });
-  await expect(files).toHaveCount(3);
+  await expect(files).toHaveCount(1);
   await page.locator(".folder-open").filter({ hasText: "样件" }).click();
   await click("编辑文件夹 第一版");
   await dialog.getByLabel("文件夹名称").fill("归档");
   await dialog.getByLabel("上级文件夹").selectOption("0");
   await click("保存");
   await expect(dialog).toHaveCount(0);
-  await click("全部文件");
+  await page
+    .getByRole("navigation", { name: "文件夹路径" })
+    .getByRole("button", { name: "工作室文件", exact: true })
+    .click();
   await page.locator(".folder-open").filter({ hasText: "归档" }).click();
   await expect(files).toHaveCount(2);
   await click("选择文件");
   await files.first().click();
   await click("移动到");
-  await dialog.getByRole("radio", { name: "未归类" }).check();
+  await dialog.getByRole("radio", { name: "工作室文件" }).check();
   await click("移动");
   await expect(files).toHaveCount(1);
-  await click("全部文件");
+  await page
+    .getByRole("navigation", { name: "文件夹路径" })
+    .getByRole("button", { name: "工作室文件", exact: true })
+    .click();
   await click("编辑文件夹 归档");
   await click("删除");
   await expect(dialog).toContainText("原文件和打印任务都会保留");
   await click("确认删除");
   await expect(dialog).toHaveCount(0);
-  await page.locator(".folder-open").filter({ hasText: "未归类" }).click();
+  await expect(
+    page.locator(".folder-open").filter({ hasText: "未归类" }),
+  ).toHaveCount(0);
   await expect(files).toHaveCount(3);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
@@ -793,9 +806,29 @@ test("cached previews remain visible offline, but only a verified original can c
     posts.push(r.request().postDataJSON());
     return r.fulfill({ json: {} });
   });
-  await page.getByRole("button", { name: "本机缓存", exact: true }).click();
-  const modal = page.getByRole("dialog", { name: "本机缓存" });
+  await page.route("**/manage/files/storage", (r) =>
+    r.fulfill({
+      json: {
+        archive: { count: 39, used: 88497256 },
+        photos: null,
+        cache: { used: 1024 ** 2 * 12, limitMiB: 2048, originals: 1, count: 3 },
+        queue: { count: 0, used: 0 },
+        disk: { total: 4 * 1024 ** 3, free: 1024 ** 3 },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "存储管理", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "存储管理" });
   await expect(modal).toContainText("12 MB / 2 GiB");
+  await expect(
+    modal.locator(".record").filter({ hasText: "本机归档" }),
+  ).toContainText("39 个原件");
+  await expect(
+    modal.locator(".record").filter({ hasText: "清床照片" }),
+  ).toContainText("未知");
+  await expect(
+    modal.locator(".record").filter({ hasText: "仅队列持有" }),
+  ).toContainText("0 B");
   await modal.getByRole("spinbutton").fill("8");
   await expect(modal.locator(".warn")).toBeVisible();
   await modal.getByRole("button", { name: "保存", exact: true }).click();
@@ -824,4 +857,430 @@ test("cached previews remain visible offline, but only a verified original can c
     { sha256: items[1].sha256, device: "a1", plate: 2, node: "" },
   ]);
   expect(requests.filter((p) => p.includes("/reprint/"))).toEqual([]);
+});
+
+test("40 studio files show 3 at root, searchable folders, multi-select and reversible organization", async ({
+  page,
+}) => {
+  const nested = Array.from({ length: 37 }, (_, i) => ({
+    sha256: (i + 1).toString(16).padStart(64, "0"),
+    size: 100 + i,
+    uses: [
+      { ...old, filename: "转接件-" + (i + 1) + ".gcode.3mf", record: 100 + i },
+    ],
+    mesh: { 2: i % 2 === 0 },
+  }));
+  const organization: Organization = {
+    revision: 7,
+    folders: [{ id: 4, name: "RoboMaster 2026", parent: 0 }],
+    placements: Object.fromEntries(nested.map((f) => [f.sha256, 4])),
+  };
+  const requests = await openFiles(page, {
+    items: [...sample, ...nested],
+    organization,
+  });
+  const dialog = page.getByRole("dialog"),
+    tiles = page.locator(".file-grid .file"),
+    folder = page.locator(".folder-open");
+  const areas = page.getByRole("navigation", { name: "文件导航" });
+  const act = page.locator(".selected-items");
+  const actions: string[] = [];
+  await page.route("**/manage/files/folders", (r) => {
+    const d = r.request().postDataJSON();
+    expect(d.revision).toBe(organization.revision++);
+    actions.push(d.action);
+    if (d.action === "move")
+      for (const key of d.files) organization.placements[key] = d.parent;
+    if (d.action === "rename") organization.names = { [d.sha]: d.name };
+    if (d.action === "trash")
+      organization.trash = Object.fromEntries(
+        d.files.map((sha: string) => [sha, 1767000000]),
+      );
+    if (d.action === "restore") organization.trash = {};
+    return r.fulfill({ json: organization });
+  });
+  await page.route("**/manage/dataset/list", (r) =>
+    r.fulfill({ json: { sources: [], items: [] } }),
+  );
+  await expect(tiles).toHaveCount(3);
+  await expect(folder).toHaveCount(1);
+  await expect(folder).toContainText("37 个文件");
+  await expect(page.getByText("未归类")).toHaveCount(0);
+  await tiles.first().hover(); // wait for the page transition before measuring
+  const before = await tiles.first().boundingBox();
+  await tiles.first().click();
+  await expect(dialog).toHaveCount(0);
+  await expect(act).toContainText("已选 1 项");
+  expect(await tiles.first().boundingBox()).toEqual(before);
+  await tiles.nth(1).click({ modifiers: ["ControlOrMeta"] });
+  await expect(act).toContainText("已选 2 项");
+  await page.keyboard.press("Escape");
+  await expect(act).toHaveCount(0);
+  await folder.dblclick();
+  await expect(tiles).toHaveCount(24);
+  await page.getByRole("button", { name: "加载更多文件" }).click();
+  await expect(tiles).toHaveCount(37);
+  await page.getByLabel("列表视图").click();
+  await expect(page.locator(".library")).toHaveClass(/rows/);
+  await page.getByLabel("排序方式").selectOption("size");
+  await expect(tiles.first()).toContainText("转接件-37");
+  await page.getByRole("button", { name: "返回上一个文件夹" }).click();
+  await expect(tiles).toHaveCount(3);
+  await page.getByRole("button", { name: "前进" }).click();
+  await expect(folder).toHaveCount(0);
+  await page.getByRole("button", { name: "上一级" }).click();
+  await page.getByRole("searchbox").fill("转接件-37");
+  await expect(tiles).toHaveCount(1);
+  await expect(tiles).toContainText("RoboMaster 2026");
+  await page.getByLabel("清除文件筛选").click();
+  await page.getByLabel("网格视图").click();
+  await tiles.first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名" }).click();
+  await dialog.getByLabel("文件名称").fill("底座 • 定稿.3mf");
+  await dialog.getByRole("button", { name: "保存" }).click();
+  await expect(tiles.first()).toContainText("底座 • 定稿");
+  await tiles.first().dblclick();
+  await expect(dialog).toContainText("底座 • 定稿");
+  await expect(dialog).toContainText(base.filename);
+  await page.keyboard.press("Escape");
+  await expect(areas.getByRole("button")).toHaveText(["工作室文件", "回收站"]);
+  await areas.getByText("工作室文件").click();
+  await tiles.first().dragTo(folder);
+  await expect(tiles).toHaveCount(2);
+  await expect(folder).toContainText("38 个文件");
+  await tiles.first().click();
+  await tiles.nth(1).click({ modifiers: ["Shift"] });
+  await expect(act).toContainText("已选 2 项");
+  await act.getByText("移入回收站").click();
+  await dialog.getByRole("button", { name: "移入回收站" }).click();
+  await expect(tiles).toHaveCount(0);
+  await areas.getByText("回收站").click();
+  await expect(tiles).toHaveCount(2);
+  await tiles.first().click();
+  await act.getByText("全选").click();
+  await act.getByText("恢复").click();
+  await dialog.getByRole("button", { name: "恢复" }).click();
+  await expect(tiles).toHaveCount(0);
+  await areas.getByText("工作室文件").click();
+  await expect(tiles).toHaveCount(2);
+  expect(actions).toEqual(["rename", "move", "trash", "restore"]);
+  expect(
+    requests.filter((p) => p.startsWith("POST") && !p.includes("/dataset/")),
+  ).toEqual([]);
+});
+
+test("mesh filter follows the matching plate, separates unknown and offers re-slicing only when confirmed", async ({
+  page,
+}) => {
+  const items: PrintFile[] = [
+    {
+      ...sample[0],
+      mesh: { 1: true, 2: false },
+      slices: { 1: single, 2: dual },
+    },
+    { ...sample[1], mesh: { 2: false } },
+    { ...sample[2], uses: [{ ...staged, downloadable: true }] },
+  ];
+  const requests = await openFiles(page, {
+    items,
+    organization: { revision: 0, folders: [], placements: {} },
+  });
+  const filter = page.getByLabel("筛选网格"),
+    tiles = page.locator(".file-grid .file"),
+    dialog = page.getByRole("dialog");
+  await filter.selectOption("no");
+  await expect(tiles).toHaveCount(2);
+  await tiles.first().dblclick();
+  await expect(dialog.getByLabel("预览打印盘")).toHaveValue("2");
+  await expect(dialog).toContainText("没有完整模型网格");
+  await expect(dialog.getByText("重新切片")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await filter.selectOption("yes");
+  await expect(tiles).toHaveCount(1);
+  await expect(tiles).toContainText("有网格");
+  await tiles.dblclick();
+  await expect(dialog.getByLabel("预览打印盘")).toHaveValue("1");
+  await page.route("**/manage/slicing", (r) =>
+    r.fulfill({
+      json: [
+        {
+          node: "b".repeat(32),
+          name: "旧版",
+          presets: [{ model: "A1", diameter: "0.4" }],
+        },
+      ],
+    }),
+  );
+  await dialog.getByRole("button", { name: "重新切片" }).click();
+  await expect(dialog).toContainText(/没有可为.*切片的主机/);
+  await expect(dialog.getByRole("button", { name: "开始切片" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await filter.selectOption("unknown");
+  await expect(tiles).toHaveCount(1);
+  await expect(tiles).toContainText("未检测");
+  await tiles.dblclick();
+  const checks: number[] = [];
+  await page.route("**/manage/files/library/**/mesh", (r) => {
+    checks.push(1);
+    items[2].mesh = { 2: true, 3: false };
+    return r.fulfill({ json: { hasMesh: true } });
+  });
+  await dialog.getByText("检测网格").click();
+  await expect(dialog.getByRole("button", { name: "重新切片" })).toBeVisible();
+  expect(checks).toHaveLength(1);
+  expect(requests.some((q) => q.includes("/reslice/"))).toBeFalsy();
+});
+
+test("a remote reslice sends only the selected library hash, checks output, and never queues or starts", async ({
+  page,
+}) => {
+  const { createHash } = await import("node:crypto");
+  const items: PrintFile[] = [
+    { ...sample[0], mesh: { 1: false, 2: true }, slices: { 2: dual } },
+  ];
+  const requests = await openFiles(page, {
+    items,
+    organization: { revision: 0, folders: [], placements: {} },
+  });
+  const node = "b".repeat(32);
+  const presets = ["A1", "X2D"].flatMap((model) =>
+    ["0.4", "0.6"].map((diameter) => ({
+      model,
+      diameter,
+      quality: "Standard",
+    })),
+  );
+  await page.route("**/manage/slicing", (r) =>
+    r.fulfill({
+      json: [
+        {
+          node,
+          name: "切片工作站",
+          engine: "Bambu Studio",
+          provider: "bambu-studio",
+          transport: "lan",
+          busy: false,
+          reslice: true,
+          presets,
+        },
+      ],
+    }),
+  );
+  const events: string[] = [];
+  const output = Buffer.from("mock resliced bytes");
+  const result = {
+    sha256: createHash("sha256").update(output).digest("hex"),
+    size: output.length,
+    plate: 2,
+    seconds: 1742,
+    grams: 3.6,
+    preview: true,
+  };
+  await page.route("**/manage/files/reslice/**", (r) => {
+    const req = r.request(),
+      u = new URL(req.url());
+    expect(req.postDataJSON()).toEqual({ node, sha256: items[0].sha256 });
+    expect(Object.fromEntries(u.searchParams)).toEqual({
+      provider: "bambu-studio",
+      format: "mesh",
+      plate: "2",
+      model: "A1",
+      diameter: "0.6",
+      bed: "smooth",
+      material: "basic",
+    });
+    events.push("submit");
+    return r.fulfill({
+      json: {
+        phase: "ready",
+        id: u.pathname.split("/").pop(),
+        inputSha256: items[0].sha256,
+        result,
+      },
+    });
+  });
+  await page.route(
+    "**/manage/mesh/peer/" + node + "/manage/slicing/jobs/**",
+    (r) => {
+      const path = r.request().url();
+      if (path.endsWith("/cancel")) {
+        events.push("release");
+        return r.fulfill({ json: {} });
+      }
+      if (path.endsWith("/preview")) {
+        events.push("info");
+        return r.fulfill({
+          json: {
+            ...result,
+            filename: "test.3mf",
+            paths: true,
+            top: false,
+            slice: { model: "Bambu Lab A1", nozzles: [{ diameter: 0.6 }] },
+            filaments: [{ id: 1, grams: 3.6, color: "#2ab567", type: "PLA" }],
+          },
+        });
+      }
+      if (path.endsWith("/preview/paths")) {
+        events.push("motion");
+        return r.fulfill({
+          body: "M83\nF0\nL\nZ0.2\nG1 X20 Y20\nG1 X90 Y20 E1\nL\nZ0.4\nG1 X20 Y20 E1\nG1 X20 Y80 E1\nL\nZ0.6\nG1 X20 Y20 E1\n",
+        });
+      }
+      expect(path).toMatch(/\/download$/);
+      events.push("retrieve");
+      return r.fulfill({ body: output });
+    },
+  );
+  await page.route("**/manage/jobs/upload?*", (r) => {
+    expect(r.request().postDataBuffer()).toEqual(output);
+    events.push("stage");
+    return r.fulfill({
+      json: {
+        sha256: result.sha256,
+        model: "Bambu Lab A1",
+        upload: "one",
+        plates: [2],
+      },
+    });
+  });
+  await page.route("**/manage/reprint/prepare", (r) => {
+    expect(r.request().postDataJSON()).toMatchObject({
+      device: "a1",
+      upload: "one",
+      plate: 2,
+    });
+    events.push("check");
+    return r.fulfill({
+      json: {
+        plate: 2,
+        filename: "试件重切完成.gcode.3mf",
+        model: "Bambu Lab A1",
+        bed: "光面 PEI 打印板",
+        nozzles: [0.6],
+        filaments: [],
+        canQueue: true,
+        token: "token",
+        reasons: [],
+      },
+    });
+  });
+  await page.locator(".file-grid .file").dblclick();
+  const dialog = page.getByRole("dialog", { name: /文件详情/ });
+  await dialog.getByRole("button", { name: "重新切片" }).click();
+  await dialog.getByLabel("重切目标打印机").selectOption("model/X2D");
+  await dialog.getByLabel("重切目标打印机").selectOption("a1");
+  await dialog.getByLabel("喷嘴直径").selectOption("0.6");
+  await dialog.getByLabel("打印板", { exact: true }).selectOption("smooth");
+  await dialog.getByLabel("重切耗材").selectOption("basic");
+  await dialog.getByText("开始切片").click();
+  await expect(dialog.getByRole("link", { name: "下载切片" })).toHaveAttribute(
+    "download",
+    /A1-0.6mm.gcode.3mf$/,
+  );
+  const compare = dialog.getByRole("group", { name: "对照切片" });
+  await expect(compare).toContainText("Bambu Lab A1 · 0.6 mm");
+  await expect(dialog.getByRole("slider", { name: "预览层" })).toHaveValue("3");
+  const read = ["submit", "retrieve", "info", "motion", "release"];
+  await expect.poll(() => events.slice()).toEqual(read);
+  await expect(dialog.locator(".hash code")).toHaveText(result.sha256);
+  await dialog.getByRole("slider", { name: "预览层" }).press("ArrowLeft");
+  await compare.getByRole("button", { name: "原切片" }).click();
+  await expect(dialog.getByRole("slider", { name: "预览层" })).toHaveCount(0);
+  await expect(dialog.locator(".hash code")).toHaveText(items[0].sha256);
+  await compare.getByRole("button", { name: "新切片" }).click();
+  await expect(dialog.getByRole("slider", { name: "预览层" })).toHaveValue("2");
+  expect(events).toEqual(read);
+  await dialog.getByText("查看并核对").click();
+  await expect(page.getByText("试件重切完成.gcode.3mf")).toBeVisible();
+  expect(events).toEqual([...read, "stage", "check"]);
+  expect(requests.filter((p) => p.startsWith("POST"))).toEqual([]);
+});
+
+test("3MF 回收站显示实时引用并反馈清理跳过的任务", async ({ page }) => {
+  const sha = sample[0].sha256;
+  const organization: Organization = {
+    revision: 1,
+    folders: [],
+    placements: {},
+    references: { [sha]: { queue: 2 } },
+  };
+  await openFiles(page, {
+    items: [
+      { ...sample[0], uses: [...sample[0].uses, { ...queue, entry: 97 }] },
+    ],
+    organization,
+  });
+  await page.route("**/manage/dataset/list", (r) =>
+    r.fulfill({ json: { sources: [] } }),
+  );
+  await page.route("**/manage/files/folders", (r) => {
+    const body = r.request().postDataJSON();
+    expect(body.revision).toBe(organization.revision);
+    expect(body.files).toEqual([sha]);
+    if (body.action === "trash") {
+      organization.revision++;
+      organization.deferred = 1;
+      organization.trash = { [sha]: Math.floor(Date.now() / 1000) };
+      return r.fulfill({ json: organization });
+    }
+    expect(body.action).toBe("purge");
+    return r.fulfill({
+      json: {
+        ...organization,
+        cleanup: { deleted: 0, skipped: 1, protected: organization.references },
+      },
+    });
+  });
+  const tile = page.locator(".file-grid .file").first();
+  await tile.click();
+  const actions = page.locator(".selected-items");
+  await actions.getByText("移入回收站").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("2 个排队任务");
+  await dialog.getByRole("button", { name: "移入回收站" }).click();
+  await page
+    .getByRole("navigation", { name: "文件导航" })
+    .getByText("回收站")
+    .click();
+  await tile.click();
+  await expect(page.getByText(/1 个到期的 3MF 文件/)).toBeVisible();
+  await actions.getByText("永久删除").click();
+  await dialog.getByRole("button", { name: "永久删除" }).click();
+  await expect(page.getByText(/跳过 1 项/)).toBeVisible();
+  await expect(tile).toBeVisible();
+});
+
+test("上传来源与队列、设备和目录筛选匹配同一条使用记录", async ({ page }) => {
+  const org = {
+    revision: 1,
+    folders: [{ id: 1, parent: 0, name: "目录" }],
+    placements: { [sample[2].sha256]: 1 },
+  };
+  await openFiles(page, {
+    organization: org,
+    items: [
+      { ...sample[0], uses: [...sample[0].uses, staged] },
+      sample[1],
+      sample[2],
+    ],
+  });
+  const tiles = page.locator(".file-grid .file");
+  const source = page.getByLabel("上传来源");
+  await expect(tiles).toHaveCount(2);
+  await source.selectOption("web");
+  await expect(tiles).toHaveCount(2);
+  await expect(page.locator(".folder-grid .folder-open")).toHaveCount(0);
+  await page
+    .getByRole("group", { name: "筛选文件" })
+    .getByText("排队中")
+    .click();
+  await expect(tiles).toHaveCount(0);
+  await source.selectOption("mcp");
+  await expect(tiles).toHaveCount(1);
+  await expect(tiles.first()).toContainText("测试排队");
+  await page.getByLabel("筛选设备").selectOption("x2d");
+  await expect(tiles).toHaveCount(0);
+  await page.getByLabel("清除文件筛选").first().click();
+  await expect(source).toHaveValue("");
+  await expect(tiles).toHaveCount(2);
 });

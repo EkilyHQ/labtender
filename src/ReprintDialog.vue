@@ -18,10 +18,11 @@ import {
   X,
 } from "lucide-vue-next";
 import JobPreview from "./JobPreview.vue";
-import { libraryUrl, type PreviewInfo } from "./fileLibrary";
+import { libraryUrl, type PreviewInfo, type SlicedFile } from "./fileLibrary";
 import { archiveUrl, queueDownload } from "./taskDetails";
 import FileDownload from "./FileDownload.vue";
 import SpoolSwap from "./SpoolSwap.vue";
+import HostSlice from "./HostSlice.vue";
 import JobFile from "./JobFile.vue";
 import BedReview from "./BedReview.vue";
 import { discard, maxFile, uploadFile, type Upload } from "./jobUpload";
@@ -75,9 +76,12 @@ const props = defineProps<{
   record?: number | null;
   entry?: number;
   library?: { sha256: string; plate: number };
+  sliced?: SlicedFile;
 }>();
 const creating = props.record === undefined;
 const file = ref<Upload>();
+const slicing = ref(false);
+const inProgress = ref(false);
 const source = ref<{ url: string; name: string }>();
 function releaseSource() {
   if (source.value) URL.revokeObjectURL(source.value.url);
@@ -224,7 +228,13 @@ const changed = (row: Filament, index: number) => {
   );
 };
 let expiry: number, controller: AbortController | undefined;
-async function choose(input: File) {
+async function choose(
+  input: File,
+  expectedSha?: string,
+  expectedPlate?: number,
+) {
+  slicing.value = false;
+  inProgress.value = false;
   if (locked.value) return;
   clearTimeout(expiry);
   releaseSource();
@@ -248,11 +258,20 @@ async function choose(input: File) {
       discard(props.device.id, data.upload);
       return;
     }
+    if (
+      expectedSha &&
+      (data.sha256 !== expectedSha ||
+        !expectedPlate ||
+        !data.plates.includes(expectedPlate))
+    ) {
+      discard(props.device.id, data.upload);
+      throw Error("取回的切片与主机校验结果不符，请重新切片");
+    }
     source.value = { url: URL.createObjectURL(input), name: input.name };
     file.value = data;
     phase.value = "pick";
-    if (data.plates.length === 1) {
-      plate.value = data.plates[0];
+    if (data.plates.length === 1 || expectedPlate) {
+      plate.value = expectedPlate ?? data.plates[0];
       await check();
     }
   } catch (e) {
@@ -358,7 +377,7 @@ async function start(check: string) {
     }
     sampleNotice.value =
       data?.sampleWarning ||
-      (data?.sampleSaved ? "清床照片已标注并保存在本机。" : "");
+      (data?.sampleSaved ? "清床照片已标注并加入工作室数据集。" : "");
     if (data?.queue) emit("queue", data.queue);
     if (data?.queueError) error.value = "未能更新队列，请核对打印机和队列。";
     if (data && Object.hasOwn(receipts, data.status))
@@ -435,7 +454,9 @@ async function fromLibrary(input: { sha256: string; plate: number }) {
 }
 onMounted(() => {
   modal.value?.showModal();
-  if (props.library) void fromLibrary(props.library);
+  if (props.sliced)
+    void choose(props.sliced.file, props.sliced.sha, props.sliced.plate);
+  else if (props.library) void fromLibrary(props.library);
   else if (!creating) check();
 });
 onBeforeUnmount(() => {
@@ -531,7 +552,41 @@ onBeforeUnmount(() => {
               <span v-else><Printer />{{ device.name }}</span>
               <JobFile v-if="file" replace @file="choose" />
             </div>
-            <JobFile v-if="!file" @file="choose" />
+            <div
+              class="input-mode"
+              role="group"
+              aria-label="任务文件来源"
+              v-if="!file && !library"
+            >
+              <button
+                :aria-pressed="!slicing"
+                :disabled="inProgress"
+                @click="
+                  slicing = false;
+                  error = '';
+                "
+              >
+                已切片文件
+              </button>
+              <button
+                :aria-pressed="slicing"
+                :disabled="inProgress"
+                @click="
+                  slicing = true;
+                  error = '';
+                "
+              >
+                工作室切片
+              </button>
+            </div>
+            <HostSlice
+              v-if="!file && slicing"
+              :device="device"
+              @ready="choose"
+              @active="inProgress = $event"
+              @close="close"
+            />
+            <JobFile v-else-if="!file" @file="choose" />
             <label class="plates" v-else-if="file.plates.length > 1">
               选择打印盘
               <span class="picker">
@@ -544,7 +599,7 @@ onBeforeUnmount(() => {
                 <ChevronDown />
               </span>
             </label>
-            <p v-if="!file" class="help">
+            <p v-if="!file && !slicing" class="help">
               请仅使用可信来源的切片。上传后可核对机型、喷嘴和耗材，确认前不会发送到打印机。
             </p>
           </template>
@@ -762,14 +817,14 @@ onBeforeUnmount(() => {
             <p v-if="!blocked" class="before-check">
               核对打印板时将获取新画面。{{
                 preview.saveBedPhotos
-                  ? "已开启本机照片留存。"
+                  ? "照片将加入工作室数据集。"
                   : "本次不保存照片。"
               }}
             </p>
           </template>
         </div>
       </div>
-      <footer v-if="phase === 'pick'">
+      <footer v-if="phase === 'pick' && !slicing">
         <button class="secondary" @click="close">取消</button>
       </footer>
       <div v-if="phase === 'ready' && !reviewing && canAdd" class="queue-note">
@@ -812,6 +867,27 @@ onBeforeUnmount(() => {
 </template>
 <style scoped src="./jobDialog.css"></style>
 <style scoped>
+.input-mode {
+  display: flex;
+  background: var(--panel);
+  padding: 4px;
+  border-radius: 12px;
+  margin: 10px 0 14px;
+}
+.input-mode button {
+  border-radius: 9px;
+  min-height: 35px;
+  font-size: 14px;
+  padding: 0 6px;
+  flex: 1;
+  color: var(--sub);
+}
+.input-mode button[aria-pressed="true"] {
+  background: var(--card);
+  box-shadow: var(--selection-shadow);
+  color: var(--accent);
+}
+
 dialog.split:has(.job.large) {
   width: 100vw;
   height: 100dvh;
