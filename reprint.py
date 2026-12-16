@@ -48,10 +48,22 @@ def matches_model(profile, plan):
     return plan["model"].removeprefix("Bambu Lab ") == profile.model.removeprefix("Bambu Lab ")
 
 
+def archive_name(profile, obj):
+    """Only non-addressable internal history entries need a verified copy."""
+    name = obj.info["filename"]
+    if profile.files != "internal" or re.fullmatch(r"[\w-][\w.-]{0,199}\.gcode\.3mf", name):
+        return None
+    return new_jobs.safe_name(name, obj.info["sha256"], internal=True)
+
+
 def valid_filename(profile, obj):
-    return profile.files != "internal" or bool(re.fullmatch(
-        r"[\w-][\w.-]{0,199}\.gcode\.3mf", obj.info["filename"]
-    ))
+    if profile.files != "internal":
+        return True
+    try:
+        jobs.filename(obj.info["filename"].removesuffix(".gcode.3mf"))
+    except ValueError:
+        return False
+    return bool(re.fullmatch(r"[0-9a-f]{64}", obj.info["sha256"]))
 
 
 def color_info(profile, value, code=None):
@@ -309,7 +321,8 @@ def inspect(printer, plan):
 
 def transfer(printer, obj, *, uploaded=False, deadline=None):
     internal = runtime(printer).files == "internal"
-    if internal and not uploaded:
+    target = None if uploaded else archive_name(runtime(printer), obj)
+    if internal and not uploaded and target is None:
         # A history start references the on-machine path, not the transient upload cache.
         name = obj.info["filename"]
         try:
@@ -322,7 +335,12 @@ def transfer(printer, obj, *, uploaded=False, deadline=None):
         upload = jobs.upload_internal if internal else jobs.upload_copy
         started = time.monotonic()
         try:
-            name = upload(printer, obj, deadline=deadline)
+            if target:
+                name = jobs.upload_internal(printer, obj, archive_name=target, deadline=deadline)
+                if name != target:
+                    raise jobs.TransferError("verify", "mismatch")
+            else:
+                name = upload(printer, obj, deadline=deadline)
         except Exception as exc:
             failure = exc if isinstance(exc, jobs.TransferError) else jobs.TransferError("upload", "failed")
             logging.getLogger("uvicorn.error").warning(
@@ -382,6 +400,7 @@ class Ticket:
     plan: dict
     mcp: bool
     consent: str | None
+    archive_copy: str | None = None
     check: bed_check.Check | None = None
     entry: int | None = None
     upload: str | None = None
@@ -564,6 +583,7 @@ class Reprints:
             token = secrets.token_urlsafe(32)
             self.tickets[token] = Ticket(record, p, obj.info["sha256"], obj.info["plate"],
                                          obj.info["filename"], stamp, now + 180, plan, mcp, consent,
+                                         archive_copy=archive_name(runtime(p), obj) if record is not None else None,
                                          entry=entry, upload=upload)
             ticket = self.tickets[token]
             if not await asyncio.to_thread(self.history.valid_ticket_source, device, ticket):
@@ -695,7 +715,8 @@ class Reprints:
                 obj, plan = await self.read_plate(p, ticket.record, ticket.entry, ticket.upload,
                                                   ticket.plate)
             if (obj.info["sha256"] != ticket.digest or obj.info["plate"] != ticket.plate
-                    or obj.info["filename"] != ticket.filename):
+                    or obj.info["filename"] != ticket.filename
+                    or (ticket.record is not None and archive_name(runtime(p), obj) != ticket.archive_copy)):
                 raise HTTPException(409, EXPIRED)
             if await asyncio.to_thread(self.history.reprint_pending, device):
                 raise HTTPException(409, HOLD)
@@ -826,7 +847,7 @@ class Reprints:
 def download(data, name):
     # Legacy archives can carry an already suffixed long task name. Preserve
     # safe 3MF names without applying the narrower upload naming limits.
-    if not isinstance(name, str) or not name.lower().endswith(".3mf") or not name.isprintable() or any(
+    if not isinstance(name, str) or not name.lower().endswith((".3mf", ".stl")) or not name.isprintable() or any(
             char in name for char in "/\\"):
         name = "model.3mf"
     safe = quote(name, safe="")
@@ -881,13 +902,34 @@ def register(admin, printers, history, lock, demo, photos):
                 doc = await asyncio.to_thread(photo_print.prepare, printer, raw, media)
                 info = dict(media=doc.media)
             else:
-                return await service.stage_slice(
-                    printer, raw, req.headers.get("x-labtender-filename", ""),
-                    source="mcp" if req.scope.get("labtender.mcp") else "web",
-                )
+                name = req.headers.get("x-labtender-filename", "")
+                mcp = req.scope.get("labtender.mcp")
+                try:
+                    return await service.stage_slice(printer, raw, name, source="mcp" if mcp else "web")
+                except new_jobs.NoToolpath:
+                    if mcp:
+                        raise
+                    return await asyncio.to_thread(new_jobs.inspect_project, raw, name)
             if service.device(device) is not printer:
                 raise HTTPException(409, EXPIRED)
             return dict(upload=service.uploads.put(doc), **info)
+
+    @admin.post("/manage/files/projects")
+    async def save_project(req: Request):
+        if demo or not history or req.scope.get("labtender.mcp"):
+            raise HTTPException(403)
+        if service.readers.locked():
+            raise HTTPException(409, "正在读取其他文件，请稍后再试")
+        async with service.readers:
+            raw = await new_jobs.read_upload(req, jobs.LIMIT)
+            info = await asyncio.to_thread(new_jobs.inspect_project, raw, req.headers.get("x-labtender-filename", ""))
+            try:
+                added = await asyncio.to_thread(history.save_project, raw, info)
+            except QueueConflict:
+                raise HTTPException(409, "工程已在回收站，请先恢复") from None
+            except sqlite3.Error:
+                raise HTTPException(503, "未能保存工程，请检查存储空间") from None
+            return dict(added=added, sha256=info["sha256"])
 
     @admin.post("/manage/jobs/paths")
     async def upload_paths(req: Request):

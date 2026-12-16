@@ -75,12 +75,54 @@ const props = defineProps<{
   device: Device;
   record?: number | null;
   entry?: number;
-  library?: { sha256: string; plate: number };
+  library?: { sha256: string; plate: number; projectName?: string };
   sliced?: SlicedFile;
 }>();
 const creating = props.record === undefined;
 const file = ref<Upload>();
-const slicing = ref(false);
+const modelInput = ref<File>();
+const slicing = computed(() => !!modelInput.value);
+const modelName = ref("");
+const wrongModel = computed(
+  () =>
+    !!modelName.value &&
+    modelName.value.replace(/^Bambu Lab /, "") !==
+      props.device.model.replace(/^Bambu Lab /, ""),
+);
+const firstPlate = ref(1);
+const saving = ref(false),
+  saved = ref("");
+async function saveModel() {
+  const input = modelInput.value;
+  if (!input || saving.value || saved.value) return;
+  saving.value = true;
+  error.value = "";
+  try {
+    const response = await fetch("/manage/files/projects", {
+      method: "POST",
+      headers: {
+        "X-Labtender": "manage",
+        "Content-Type": "application/octet-stream",
+        "X-Labtender-Filename": encodeURIComponent(input.name),
+      },
+      body: input,
+      signal: AbortSignal.timeout(70000),
+    });
+    const data = await response.json();
+    if (!response.ok || typeof data.added !== "boolean")
+      throw Error(
+        typeof data.detail === "string" ? data.detail : "无法保存工程",
+      );
+    saved.value = data.added ? "已保存到文件库" : "文件库中已有此模型";
+  } catch (e) {
+    error.value =
+      e instanceof Error && e.name === "Error"
+        ? e.message
+        : "保存失败，请检查连接并重试";
+  } finally {
+    saving.value = false;
+  }
+}
 const inProgress = ref(false);
 const source = ref<{ url: string; name: string }>();
 function releaseSource() {
@@ -233,9 +275,12 @@ async function choose(
   expectedSha?: string,
   expectedPlate?: number,
 ) {
-  slicing.value = false;
+  if (locked.value || saving.value) return;
+  modelInput.value = undefined;
+  modelName.value = "";
+  firstPlate.value = 1;
+  saved.value = "";
   inProgress.value = false;
-  if (locked.value) return;
   clearTimeout(expiry);
   releaseSource();
   discard(props.device.id, file.value?.upload);
@@ -245,8 +290,17 @@ async function choose(
   reviewing.value = false;
   error.value = "";
   phase.value = "pick";
+  if (
+    !expectedSha &&
+    input.size &&
+    input.size <= maxFile &&
+    /\.stl$/i.test(input.name)
+  ) {
+    modelInput.value = input;
+    return;
+  }
   if (!input.size || input.size > maxFile || !/\.3mf$/i.test(input.name)) {
-    error.value = "请选择 24 MiB 以内的已切片 3MF 文件";
+    error.value = "请选择 24 MiB 以内的 3MF 或 STL 文件";
     return;
   }
   const c = (controller = new AbortController());
@@ -254,6 +308,15 @@ async function choose(
   phase.value = "uploading";
   try {
     const data = await uploadFile(props.device.id, input, c.signal);
+    if (data.project) {
+      if (c.signal.aborted) return;
+      if (expectedSha) throw Error("主机返回的文件未切片，请重新切片");
+      modelInput.value = input;
+      modelName.value = data.model;
+      firstPlate.value = data.plates[0];
+      phase.value = "pick";
+      return;
+    }
     if (c.signal.aborted) {
       discard(props.device.id, data.upload);
       return;
@@ -286,7 +349,7 @@ async function choose(
 }
 
 function close() {
-  if (!locked.value) modal.value?.close();
+  if (!locked.value && !saving.value) modal.value?.close();
 }
 async function post(route: "prepare" | "start", body: unknown) {
   const c = (controller = new AbortController());
@@ -414,6 +477,20 @@ async function fromLibrary(input: { sha256: string; plate: number }) {
   const c = (controller = new AbortController());
   phase.value = "uploading";
   try {
+    if (props.library?.projectName) {
+      const res = await fetch(
+        libraryUrl(input.sha256, input.plate) + "/download",
+        { signal: c.signal },
+      );
+      if (!res.ok) throw Error("无法取回模型原件");
+      const blob = await res.blob();
+      if (c.signal.aborted) return;
+      modelInput.value = new File([blob], props.library.projectName);
+      firstPlate.value = input.plate;
+      saved.value = "已保存到文件库";
+      phase.value = "pick";
+      return;
+    }
     const { id, node } = address(props.device.id);
     const response = await fetch("/manage/files/stage", {
       method: "POST",
@@ -490,7 +567,7 @@ onBeforeUnmount(() => {
                   : "重新打印"
           }}
         </h2>
-        <button aria-label="关闭" :disabled="locked" @click="close">
+        <button aria-label="关闭" :disabled="locked || saving" @click="close">
           <X />
         </button>
       </div>
@@ -500,9 +577,7 @@ onBeforeUnmount(() => {
         role="status"
       >
         <LoaderCircle class="spin" />{{
-          phase === "uploading"
-            ? "正在读取切片文件…"
-            : "正在核对切片和设备状态…"
+          phase === "uploading" ? "正在识别文件…" : "正在核对切片和设备状态…"
         }}
       </div>
       <div v-else-if="adding" class="feedback" role="status">
@@ -512,7 +587,7 @@ onBeforeUnmount(() => {
         <LoaderCircle class="spin" />
         <strong>{{
           record != null && preview?.storage === "internal"
-            ? "正在核对机内原件并发送请求…"
+            ? "正在核验机内文件，必要时上传归档副本…"
             : "正在传输、校验并发送请求…"
         }}</strong>
         <span>请保持页面打开，等待 {{ device.name }} 确认。</span>
@@ -550,43 +625,47 @@ onBeforeUnmount(() => {
             <div class="file-target">
               <b v-if="split">模型详情</b>
               <span v-else><Printer />{{ device.name }}</span>
-              <JobFile v-if="file" replace @file="choose" />
+              <JobFile
+                v-if="(file || slicing) && !inProgress && !saving"
+                unified
+                replace
+                @file="choose"
+              />
             </div>
-            <div
-              class="input-mode"
-              role="group"
-              aria-label="任务文件来源"
-              v-if="!file && !library"
-            >
-              <button
-                :aria-pressed="!slicing"
-                :disabled="inProgress"
-                @click="
-                  slicing = false;
-                  error = '';
-                "
+            <div v-if="modelInput && !inProgress" class="project-summary">
+              <FileBox aria-hidden="true" />
+              <div>
+                <b>{{ modelInput.name }}</b><span class="model-type"
+                  >{{ modelName ? modelName + " · " : "" }}未切片</span
+                >
+              </div>
+              <span v-if="saved" role="status"
+                ><CheckCircle2 />{{ saved }}</span
               >
-                已切片文件
-              </button>
               <button
-                :aria-pressed="slicing"
-                :disabled="inProgress"
-                @click="
-                  slicing = true;
-                  error = '';
-                "
+                v-else
+                type="button"
+                :disabled="saving"
+                @click="saveModel"
               >
-                工作室切片
+                {{ saving ? "保存中…" : "保存到文件库" }}
               </button>
             </div>
             <HostSlice
-              v-if="!file && slicing"
+              v-if="modelInput && !wrongModel"
+              :input="modelInput"
+              :initial-plate="firstPlate"
+              :saved="!!saved"
               :device="device"
               @ready="choose"
               @active="inProgress = $event"
               @close="close"
             />
-            <JobFile v-else-if="!file" @file="choose" />
+            <p v-else-if="modelInput" class="help">
+              工程机型与当前设备不符。可以先保存到文件库，再选择
+              {{ modelName }} 切片。
+            </p>
+            <JobFile v-else-if="!file" unified @file="choose" />
             <label class="plates" v-else-if="file.plates.length > 1">
               选择打印盘
               <span class="picker">
@@ -600,7 +679,7 @@ onBeforeUnmount(() => {
               </span>
             </label>
             <p v-if="!file && !slicing" class="help">
-              请仅使用可信来源的切片。上传后可核对机型、喷嘴和耗材，确认前不会发送到打印机。
+              自动识别文件。已有切片可直接核对打印配置，模型可以在工作室切片或保存到文件库。请仅上传可信文件。
             </p>
           </template>
           <template v-if="preview">
@@ -629,7 +708,7 @@ onBeforeUnmount(() => {
                 >
               </div>
               <div>
-                <strong>{{
+                <strong :title="preview.filename">{{
                   record == null
                     ? preview.filename.replace(/-[0-9a-f]{8}\.gcode\.3mf$/i, "")
                     : preview.filename.replace(/\.gcode\.3mf$/i, "")
@@ -824,8 +903,10 @@ onBeforeUnmount(() => {
           </template>
         </div>
       </div>
-      <footer v-if="phase === 'pick' && !slicing">
-        <button class="secondary" @click="close">取消</button>
+      <footer v-if="phase === 'pick' && (!slicing || wrongModel)">
+        <button class="secondary" :disabled="saving" @click="close">
+          {{ saved ? "完成" : "取消" }}
+        </button>
       </footer>
       <div v-if="phase === 'ready' && !reviewing && canAdd" class="queue-note">
         加入队列后，需手动确认清板和耗材才会开印。
@@ -867,27 +948,49 @@ onBeforeUnmount(() => {
 </template>
 <style scoped src="./jobDialog.css"></style>
 <style scoped>
-.input-mode {
+.project-summary {
   display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
   background: var(--panel);
-  padding: 4px;
-  border-radius: 12px;
-  margin: 10px 0 14px;
+  margin: 12px 0;
 }
-.input-mode button {
-  border-radius: 9px;
-  min-height: 35px;
-  font-size: 14px;
-  padding: 0 6px;
-  flex: 1;
-  color: var(--sub);
-}
-.input-mode button[aria-pressed="true"] {
-  background: var(--card);
-  box-shadow: var(--selection-shadow);
+.project-summary > svg {
   color: var(--accent);
+  width: 24px;
 }
-
+.project-summary div {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-summary .model-type {
+  display: block;
+  color: var(--sub);
+  margin-top: 5px;
+}
+.project-summary button,
+.project-summary > span {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+.project-summary button {
+  background: var(--card);
+  padding: 9px 12px;
+  border-radius: 10px;
+  box-shadow: var(--selection-shadow);
+}
+.project-summary span svg {
+  width: 16px;
+}
 dialog.split:has(.job.large) {
   width: 100vw;
   height: 100dvh;
@@ -1037,7 +1140,14 @@ dialog.split:has(.job.large) {
   gap: 14px;
   padding: 4px 0 14px;
 }
+.file-info > div:last-child {
+  min-width: 0;
+}
 .file-info strong {
+  white-space: normal;
+  word-break: break-all;
+  display: block;
+  overflow-wrap: anywhere;
   font-size: 16px;
 }
 .thumb {

@@ -1,0 +1,892 @@
+<script setup lang="ts">
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from "vue";
+import {
+  ChartColumn,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Layers,
+  Repeat2,
+  RotateCw,
+  X,
+} from "lucide-vue-next";
+import type { Device } from "./devices";
+import {
+  boundaries,
+  duration,
+  parts,
+  periods,
+  weight,
+  type Period,
+  type StudioReport,
+} from "./studioReport";
+
+const props = defineProps<{ devices: Device[]; now: number }>();
+const report = shallowRef<StudioReport>();
+const period = ref<Period>("all");
+const stats = computed(() => report.value?.periods[period.value]);
+const fields = [
+  { key: "grams", label: "耗材估算", format: weight },
+  { key: "seconds", label: "用时估算", format: duration },
+] as const;
+const labels = ["flush", "tower"] as const;
+const modal = ref<HTMLDialogElement>();
+const folded = ref(false);
+const failed = ref(false);
+const range = computed(() => boundaries(props.now));
+const total = computed(() => {
+  const s = stats.value;
+  return s ? s.finished + s.cancelled + s.failed : 0;
+});
+const perHundred = computed(() => {
+  const g = stats.value?.grams;
+  if (!g?.covered || g.flush === null || g.tower === null || g.other === null)
+    return null;
+  // Exclude undivided plates from both sides of the ratio.
+  const both = g.flush + g.tower;
+  return both > 0 ? weight((100 * both) / (both + g.other)) : null;
+});
+const coverage = computed(() => {
+  const s = stats.value;
+  if (!s?.finished) return "";
+  if (s.pending) return "正在分析 " + s.pending + " 盘";
+  if (s.grams.covered === s.finished && s.seconds.covered === s.finished)
+    return "";
+  if (!s.grams.covered && !s.seconds.covered) return "暂无可拆分的切片明细";
+  return (
+    "已拆分耗材 " +
+    s.grams.covered +
+    " / " +
+    s.finished +
+    " 盘，用时 " +
+    s.seconds.covered +
+    " / " +
+    s.finished +
+    " 盘"
+  );
+});
+const status = computed(() => {
+  const r = report.value;
+  if (failed.value) return r ? "未能刷新，保留上次统计" : "暂时无法读取战报";
+  if (!r) return "正在汇总打印记录…";
+  return [
+    r.offline ? r.offline + " 台主机离线" : "",
+    r.unavailable ? r.unavailable + " 台主机未返回统计" : "",
+    r.incomplete ? "部分记录不完整" : "",
+    stats.value && stats.value.recorded < total.value
+      ? "部分任务缺少起止记录"
+      : "",
+    coverage.value,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+});
+
+let timer: number;
+let controller: AbortController | undefined;
+async function refresh() {
+  window.clearTimeout(timer);
+  controller?.abort();
+  if (document.hidden) return;
+  const { signal } = (controller = new AbortController());
+  try {
+    const response = await fetch("/api/v1/studio-report?" + range.value, {
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) throw Error();
+    const data: StudioReport = await response.json();
+    if (signal.aborted) return;
+    if (
+      !data.hosts ||
+      !Object.values(data.periods).every(
+        (p) => p.seconds && p.grams && Array.isArray(p.palette?.top),
+      ) ||
+      !Object.keys(periods).every((p) => data.periods[p as Period])
+    )
+      throw Error();
+    report.value = data;
+    failed.value = false;
+  } catch {
+    if (!signal.aborted) failed.value = true;
+  } finally {
+    if (!signal.aborted)
+      timer = window.setTimeout(
+        refresh,
+        report.value?.periods.all.pending ? 12000 : 90000,
+      );
+  }
+}
+watch(
+  [
+    range,
+    () =>
+      JSON.stringify(
+        props.devices
+          .filter((d) => d.kind === "3d")
+          .map((d) => [d.id, d.state, d.jobId, d.meshOnline]),
+      ),
+  ],
+  refresh,
+  { immediate: true },
+);
+onMounted(() => document.addEventListener("visibilitychange", refresh));
+onBeforeUnmount(() => {
+  window.clearTimeout(timer);
+  controller?.abort();
+  modal.value?.close();
+  document.removeEventListener("visibilitychange", refresh);
+});
+</script>
+
+<template>
+  <section class="studio-report" aria-label="工作室战报">
+    <div class="head">
+      <h3>
+        <button
+          :aria-expanded="!folded"
+          aria-controls="studio-metrics"
+          @click="folded = !folded"
+        >
+          <ChartColumn />工作室战报<ChevronDown class="fold-icon" />
+        </button>
+      </h3>
+      <span class="count" v-if="stats">完成 {{ stats.finished }} 盘</span>
+      <button
+        v-if="stats?.palette.count"
+        class="colors-preview"
+        aria-haspopup="dialog"
+        @click="modal?.showModal()"
+      >
+        <span aria-hidden="true"
+          ><i
+            v-for="color in stats.palette.top"
+            :key="color.rgb"
+            :style="{ backgroundColor: '#' + color.rgb }"
+        /></span>
+        {{ stats.palette.count }} 种颜色
+      </button>
+      <div v-if="stats" class="periods" role="group" aria-label="战报时段">
+        <button
+          v-for="(name, key) in periods"
+          :key="key"
+          :aria-pressed="key === period"
+          @click="period = key"
+        >
+          {{ name }}
+        </button>
+      </div>
+      <button
+        v-if="stats"
+        class="details-trigger"
+        aria-label="战报明细"
+        aria-haspopup="dialog"
+        @click="modal?.showModal()"
+      >
+        <span>明细</span><ChevronRight />
+      </button>
+    </div>
+    <div id="studio-metrics" v-show="!folded">
+      <button
+        v-if="stats && total"
+        class="readings"
+        aria-haspopup="dialog"
+        @click="modal?.showModal()"
+      >
+        <span v-for="field in fields" :key="field.key" class="reading">
+          <span class="main-number"
+            >{{ field.label
+            }}<strong>{{ field.format(stats[field.key].total) }}</strong></span
+          >
+          <span class="meter" aria-hidden="true">
+            <template v-for="(_, key) in parts" :key="key">
+              <span
+                v-if="stats[field.key][key]"
+                :class="key"
+                :style="{
+                  flexGrow:
+                    ((stats[field.key][key] ?? 0) * 100) /
+                    (stats[field.key].total || 1),
+                }"
+              />
+            </template>
+          </span>
+          <span class="split-legend">
+            <span v-for="key in labels" :key="key">
+              <i :class="key" />{{ parts[key] }}
+              <b>{{ field.format(stats[field.key][key]) }}</b>
+            </span>
+          </span>
+        </span>
+        <span class="insights">
+          <span
+            ><Clock3 />累计机时<b>{{ duration(stats.elapsed) }}</b></span
+          >
+          <span v-if="stats.parallel"
+            ><Layers />多机并行<b>{{ duration(stats.parallel) }}</b></span
+          >
+          <span v-else-if="stats.longest"
+            ><Layers />最长一盘<b>{{ duration(stats.longest) }}</b></span
+          >
+          <span v-if="stats.changes !== null"
+            ><Repeat2 />预计换料<b>{{ stats.changes }} 次</b></span
+          >
+        </span>
+      </button>
+      <div v-else-if="stats && !status" class="notice">
+        这段时间还没有已结束的 3D 打印任务。
+      </div>
+      <div v-if="status" class="notice" role="status">
+        {{ status }}
+        <button
+          v-if="failed || report?.unavailable || report?.incomplete"
+          @click="refresh"
+        >
+          <RotateCw />重试
+        </button>
+      </div>
+    </div>
+    <dialog
+      v-if="report && stats"
+      ref="modal"
+      class="report-dialog"
+      aria-label="战报明细"
+      @click.self="modal?.close()"
+    >
+      <div class="sheet">
+        <div class="heading">
+          <h2>战报明细</h2>
+          <span>{{ periods[period] }}</span>
+          <button
+            class="icon"
+            aria-label="关闭"
+            autofocus
+            @click="modal?.close()"
+          >
+            <X />
+          </button>
+        </div>
+        <div class="body">
+          <div class="tally">
+            <b>完成 {{ stats.finished }} 盘</b>取消 {{ stats.cancelled }} 盘 ·
+            失败 {{ stats.failed }} 盘
+          </div>
+          <div class="facts">
+            <div>
+              累计机时<b>{{ duration(stats.elapsed) }}</b>
+            </div>
+            <div>
+              多机并行<b>{{ duration(stats.parallel) }}</b>
+            </div>
+            <div>
+              最长一盘<b>{{ duration(stats.longest) }}</b>
+            </div>
+            <div>
+              预计换料<b>{{
+                stats.changes === null ? "未知" : stats.changes + " 次"
+              }}</b>
+            </div>
+          </div>
+          <p v-if="total">
+            按结束日统计，{{ stats.recorded }} /
+            {{ total }}
+            盘有起止记录。机时从首次上报到结束逐台累加，可能含预热和暂停。<template
+              v-if="stats.occupied"
+              >重叠时段只算一次，共工作
+              {{ duration(stats.occupied) }}。</template
+            ><template v-if="stats.cancelled + stats.failed"
+              >取消和失败只计机时。</template
+            >
+          </p>
+          <p v-else>所选时段没有已结束的 3D 打印任务。</p>
+          <template v-if="stats.finished">
+            <table>
+              <thead>
+                <tr>
+                  <th>已完成任务</th>
+                  <th>耗材估算</th>
+                  <th>用时估算</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="key in ['flush', 'tower', 'other', 'unknown'] as const"
+                  :key="key"
+                  v-show="
+                    key !== 'unknown' ||
+                    stats.grams.unknown ||
+                    stats.seconds.unknown
+                  "
+                >
+                  <th scope="row"><i :class="key" />{{ parts[key] }}</th>
+                  <td>{{ weight(stats.grams[key], true) }}</td>
+                  <td>{{ duration(stats.seconds[key]) }}</td>
+                </tr>
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th>已知合计</th>
+                  <td>{{ weight(stats.grams.total, true) }}</td>
+                  <td>{{ duration(stats.seconds.total) }}</td>
+                </tr>
+              </tfoot>
+            </table>
+            <div class="coverage">
+              <span
+                v-if="
+                  stats.grams.covered === stats.finished &&
+                  stats.seconds.covered === stats.finished
+                "
+                >已拆分全部 {{ stats.finished }} 盘的耗材和用时</span
+              >
+              <span v-else v-for="field in fields" :key="field.key"
+                >{{ field.label }} {{ stats[field.key].known }} /
+                {{ stats.finished }} 盘，已拆分
+                {{ stats[field.key].covered }} 盘</span
+              >
+            </div>
+            <p v-if="perHundred" class="ratio">
+              按可拆分的切片估算，每 100 g 耗材中约有
+              <b>{{ perHundred }}</b> 用于冲刷和擦料塔。
+            </p>
+            <div v-if="stats.palette.count" class="palette">
+              <h3>
+                用色排行
+                <span
+                  >切片颜色 · {{ stats.palette.known }} /
+                  {{ stats.finished }} 盘</span
+                >
+              </h3>
+              <ol>
+                <li v-for="c in stats.palette.top" :key="c.rgb">
+                  <i :style="{ backgroundColor: '#' + c.rgb }" />{{ c.name
+                  }}<b>{{ weight(c.grams) }}</b>
+                </li>
+              </ol>
+            </div>
+            <details>
+              <summary>如何计算耗材和用时</summary>
+              <p>
+                总量和颜色取自切片。冲刷和擦料塔按标记内的挤出量与指令速度估算，不含换料等待。冲入模型或支撑的用料不单列为冲刷。总量已知但分项不可靠的部分列为“未拆分”。
+              </p>
+              <p>
+                换料次数覆盖 {{ stats.changeCoverage }} /
+                {{ stats.finished }} 盘。最长一盘仅计已完成任务。
+              </p>
+            </details>
+          </template>
+          <div class="source">
+            {{ report.hosts }} 台主机提供记录<span v-if="stats.duplicates">
+              · 合并 {{ stats.duplicates }} 条重复上报</span
+            >
+            <span v-if="report.hosts > 1 && stats.unverified">
+              · {{ stats.unverified }} 盘缺少设备标识，无法跨主机去重</span
+            >
+            <div v-if="status">{{ status }}</div>
+          </div>
+        </div>
+      </div>
+    </dialog>
+  </section>
+</template>
+
+<style scoped>
+.studio-report {
+  --rest: #507ae1;
+  --flush: #ec9541;
+  --tower: #14ac92;
+  container-type: inline-size;
+  padding: 13px clamp(16px, 1.55vw, 24px);
+  margin-bottom: var(--gap);
+  color: var(--sub);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.dark .studio-report {
+  --rest: #729afb;
+  --flush: #f8b564;
+  --tower: #46ceae;
+}
+.head,
+h3 button,
+.periods,
+.details-trigger,
+.main-number,
+.split-legend,
+.split-legend > span,
+.insights > span,
+.notice,
+.notice button,
+.heading,
+.tally,
+.coverage {
+  display: flex;
+  align-items: center;
+}
+.head {
+  gap: 12px;
+}
+h3 button {
+  gap: 8px;
+  color: var(--ink);
+  font-size: 15px;
+}
+h3 svg:first-child,
+.details-trigger,
+.notice button {
+  color: var(--accent);
+}
+.fold-icon {
+  width: 14px;
+  color: var(--sub);
+}
+h3 button[aria-expanded="false"] .fold-icon {
+  transform: rotate(-90deg);
+}
+.periods {
+  background: var(--bg);
+  margin-left: auto;
+  border-radius: 9px;
+  padding: 3px;
+  gap: 1px;
+}
+.periods button {
+  padding: 4px 12px;
+  white-space: nowrap;
+  border-radius: 7px;
+  text-align: center;
+}
+.periods [aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--card);
+  box-shadow: var(--selection-shadow);
+  font-weight: 650;
+}
+.details-trigger {
+  gap: 1px;
+  font-weight: 580;
+  min-height: 32px;
+}
+.details-trigger:hover,
+.notice button:hover {
+  text-decoration: underline;
+}
+.details-trigger svg,
+.notice svg {
+  width: 16px;
+}
+.colors-preview,
+.colors-preview > span,
+.palette ol,
+.palette li,
+.palette h3 {
+  display: flex;
+  align-items: center;
+}
+.colors-preview {
+  gap: 6px;
+  min-height: 32px;
+}
+.colors-preview > span {
+  padding-left: 4px;
+}
+.colors-preview i,
+.palette i {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 0 1px #60728a3d,
+    0 0 0 1.5px var(--card);
+}
+.colors-preview i {
+  margin-left: -4px;
+}
+.palette {
+  margin: 14px 0;
+  border-block: 1px solid var(--hairline);
+  padding: 12px 0;
+}
+.palette h3 {
+  color: var(--ink);
+  font-size: 14px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.palette h3 span {
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 400;
+}
+.palette ol {
+  gap: 12px;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.palette li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 6px;
+  font-size: 12px;
+}
+.palette b {
+  grid-column: 2;
+  color: var(--ink);
+}
+.readings {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(195px, 0.7fr);
+  gap: clamp(16px, 3cqw, 32px);
+  margin: 10px 0 2px;
+  border-radius: 5px;
+}
+.reading {
+  min-width: 0;
+}
+.main-number {
+  gap: 6px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+strong,
+.reading b,
+.insights b,
+.facts b,
+.tally b,
+td {
+  color: var(--ink);
+}
+strong {
+  margin: 0;
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 20px;
+  font-weight: 670;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+}
+.meter {
+  display: flex;
+  overflow: hidden;
+  width: 100%;
+  height: 7px;
+  gap: 2px;
+  border-radius: 5px;
+  background: var(--bg);
+  margin: 9px 0 8px;
+}
+.meter > span {
+  flex-basis: 0;
+}
+.flush {
+  background: var(--flush);
+}
+.tower {
+  background: var(--tower);
+}
+.other {
+  background: var(--rest);
+}
+.unknown {
+  background: repeating-linear-gradient(
+    120deg,
+    var(--field-line) 0 3px,
+    var(--line) 3px 6px
+  );
+}
+.split-legend {
+  gap: 3px 14px;
+  flex-wrap: wrap;
+}
+.split-legend > span {
+  gap: 5px;
+  white-space: nowrap;
+}
+.split-legend b,
+.insights b {
+  font-weight: 590;
+}
+i {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex: none;
+}
+.insights {
+  display: grid;
+  align-content: space-between;
+  border-left: 1px solid var(--line);
+  padding-left: clamp(16px, 2.5cqw, 28px);
+  gap: 4px;
+}
+.insights > span {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.insights b {
+  margin-left: auto;
+}
+.insights svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+.notice {
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.notice button {
+  gap: 4px;
+}
+.report-dialog {
+  width: min(590px, calc(100vw - 24px));
+  color: var(--sub);
+  background: var(--card);
+  padding: 0;
+  max-height: none;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  font-size: 13px;
+  box-shadow: 0 16px 60px #081b4233;
+}
+.report-dialog::backdrop {
+  background: #09142a66;
+  backdrop-filter: blur(4px);
+}
+.sheet {
+  --pad: clamp(16px, 4vw, 24px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+}
+.heading {
+  padding: 14px var(--pad);
+  border-bottom: 1px solid var(--line);
+  gap: 12px;
+}
+h2 {
+  font-size: 19px;
+  color: var(--ink);
+  margin: 0;
+}
+.icon {
+  margin-left: auto;
+  background: var(--bg);
+}
+.body {
+  padding: 18px var(--pad);
+  overflow: auto;
+}
+.tally {
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tally b {
+  font-size: 15px;
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 14px;
+  margin-top: 14px;
+}
+.facts b {
+  display: block;
+  font-size: 15px;
+  margin-top: 3px;
+}
+p {
+  margin: 12px 0;
+  line-height: 1.7;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 18px 0 10px;
+  text-align: right;
+}
+th:first-child {
+  text-align: left;
+}
+th,
+td {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-weight: 500;
+}
+tfoot td,
+tfoot th {
+  font-weight: 660;
+  background: var(--panel);
+}
+th:first-child {
+  padding-left: 8px;
+}
+th:last-child,
+td:last-child {
+  padding-right: 8px;
+}
+th i {
+  margin-right: 7px;
+}
+.ratio {
+  margin: 7px 0 0;
+}
+.ratio b {
+  color: var(--accent);
+  white-space: nowrap;
+}
+.coverage {
+  gap: 3px 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+details {
+  margin-top: 14px;
+}
+summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.source {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 12px;
+  font-size: 12px;
+}
+@container (max-width: 760px) {
+  .colors-preview {
+    display: none;
+  }
+  .readings {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 22px;
+  }
+  .insights {
+    grid-column: 1/-1;
+    display: flex;
+    gap: 8px 18px;
+    flex-wrap: wrap;
+    border: 0;
+    border-top: 1px solid var(--hairline);
+    padding: 9px 0 0;
+  }
+}
+@container (max-width: 550px) {
+  .head {
+    gap: 5px;
+  }
+  .count,
+  .details-trigger span,
+  .insights span:nth-child(2) {
+    display: none;
+  }
+  .details-trigger {
+    width: 26px;
+    justify-content: center;
+  }
+  h3 button {
+    gap: 4px;
+    font-size: 14px;
+  }
+  .periods button {
+    padding-inline: 8px;
+  }
+  .main-number {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 2px;
+  }
+  strong {
+    font-size: 17px;
+  }
+  .split-legend {
+    display: grid;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .split-legend b {
+    margin-left: auto;
+  }
+  .insights {
+    justify-content: space-between;
+  }
+  .insights > span {
+    gap: 4px;
+  }
+  .readings {
+    gap: 10px 16px;
+  }
+}
+@container (max-width: 320px) {
+  strong {
+    font-size: clamp(14px, 5.4cqw, 17px);
+  }
+  .fold-icon {
+    display: none;
+  }
+  .periods button {
+    padding-inline: 5px;
+  }
+  .split-legend > span {
+    white-space: normal;
+    gap: 3px;
+  }
+  .readings {
+    column-gap: 10px;
+  }
+  .insights svg {
+    display: none;
+  }
+  .split-legend b {
+    text-align: right;
+  }
+}
+@container (max-width: 245px) {
+  .head {
+    flex-wrap: wrap;
+  }
+  .head h3 {
+    width: 100%;
+  }
+  .periods {
+    margin-left: 0;
+  }
+}
+@media (max-width: 550px) {
+  .facts {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .body {
+    font-size: 12px;
+  }
+  .palette ol {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .palette li {
+    font-size: 11px;
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .palette b {
+    margin-left: auto;
+  }
+}
+</style>

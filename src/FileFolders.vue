@@ -35,6 +35,8 @@ const titles = {
   edit: "编辑文件夹",
   move: "移动到",
   remove: "删除文件夹",
+  pin: "置顶",
+  unpin: "取消置顶",
   rename: "重命名",
   trash: "移入回收站",
   restore: "恢复项目",
@@ -129,7 +131,7 @@ async function open(action: EditMode, items: Entry[] = [], drop?: number) {
   changedElsewhere.value = false;
   parent.value =
     drop ?? (action === "move" ? 0 : (folder.value?.parent ?? props.location));
-  if (drop !== undefined) {
+  if (drop !== undefined || action === "pin" || action === "unpin") {
     if (canSave.value) await save();
     if (error.value) emit("error", error.value);
     return;
@@ -165,7 +167,11 @@ async function save() {
         }
       : action === "empty"
         ? { action }
-        : action === "trash" || action === "restore" || action === "purge"
+        : action === "trash" ||
+            action === "restore" ||
+            action === "purge" ||
+            action === "pin" ||
+            action === "unpin"
           ? { action, folders, files }
           : action === "rename"
             ? { action, sha: entries.value[0].key, name: name.value.trim() }

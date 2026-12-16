@@ -143,6 +143,7 @@ class History:
         self.lock = Lock()
         self.paths = PathCache(path)
         self.launches = None
+        self.stats_pending = {}
         self.previews = deque(maxlen=32)
         self.spec_lock = Lock()
         self.slice_specs = {}
@@ -163,12 +164,26 @@ class History:
 
              CREATE TABLE IF NOT EXISTS slice_files (
                 sha TEXT PRIMARY KEY, content BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS model_projects (
+                sha TEXT PRIMARY KEY, filename TEXT NOT NULL, model TEXT NOT NULL,
+                plates TEXT NOT NULL, stamp REAL NOT NULL);
+             CREATE TRIGGER IF NOT EXISTS remove_model_project AFTER DELETE ON slice_files
+                BEGIN DELETE FROM model_projects WHERE sha=OLD.sha; END;
+             CREATE TABLE IF NOT EXISTS plate_stats (
+                sha TEXT NOT NULL, plate INTEGER NOT NULL, version INTEGER NOT NULL,
+                data TEXT NOT NULL, PRIMARY KEY (sha,plate));
+             CREATE TRIGGER IF NOT EXISTS remove_plate_stats AFTER DELETE ON slice_files
+                BEGIN
+                    DELETE FROM plate_stats WHERE sha=OLD.sha;
+                END;
              CREATE TABLE IF NOT EXISTS print_files (
                 print_id INTEGER PRIMARY KEY REFERENCES prints(id),
                 sha TEXT NOT NULL REFERENCES slice_files(sha));
              CREATE TABLE IF NOT EXISTS folder_revision (
                 id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
              INSERT OR IGNORE INTO folder_revision VALUES(1,0);
+             CREATE TABLE IF NOT EXISTS studio_pins (
+                key TEXT PRIMARY KEY, stamp INTEGER NOT NULL, pinned INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS file_folders (
                 id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS file_placements (
@@ -720,6 +735,20 @@ class History:
             raise ValueError("Corrupt archive")
         return obj
 
+    def save_project(self, data, info):
+        from file_folders import _roots
+        sha = info["sha256"]
+        with self.lock, self.connection() as db:
+            if self.error:
+                raise sqlite3.OperationalError
+            folders = {r["id"]: r for r in db.execute("SELECT * FROM file_folders")}
+            if sha in _roots(db, folders)[0]:
+                raise QueueConflict
+            db.execute("INSERT OR IGNORE INTO slice_files VALUES (?,?)", (sha, data))
+            added = db.execute("INSERT OR IGNORE INTO model_projects VALUES (?,?,?,?,?)",
+                               (sha, info["filename"], info["model"], json.dumps(info["plates"]), time.time()))
+            return bool(added.rowcount)
+
     def original(self, sha):
         """Existing archive/queue bytes take precedence over disposable remote copies."""
         with self.lock:
@@ -750,6 +779,8 @@ class History:
         with self.spec_lock:
             cached = {}
             for sha, item in files.items():
+                if item.get("project"):
+                    continue
                 plates = {u["plate"] for u in item["uses"] if u["kind"] != "staged"}
                 if not plates or not 0 < item["size"] <= LIMIT:
                     continue
@@ -779,6 +810,8 @@ class History:
                 SELECT q.device,q.entry,q.filename,q.plate,q.sha,length(q.content) size,s.info
                 FROM queued_uploads q LEFT JOIN queued_file_info s USING(device,entry)""").fetchall()
             plans = db.execute("SELECT device,items FROM print_queues").fetchall()
+            projects = db.execute("""SELECT m.*,length(f.content) size FROM model_projects m
+                                     JOIN slice_files f USING(sha)""").fetchall() if retained else ()
             saved = db.execute("""SELECT r.*,length(f.content) size FROM recycled_files r
                                   JOIN slice_files f USING(sha) WHERE r.filename IS NOT NULL""").fetchall() if retained else ()
 
@@ -822,6 +855,13 @@ class History:
                 ref["printer"] = device_names.get(device, device)
                 add(sha, size, ref)
 
+        for row in projects:
+            sha = row["sha"]
+            for n in json.loads(row["plates"]):
+                add(sha, row["size"], dict(kind="cached", device="project", source="web",
+                    printer=row["model"] or "STL", filename=row["filename"], plate=n, at=row["stamp"]))
+            files[sha].update(project=True, cachedOriginal=True,
+                              mesh={str(n): True for n in json.loads(row["plates"])})
         for row in saved:
             if row["sha"] not in files:
                 add(row["sha"], row["size"], dict(kind="cached", device=row["device"],

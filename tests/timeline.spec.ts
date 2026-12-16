@@ -107,7 +107,8 @@ test("overview plots the real history endpoint and opens a device", async ({
   await expect(chart.locator(".bar.running .estimate")).toBeVisible();
   expect(
     await chart.evaluate((el) =>
-      el.nextElementSibling?.classList.contains("device-group"),
+      el.nextElementSibling?.classList.contains("studio-report") &&
+      el.nextElementSibling.nextElementSibling?.classList.contains("device-group"),
     ),
   ).toBe(true);
   await chart.locator(".who").first().click();
@@ -115,6 +116,7 @@ test("overview plots the real history endpoint and opens a device", async ({
   await expect(chart).toHaveCount(0);
   await page.goto("/#type/3d");
   await expect(page.locator(".device")).toHaveCount(2);
+  await expect(page.locator(".studio-report")).toHaveCount(0);
   await expect(chart).toHaveCount(0);
 });
 

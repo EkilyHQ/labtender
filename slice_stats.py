@@ -1,0 +1,258 @@
+"""Estimate tagged material changes and prime towers in an archived Bambu plate.
+
+Only tagged path motion is measurable here. Firmware waits, material loading,
+and purging into a model/support are deliberately not classified as waste.
+"""
+
+import hashlib
+import io
+import math
+import re
+import zipfile
+
+from jobs import LIMIT
+from slice_info import read_slices
+
+VERSION = 1
+_MAX_PATH = 128 * 1024**2
+_TOOL = re.compile(rb"(?:T|M621\s+S)([0-9]{1,2})A?(?=\s|;|$)")
+_FIELD = re.compile(rb"\b([XYIJEF])([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|$)")
+
+
+def _vector(line):
+    try:
+        values = [float(v) for v in re.split(rb"[,;]", re.split(rb"[:=]", line, maxsplit=1)[1])]
+        if 1 <= len(values) <= 64 and all(0 < v <= 30 for v in values):
+            return values
+    except (ValueError, IndexError):
+        pass
+    return []
+
+
+def _length(command, start, end, fields):
+    if None in start or None in end:
+        return None
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    if command in (b"G0", b"G1"):
+        return math.hypot(dx, dy)
+    # XY circular interpolation with relative I/J centre offsets.
+    i, j = fields.get(b"I", 0), fields.get(b"J", 0)
+    radius = math.hypot(i, j)
+    if not radius or abs(math.hypot(dx - i, dy - j) - radius) > max(0.05, radius / 100):
+        return None
+    angle = math.atan2(dy - j, dx - i) - math.atan2(-j, -i)
+    sweep = (angle if command == b"G3" else -angle) % math.tau
+    return radius * (sweep or math.tau)
+
+
+class _Motion:
+    def __init__(self):
+        self.relative = False
+        self.relative_e = True
+        self.xy = (None, None)
+        self.e = self.feed = None
+
+    def move(self, line, reset=False):
+        fields = {k: float(v) for k, v in _FIELD.findall(line)}
+        if any(abs(v) > 10**7 for v in fields.values()):
+            raise ValueError
+        if not reset and b"F" in fields:
+            self.feed = fields[b"F"]
+        start = self.xy
+        self.xy = tuple(
+            x if k not in fields else fields[k] if reset or not self.relative
+            else None if x is None else x + fields[k]
+            for k, x in zip((b"X", b"Y"), start)
+        )
+        delta = fields.get(b"E", 0)
+        if b"E" in fields:
+            if reset or not self.relative_e:
+                previous, self.e = self.e, delta
+                delta = None if previous is None else delta - previous
+            elif self.e is not None:
+                self.e += delta
+        return fields, start, delta
+
+
+class _Usage:
+    def __init__(self):
+        self.grams = 0.0
+        self.seconds = 0.0
+
+    def add(self, length, density, distance, speed):
+        if self.grams is not None:
+            self.grams = None if density is None else self.grams + length * density
+        if self.seconds is not None:
+            self.seconds = (self.seconds + 60 * distance / speed
+                            if distance is not None and distance > 0 and speed else None)
+
+    def result(self, known):
+        return {k: v if known else None for k, v in vars(self).items()}
+
+
+def estimate(stream):
+    """Stream one plate. Never evaluate macros or count commands in the config block."""
+    density, diameter = [], []
+    tool = None
+    changes = 0
+    marker = None
+    flush, tower = _Usage(), _Usage()
+    virtual = _Motion()
+    motion = _Motion()
+    layers = features = bambu = tagged = tower_tag = False
+    tower_feature = in_tower = False
+    flush_motion = tower_motion = False
+    retracted = 0
+    # The overwhelming majority of moves are ordinary model lines. Remember
+    # the most recent absolute coordinates and feed without parsing each one.
+    last = {}
+    while raw := stream.readline(65537):
+        if len(raw) > 65536:
+            raise ValueError("Oversized G-code line")
+        line = raw.strip()
+        if not line:
+            continue
+        virtual_line = False
+        if line.startswith(b";"):
+            comment = line[1:].strip()
+            if not layers:
+                if comment.startswith(b"BambuStudio "):
+                    bambu = True
+                elif comment.startswith(b"VT") and (m := _TOOL.match(comment[1:])):
+                    # Studio may omit the physical initial T command.
+                    tool = int(m[1])
+                elif comment.startswith((b"filament_density:", b"filament_density =")):
+                    density = _vector(comment) or density
+                elif comment.startswith((b"filament_diameter:", b"filament_diameter =")):
+                    diameter = _vector(comment) or diameter
+                if comment == b"CHANGE_LAYER":
+                    layers = True
+                continue
+            if comment == b"MACHINE_END_GCODE_START":
+                break
+            if comment.startswith((b"FEATURE:", b"TYPE:")):
+                section = comment.split(b":", 1)[1].strip().lower()
+                features |= section != b"custom"
+                tower_feature = section in (b"prime tower", b"wipe tower")
+                tower_tag |= tower_feature
+                continue
+            if comment == b"CHANGE_LAYER":
+                tower_feature = False
+            if comment == b"WIPE_TOWER_START":
+                if in_tower:
+                    raise ValueError
+                in_tower = tower_tag = True
+            elif comment == b"WIPE_TOWER_END":
+                if not in_tower:
+                    raise ValueError
+                in_tower = tower_feature = False
+            elif comment in (b"FLUSH_START", b"VFLUSH_START"):
+                if marker:
+                    raise ValueError
+                marker, tagged, flush_motion = comment, True, False
+                retracted = 0
+            elif comment in (b"FLUSH_END", b"VFLUSH_END"):
+                if not marker or marker.replace(b"START", b"END") != comment or not flush_motion:
+                    raise ValueError
+                marker = None
+            # Virtual flushes on dual-nozzle machines are slicer annotations.
+            if comment.startswith(b"VG1 ") and marker == b"VFLUSH_START":
+                line = comment[1:]
+                virtual_line = True
+            else:
+                continue
+        line = line.partition(b";")[0].strip()
+        if line.startswith((b"T", b"M621 ")):
+            match = _TOOL.match(line)
+            if match and (index := int(match[1])) < 64:
+                if layers and tool is not None and tool != index:
+                    changes += 1
+                tool = index
+            continue
+        if line in (b"M82", b"M83"):
+            motion.relative_e = line == b"M83"
+            continue
+        if line not in (b"G90", b"G91") and not line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 ", b"G92 ")):
+            continue
+        if (not (marker or in_tower or tower_feature or motion.relative or not motion.relative_e)
+                and line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 "))):
+            for axis in (b"X", b"Y", b"F"):
+                if axis in line:
+                    last[axis] = line
+            if b"E" in line:
+                motion.e = None
+            continue
+        if last:
+            for axis, prior in last.items():
+                value = dict(_FIELD.findall(prior)).get(axis)
+                if value is not None:
+                    motion.move(b"G1 " + axis + value)
+            last.clear()
+        if line in (b"G90", b"G91"):
+            motion.relative = line == b"G91"
+            continue
+        if line.startswith(b"G92 "):
+            motion.move(line, reset=True)
+            continue
+        current = virtual if virtual_line else motion
+        fields, start, e = current.move(line)
+        if (not layers or b"E" not in fields
+                or (marker == b"VFLUSH_START" and not virtual_line)):
+            continue
+        spatial = b"X" in fields or b"Y" in fields or b"I" in fields or b"J" in fields
+        if marker:
+            # Flush blocks can be nested inside a tower change. Count only
+            # standalone purge strokes, never infill or travel / re-prime moves.
+            if spatial:
+                continue
+            flush_motion = True
+            if e is None:
+                raise ValueError
+            if e < 0:
+                retracted -= e
+                continue
+            take = min(retracted, e)
+            retracted -= take
+            e -= take
+            usage, distance = flush, e
+        elif spatial and (in_tower or tower_feature):
+            if e is None:
+                raise ValueError
+            if e <= 0:
+                continue
+            tower_motion = True
+            usage = tower
+            distance = _length(line.split(None, 1)[0], start, motion.xy, fields)
+        else:
+            continue
+        if not e:
+            continue
+        index = 0 if len(density) == len(diameter) == 1 else tool
+        factor = None
+        if index is not None and index < min(len(density), len(diameter)):
+            factor = math.pi * (diameter[index] / 2)**2 * density[index] / 1000
+        usage.add(e, factor, distance, current.feed)
+    if not layers or marker or in_tower:
+        raise ValueError
+    known = bambu and features and (tool is not None or len(density) == len(diameter) == 1)
+    return dict(flush=flush.result(tagged or (known and not changes)),
+                tower=tower.result(tower_motion or (known and not tower_tag)),
+                changes=changes if known and tool is not None else None)
+
+
+def analyze(content, sha, plate):
+    if len(content) > LIMIT or hashlib.sha256(content).hexdigest() != sha:
+        raise ValueError
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        path = f"Metadata/plate_{plate}.gcode"
+        if z.getinfo(path).file_size > _MAX_PATH or z.namelist().count(path) != 1:
+            raise ValueError
+        with z.open(path) as stream:
+            result = estimate(stream)
+    # Only keep the selected plate's used colours, not the configured spool list.
+    plate_info = read_slices(content, [plate]).get(plate, {})
+    result["colors"] = [
+        dict(rgb=f["color"], name=f.get("colorName"), grams=f["grams"])
+        for f in plate_info.get("filaments", []) if f.get("color") and f.get("grams", 0) > 0
+    ]
+    return result

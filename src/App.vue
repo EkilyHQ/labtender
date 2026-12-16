@@ -34,6 +34,7 @@ import { dark } from "./theme";
 import ThemePicker from "./ThemePicker.vue";
 import CncArt from "./CncArt.vue";
 import DeviceCard from "./DeviceCard.vue";
+import StudioReport from "./StudioReport.vue";
 import TaskGantt from "./TaskGantt.vue";
 import TaskViewer from "./TaskViewer.vue";
 import type { TaskTarget } from "./taskDetails";
@@ -731,6 +732,7 @@ function hint(p: Device) {
               @task="task = $event"
             />
             <template v-if="overview">
+              <StudioReport :devices="data.devices" :now="data.timestamp" />
               <FoldGroup
                 v-for="section in overviewSections"
                 :key="section.id"

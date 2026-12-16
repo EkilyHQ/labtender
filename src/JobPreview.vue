@@ -11,6 +11,9 @@ import {
 import {
   ArrowDownToLine,
   Pause,
+  Play,
+  StepBack,
+  StepForward,
   ZoomIn,
   ZoomOut,
   RotateCcw,
@@ -104,6 +107,35 @@ const materials = computed(() =>
 let frame = 0,
   worker: Worker | undefined;
 let plot: Plot | undefined;
+const segment = ref(0);
+const segmentCount = computed(() => {
+  if (!total.value || !plot) return 0;
+  return (plot.layers[current.value] - plot.layers[current.value - 1]) / 6;
+});
+const playing = ref(false);
+let timer: number | undefined;
+function stopPlayback() {
+  window.clearInterval(timer);
+  playing.value = false;
+}
+function seek(n: number) {
+  stopPlayback();
+  segment.value = Math.max(0, Math.min(n, segmentCount.value));
+}
+watch([current, total, single], () => seek(segmentCount.value));
+function togglePlayback() {
+  if (playing.value) return stopPlayback();
+  const count = segmentCount.value;
+  if (!count) return;
+  if (segment.value === count) segment.value = 0;
+  playing.value = true;
+  // Preview cadence is independent of printer speed. Limit redraws on large plates.
+  timer = window.setInterval(() => {
+    if (!canvas.value?.clientWidth || document.hidden) return stopPlayback();
+    segment.value = Math.min(count, segment.value + Math.ceil(count / 240));
+    if (segment.value === count) stopPlayback();
+  }, 40);
+}
 let renderer: ReturnType<typeof extrusionRenderer>;
 let passes: ReturnType<typeof colorRuns> = [];
 const track = shallowRef<ReturnType<typeof layerTrack>>();
@@ -289,7 +321,16 @@ function draw() {
     view.value,
     board.value,
   );
-  renderPaths(el, plot, f, current.value, single.value, passes, renderer);
+  renderPaths(
+    el,
+    plot,
+    f,
+    current.value,
+    single.value,
+    passes,
+    renderer,
+    single.value ? segment.value : undefined,
+  );
   lastSize = sizeKey(el);
   el.dataset.ready = "true";
   rendered.value = true;
@@ -342,7 +383,7 @@ function escape(e: KeyboardEvent) {
     large.value = false;
   }
 }
-watch([view, current, single, large], schedule, {
+watch([view, current, single, large, segment], schedule, {
   deep: true,
   flush: "post",
 });
@@ -361,11 +402,13 @@ onMounted(() => {
   window.addEventListener("keydown", escape, true);
 });
 onDeactivated(() => {
+  stopPlayback();
   hideTip();
   pointers.clear();
   large.value = false;
 });
 onBeforeUnmount(() => {
+  stopPlayback();
   window.removeEventListener("pointerup", hideTip, true);
   window.removeEventListener("pointercancel", hideTip, true);
   window.removeEventListener("blur", hideTip);
@@ -550,6 +593,51 @@ onBeforeUnmount(() => {
         </button>
         <label><input type="checkbox" v-model="single" />单层</label>
       </div>
+      <div v-if="single && total" class="walk">
+        <template v-if="segmentCount">
+          <button
+            type="button"
+            :aria-label="playing ? '暂停走线' : '播放走线'"
+            @click="togglePlayback"
+          >
+            <component :is="playing ? Pause : Play" fill="currentColor" />
+          </button>
+          <span>层内走线</span>
+          <button
+            type="button"
+            aria-label="上一段"
+            :disabled="!segment"
+            @click="seek(segment - 1)"
+          >
+            <StepBack />
+          </button>
+          <input
+            type="range"
+            aria-label="层内走线"
+            :aria-valuetext="segment + ' / ' + segmentCount + ' 段'"
+            min="0"
+            :max="segmentCount"
+            :value="segment"
+            @pointerdown="stopPlayback"
+            @input="seek(($event.target as HTMLInputElement).valueAsNumber)"
+          />
+          <button
+            type="button"
+            aria-label="下一段"
+            :disabled="segment === segmentCount"
+            @click="seek(segment + 1)"
+          >
+            <StepForward />
+          </button>
+          <span class="step-count"
+            ><span :style="{ width: String(segmentCount).length + 'ch' }">{{
+              segment
+            }}</span>
+            / {{ segmentCount }} 段</span
+          >
+        </template>
+        <span v-else>本层没有挤出走线</span>
+      </div>
     </div>
     <div class="meta" v-if="info && !hideMeta">
       <b v-if="!archived">{{ info.filename }}</b>
@@ -718,6 +806,80 @@ canvas:active {
 }
 .layers {
   border-bottom: 1px solid var(--line);
+}
+.walk {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  color: var(--sub);
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+.walk button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--accent);
+}
+.walk button:first-child {
+  background: var(--accent);
+  color: white;
+}
+.walk button:disabled {
+  opacity: 0.35;
+}
+.walk svg {
+  width: 15px;
+  height: 15px;
+}
+.walk input {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  height: 26px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.step-count {
+  font-variant-numeric: tabular-nums;
+}
+.step-count span {
+  display: inline-block;
+  text-align: right;
+}
+@container (max-width:420px) {
+  .walk {
+    padding: 6px;
+    gap: 2px;
+    font-size: 12px;
+    display: grid;
+    grid-template-columns: auto auto 1fr auto;
+  }
+  .walk button:first-child {
+    grid-row: 2;
+    grid-column: 1;
+  }
+  .walk > span:first-of-type {
+    grid-row: 1;
+    grid-column: 1/4;
+  }
+  .step-count {
+    grid-row: 1;
+    grid-column: 1/5;
+    text-align: right;
+    justify-self: end;
+  }
+  .walk button,
+  .walk input {
+    grid-row: 2;
+  }
+  .walk input {
+    width: 100%;
+  }
 }
 .layer-count {
   white-space: nowrap;

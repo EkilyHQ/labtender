@@ -264,3 +264,93 @@ class PackagedDashboard(TestCase):
             finally:
                 child.terminate()
                 child.wait(timeout=20)
+
+
+class RetentionTests(TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.multiple(
+            host, BASE=root, RELEASES=root / "releases", DATA=root / "config",
+            UNIT=root / "labtender.service", PRIOR=root / "previous-version",
+        ))
+        self.enterContext(mock.patch.object(host, "system"))
+        self.enterContext(mock.patch.object(host, "allow_switch"))
+        self.enterContext(mock.patch.object(host, "prepare"))
+        self.ready = self.enterContext(mock.patch.object(host, "ready"))
+        self.enterContext(mock.patch.object(host, "check_host", return_value="1.0.1"))
+        self.enterContext(mock.patch.object(host, "installed", side_effect=["1.0.1", "1.0.2"]))
+        host.UNIT.write_bytes(host.unit_bytes("1.0.1"))
+        host.DATA.mkdir()
+        self.config = host.DATA / "config.json"
+        self.config.write_text('{"old":true}')
+        self.old = host.snapshot()
+        self.config.write_text('{"new":true}')
+        for version in ["1.0.0", "1.0.1", "1.0.2"]:
+            dest = host.RELEASES / version
+            files = {}
+            for name in ("serve.py", "app.py", "requirements.txt", "deploy/host.py", "deploy/verify.py",
+                         "deploy/labtender.service", "dist/index.html", "dist/assets/labtender-mcp.zip",
+                         "venv/bin/python"):
+                (dest / name).parent.mkdir(parents=True, exist_ok=True)
+                (dest / name).write_bytes(b"x")
+                files[name] = hashlib.sha256(b"x").hexdigest()
+            (dest / "RELEASE.json").write_text(json.dumps(dict(version=version, files=files, commit="a"*40)))
+        self.args = SimpleNamespace(action="upgrade", wheelhouse=None, scheduled=None)
+
+    def run_upgrade(self):
+        host.deploy(self.args, {"version": "1.0.2"})
+
+    def test_scheduled_retains_exact_snapshot_and_skips_links_and_unknowns(self):
+        self.args.scheduled = "test"
+        (host.RELEASES / "0.0.1").symlink_to(host.DATA)
+        (host.RELEASES / "0.0.2").mkdir()
+        (self.old.parent / "notes").mkdir()
+        (self.old.parent / "20200101-000000-aaaaaaaa").symlink_to(host.DATA)
+        self.run_upgrade()
+        self.assertFalse((host.RELEASES / "1.0.0").exists())
+        self.assertFalse(self.old.exists())
+        self.assertCountEqual([p.name for p in host.RELEASES.iterdir()], ["0.0.1","0.0.2","1.0.1","1.0.2"])
+        copies = [p for p in self.old.parent.iterdir() if (p / "data").is_dir()]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual((copies[0] / "data/config.json").read_text(), '{"new":true}')
+        self.assertTrue((self.old.parent / "notes").exists())
+        self.assertTrue((self.old.parent / "20200101-000000-aaaaaaaa").is_symlink())
+        self.assertEqual(host.PRIOR.read_text(), "1.0.1")
+
+    def test_failed_health_never_prunes(self):
+        self.ready.side_effect = [None, ValueError("failed"), None]
+        with self.assertRaises(ValueError):
+            self.run_upgrade()
+        self.assertTrue(self.old.is_dir())
+        self.assertTrue((host.RELEASES / "1.0.0").exists())
+
+    def test_cleanup_error_does_not_undo_activation(self):
+        with mock.patch.object(host.shutil, "rmtree", side_effect=PermissionError) as remove:
+            self.run_upgrade()
+            self.assertEqual(remove.call_count, 2)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes("1.0.2"))
+        self.assertTrue(self.old.exists())
+
+    def test_damaged_rollback_keeps_all_copies(self):
+        (host.RELEASES / "1.0.1/app.py").write_bytes(b"changed")
+        self.run_upgrade()
+        self.assertTrue(self.old.exists())
+        self.assertTrue((host.RELEASES / "1.0.0").exists())
+
+    def test_successive_manual_upgrades_keep_one_snapshot(self):
+        self.run_upgrade()
+        self.config.write_text('{"next":true}')
+        dest = host.RELEASES / "1.0.3"
+        host.shutil.copytree(host.RELEASES / "1.0.2", dest)
+        marker = dest / "RELEASE.json"
+        marker.write_text(marker.read_text().replace("1.0.2", "1.0.3"))
+        with mock.patch.object(host, "check_host", return_value="1.0.2"), \
+             mock.patch.object(host, "installed", side_effect=["1.0.2", "1.0.3"]):
+            host.deploy(self.args, {"version": "1.0.3"})
+        self.assertCountEqual([p.name for p in host.RELEASES.iterdir()], ["1.0.2", "1.0.3"])
+        saved, = self.old.parent.iterdir()
+        self.assertEqual((saved / "data/config.json").read_text(), '{"next":true}')
+        self.assertEqual(host.PRIOR.read_text(), "1.0.2")

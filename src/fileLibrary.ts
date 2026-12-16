@@ -102,6 +102,7 @@ export type PrintFile = {
   size: number;
   uses: FileUse[];
   cachedOriginal?: boolean;
+  project?: boolean;
   durable?: boolean;
   mesh?: Record<number, boolean>;
   meshPending?: boolean;
@@ -216,7 +217,9 @@ export const filters = [
 export const filename = (u: FileUse) => u.original || u.filename;
 export const label = (u: FileUse) =>
   u.kind === "cached"
-    ? "本机缓存"
+    ? u.source === "web" && u.device === "project"
+      ? "网页上传"
+      : "本机缓存"
     : u.source === "mcp"
       ? "MCP 上传"
       : u.source === "web"

@@ -8,6 +8,8 @@ import {
   onBeforeUnmount,
 } from "vue";
 import {
+  Pin,
+  PinOff,
   ChevronDown,
   ChevronRight,
   ArrowLeft,
@@ -85,6 +87,7 @@ const draft = ref<{
   sha256: string;
   plate: number;
   sliced?: SlicedFile;
+  projectName?: string;
 }>();
 const target = computed(() =>
   props.devices.find((d) => d.id === draft.value?.device),
@@ -418,15 +421,46 @@ const filtered = computed(() => {
 const total = computed(() =>
   bytes(filtered.value.reduce((n, item) => n + item.file.size, 0)),
 );
-const entries = computed(() => [
-  ...children.value,
-  ...filtered.value.map((r) => ({
-    key: r.file.sha256,
-    name: r.alias || filename(r.use),
-    plate: r.plate,
-    size: r.file.size,
-  })),
-]);
+const pins = computed(
+  () => new Set(trash.value ? [] : organization.value?.pins),
+);
+const groups = computed(() => {
+  const pinned = {
+    pinned: true,
+    dirs: [] as typeof children.value,
+    files: [] as typeof filtered.value,
+  };
+  const regular = {
+    pinned: false,
+    dirs: [] as typeof children.value,
+    files: [] as typeof filtered.value,
+  };
+  const group = (key: string) => (pins.value.has(key) ? pinned : regular);
+  for (const dir of children.value) group(dir.key).dirs.push(dir);
+  for (const row of filtered.value) group(row.file.sha256).files.push(row);
+  return [pinned, regular].filter((g) => g.dirs.length || g.files.length);
+});
+const shown = computed(() => {
+  let remaining = limit.value;
+  return groups.value
+    .map((g) => {
+      const files = g.files.slice(0, remaining);
+      remaining -= files.length;
+      return { ...g, files };
+    })
+    .filter((g) => g.files.length || g.dirs.length);
+});
+const entries = computed(() =>
+  groups.value.flatMap((g) => [
+    ...g.dirs,
+    ...g.files.map((r) => ({
+      key: r.file.sha256,
+      name: r.alias || filename(r.use),
+      plate: r.plate,
+      size: r.file.size,
+    })),
+  ]),
+);
 const {
   editor,
   selection,
@@ -456,6 +490,7 @@ const {
   feedback,
   controller.signal,
 );
+const unpin = computed(() => chosen.value.every((e) => pins.value.has(e.key)));
 const single = computed(() =>
   chosen.value.length === 1 ? chosen.value[0] : undefined,
 );
@@ -489,8 +524,7 @@ function displayName(use: FileUse) {
   <div class="row title">
     <h1>文件</h1>
     <span v-if="items" class="muted" aria-live="polite"
-      >{{ filtered.length }} {{ trash ? "个 3MF 文件" : "个文件" }} ·
-      {{ total }}</span
+      >{{ filtered.length }} 个文件 · {{ total }}</span
     >
     <CacheSettings v-if="manage" class="push" :stats="cache" @changed="retry" />
     <button
@@ -639,7 +673,7 @@ function displayName(use: FileUse) {
             ></template>
           </nav>
           <div v-else class="aside-note">
-            3MF 保留 30 天，使用中的项目暂不清理
+            模型与切片保留 30 天，使用中的项目暂不清理
           </div>
           <div class="actions">
             <button
@@ -651,7 +685,7 @@ function displayName(use: FileUse) {
               "
               @click="command('empty', [])"
             >
-              清空 3MF
+              清空文件
             </button>
             <button
               v-if="pane === 'studio'"
@@ -707,6 +741,15 @@ function displayName(use: FileUse) {
                 <SquareArrowOutUpRight />打开
               </button>
               <button
+                v-if="chosen.length"
+                :disabled="offline"
+                @click="command(unpin ? 'unpin' : 'pin')"
+              >
+                <PinOff v-if="unpin" /><Pin v-else />{{
+                  unpin ? "取消置顶" : "置顶"
+                }}
+              </button>
+              <button
                 v-if="single"
                 @click="command(single.folder ? 'edit' : 'rename')"
               >
@@ -756,6 +799,16 @@ function displayName(use: FileUse) {
                 <FolderOpen />打开
               </button>
               <button
+                role="menuitem"
+                v-if="chosen.length"
+                :disabled="offline"
+                @click="command(unpin ? 'unpin' : 'pin')"
+              >
+                <PinOff v-if="unpin" /><Pin v-else />{{
+                  unpin ? "取消置顶" : "置顶"
+                }}
+              </button>
+              <button
                 v-if="single"
                 role="menuitem"
                 @click="command(single.folder ? 'edit' : 'rename')"
@@ -787,10 +840,42 @@ function displayName(use: FileUse) {
             </template>
           </div>
         </Teleport>
-        <div class="folder-grid" v-if="children.length" aria-label="子文件夹">
+      </template>
+      <div v-if="!items && busy" role="status" class="empty">
+        <LoaderCircle class="spin" />正在读取文件…
+      </div>
+      <div
+        v-else-if="items && !filtered.length && !children.length"
+        role="status"
+        class="empty"
+      >
+        <FolderOpen aria-hidden="true" /><template v-if="mesh && detecting"
+          >正在检测模型网格…</template
+        ><template v-else-if="filter || device || query || mesh || source"
+          >没有符合条件的文件<button @click="reset">清除筛选</button></template
+        ><template v-else-if="trash">回收站中没有模型或切片</template>
+        <template v-else-if="location > 0"
+          >此文件夹中还没有文件
+          <button @click="enter(0)">返回工作室文件</button></template
+        >
+        <template v-else
+          >暂无文件<span
+            >保存的模型、归档文件和排队中的切片会显示在这里</span
+          ></template
+        >
+      </div>
+      <div
+        v-for="group in shown"
+        :key="String(group.pinned)"
+        :class="{
+          'pin-group': group.pinned,
+          mixed: group.files.length && group.dirs.length,
+        }"
+      >
+        <div class="folder-grid" v-if="group.dirs.length" aria-label="子文件夹">
           <div
             class="folder-tile"
-            v-for="item in children"
+            v-for="item in group.dirs"
             :key="item.key"
             :class="{
               chosen: selection?.includes(item.key),
@@ -811,7 +896,12 @@ function displayName(use: FileUse) {
               @dblclick="dbl(item.key)"
             >
               <Folder /><span
-                ><b>{{ item.name }}</b
+                ><b
+                  ><Pin
+                    v-if="group.pinned"
+                    class="pin-icon"
+                    aria-label="已置顶"
+                  />{{ item.name }}</b
                 ><small v-if="all">{{
                   folderNames.get(item.folder.parent) || "工作室文件"
                 }}</small>
@@ -839,198 +929,189 @@ function displayName(use: FileUse) {
             </button>
           </div>
         </div>
-      </template>
-      <div v-if="!items && busy" role="status" class="empty">
-        <LoaderCircle class="spin" />正在读取文件…
-      </div>
-      <div
-        v-else-if="items && !filtered.length && !children.length"
-        role="status"
-        class="empty"
-      >
-        <FolderOpen aria-hidden="true" /><template v-if="mesh && detecting"
-          >正在检测模型网格…</template
-        ><template v-else-if="filter || device || query || mesh || source"
-          >没有符合条件的文件<button @click="reset">清除筛选</button></template
-        ><template v-else-if="trash">回收站中没有 3MF 文件</template>
-        <template v-else-if="location > 0"
-          >此文件夹中还没有文件
-          <button @click="enter(0)">返回工作室文件</button></template
-        >
-        <template v-else
-          >暂无文件<span
-            >已归档的 3MF 和排队中的切片会显示在这里</span
-          ></template
-        >
-      </div>
-      <div
-        v-else-if="filtered.length"
-        class="file-grid"
-        role="list"
-        aria-label="打印文件"
-      >
         <div
-          v-for="{
-            file,
-            use,
-            base,
-            queued,
-            mcp,
-            slice,
-            spec,
-            colors,
-            plate,
-            alias,
-            stamp,
-            path,
-          } in filtered.slice(0, limit)"
-          :key="file.sha256"
-          role="listitem"
+          v-if="group.files.length"
+          class="file-grid"
+          role="list"
+          aria-label="打印文件"
         >
-          <button
-            class="file"
-            :title="alias || filename(use)"
-            :draggable="manage && !!organization && !trash"
-            @dragstart="startDrag(file.sha256, $event)"
-            @dragend="endDrag"
-            @contextmenu="context(file.sha256, $event)"
-            :aria-haspopup="selection ? undefined : 'dialog'"
-            :aria-pressed="selection?.includes(file.sha256)"
-            :disabled="
-              !!selection &&
-              selection.length >= 512 &&
-              !selection.includes(file.sha256)
-            "
-            @click="clicked(file.sha256, $event)"
-            @dblclick="dbl(file.sha256)"
+          <div
+            v-for="{
+              file,
+              use,
+              base,
+              queued,
+              mcp,
+              slice,
+              spec,
+              colors,
+              plate,
+              alias,
+              stamp,
+              path,
+            } in group.files"
+            :key="file.sha256"
+            role="listitem"
           >
-            <span class="picture">
-              <img
-                v-if="base && !unavailable.has(base)"
-                :key="base"
-                :draggable="false"
-                loading="lazy"
-                decoding="async"
-                alt=""
-                :src="base + '/cover'"
-                @error="unavailable.add(base)"
-              />
-              <FileBox v-else aria-hidden="true" />
-              <span
-                class="mesh-state"
-                :class="{ positive: file.mesh?.[plate] === true }"
-              >
-                <LoaderCircle
-                  v-if="file.mesh?.[plate] == null && file.meshPending"
-                  class="spin"
-                  aria-hidden="true"
-                />
-                <Box v-else aria-hidden="true" />{{ meshLabel(file, plate) }}
-              </span>
-              <span
-                class="markers"
-                v-if="selection && (multi || selection.includes(file.sha256))"
-              >
-                <span class="check" aria-hidden="true"
-                  ><Check v-if="selection.includes(file.sha256)"
-                /></span>
-              </span>
-              <span v-else class="markers">
-                <span v-if="queued" class="queued"
-                  ><ListOrdered aria-hidden="true" />排队中</span
-                >
-                <span v-if="!base" class="staged"
-                  ><Clock3 aria-hidden="true" />暂存中</span
-                >
-                <span v-if="mcp" class="mcp">MCP</span>
-              </span>
-            </span>
-            <span class="caption">
-              <b>{{ alias || displayName(use) }}</b>
-              <span v-if="!grid" class="mesh-row">{{
-                meshLabel(file, plate)
-              }}</span>
-              <span v-if="!grid" class="origin moment">{{
-                stamp && stamp > 1
-                  ? new Date(stamp * 1000).toLocaleString("zh-CN", {
-                      month: "2-digit",
-                      day: "2-digit",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })
-                  : "—"
-              }}</span>
-              <span class="origin" v-if="use.device.startsWith('@')">
-                {{ use.printer.split(" · ").at(-1) }} ·
-                {{
-                  file.durable
-                    ? "恢复副本"
-                    : file.cachedOriginal
-                      ? "原件已缓存"
-                      : use.kind === "cached"
-                        ? file.cachedParts?.[plate]?.includes("paths")
-                          ? "仅预览"
-                          : "仅缩略图"
-                        : "共享"
-                }}
-              </span>
-              <span v-if="path && all" class="file-path" :title="path"
-                ><Folder aria-hidden="true" />{{ path }}</span
-              >
-              <span class="info">
-                <span
-                  :title="
-                    slice?.model ? '切片机型 · ' + slice.model : use.printer
+            <button
+              class="file"
+              :title="alias || filename(use)"
+              :draggable="manage && !!organization && !trash"
+              @dragstart="startDrag(file.sha256, $event)"
+              @dragend="endDrag"
+              @contextmenu="context(file.sha256, $event)"
+              :aria-haspopup="selection ? undefined : 'dialog'"
+              :aria-pressed="selection?.includes(file.sha256)"
+              :disabled="
+                !!selection &&
+                selection.length >= 512 &&
+                !selection.includes(file.sha256)
+              "
+              @click="clicked(file.sha256, $event)"
+              @dblclick="dbl(file.sha256)"
+            >
+              <span class="picture">
+                <img
+                  v-if="
+                    base &&
+                    !(file.project && /\.stl$/i.test(use.filename)) &&
+                    !unavailable.has(base)
                   "
-                  >{{ slice?.model || use.printer }}</span
-                >
-                <span>{{ bytes(file.size) }}</span>
-              </span>
-              <span v-if="spec" class="nozzle" :title="'切片喷嘴 · ' + spec">{{
-                spec
-              }}</span>
-              <span
-                v-if="
-                  slice &&
-                  (slice.seconds || slice.grams != null || colors.length)
-                "
-                class="estimates"
-                :title="'第 ' + plate + ' 盘 · 切片预估'"
-              >
-                <span v-if="slice.seconds" class="time"
-                  ><Clock3 aria-hidden="true" />{{
-                    compactTime(slice.seconds)
-                  }}</span
-                >
-                <span v-if="slice.grams != null">{{ slice.grams }} g</span>
+                  :key="base"
+                  :draggable="false"
+                  loading="lazy"
+                  decoding="async"
+                  alt=""
+                  :src="base + '/cover'"
+                  @error="unavailable.add(base)"
+                />
+                <FileBox v-else aria-hidden="true" />
                 <span
-                  v-if="colors.length"
-                  class="swatches"
-                  role="list"
-                  aria-label="切片耗材"
+                  class="mesh-state"
+                  :class="{ positive: file.mesh?.[plate] === true }"
                 >
-                  <span
-                    v-for="(f, i) of colors.slice(0, 4)"
-                    :key="i"
-                    role="listitem"
-                    class="swatch"
-                    :class="{ unknown: !f.color }"
-                    :style="{
-                      backgroundColor: f.color ? '#' + f.color : undefined,
-                    }"
-                    :aria-label="materialTitle(f)"
-                    :title="materialTitle(f)"
-                  ></span>
-                  <span
-                    v-if="colors.length > 4"
-                    class="extra"
-                    :title="colors.slice(4).map(materialTitle).join('，')"
-                    >+{{ colors.length - 4 }}</span
+                  <LoaderCircle
+                    v-if="file.mesh?.[plate] == null && file.meshPending"
+                    class="spin"
+                    aria-hidden="true"
+                  />
+                  <Box v-else aria-hidden="true" />{{ meshLabel(file, plate) }}
+                </span>
+                <span
+                  class="markers"
+                  v-if="selection && (multi || selection.includes(file.sha256))"
+                >
+                  <span class="check" aria-hidden="true"
+                    ><Check v-if="selection.includes(file.sha256)"
+                  /></span>
+                </span>
+                <span v-else class="markers">
+                  <span v-if="queued" class="queued"
+                    ><ListOrdered aria-hidden="true" />排队中</span
                   >
+                  <span v-if="!base" class="staged"
+                    ><Clock3 aria-hidden="true" />暂存中</span
+                  >
+                  <span v-if="file.project" class="queued">未切片</span
+                  ><span v-if="mcp" class="mcp">MCP</span>
                 </span>
               </span>
-            </span>
-          </button>
+              <span class="caption">
+                <b
+                  ><Pin
+                    v-if="group.pinned"
+                    class="pin-icon"
+                    aria-label="已置顶"
+                  />{{ alias || displayName(use) }}</b
+                >
+                <span v-if="!grid" class="mesh-row">{{
+                  meshLabel(file, plate)
+                }}</span>
+                <span v-if="!grid" class="origin moment">{{
+                  stamp && stamp > 1
+                    ? new Date(stamp * 1000).toLocaleString("zh-CN", {
+                        month: "2-digit",
+                        day: "2-digit",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : "—"
+                }}</span>
+                <span class="origin" v-if="use.device.startsWith('@')">
+                  {{ use.printer.split(" · ").at(-1) }} ·
+                  {{
+                    file.durable
+                      ? "恢复副本"
+                      : file.cachedOriginal
+                        ? "原件已缓存"
+                        : use.kind === "cached"
+                          ? file.cachedParts?.[plate]?.includes("paths")
+                            ? "仅预览"
+                            : "仅缩略图"
+                          : "共享"
+                  }}
+                </span>
+                <span v-if="path && all" class="file-path" :title="path"
+                  ><Folder aria-hidden="true" />{{ path }}</span
+                >
+                <span class="info">
+                  <span
+                    :title="
+                      slice?.model ? '切片机型 · ' + slice.model : use.printer
+                    "
+                    >{{ slice?.model || use.printer }}</span
+                  >
+                  <span>{{ bytes(file.size) }}</span>
+                </span>
+                <span
+                  v-if="spec"
+                  class="nozzle"
+                  :title="'切片喷嘴 · ' + spec"
+                  >{{ spec }}</span
+                >
+                <span
+                  v-if="
+                    slice &&
+                    (slice.seconds || slice.grams != null || colors.length)
+                  "
+                  class="estimates"
+                  :title="'第 ' + plate + ' 盘 · 切片预估'"
+                >
+                  <span v-if="slice.seconds" class="time"
+                    ><Clock3 aria-hidden="true" />{{
+                      compactTime(slice.seconds)
+                    }}</span
+                  >
+                  <span v-if="slice.grams != null">{{ slice.grams }} g</span>
+                  <span
+                    v-if="colors.length"
+                    class="swatches"
+                    role="list"
+                    aria-label="切片耗材"
+                  >
+                    <span
+                      v-for="(f, i) of colors.slice(0, 4)"
+                      :key="i"
+                      role="listitem"
+                      class="swatch"
+                      :class="{ unknown: !f.color }"
+                      :style="{
+                        backgroundColor: f.color ? '#' + f.color : undefined,
+                      }"
+                      :aria-label="materialTitle(f)"
+                      :title="materialTitle(f)"
+                    ></span>
+                    <span
+                      v-if="colors.length > 4"
+                      class="extra"
+                      :title="colors.slice(4).map(materialTitle).join('，')"
+                      >+{{ colors.length - 4 }}</span
+                    >
+                  </span>
+                </span>
+              </span>
+            </button>
+          </div>
         </div>
       </div>
       <button
@@ -1067,7 +1148,15 @@ function displayName(use: FileUse) {
             })
         "
         @create="
-          (device, plate) => (draft = { device, plate, sha256: detail!.sha256 })
+          (device, plate) =>
+            (draft = {
+              device,
+              plate,
+              sha256: detail!.sha256,
+              projectName: detail!.project
+                ? detail!.uses[0].filename
+                : undefined,
+            })
         "
         :manage="manage"
         :query="query"
@@ -1813,7 +1902,41 @@ select {
   color: var(--accent);
   padding: 0 10px;
 }
+.pin-icon {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  fill: var(--accent-soft);
+  margin-right: 5px;
+  vertical-align: -1px;
+  transform: rotate(30deg);
+}
+.pin-group {
+  margin-bottom: 16px;
+}
+.rows .pin-group {
+  margin-bottom: 5px;
+}
+.pin-group .folder-grid:last-child {
+  margin-bottom: 0;
+}
+@container files (min-width: 486px) {
+  .library:not(.rows) .pin-group.mixed {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+    gap: clamp(12px, 1.6cqi, 20px);
+  }
+  .library:not(.rows) .pin-group.mixed :is(.file-grid, .folder-grid) {
+    display: contents;
+  }
+  .library:not(.rows) .pin-group.mixed .folder-open {
+    align-self: stretch;
+  }
+}
 .file-menu {
+  max-height: calc(100dvh - 12px);
+  overflow-y: auto;
   width: 181px;
   padding: 6px;
 }

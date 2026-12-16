@@ -8,6 +8,7 @@ export type Organization = {
   referenceError?: boolean;
   deferred?: number;
   cleanup?: { deleted: number; skipped: number; protected: References };
+  pins?: string[];
   revision: number;
   folders: Folder[];
   placements: Record<string, number>;
@@ -20,6 +21,8 @@ export type Pane = "studio" | "trash";
 export type EditMode =
   | "create"
   | "edit"
+  | "pin"
+  | "unpin"
   | "rename"
   | "move"
   | "remove"

@@ -168,6 +168,47 @@ def snapshot():
     shutil.copytree(DATA, dest / "data", symlinks=True)
     shutil.copyfile(UNIT, dest / UNIT.name)
     print("Private backup:", dest)
+    return dest
+
+
+def prune_upgrade(active, previous, saved):
+    """Run under .deploy.lock, outside the activation/rollback transaction."""
+    backups = BASE / "backups"
+    if (not shutil.rmtree.avoids_symlink_attacks or installed() != active
+            or PRIOR.read_text().strip() != previous
+            or RELEASES.resolve() != RELEASES or backups.resolve() != backups
+            or saved.parent != backups or saved.is_symlink()
+            or not (saved / "data/config.json").is_file()
+            or (saved / UNIT.name).read_bytes() != unit_bytes(previous)):
+        raise ValueError("Cannot verify retained deployment")
+    if previous != "manual":
+        prior = RELEASES / previous
+        if (prior.is_symlink() or not (prior / "venv/bin/python").is_file()
+                or manifest(prior)["version"] != previous):
+            raise ValueError("Rollback version not intact")
+
+    for parent in (RELEASES, backups):
+        for path in parent.iterdir():
+            if path.is_symlink() or not path.is_dir() or path.is_mount():
+                continue
+            try:
+                if parent == RELEASES:
+                    if path.name in (active, previous) or not VERSION.fullmatch(path.name):
+                        continue
+                    marker = path / "RELEASE.json"
+                    if (marker.is_symlink() or not marker.is_file()
+                            or json.loads(marker.read_bytes())["version"] != path.name
+                            or not (path / "deploy/host.py").is_file()):
+                        continue
+                elif (path == saved or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-z0-9_]{8}", path.name)
+                      or {child.name for child in path.iterdir()} != {"data", UNIT.name}
+                      or (path / "data").is_symlink() or not (path / "data").is_dir()
+                      or (path / UNIT.name).is_symlink() or not (path / UNIT.name).is_file()):
+                    continue
+                shutil.rmtree(path)
+                print("Removed old deployment:", path.name)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print("Cleanup skipped:", path.name, exc, file=sys.stderr)
 
 
 def allow_switch(target, lease):
@@ -190,7 +231,7 @@ def switch(old, new, *, rollback=False, scheduled=None):
             allow_switch(new, scheduled)
         system("stop", UNIT.name)
         try:
-            snapshot()
+            saved = snapshot()
         except BaseException:
             # No unit changes yet. Even a full disk must not prevent restart.
             system("start", UNIT.name)
@@ -217,6 +258,7 @@ def switch(old, new, *, rollback=False, scheduled=None):
             system("start", UNIT.name)
             ready(old)
         raise
+    return saved if old else None
 
 
 def check_host():
@@ -299,9 +341,15 @@ def deploy(args, release):
             DATA.mkdir(mode=0o700, parents=True)
             atomic(DATA / "config.json", json.dumps(config, indent=2).encode())
             atomic(pending, version.encode())
-    switch(current, version, rollback=args.action == "rollback", scheduled=getattr(args, "scheduled", None))
+    saved = switch(current, version, rollback=args.action == "rollback", scheduled=getattr(args, "scheduled", None))
     pending.unlink(missing_ok=True)
     print("Active:", version)
+    if args.action == "upgrade" and saved:
+        try:
+            prune_upgrade(version, current, saved)
+        except Exception as exc:
+            # The new service is already healthy. Never roll it back for cleanup.
+            print("Upgrade succeeded, cleanup incomplete:", exc, file=sys.stderr)
 
 
 def main():

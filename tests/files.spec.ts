@@ -1284,3 +1284,106 @@ test("上传来源与队列、设备和目录筛选匹配同一条使用记录",
   await expect(source).toHaveValue("");
   await expect(tiles).toHaveCount(2);
 });
+
+test("stored project opens for slicing without staging a print", async ({
+  page,
+}) => {
+  const sha = "d".repeat(64);
+  const uploaded: PrintFile = {
+    sha256: sha,
+    size: 100,
+    project: true,
+    cachedOriginal: true,
+    mesh: { 1: true },
+    uses: [
+      {
+        kind: "cached",
+        filename: "把手.3mf",
+        device: "project",
+        printer: "Bambu Lab A1",
+        plate: 1,
+        at: 1760000000,
+        source: "web",
+      },
+    ],
+  };
+  const calls = await openFiles(page, { items: [uploaded] });
+  await page.route("**/manage/slicing", (r) => r.fulfill({ json: [] }));
+  await page.route("**/manage/files/library/*/1/download", (r) =>
+    r.fulfill({ contentType: "application/octet-stream", body: "model" }),
+  );
+  await page.locator(".file-grid .file").dblclick();
+  await expect(page.getByRole("button", { name: "新建任务" })).toHaveCount(0);
+  await page.getByRole("button", { name: "工作室切片" }).click();
+  await expect(page.getByText("已保存到文件库")).toBeVisible();
+  await expect(page.getByText(/没有可为/)).toBeVisible();
+  expect(calls.filter((s) => s.startsWith("POST"))).toEqual([]);
+});
+
+test("studio pins precede ordinary folders and files in both views", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  const organization: Organization = {
+    revision: 0,
+    folders: [
+      { id: 1, parent: 0, name: "01 归档" },
+      { id: 2, parent: 0, name: "02 常用模型" },
+    ],
+    placements: {},
+  };
+  await openFiles(page, { organization });
+  const shot = async (mode: string) => {
+    if (process.env.PIN_SHOT)
+      await page.screenshot({
+        animations: "disabled",
+        path: "artifacts/local-qa/pins/" + process.env.PIN_SHOT + mode + ".png",
+      });
+  };
+  const list = page.getByLabel("列表视图");
+  await expect(page.locator(".folder-open")).toHaveCount(2);
+  await page.route("**/manage/files/folders", (r) => {
+    const data = r.request().postDataJSON();
+    expect(data.revision).toBe(organization.revision++);
+    const keys = [
+      ...data.files,
+      ...data.folders.map((n: number) => "folder-" + n),
+    ];
+    const pins = new Set(organization.pins);
+    for (const k of keys)
+      if (data.action === "pin") pins.add(k);
+      else pins.delete(k);
+    organization.pins = [...pins];
+    return r.fulfill({ json: organization });
+  });
+  await page.locator(".file-grid .file").nth(1).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "置顶", exact: true }).click();
+  await expect(page.locator(".file-grid .pin-icon")).toHaveCount(1);
+  await page.locator(".folder-open").last().click();
+  await page
+    .locator(".selected-items")
+    .getByText("置顶", { exact: true })
+    .click();
+  await expect(page.locator(".pin-icon")).toHaveCount(2);
+  await page.reload();
+  await expect(page.locator(".pin-icon")).toHaveCount(2);
+  for (const mode of ["grid", "list"]) {
+    if (mode === "list") await list.click();
+    await expect(page.locator(".folder-open").first()).toContainText(
+      "02 常用模型",
+    );
+    await expect(
+      page.locator(".file-grid .file").first().locator(".pin-icon"),
+    ).toHaveCount(1);
+    expect(
+      await page
+        .locator(".folder-open,.file-grid .file")
+        .evaluateAll((els) => els.map((el) => !!el.querySelector(".pin-icon"))),
+    ).toEqual([true, true, false, false, false]);
+    await page.mouse.move(0, 0);
+    await shot(mode);
+  }
+  await page.locator(".folder-open").first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "取消置顶" }).click();
+  await expect(page.locator(".pin-icon")).toHaveCount(1);
+});

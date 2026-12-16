@@ -1,4 +1,5 @@
 """Virtual folders and reference-checked local 3MF retention."""
+import hashlib
 import json
 from collections import Counter
 import re
@@ -12,12 +13,77 @@ MAX_FOLDERS = 256
 MAX_DEPTH = 12
 
 
+def _paths(folders):
+    # Folder IDs are host-local. Share only a digest of the absolute virtual path.
+    paths = {}
+    for fid in folders:
+        names = []
+        current = fid
+        while current:
+            if current not in folders or len(names) >= MAX_DEPTH:
+                raise ValueError("Invalid folder tree")
+            names.append(folders[current]["name"])
+            current = folders[current]["parent"]
+        paths[fid] = "d:" + hashlib.sha256(json.dumps(names[::-1]).encode()).hexdigest()
+    return paths
+
+
+def pin_catalog(history):
+    with history.lock:
+        return list(map(list, history.connection().execute("SELECT key,stamp,pinned FROM studio_pins")))
+
+
+def _merge(db, rows):
+    before = db.total_changes
+    db.executemany("""INSERT INTO studio_pins VALUES(?,?,?)
+        ON CONFLICT(key) DO UPDATE SET stamp=excluded.stamp,pinned=excluded.pinned
+        WHERE (excluded.stamp,excluded.pinned) > (studio_pins.stamp,studio_pins.pinned)""", rows)
+    return db.total_changes != before
+
+
+def merge_pins(history, rows):
+    # Keep unpins as tombstones so an offline peer cannot restore stale pins.
+    limit = time.time_ns() // 1000 + 300_000_000
+    if not isinstance(rows, list) or not rows or len(rows) > 65536 or not all(
+            isinstance(r, list) and len(r) == 3 and isinstance(r[0], str)
+            and re.fullmatch(r"(?:d:)?[0-9a-f]{64}", r[0])
+            and type(r[1]) is int and 0 < r[1] <= limit
+            and type(r[2]) is int and r[2] in (0, 1) for r in rows):
+        return
+    with history.lock, history.connection() as db:
+        if _merge(db, rows):
+            db.execute("UPDATE folder_revision SET revision=revision+1 WHERE id=1")
+
+
+def _pin(db, keys, enabled):
+    latest = db.execute("SELECT coalesce(max(stamp),0) FROM studio_pins").fetchone()[0]
+    stamp = max(time.time_ns() // 1000, latest + 1)
+    _merge(db, ((key, stamp, int(enabled)) for key in keys))
+
+
+def _follow_folders(db, previous):
+    current = _paths({r["id"]: r for r in db.execute("SELECT * FROM file_folders")})
+    if current == previous:
+        return
+    pins = {r[0] for r in db.execute("SELECT key FROM studio_pins WHERE pinned=1")}
+    moved = [f for f, path in previous.items() if path in pins and current.get(f) != path]
+    if moved:
+        _pin(db, [previous[f] for f in moved], False)
+        _pin(db, [current[f] for f in moved if f in current], True)
+
+
 def _snapshot(db):
     state = {
         "revision": db.execute("SELECT revision FROM folder_revision WHERE id=1").fetchone()[0],
         "folders": [dict(row) for row in db.execute("SELECT id,parent,name FROM file_folders ORDER BY id")],
         "placements": dict(db.execute("SELECT sha,folder FROM file_placements")),
     }
+    paths = _paths({f["id"]: f for f in state["folders"]})
+    pinned = {r[0] for r in db.execute("SELECT key FROM studio_pins WHERE pinned=1")}
+    pins = sorted(k for k in pinned if not k.startswith("d:"))
+    pins.extend(f"folder-{fid}" for fid, path in paths.items() if path in pinned)
+    if pins:
+        state["pins"] = pins
     names, trash = {}, {}
     for key, name, stamp in db.execute("SELECT sha,name,trashed FROM file_info"):
         if name:
@@ -132,6 +198,10 @@ def _bulk(db, action, data, folders, hidden, parent):
     if files & trashed or any(hidden.intersection(ancestors(f)) for f in
                               [*directories, parent, *(placements.get(s) for s in files)]):
         raise HTTPException(409, "请先从回收站恢复")
+    if action in ("pin", "unpin"):
+        paths = _paths(folders)
+        _pin(db, [*files, *(paths[f] for f in directories)], action == "pin")
+        return
     # A selected parent carries all descendants. Never flatten a selected subtree.
     files = [s for s in files if not directories.intersection(ancestors(placements.get(s)))]
     directories = [f for f in directories if not directories.intersection(ancestors(folders[f]["parent"]))]
@@ -285,6 +355,8 @@ def _purge(history, db, folders, selected=None, cutoff=None):
         db.execute("DELETE FROM recycled_files WHERE sha=?", (sha,))
         db.execute("DELETE FROM file_info WHERE sha=?", (sha,))
         db.execute("DELETE FROM file_placements WHERE sha=?", (sha,))
+        if db.execute("SELECT pinned FROM studio_pins WHERE key=? AND pinned=1", (sha,)).fetchone():
+            _pin(db, [sha], False)
         purged += 1
     for f, root in roots.items():
         if root in targets:
@@ -305,7 +377,9 @@ def expire(history, now=None):
         db.execute("BEGIN IMMEDIATE")
         folders = {r["id"]: dict(r) for r in db.execute("SELECT * FROM file_folders")}
         _validate_tree(folders)
+        previous_paths = _paths(folders)
         result = _purge(history, db, folders, cutoff=cutoff)
+        _follow_folders(db, previous_paths)
         if result["removed"]:
             db.execute("UPDATE folder_revision SET revision=revision+1 WHERE id=1")
         return result
@@ -313,7 +387,7 @@ def expire(history, now=None):
 
 def change(history, data, *, references=False):
     result = None
-    shapes = {"purge": {"files", "folders"}, "empty": set(), "create": {"parent", "name"}, "edit": {"id", "parent", "name"},
+    shapes = {"pin": {"files", "folders"}, "unpin": {"files", "folders"}, "purge": {"files", "folders"}, "empty": set(), "create": {"parent", "name"}, "edit": {"id", "parent", "name"},
               "remove": {"id"}, "move": {"files", "parent"},
               "rename": {"sha", "name"}, "relocate": {"files", "folders", "parent"},
               "trash": {"files", "folders"}, "restore": {"files", "folders"}}
@@ -332,6 +406,7 @@ def change(history, data, *, references=False):
         if (parent and parent not in folders) or ("id" in data and data["id"] not in folders):
             raise HTTPException(404, "文件夹已不存在")
         hidden = {r[0] for r in db.execute("SELECT id FROM hidden_folders")}
+        previous_paths = _paths(folders)
         if action in ("purge", "empty"):
             selected = None
             if action == "purge":
@@ -342,7 +417,7 @@ def change(history, data, *, references=False):
                 selected = set(data["files"] + data["folders"])
             _validate_tree(folders)
             result = _purge(history, db, folders, selected)
-        elif action in ("move", "relocate", "trash", "restore"):
+        elif action in ("move", "relocate", "trash", "restore", "pin", "unpin"):
             before = _roots(db, folders)[0] if action in ("trash", "restore") else {}
             _bulk(db, action, data, folders, hidden, parent)
             if action == "trash":
@@ -377,6 +452,7 @@ def change(history, data, *, references=False):
             _validate_tree(folders)
             db.execute("INSERT OR REPLACE INTO file_folders(id,parent,name) VALUES(?,?,?)",
                        (folder, parent, name))
+        _follow_folders(db, previous_paths)
         if result is None or result["removed"]:
             db.execute("UPDATE folder_revision SET revision=revision+1 WHERE id=1")
         state = _snapshot(db)

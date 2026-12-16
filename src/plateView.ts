@@ -333,37 +333,66 @@ export function renderPaths(
   single: boolean,
   passes: Pass[],
   renderer: ReturnType<typeof extrusionRenderer>,
+  segments?: number,
 ) {
   const { scale, ox, oy, cx, cy, ca, sa, ct, st, w, h, ratio } = f;
   const { points: p, layers } = plot;
   const first = layer && single ? layers[layer - 1] : 0;
-  const last = layer ? layers[layer] : p.length;
+  const last =
+    single && segments !== undefined
+      ? Math.min(layers[layer], first + segments * 6)
+      : layer
+        ? layers[layer]
+        : p.length;
   const width = Math.max(ratio * 0.95, scale * 0.42);
   const ctx = canvas.getContext("2d")!;
   canvas.width = w;
   canvas.height = h;
-  if (renderer?.render(ctx, f, width, first, last, passes)) return;
-  ctx.translate(ox, oy);
-  ctx.lineWidth = width;
-  ctx.lineCap = "round";
-  // Bound each canvas stroke on dense plates.
-  for (const [a, b, tint] of passes) {
-    const start = Math.max(first, a),
-      end = Math.min(last, b);
-    if (start >= end) continue;
-    ctx.strokeStyle = tint;
-    for (let j = start; j < end;) {
-      const stop = Math.min(end, j + 6 * 8192);
-      ctx.beginPath();
-      for (; j < stop; j += 3) {
-        const x = p[j] - cx,
-          y = p[j + 1] - cy;
-        const u = scale * (x * ca - y * sa),
-          v = -scale * ((x * sa + y * ca) * st + p[j + 2] * ct);
-        if (j % 6 === 0) ctx.moveTo(u, v);
-        else ctx.lineTo(u, v);
+  if (!renderer?.render(ctx, f, width, first, last, passes)) {
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    // Bound each canvas stroke on dense plates.
+    for (const [a, b, tint] of passes) {
+      const start = Math.max(first, a),
+        end = Math.min(last, b);
+      if (start >= end) continue;
+      ctx.strokeStyle = tint;
+      for (let j = start; j < end;) {
+        const stop = Math.min(end, j + 6 * 8192);
+        ctx.beginPath();
+        for (; j < stop; j += 3) {
+          const x = p[j] - cx,
+            y = p[j + 1] - cy;
+          const u = scale * (x * ca - y * sa),
+            v = -scale * ((x * sa + y * ca) * st + p[j + 2] * ct);
+          if (j % 6 === 0) ctx.moveTo(u, v);
+          else ctx.lineTo(u, v);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
     }
+    ctx.restore();
   }
+  if (!single || segments === undefined || layers[layer] === first) return;
+  // Mark the previous extrusion endpoint, or the initial point at segment zero.
+  const i = last === first ? first : last - 3;
+  const x = p[i] - cx,
+    y = p[i + 1] - cy;
+  ctx.beginPath();
+  ctx.arc(
+    ox + scale * (x * ca - y * sa),
+    oy - scale * ((x * sa + y * ca) * st + p[i + 2] * ct),
+    5 * ratio,
+    0,
+    2 * Math.PI,
+  );
+  ctx.fillStyle = "#ff7137";
+  ctx.shadowColor = "#14233e99";
+  ctx.shadowBlur = 4 * ratio;
+  ctx.fill();
+  ctx.lineWidth = 2 * ratio;
+  ctx.strokeStyle = "#fff";
+  ctx.stroke();
 }

@@ -19,6 +19,7 @@ import nodes
 import peer_details
 import mesh
 import shared_devices
+import studio_report
 import windows_host
 from agent_mcp.gateway import Gateway
 from admin import persist
@@ -483,9 +484,12 @@ async def warm_previews():
                 import logging
                 logging.exception("Could not collect expired 3MF files")
         stats = sample.get("system", {})
-        if (history.previews and not history.error and stats.get("cpu", 100) < 60
+        if (not history.error and stats.get("cpu", 100) < 60
                 and stats.get("memoryAvailableMB", 0) >= 128 and stats.get("diskFreeGB", 0) >= 0.6):
-            await asyncio.to_thread(history.warm_next)
+            if history.previews:
+                await asyncio.to_thread(history.warm_next)
+            elif history.stats_pending:
+                await asyncio.to_thread(studio_report.warm_next, history)
 
 
 @asynccontextmanager
@@ -620,7 +624,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.24.2",
+    version="0.25.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -908,15 +912,37 @@ async def files(request: Request):
     extra = {}
     try:
         items = await asyncio.to_thread(history.files, names, staged, retained=manager)
+        if peer:
+            extra["studioPins"] = await asyncio.to_thread(file_folders.pin_catalog, history)
         if manager:
-            extra["organization"] = await asyncio.to_thread(file_folders.read, history, references=True)
             if room.files:
                 items, extra["cache"], extra["partial"] = await room.files.merged(items)
+            extra["organization"] = await asyncio.to_thread(file_folders.read, history, references=True)
         if room.files:
             await room.files.annotate(items)
     except (sqlite3.Error, ValueError, KeyError):
         raise HTTPException(503, "暂时无法读取文件列表") from None
     return dict(items=items, error=history.error, **extra) | nodes.source(identity)
+
+
+def report_identities():
+    return {d["id"]: key for d in config.get("devices", [])
+            if (key := shared_devices.fingerprint(d))}
+
+
+@app.get(mesh.REPORT)
+async def report_source(request: Request):
+    if mesh.CALLER not in request.scope or not request.scope.get(mesh.TUNNEL, lambda: False)():
+        raise HTTPException(403)
+    return await asyncio.to_thread(studio_report.local, history, report_identities())
+
+
+@app.get("/api/v1/studio-report")
+async def report_summary(request: Request, month: int = Query(ge=0, le=10**11),
+                         week: int = Query(ge=0, le=10**11)):
+    shared = (mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
+              and can_manage(request))
+    return await studio_report.report(history, report_identities(), room if shared else None, month, week)
 
 
 @app.get("/api/v1/print-timeline")

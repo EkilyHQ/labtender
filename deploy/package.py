@@ -15,7 +15,7 @@ MODULES = """
 admin app bed_check branding camera cnc device_adapters device_templates diagnostics
 discovery lan_discovery template_catalog template_sources file_cache shared_files file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
-slice_info stream telemetry release_update software_update
+slice_info slice_stats studio_report stream telemetry release_update software_update
 host_plugins bambu_slicer model_mesh shared_devices lan_mesh peer_details replica_data replica_recover replica_store replication
 """.split()
 MCP = "__init__ api gateway jobs schemas service uploads".split()

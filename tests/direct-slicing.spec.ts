@@ -100,7 +100,9 @@ async function open(page: Page, workers = [worker]) {
   await page.route("**/manage/slicing", (r) => r.fulfill({ json: workers }));
   await fixture(page);
   await page.getByRole("button", { name: "新建任务" }).click();
-  await page.getByRole("button", { name: "工作室切片" }).click();
+  await expect(page.getByRole("group", { name: "任务文件来源" })).toHaveCount(
+    0,
+  );
 }
 test("a duplicated printer defaults to this host and switches queues without mutating either", async ({
   page,
@@ -297,7 +299,7 @@ test("a dropped response resumes by id, verifies the result and stages it on the
     });
   });
   await open(page);
-  await page.getByLabel("选择模型文件").setInputFiles(stl);
+  await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
   await page.getByLabel("打印板", { exact: true }).selectOption("smooth");
   await page.getByRole("button", { name: "开始切片" }).click();
   await expect(
@@ -320,8 +322,8 @@ test("busy or incompatible slice hosts and narrow screens", async ({
   await page.setViewportSize({ width: 360, height: 780 });
   await page.emulateMedia({ colorScheme: "dark" });
   await open(page, [{ ...worker, busy: true }]);
+  await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
   await expect(page.getByText(/这台主机正在切片/)).toBeVisible();
-  await page.getByLabel("选择模型文件").setInputFiles(stl);
   await expect(page.getByRole("button", { name: "开始切片" })).toBeDisabled();
   expect(
     await page
@@ -363,18 +365,19 @@ test("3MF uses a chosen plate and its original settings, cancellation is scoped 
     });
   });
   await open(page);
-  await page
-    .getByLabel("选择模型文件")
-    .setInputFiles({ ...stl, name: "已切片.gcode.3mf" });
-  await expect(page.getByRole("alert")).toContainText("未切片");
-  await page.getByLabel("选择模型文件").setInputFiles(model);
+  await page.route("**/manage/jobs/upload?*", (r) =>
+    r.fulfill({
+      json: { project: true, model: "Bambu Lab A1", plates: [1, 3] },
+    }),
+  );
+  await page.getByLabel("选择 3MF 文件").setInputFiles(model);
   await expect(page.getByLabel("喷嘴直径")).toHaveCount(0);
   await page.getByLabel("打印盘", { exact: true }).fill("3");
   await page.getByRole("button", { name: "开始切片" }).click();
-  await expect(page.getByRole("button", { name: "已切片文件" })).toBeDisabled();
+  await expect(page.getByLabel("选择 3MF 文件")).toHaveCount(0);
   await page.getByRole("button", { name: "取消切片" }).click();
   await expect.poll(() => cancel).toBe(submit + "/cancel");
-  await expect(page.getByRole("button", { name: "已切片文件" })).toBeEnabled();
+  await expect(page.getByLabel("选择 3MF 文件")).toBeEnabled();
 });
 
 for (const http of [false, true]) {
@@ -408,7 +411,7 @@ for (const http of [false, true]) {
         });
       });
       await open(page);
-      await page.getByLabel("选择模型文件").setInputFiles(stl);
+      await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
       await page.getByRole("button", { name: "开始切片" }).click();
       await expect(page.getByRole("alert")).toContainText("校验不一致");
       await expect(page.getByRole("link", { name: "下载切片" })).toHaveCount(0);
@@ -419,3 +422,30 @@ for (const http of [false, true]) {
     },
   );
 }
+
+test("an unsliced 3MF can be explicitly saved with no worker and no queue writes", async ({
+  page,
+}) => {
+  const posts: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST") posts.push(new URL(r.url()).pathname);
+  });
+  await page.route("**/manage/jobs/upload?*", (r) =>
+    r.fulfill({ json: { project: true, model: "Bambu Lab A1", plates: [2] } }),
+  );
+  await page.route("**/manage/files/projects", (r) =>
+    r.fulfill({ json: { added: true } }),
+  );
+  await open(page, []);
+  await page
+    .getByLabel("选择 3MF 文件")
+    .setInputFiles({ ...stl, name: "把手.3mf" });
+  await expect(page.getByText("没有可为 A1 切片的主机")).toBeVisible();
+  expect(posts).toEqual(["/manage/jobs/upload"]);
+  await page.getByRole("button", { name: "保存到文件库" }).click();
+  await expect(page.getByText("已保存到文件库")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "完成", exact: true }),
+  ).toBeVisible();
+  expect(posts).toEqual(["/manage/jobs/upload", "/manage/files/projects"]);
+});

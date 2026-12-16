@@ -90,6 +90,58 @@ class Uploads:
         self.items.pop(key, None)
 
 
+class NoToolpath(HTTPException):
+    def __init__(self):
+        super().__init__(400, "没有找到已切片并带校验码的打印盘，请先切片并导出 G-code 3MF")
+
+
+def inspect_project(data, filename):
+    # Import here because the slicing provider also uses reprint validation.
+    import bambu_slicer
+    import model_mesh
+    try:
+        name = unquote(filename, errors="strict").strip()
+        jobs.filename(name)
+        sha = hashlib.sha256(data).hexdigest()
+        if name.lower().endswith(".stl"):
+            bambu_slicer.check_stl(data)
+            return dict(project=True, filename=name, model="", plates=[1], sha256=sha)
+        if not name.lower().endswith(".3mf") or not data.startswith(b"PK\x03\x04"):
+            raise ValueError
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if any(n.lower().endswith((".gcode", ".gco", ".gcode.md5")) for n in z.namelist()):
+                raise HTTPException(400, "切片或校验码不完整，请重新导出 G-code 3MF")
+            config = bambu_slicer.check_project(data, None, archived=True)
+            model = config["printer_model"]
+            if not model.isprintable() or not 0 < len(model) <= 80:
+                raise ValueError
+            elements = model_mesh.model_settings(z).findall("plate")
+            ids = [int(model_mesh.fields(el).get("plater_id", i))
+                   for i, el in enumerate(elements, 1)] or [1]
+            if len(ids) > 64 or not all(0 < i <= 9999 for i in ids):
+                raise ValueError
+            plates = [n for n, count in model_mesh.inspect(z, ids).items() if count]
+            if not plates:
+                raise HTTPException(400, "工程没有可识别的打印网格，请检查模型和打印盘")
+        return dict(project=True, filename=name, model=model, plates=plates, sha256=sha)
+    except bambu_slicer.Invalid as e:
+        raise HTTPException(400, str(e)) from None
+    except (*model_mesh.ERRORS, AttributeError):
+        raise HTTPException(400, "无法读取工程，请检查模型文件") from None
+
+
+def safe_name(stem, sha, *, internal=False):
+    stem = re.sub(r"(?:\.gcode)?\.3mf$", "", stem, flags=re.I)
+    digest = sha[:8]
+    stem = re.sub(r"-" + digest + r"$", "", stem, flags=re.I)
+    stem = re.sub(r"[^\w.-]+", "_", stem).strip(".-")[:100] or "Print"
+    if internal:
+        # Internal storage accepts at most 80 ASCII basename characters.
+        stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem).strip("_-")[:46] or "Print"
+        return f"{stem}-{sha[8:32]}-{digest}.gcode.3mf"
+    return f"{stem}-{digest}.gcode.3mf"
+
+
 def inspect_file(printer, data, filename, *, source="web"):
     """Index only complete plate names. Never extract the uploaded ZIP to disk."""
     try:
@@ -97,12 +149,8 @@ def inspect_file(printer, data, filename, *, source="web"):
         if not re.fullmatch(r".+\.3mf", stem, re.I):
             raise HTTPException(400, "请选择已切片的 .3mf 文件")
         original = jobs.filename(stem)
-        stem = re.sub(r"(?:\.gcode)?\.3mf$", "", stem, flags=re.I)
         sha = hashlib.sha256(data).hexdigest()
-        digest = sha[:8]
-        stem = re.sub(r"-" + digest + r"$", "", stem, flags=re.I)
-        stem = re.sub(r"[^\w.-]+", "_", stem).strip(".-")[:100] or "Print"
-        name = f"{stem}-{digest}.gcode.3mf"
+        name = safe_name(stem, sha)
         if not data.startswith(b"PK\x03\x04"):
             raise ValueError
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -121,7 +169,7 @@ def inspect_file(printer, data, filename, *, source="web"):
                             if (match := re.fullmatch(r"Metadata/plate_([1-9]\d{0,3})\.gcode", path))
                             and path + ".md5" in z.NameToInfo)
             if not plates:
-                raise HTTPException(400, "没有找到已切片并带校验码的打印盘，请先切片并导出 G-code 3MF")
+                raise NoToolpath()
             if len(plates) > 64:
                 raise ValueError
             xml = jobs.member(z, "Metadata/slice_info.config", 524288).decode("utf-8-sig")

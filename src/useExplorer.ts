@@ -121,7 +121,7 @@ export function useExplorer(
     if (!selection.value?.includes(key)) selection.value = [key];
     menu.value = {
       x: Math.max(6, Math.min(event.clientX, window.innerWidth - 190)),
-      y: Math.max(6, Math.min(event.clientY, window.innerHeight - 270)),
+      y: Math.max(6, Math.min(event.clientY, window.innerHeight - 320)),
     };
   }
   function dismiss() {

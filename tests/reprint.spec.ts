@@ -969,3 +969,52 @@ test("bed photo consent follows the saved printer, capture and review respect th
   expect(items).toHaveLength(0);
   expect(devices[0].saveBedPhotos).toBe(false);
 });
+
+for (const width of [390, 1280])
+  test("long archived reprint name " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const name =
+      "X2D_Improved_Hook_Slot_-_Easy_Removal_(Cable_Mod_Fit)_" +
+      "Handle_".repeat(20) +
+      " (2).gcode.3mf";
+    await page.route("**/manage/reprint/prepare", (r) =>
+      r.fulfill({
+        json: {
+          ...plan,
+          filename: name,
+          storage: "internal",
+          printer: "Bambu Lab X2D",
+        },
+      }),
+    );
+    await (await viewArchive(page)).click();
+    const modal = page.locator("dialog:has(#print-again)");
+    const title = modal.locator(".file-info strong");
+    await expect(title).toBeVisible();
+    if (process.env.SHOT)
+      await modal.screenshot({
+        path:
+          "artifacts/local-qa/reprint-name/" +
+          process.env.SHOT +
+          width +
+          ".png",
+      });
+    await expect(title).toHaveAttribute("title", name);
+    expect(
+      await title.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth &&
+          el.scrollHeight <= el.clientHeight,
+      ),
+    ).toBeTruthy();
+    expect(
+      await title.evaluate(
+        (el) =>
+          el.getBoundingClientRect().right <=
+          el.closest("dialog")!.getBoundingClientRect().right,
+      ),
+    ).toBeTruthy();
+    expect(
+      await modal.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBeTruthy();
+  });

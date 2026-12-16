@@ -141,6 +141,46 @@ class ReprintAPI(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return result.json()
 
+    def test_x2d_history_copy_requires_clearance_and_exact_readback(self):
+        original = "X2D_Improved_Hook_(Cable Mod) " + "Long_" * 37
+        obj = archive(dual=True, name=original)
+        p = fake_printer("X2D")
+        self.printers[0] = p
+        self.enterContext(patch.object(self.history, "archived", return_value=obj))
+        self.enterContext(patch.object(self.history, "valid_ticket_source", return_value=True))
+        p.code = "mock"
+        self.enterContext(patch("jobs.Connection"))
+        client = self.enterContext(patch("jobs.Internal")).return_value
+        client.listing.return_value = {}
+        plan = self.prepare()
+        self.assertTrue(plan["canQueue"], plan)
+        self.assertEqual(plan["filename"], original + ".gcode.3mf")
+        client.upload.assert_not_called()
+        target = reprint.archive_name(reprint.runtime(p), obj)
+        self.assertRegex(target, r"^[a-zA-Z0-9_-]{1,80}\.gcode\.3mf$")
+        self.assertIn(obj.info["sha256"][:8], target)
+        client.download.return_value = io.BytesIO(b"wrong")
+        client.listing.return_value = {target: 5}
+        result = self.post(self.start_url, cleared_body(self.post, plan["token"], [0, 255]))
+        self.assertEqual(result.status_code, 502, result.text)
+        self.assertEqual(result.json()["reason"], "mismatch")
+        client.upload.assert_not_called()
+        p.client.publish.assert_not_called()
+        client.listing.return_value = {}
+        client.download.return_value = io.BytesIO(obj.buf.getvalue())
+        result = self.post(self.start_url, cleared_body(self.post, self.prepare()["token"], [0, 255]))
+        self.assertEqual(result.status_code, 202, result.text)
+        self.assertEqual(client.upload.call_args.args[0], target)
+        client.download.assert_called_with(target)
+        command = json.loads(p.client.publish.call_args.args[1])["print"]
+        self.assertEqual(command["file"], target)
+        self.assertEqual(command["url"], "file:///userdata/model/history/" + target)
+        self.assertEqual(command["param"], obj.path)
+        self.assertEqual(obj.info["filename"], plan["filename"])
+        client.listing.return_value = {target: obj.info["size"]}
+        self.assertEqual(reprint.transfer(p, obj)[0], target)
+        client.upload.assert_called_once()
+
     def test_queue_while_busy_offline_duplicate_plates_and_restart(self):
         self.p.data["gcode_state"] = "RUNNING"
         plan = self.prepare()

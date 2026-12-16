@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   ChevronDown,
   Download,
-  FileBox,
   Layers3,
   LoaderCircle,
   Monitor,
@@ -21,7 +20,6 @@ import type { Device } from "./devices";
 import type { Transport } from "./topology";
 import { transportName } from "./topology";
 import { maxFile } from "./jobUpload";
-import JobFile from "./JobFile.vue";
 
 type Worker = {
   node: string;
@@ -53,6 +51,9 @@ type Phase =
   | "ready";
 const props = defineProps<{
   device?: Device;
+  input?: File;
+  initialPlate?: number;
+  saved?: boolean;
   library?: ResliceSource;
   targets?: Device[];
   offline?: boolean;
@@ -99,14 +100,14 @@ const workers = computed(() =>
   ),
 );
 const selected = ref(""),
-  file = ref<File>(),
+  file = computed(() => props.input),
   output = ref<File>();
 const phase = ref<Phase>("input"),
   info = ref<Result>(),
   url = ref(""),
   error = ref("");
 const loading = ref(false),
-  plate = ref(props.library?.plate ?? 1),
+  plate = ref(props.library?.plate ?? props.initialPlate ?? 1),
   bed = ref(
     /光面|高温/.test(props.library?.slice?.bed ?? "") ? "smooth" : "textured",
   ),
@@ -199,21 +200,6 @@ async function load() {
   } finally {
     loading.value = false;
   }
-}
-function pick(input: File) {
-  error.value = "";
-  plate.value = 1;
-  if (
-    !input.size ||
-    input.size > maxFile ||
-    !/\.(3mf|stl)$/i.test(input.name) ||
-    /\.gcode\.3mf$/i.test(input.name)
-  ) {
-    file.value = undefined;
-    error.value = "请选择 24 MiB 以内的 STL 或未切片 3MF 工程。";
-    return;
-  }
-  file.value = input;
 }
 function release() {
   const path = remote.value;
@@ -493,7 +479,9 @@ onBeforeUnmount(() => {
       <div v-else-if="!workers.length" class="empty">
         <Monitor /><b>没有可为 {{ model || "此模型" }} 切片的主机</b>
         <p>
-          在装有 Bambu Studio 的电脑上，打开「选项 → 网络拓扑 → 本机 →
+          <template v-if="!library && !saved"
+            >可以先保存到文件库，稍后再切片。</template
+          >在装有 Bambu Studio 的电脑上，打开「选项 → 网络拓扑 → 本机 →
           主机插件」启用切片，再与当前主机配对。{{
             library ? "重切需要支持网格的新版插件。" : ""
           }}
@@ -512,11 +500,6 @@ onBeforeUnmount(() => {
         <p v-if="worker?.busy" class="hint">
           这台主机正在切片，请换一台或稍后重新查找。
         </p>
-        <div v-if="file" class="row input-file">
-          <FileBox /><b>{{ file.name }}</b
-          ><JobFile model replace @file="pick" />
-        </div>
-        <JobFile v-else-if="!library" model @file="pick" />
         <template v-if="library || (file && isStl)">
           <div class="pair">
             <label
@@ -614,9 +597,11 @@ onBeforeUnmount(() => {
     <div class="actions">
       <button v-if="busy" @click="reset">取消切片</button>
       <button v-else-if="output" @click="reset">重新切片</button>
-      <button v-else @click="emit('close')">取消</button>
+      <button v-else @click="emit('close')">
+        {{ saved ? "完成" : "取消" }}
+      </button>
       <button
-        v-if="phase === 'input'"
+        v-if="phase === 'input' && (library || workers.length)"
         class="primary"
         :disabled="!enabled"
         @click="start()"
@@ -744,25 +729,6 @@ input[type="number"] {
 .host-pick select {
   appearance: none;
   padding-inline: 39px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.input-file {
-  background: var(--panel);
-  border-radius: 12px;
-  padding: 11px 12px;
-  gap: 8px;
-}
-.input-file svg {
-  flex: none;
-  width: 19px;
-  height: 19px;
-  color: var(--accent);
-}
-.input-file b {
-  min-width: 0;
-  flex: 1;
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }

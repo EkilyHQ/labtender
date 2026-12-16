@@ -19,6 +19,7 @@ from urllib.parse import quote
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+import file_folders
 import jobs
 import mesh
 import model_mesh
@@ -158,6 +159,7 @@ class Library:
         self.room, self.history, self.service = room, history, service
         self.sources = {}
         self.names = {}
+        self.projects = set()
         self.readers = asyncio.Semaphore(3)
         self.indexing = asyncio.Lock()
         self.geometry = None
@@ -229,6 +231,8 @@ class Library:
                 self.geometry = await asyncio.to_thread(self.cache.mesh_index)
             requests = []
             for item in items:
+                if item.get("project"):
+                    continue
                 sha = item["sha256"]
                 indexes = {n for u in item["uses"] for n in plates(u)}
                 known = self.geometry.get(sha, {})
@@ -268,6 +272,8 @@ class Library:
                 items.append(dict(sha256=item["sha256"], size=item["size"], uses=uses,
                                   slices=item.get("slices", {}), meshPending=item.get("meshPending") is True,
                                   mesh=geometry(item, {p for use in uses for p in plates(use)})))
+            if data.get("studioPins") and self.room.links.get(pk) is link and self.room.connected(pk):
+                await asyncio.to_thread(file_folders.merge_pins, self.history, data["studioPins"])
             return items, bool(data.get("error"))
         except (HTTPException, *INVALID):
             return [], True
@@ -299,6 +305,7 @@ class Library:
                         src = Source(pk, link, item, u, *addresses(sha, u))
                         sources.setdefault(sha, []).append(src)
             self.sources, self.names = sources, names
+            self.projects = {item["sha256"] for item in local if item.get("project")}
             for sha, plate, part, meta in cached:
                 if (not number(meta.get("size"), jobs.LIMIT) or not isinstance(meta.get("slices"), dict)
                         or not isinstance(meta.get("uses"), list) or not meta["uses"]
@@ -426,6 +433,16 @@ class Library:
                 raw, name = local
                 if part == "download":
                     return reprint.download(raw, name)
+                if sha in self.projects and part == "cover" and raw.startswith(b"PK"):
+                    def cover():
+                        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                            return jobs.png(z, f"Metadata/plate_{plate}.png") or jobs.png(z, f"Metadata/plate_no_light_{plate}.png")
+                    try:
+                        image = await asyncio.to_thread(cover)
+                        if image:
+                            return response(part, image, name)
+                    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, *INVALID):
+                        pass
                 value = await asyncio.to_thread(preview_bytes, raw, plate, part, self.history)
                 if part == "info":
                     return JSONResponse(value | dict(filename=name))
@@ -488,8 +505,9 @@ class Library:
                     if used > 128 * MIB:
                         raise HTTPException(413, "单次下载上限 128 MiB，请分批下载")
                     name = re.sub(r'[^\w .()+-]', "_", row["name"])[:100].strip(". ") or key[:12]
-                    if not name.lower().endswith(".3mf"):
-                        name += ".3mf"
+                    suffix = ".stl" if self.names.get(key, "").lower().endswith(".stl") else ".3mf"
+                    if not name.lower().endswith(suffix):
+                        name += suffix
                     if re.match(r"(?i)^(?:aux|prn|nul|con|com[0-9]|lpt[0-9])(?:[. ]|$)", name):
                         name = "_" + name
                     base = name

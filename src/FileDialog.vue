@@ -171,7 +171,11 @@ async function reslice() {
 }
 const chosen = ref("");
 const compatible = computed(() => {
-  const model = spec.value?.model?.replace(/^Bambu Lab /, "");
+  const model = (
+    props.file.project && props.use.printer !== "STL"
+      ? props.use.printer
+      : spec.value?.model
+  )?.replace(/^Bambu Lab /, "");
   return props.devices.filter(
     (d) =>
       d.canReprint &&
@@ -189,13 +193,15 @@ watch(
   { immediate: true },
 );
 const kind = computed(() =>
-  props.use.kind === "cached"
-    ? "本机缓存"
-    : archive.value
-      ? "已归档"
-      : stored.value.length
-        ? "排队中"
-        : "暂存中",
+  props.file.project
+    ? "未切片工程"
+    : props.use.kind === "cached"
+      ? "本机缓存"
+      : archive.value
+        ? "已归档"
+        : stored.value.length
+          ? "排队中"
+          : "暂存中",
 );
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
@@ -284,11 +290,11 @@ const facts = computed<[string, string][]>(() => {
                 :disabled="!chosen || offline"
                 @click="$emit('create', chosen, selected)"
               >
-                新建任务
+                {{ file.project ? "工作室切片" : "新建任务" }}
               </button>
             </template>
             <button
-              v-if="file.mesh?.[selected]"
+              v-if="!file.project && file.mesh?.[selected]"
               class="redo"
               :disabled="offline"
               @click="reslice"
@@ -321,9 +327,13 @@ const facts = computed<[string, string][]>(() => {
             v-else-if="manage && download && !compatible.length && view"
             class="unmatched"
           >
-            当前没有匹配此切片的打印机。{{
-              file.mesh?.[selected] ? "可重新切片以更换机型。" : ""
-            }}
+            <template v-if="file.project"
+              >暂无匹配的打印机，可下载工程或稍后再切片。</template
+            ><template v-else
+              >当前没有匹配此切片的打印机。{{
+                file.mesh?.[selected] ? "可重新切片以更换机型。" : ""
+              }}</template
+            >
           </p>
         </template>
         <div
@@ -379,8 +389,18 @@ const facts = computed<[string, string][]>(() => {
           :base="generated"
           :layer="null"
         />
+        <div v-if="file.project" class="project-cover">
+          <img
+            v-if="view && !/\.stl$/i.test(use.filename)"
+            :key="selected"
+            :src="preview(file, view) + '/cover'"
+            alt=""
+            @error="($event.target as HTMLImageElement).hidden = true"
+          />
+          <p>{{ use.printer }} · 未切片，完成切片后可查看逐层路径。</p>
+        </div>
         <JobPreview
-          v-if="view"
+          v-else-if="view"
           v-show="!displayingResult"
           :key="preview(file, view)"
           :base="preview(file, view)"
@@ -464,6 +484,16 @@ const facts = computed<[string, string][]>(() => {
   </TaskDialog>
 </template>
 <style scoped>
+.project-cover {
+  text-align: center;
+  color: var(--sub);
+  font-size: 14px;
+  padding: 20px;
+}
+.project-cover img {
+  max-width: 100%;
+  max-height: 34vh;
+}
 .dispatch {
   flex-wrap: wrap;
   display: flex;

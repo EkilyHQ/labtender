@@ -246,7 +246,7 @@ def management(
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
-                "application/octet-stream" if mesh.is_upload(re.sub(
+                "application/octet-stream" if req.url.path == "/manage/files/projects" or mesh.is_upload(re.sub(
                     r"^/manage/mesh/peer/[a-f0-9]{32}", "", req.url.path)) else "application/json"
             )
         ):

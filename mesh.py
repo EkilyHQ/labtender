@@ -33,6 +33,7 @@ NET = ipaddress.IPv4Network("100.64.0.0/10")
 PORT = 8080
 PREFIX = "/mesh/v1"
 OVERVIEW = "/api/v1/overview"
+REPORT = "/api/v1/studio-report/source"
 TEMPLATES = "/manage/shared-templates"
 TUNNEL = "labtender.mesh"
 CALLER = "labtender.peer"
@@ -74,7 +75,7 @@ def permitted(method, path):
     if host_plugins.permitted(method, path):
         return True
     if method == "GET":
-        return bool(READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
+        return bool(path == REPORT or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
                     or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES or replica_path(path))
     return bool(method == "POST" and (WRITE.fullmatch(path) or path in (LOCAL_STAGE, START_LOCK, DATASET)))
 
@@ -879,7 +880,7 @@ class Mesh:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def forward(self, node, path, req):
-        if path in (START_LOCK, DATASET) or replica_path(path) or not permitted(req.method, path) or not NODE.fullmatch(node):
+        if path in (START_LOCK, DATASET, REPORT) or replica_path(path) or not permitted(req.method, path) or not NODE.fullmatch(node):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
         if not pk or not self.connected(pk):

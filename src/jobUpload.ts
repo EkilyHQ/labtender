@@ -20,7 +20,14 @@ export function uploadPaths(source: UploadPreview, signal: AbortSignal) {
   });
 }
 
+export type Project = {
+  project: true;
+  model: string;
+  plates: number[];
+  sha256: string;
+};
 export type Upload = {
+  project?: false;
   sha256?: string;
   upload: string;
   model: string;
@@ -32,7 +39,7 @@ export function uploadFile(
   device: string,
   file: File,
   signal: AbortSignal,
-): Promise<Upload>;
+): Promise<Upload | Project>;
 export function uploadFile(
   device: string,
   file: Blob,
@@ -44,7 +51,7 @@ export async function uploadFile(
   file: Blob,
   signal: AbortSignal,
   media?: string,
-): Promise<Upload | { upload: string; media: string }> {
+): Promise<Upload | Project | { upload: string; media: string }> {
   const params = new URLSearchParams({ device: address(device).id });
   if (media) params.set("media", media);
   const response = await fetch(route(device, "/manage/jobs/upload?" + params), {
@@ -61,6 +68,15 @@ export async function uploadFile(
   });
   if (response.status === 403) throw Error("当前连接没有打印权限");
   const data = await response.json();
+  if (
+    !media &&
+    response.ok &&
+    data.project === true &&
+    Array.isArray(data.plates) &&
+    data.plates.length &&
+    typeof data.model === "string"
+  )
+    return data;
   if (
     !response.ok ||
     typeof data.upload !== "string" ||

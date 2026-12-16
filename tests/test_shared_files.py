@@ -16,6 +16,7 @@ from unittest.mock import patch
 from fastapi import Request
 from fastapi.responses import Response
 
+import file_folders
 import file_cache
 import jobs
 import mesh
@@ -62,7 +63,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 return dict(nodeId=self.b.local["nodeId"], items=items)
             uses = [dict(kind="archive", record=n, plate=n, printer="A1", device="test",
                          at=n, filename="sample.gcode.3mf", task=f"sample-{n}") for n in [2, 1]]
-            return dict(nodeId=self.b.local["nodeId"], items=[dict(sha256=self.sha, size=len(self.raw), uses=uses)])
+            return dict(nodeId=self.b.local["nodeId"], studioPins=file_folders.pin_catalog(self.b.db), items=[dict(sha256=self.sha, size=len(self.raw), uses=uses)])
 
         @self.b.dashboard.get("/api/v1/print-history/{plate}/archive")
         @self.b.dashboard.get("/api/v1/print-history/{plate}/archive/{part}")
@@ -77,6 +78,48 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             if part == "paths":
                 return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
             return Response(obj.cover, media_type="image/png")
+
+    async def test_pins_merge_across_paired_hosts_without_copying_model(self):
+        def edit(db, action, **kwargs):
+            rev = file_folders.read(db)["revision"]
+            return file_folders.change(db, dict(action=action, revision=rev, **kwargs))
+
+        a, b = self.a.db, self.b.db
+        before = a.print_queues(["test"])
+        edit(a, "create", parent=0, name="其他")
+        edit(a, "create", parent=0, name="常用")
+        edit(b, "create", parent=0, name="常用")
+        edit(b, "pin", files=[self.sha], folders=[1])
+        stale = file_folders.pin_catalog(b)
+        await self.lib.merged([])
+        state = file_folders.read(a)
+        self.assertCountEqual(state["pins"], [self.sha, "folder-2"])
+        await self.lib.merged([])
+        self.assertEqual(file_folders.read(a), state)
+        self.assertFalse(self.calls["download"])
+        edit(a, "edit", id=2, name="重命名", parent=1)
+        self.assertEqual(file_folders.read(a)["pins"], state["pins"])
+        edit(a, "unpin", files=[self.sha], folders=[2])
+        file_folders.merge_pins(a, stale)
+        file_folders.merge_pins(b, file_folders.pin_catalog(a))
+        self.assertNotIn("pins", file_folders.read(a))
+        self.assertNotIn("pins", file_folders.read(b))
+        self.assertEqual(before, a.print_queues(["test"]))
+
+    async def test_pin_revision_and_trash_guards(self):
+        from fastapi import HTTPException
+        db = self.a.db
+        rev = file_folders.read(db)["revision"]
+        pin = dict(action="pin", files=[self.sha], folders=[], revision=rev)
+        file_folders.change(db, pin)
+        with self.assertRaises(HTTPException) as conflict:
+            file_folders.change(db, pin)
+        self.assertEqual(conflict.exception.status_code, 409)
+        file_folders.change(db, pin | dict(action="trash", revision=rev+1))
+        with self.assertRaises(HTTPException):
+            file_folders.change(db, pin | dict(revision=rev+2))
+        file_folders.change(db, pin | dict(action="restore", revision=rev+2))
+        self.assertEqual(file_folders.read(db)["pins"], [self.sha])
 
     async def test_mesh_legacy_peer_explicit_lookup_and_verified_zip(self):
         from test_model_mesh import document

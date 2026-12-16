@@ -176,7 +176,7 @@ def check_project(raw, model, *, archived=False):
             if name.lower().endswith((".gcode", ".gco", ".gcode.md5")):
                 if archived and re.fullmatch(r"Metadata/plate_[1-9][0-9]{0,3}\.gcode(?:\.md5)?", name):
                     continue
-                raise Invalid("此文件已切片，请直接选择「已切片文件」。")
+                raise Invalid("此文件已切片，请在「新建任务」中直接上传。")
             if name.lower().endswith((".rels", ".config", ".xml", ".json", ".model", ".svg")):
                 if name.lower().endswith(".rels"):
                     xml = jobs.member(archive, name, 512 * 1024)

@@ -174,16 +174,17 @@ def upload_copy(printer, obj, *, deadline=None):
     return name
 
 
-def upload_internal(printer, obj, *, deadline=None):
-    """Upload under a fresh basename, then read the exact history entry back."""
-    name = copy_name(obj)
+def upload_internal(printer, obj, *, deadline=None, archive_name=None):
+    """Never overwrite an existing archive. Verify even a reused copy in full."""
+    name = archive_name or copy_name(obj)
     with transfer_stage("upload"):
         conn = Connection(printer, deadline=deadline)
         with conn.open(6000) as sock:
             client = Internal(conn, sock)
             client.login(printer.code)
-            with obj.buf.getbuffer() as content:
-                client.upload(name, content)
+            if archive_name is None or name not in client.listing():
+                with obj.buf.getbuffer() as content:
+                    client.upload(name, content)
             with transfer_stage("readback"):
                 conn.check()
                 verify_copy(conn, client.download(name), obj.info["sha256"])

@@ -94,6 +94,64 @@ class UploadAPI(unittest.TestCase):
                          None, 8081, demo=demo, history=self.history)
         return self.enterContext(TestClient(app, base_url=self.origin, client=("127.0.0.1", 4600)))
 
+    def test_stl_library_save_keeps_original_and_rejects_invalid_file(self):
+        path = "/manage/files/projects"
+        headers = self.headers | {"content-type": "application/octet-stream", "x-labtender-filename": "part.stl"}
+        self.assertEqual(self.client.post(path, content=b"invalid", headers=headers).status_code, 400)
+        raw = b"solid example\nendsolid example"
+        response = self.client.post(path, content=raw, headers=headers)
+        self.assertEqual(self.history.original(response.json()["sha256"]), raw)
+        self.assertEqual(self.history.files({}, retained=True)[0]["uses"][0]["filename"], "part.stl")
+
+    def test_unsliced_project_saved_only_on_request(self):
+        from test_model_mesh import PART, ROOT, PLATES
+        from file_folders import change, read
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("3D/3dmodel.model", ROOT)
+            z.writestr("3D/Objects/part.model", PART)
+            z.writestr("Metadata/model_settings.config", PLATES)
+            z.writestr("Metadata/project_settings.config", json.dumps({"printer_model": "Bambu Lab A1"}))
+        raw = buf.getvalue()
+        name = "把手.3mf"
+        sha = hashlib.sha256(raw).hexdigest()
+        detected = self.upload(raw, name=name).json()
+        self.assertEqual(detected["plates"], [2])
+        self.assertTrue(detected["project"])
+        self.assertNotIn("upload", detected)
+        self.assertIsNone(self.history.original(sha))
+        path = "/manage/files/projects"
+        def save(data):
+            return self.client.post(path,content=data,headers=self.headers | {
+                "x-labtender-filename":quote(name),"content-type":"application/octet-stream"})
+        self.assertEqual(self.client.post(path, content=raw).status_code, 403)
+        self.assertTrue(save(raw).json()["added"])
+        self.assertFalse(save(raw).json()["added"])
+        self.assertEqual(save(sliced()).status_code,400)
+        self.assertEqual(save(b"invalid").status_code,400)
+        self.assertEqual(self.history.files({}), [])
+        with self.history.lock:
+            self.history.db.close()
+            self.history.db = None
+        self.assertEqual(self.history.original(sha),raw)
+        item, = self.history.files({},retained=True)
+        self.assertTrue(item["project"])
+        self.assertEqual(item["uses"][0]["filename"],name)
+        self.assertEqual(self.history.print_queues(["test"]),{})
+        self.assertEqual(self.history.connection().execute("select count(*) from prints").fetchone()[0],0)
+        for action in ("trash", "restore", "trash", "purge"):
+            change(self.history, dict(action=action, revision=read(self.history)["revision"],
+                                      files=[sha], folders=[]))
+            if action == "trash":
+                self.assertEqual(save(raw).status_code, 409)
+            if action == "restore":
+                self.assertEqual(self.history.original(sha), raw)
+        self.assertIsNone(self.history.original(sha))
+        self.assertEqual(self.history.files({},retained=True), [])
+        with zipfile.ZipFile(buf,"a") as z:
+            z.writestr("Metadata/plate_2.gcode","G1")
+        self.assertEqual(self.upload(buf.getvalue(),name=name).status_code,400)
+
     def upload(self, data, device="test", name="底座.gcode.3mf", client=None, headers=None):
         return (client or self.client).post("/manage/jobs/upload", params={"device":device, "media":self.paper},
             content=data, headers=self.headers | {"content-type": "application/octet-stream",
