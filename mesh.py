@@ -1,5 +1,6 @@
 """Paired LAN and Tailscale links with authenticated studio device forwarding."""
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 
@@ -373,6 +374,10 @@ class Mesh:
         self.surge_until = 0
         self.surge_ip = None
         self.reverse_hints = {}
+        self.contacts = {}
+        self.shortcuts = {}
+        self.next_attempt = {}
+        self.shortcut_slots = asyncio.Semaphore(3)
 
     @property
     def tailscale_proxy(self):
@@ -821,11 +826,14 @@ class Mesh:
                 if rows is not None:
                     summary["syncAge"] = int(time.time()-stamp)
             add(summary, rows)
-        for member in self.studio.indirect().values():
+        for member in self.members().values():
             path = member.route.nodes
             summary = dict(node=member.node, name=member.name, transport=member.transport,
                            via=path[-2], path=list(path), slicer=member.slicer,
                            connected=member.online, online=member.online, changed=False, requesting=True)
+            if channel := self.fast(member.route):
+                summary.update(automatic=True, transport=channel.kind,
+                               path=[path[0], member.node], via=None)
             if member.detail:
                 summary.update(detail=member.detail, support="available")
             else:
@@ -955,7 +963,8 @@ class Mesh:
                          req.headers.get("x-labtender-filename", ""), stamp, digest)
         if not hmac.compare_digest(tag, expected):
             return False
-        self.seen = {k: t for k, t in self.seen.items() if t >= now}
+        for expired in [k for k, t in self.seen.items() if t < now]:
+            del self.seen[expired]
         if tag in self.seen or len(self.seen) >= 8192:
             return False
         self.seen[tag] = now + 181
@@ -966,6 +975,14 @@ class Mesh:
         path = scope["path"][len(PREFIX):]
         if req.method == "GET" and path == "/hello":
             return await self.hello(req)(scope, receive, send)
+        sender = req.headers.get("x-lab-from", "")
+        if re.fullmatch(r"fast_[a-f0-9]{32}", sender) and not isinstance(self, Shortcut):
+            channel = self.shortcuts.get(sender[5:])
+            if (not channel or not channel.authorized() or not
+                    (device_operation(req.method, path) or
+                     (req.method == "GET" and path == OVERVIEW and scope["query_string"] == studio.QUERY.encode()))):
+                return await Response(status_code=403)(scope, receive, send)
+            return await channel.incoming(dict(scope, **{"labtender.shortcut": True}), receive, send, dashboard, admin)
         peer = self.incoming_peer(req)
         if not self.verify(peer, req, path):
             return await Response(status_code=403)(scope, receive, send)
@@ -1069,6 +1086,9 @@ class Mesh:
         method = "GET" if body is None else "POST"
         route = pk if isinstance(pk, studio.Route) else None
         wire = path
+        if (route and path in (START_LOCK, UPLOAD) and body is not None
+                and (channel := self.fast(route)) and await channel.check()):
+            return await channel.file_request(channel.pk, path, limit, body=body, filename=filename, query=query)
         if route:
             if path not in (START_LOCK, UPLOAD) or method != "POST":
                 raise HTTPException(403)
@@ -1157,6 +1177,10 @@ class Mesh:
         if (CALLER in scope and scope.get("query_string") == studio.QUERY.encode()
                 and scope.get(TUNNEL, lambda: False)()):
             result = {"studio": self.studio.advertise(scope[CALLER])}
+            if self.lan_enabled and self.direct.alive and self.direct.der:
+                result["contact"] = dict(key=public(self.key),
+                    cert=base64.b64encode(self.direct.der).decode("ascii"),
+                    ip=self.tail.ip if self.tail else self.surge_ip if self.tailscale_proxy else "")
             if self.tail and self.lan_enabled:
                 result["overlayIP"] = self.tail.ip
             if self.plugins:
@@ -1236,6 +1260,7 @@ class Mesh:
                 self.routes[pk] = (peer, time.monotonic() + 60)
             self.snapshots[pk] = rows
             self.details[pk] = details
+            self.contacts[pk] = studio.contact(payload.get("contact"), studio.seal(link))
             self.remember_overlay(pk, payload.get("overlayIP"))
             self.studio.revoked.discard(link["node"])
             self.views.observe(pk, rows, self.quality.get(pk, {}).get("stamp", time.time()))
@@ -1347,8 +1372,8 @@ class Mesh:
         for pk, link in self.links.items():
             name = studio.display_name(link["name"], self.details.get(pk))
             yield link["node"], name, self.connected(pk), self.snapshots.get(pk, []), None
-        for member in self.studio.indirect().values():
-            yield member.node, member.name, member.online, member.rows, member.route.nodes[-2]
+        for member in self.members().values():
+            yield member.node, member.name, member.online, member.rows, (None if self.fast(member.route) else member.route.nodes[-2])
 
     def shared_nodes(self):
         return [dict(nodeId=node, name=name) for node, name, online, _, _ in self.device_sources() if online]
@@ -1395,6 +1420,47 @@ class Mesh:
                 result.append(device)
         return result
 
+    def fast(self, route):
+        channel = self.shortcuts.get(route.nodes[-1])
+        if channel and channel.member.route == route and channel.connected(channel.pk):
+            return channel
+
+    def members(self):
+        rows = self.studio.indirect()
+        for node, channel in list(self.shortcuts.items()):
+            if channel.connected(channel.pk):
+                rows[node] = replace(channel.member, rows=channel.snapshots[channel.pk], online=True)
+        return rows
+
+    def discover_shortcuts(self, schedule):
+        now = time.monotonic()
+        members = self.studio.indirect() if self.lan_enabled and self.direct.alive else {}
+        for node, channel in list(self.shortcuts.items()):
+            if not channel.authorized():
+                self.shortcuts.pop(node)
+                self.next_attempt.pop(node, None)
+        self.next_attempt = {n:t for n,t in self.next_attempt.items() if n in members or n in self.shortcuts}
+        for node, member in members.items():
+            if not member.online or not member.contact:
+                continue
+            if node in self.shortcuts:
+                self.shortcuts[node].member = member
+                self.shortcuts[node].until = now + 180
+            elif now >= self.next_attempt.get(node, 0):
+                self.next_attempt[node] = now + 30
+                try:
+                    channel = Shortcut(self, member)
+                    self.shortcuts[node] = channel
+                    self.next_attempt[node] = now
+                except (ValueError, TypeError, ssl.SSLError, lan_mesh.InvalidSignature,
+                        lan_mesh.x509.UnsupportedGeneralNameType,
+                        lan_mesh.x509.DuplicateExtension, lan_mesh.UnsupportedAlgorithm,
+                        lan_mesh.x509.ExtensionNotFound, lan_mesh.x509.InvalidVersion):
+                    continue
+        for node, channel in self.shortcuts.items():
+            if now >= self.next_attempt.get(node, 0):
+                schedule(("shortcut", node), channel.refresh)
+
     async def run(self):
         # Slow discovery or a sleeping laptop must never hold up an active host.
         tasks = {}
@@ -1416,6 +1482,7 @@ class Mesh:
                     next_proxy = time.monotonic() + 45
                     schedule("surge", self.refresh_proxy)
                 if self.available:
+                    self.discover_shortcuts(schedule)
                     for pk in self.links:
                         if pk not in self.visible and self.overlay_target(pk):
                             schedule(("overlay", pk), self.probe_overlay, pk)
@@ -1472,13 +1539,23 @@ class Mesh:
             return await self.send_device(pk, path, req)
         if not device_operation(req.method, path):
             raise HTTPException(404)
-        member = self.studio.indirect().get(node)
+        member = self.members().get(node)
         if not member or not member.online:
             raise HTTPException(503, "对方节点未连接")
         return await self.send_device(member.route, path, req)
 
     async def send_device(self, target, path, req, body=None, upstream=None):
         route = target if isinstance(target, studio.Route) else None
+        if route and not upstream and device_operation(req.method, path) and (channel := self.fast(route)):
+            # Never retry a submitted write. A failed read-only preflight can
+            # still choose the original route before consuming the request body.
+            if req.method == "GET" or await channel.check():
+                try:
+                    return await channel.send_device(channel.pk, path, req, body)
+                except HTTPException as exc:
+                    if req.method != "GET" or exc.status_code not in (502, 503):
+                        raise
+                    channel.failed()
         pk, wire = self.hop(route, path) if route else (target, path)
         if not self.connected(pk):
             raise HTTPException(503, "对方节点未连接")
@@ -1612,3 +1689,115 @@ async def payload(req, path):
     if req.headers.get("content-type") != ("application/octet-stream" if upload else "application/json"):
         raise HTTPException(415)
     return await read_upload(req, LIMIT if upload else 65536)
+
+class Shortcut(Mesh):
+    """Ephemeral device-only channel. Never saved, advertised or used as a gateway."""
+
+    def __init__(self, room, member):
+        super().__init__(None, room.identity, None)
+        self.parent, self.member = room, member
+        self.until = time.monotonic() + 180
+        self.key = room.key
+        self.pk = "fast_" + member.node
+        self.here = Machine("fast_" + room.identity["nodeId"], room.direct.pin, "", "")
+        data = member.contact
+        der = base64.b64decode(data["cert"], validate=True)
+        self.context = lan_mesh.pinned(der)
+        self.remote = Machine(self.pk, hashlib.sha256(der).hexdigest(), "", member.name)
+        self.state = dict(host=identify(self.here, room.identity["nodeId"]),
+                          links={self.pk: dict(node=member.node, owner=self.remote.owner,
+                                               key=data["key"], name=member.name)})
+        self.gateway_key, = [k for k, v in room.links.items() if v["node"] == member.route.nodes[1]]
+        self.gateway_link = room.links[self.gateway_key]
+        self.seen = room.seen
+        self.kind = "tailscale"
+        self.failures = 0
+
+    def authorized(self):
+        r, m = self.parent, self.member
+        if (not r.available or not r.lan_enabled or not r.direct.alive or r.key is not self.key
+                or r.direct.pin != self.here.owner or r.shortcuts.get(m.node) is not self
+                or r.links.get(self.gateway_key) is not self.gateway_link
+                or r.studio.blocked().intersection(m.route.nodes)
+                or any(v["node"] == m.node for v in r.links.values())):
+            return False
+        current = r.studio.indirect().get(m.node)
+        if current:
+            return current.online and current.route == m.route and current.contact == m.contact
+        # Only bridge outages get a short grace period. Never renew it from
+        # the shortcut itself or ignore an explicit withdrawal or key change.
+        return (not r.connected(self.gateway_key) and r.can_snapshot(self.gateway_key)
+                and time.monotonic() < self.until and self.pk in self.snapshots
+                and not any(r.connected(k) and m.node in items for k, items in r.studio.learned.items()))
+
+    def options(self):
+        r, m = self.parent, self.member
+        for ip, hint in list(r.direct.hints.items()):
+            if (hint.node == m.node and hint.key == m.contact["key"] and hint.pin == self.remote.owner
+                    and r.direct.local(ip) == hint.source and hint.source):
+                yield hint
+                break
+        ip = m.contact["ip"]
+        try:
+            if ipaddress.IPv4Address(ip) not in NET:
+                return
+        except ValueError:
+            return
+        if ((r.tail and any(v.ip == ip for v in r.tail_peers.values()))
+                or (r.tailscale_proxy and ip != r.surge_ip)):
+            yield lan_mesh.Route(None, ip, m.node, m.contact["key"], self.remote.owner, self.context)
+
+    def incoming_peer(self, req):
+        r = self.parent
+        dest, port = req.scope["server"]
+        if (req.scope.get(lan_mesh.TLS_MARKER) != self.here.owner or port != lan_mesh.PORT
+                or "origin" in req.headers or req.headers.get("x-lab-to") != self.here.id
+                or req.headers.get("x-lab-from") != self.pk):
+            return None
+        if r.direct.forwarded(req.scope):
+            dest = r.surge_ip
+        if req.headers.get("host") != f"{dest}:{port}":
+            return None
+        return self.remote
+
+    def inbound_valid(self, peer, req):
+        return self.authorized() and self.incoming_peer(req) == peer
+
+    def trusted(self, pk):
+        return pk == self.pk and self.authorized() and pk in self.visible
+
+    def connected(self, pk):
+        return self.trusted(pk) and pk in self.snapshots and time.monotonic() - self.reachable.get(pk, -100) < 16
+
+    def failed(self):
+        self.reachable.clear()
+        self.failures = min(4, self.failures + 1)
+        self.parent.next_attempt[self.member.node] = time.monotonic() + 2 ** self.failures
+
+    async def check(self):
+        try:
+            async with asyncio.timeout(5):
+                if await self.pull(self.pk) and self.connected(self.pk):
+                    return True
+        except TimeoutError:
+            pass
+        self.failed()
+        return False
+
+    async def refresh(self):
+        async with self.parent.shortcut_slots:
+            if not self.authorized():
+                return
+            routes = list(self.options())
+            for route in routes:
+                peer = Machine(self.pk, self.remote.owner, route.ip, self.remote.name, route)
+                if self.visible.get(self.pk) != peer:
+                    self.visible[self.pk] = peer
+                    self.reachable.clear()
+                if await self.check():
+                    self.kind = "lan" if route.source else "tailscale"
+                    self.failures = 0
+                    self.parent.next_attempt[self.member.node] = time.monotonic() + 4
+                    return
+            if not routes:
+                self.failed()

@@ -96,6 +96,7 @@ const hosts = computed<Host[]>(() => {
     // parent as a direct connection to this computer.
     if (peer.via && !parent) continue;
     result.push({
+      automatic: peer.automatic,
       via: peer.via,
       path: peer.path,
       id: peer.node,
@@ -119,7 +120,7 @@ const hosts = computed<Host[]>(() => {
           peer.capabilities?.some((p) => p.capability === "slice")),
       state:
         connected && peer.transport
-          ? parent
+          ? peer.automatic ? "自动直连 · " + transportName(peer.transport) : parent
             ? "经 " + parent.name
             : transportName(peer.transport) +
               (peer.syncAge == null ? "" : " · " + peer.syncAge + " 秒前")
@@ -304,6 +305,7 @@ async function load() {
           peers: n.sharing.peers.map((p) => ({
             node: p.node,
             name: p.name,
+            automatic: p.automatic,
             via: p.via,
             path: p.path,
             connected: false,

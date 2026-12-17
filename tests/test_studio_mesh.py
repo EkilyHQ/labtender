@@ -74,6 +74,63 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         row = next(p for p in room.status(False)["peers"] if p["id"] == edge[1])
         room.change(choice(row, "remove"))
 
+    async def shortcuts(self):
+        import lan_mesh, hashlib
+        for h in (self.mac, self.desk):
+            r = h.room
+            r.state["lan"] = True
+            r.direct = lan_mesh.Direct(r, {}, h.inbound)
+            _, r.direct.der = lan_mesh.credentials()
+            r.direct.pin = hashlib.sha256(r.direct.der).hexdigest()
+            r.direct.alive = True
+            r.direct.overlay = h.host.ip
+        await self.poll()
+        for h in (self.mac, self.desk):
+            h.room.discover_shortcuts(lambda *_: None)
+        for h, other in ((self.mac, self.desk), (self.desk, self.mac)):
+            channel = h.room.shortcuts[other.local["nodeId"]]
+            channel.transport = httpx.ASGITransport(app=other.room.direct.incoming, client=(h.host.ip, 54321))
+            await channel.refresh()
+            self.assertTrue(channel.connected(channel.pk))
+        return self.mac.room.shortcuts[self.desk.local["nodeId"]]
+
+    async def test_fast_fallback(self):
+        channel = await self.shortcuts()
+        mac, node = self.mac.room, self.desk.local["nodeId"]
+        self.assertEqual(set(mac.links), {"b"})
+        self.assertNotIn(self.laptop.local["nodeId"], mac.shortcuts)
+        row = lambda: next(p for p in mac.topology()["peers"] if p["node"] == node)
+        self.assertTrue(row()["automatic"])
+        saved = channel.transport
+        async with self.mac.browser() as ui:
+            self.assertEqual((await ui.get(self.desk.base + LIVE)).content, b"test-camera")
+            def down(req):
+                raise httpx.ConnectError("offline")
+            channel.transport = httpx.MockTransport(down)
+            self.assertEqual((await ui.get(self.desk.base + LIVE)).content, b"test-camera")
+            self.assertEqual(row()["via"], self.pi.local["nodeId"])
+            channel.transport = saved
+            await channel.refresh()
+            self.assertTrue(row()["automatic"])
+            mac.reachable.clear()
+            self.assertEqual((await ui.get(self.desk.base + LIVE)).content, b"test-camera")
+            channel.until = 0
+            self.assertFalse(channel.authorized())
+
+    async def test_fast_removal(self):
+        channel = await self.shortcuts()
+        self.remove("ab")
+        self.assertFalse(channel.authorized())
+        self.assertFalse(channel.connected(channel.pk))
+        self.assertEqual(self.mac.room.members(), {})
+
+    async def test_fast_wrong_key(self):
+        channel = await self.shortcuts()
+        channel.links[channel.pk]["key"] = mesh.public(self.pi.room.key)
+        self.assertFalse(await channel.check())
+        self.assertFalse(channel.connected(channel.pk))
+
+
     async def test_current_name_survives_a_gateway_with_an_old_pairing_name(self):
         import peer_details
 
@@ -533,6 +590,28 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.desk.room.studio.receive("b", None)
         route = studio.Route(("d" * 32, "c" * 32, "b" * 32), studio.seal(self.desk.room.links["b"]))
         self.assertEqual(self.desk.room.hop(route, LIVE)[1], route.encode(LIVE))
+
+    async def test_fast_no_command_retry_after_response_is_lost(self):
+        channel = await self.shortcuts()
+        running(self.desk.printer)
+        sent = []
+        original = channel.transport.handle_async_request
+
+        async def disconnected(req):
+            result = await original(req)
+            if req.method == "POST" and req.url.path.endswith(SPEED):
+                sent.append(req.url.path)
+                await result.aclose()
+                raise httpx.ReadError("lost after delivery")
+            return result
+
+        with patch.object(channel.transport, "handle_async_request", side_effect=disconnected):
+            async with self.mac.browser() as ui:
+                self.assertEqual((await ui.post(self.desk.base + SPEED, json=LEVEL)).status_code, 502)
+        self.assertEqual(len(sent), 1)
+        self.desk.printer.client.publish.assert_called_once()
+        self.pi.printer.client.publish.assert_not_called()
+
 
     async def test_no_command_retry_after_response_is_lost(self):
         running(self.desk.printer)

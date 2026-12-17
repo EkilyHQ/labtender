@@ -51,7 +51,7 @@ class Host:
             assert mesh.TUNNEL in request.scope
             return {"devices": [] if getattr(self, 'empty', False) else [dict(id="test", name="A1", online=True, errors=[], panels=[],
                                      printQueue=self.db.print_queues(["test"]).get("test"), **self.local, **self.extra)],
-                    **({} if getattr(self, 'legacy', False) else self.room.advertisement(request.scope)),
+                    **({} if getattr(self, 'legacy', False) or request.scope.get('labtender.shortcut') else self.room.advertisement(request.scope)),
                     **({"capabilities": self.room.plugins.capabilities()} if self.room.plugins.drivers else {})}
 
         @self.dashboard.get("/api/v1/devices/test/live")

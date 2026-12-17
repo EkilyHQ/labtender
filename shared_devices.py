@@ -90,7 +90,8 @@ class SharedDevices:
         }
         studio = getattr(self.room, "studio", None)
         if studio:
-            peers.update(m.route for m in studio.indirect().values()
+            members = getattr(self.room, "members", studio.indirect)
+            peers.update(m.route for m in members().values()
                          if m.online and any(d.get("physical") == key for d in m.rows))
         return peers
 

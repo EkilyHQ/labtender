@@ -636,7 +636,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.30.17",
+    version="0.30.18",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -709,6 +709,9 @@ def health():
 
 def dashboard_sample(request):
     if mesh.TUNNEL in request.scope:
+        if request.scope.get("labtender.shortcut"):
+            rows = shared_devices.shared_rows(sample["devices"], room.shared.identities()) if room.shared else sample["devices"]
+            return dict(devices=mesh.studio.project(rows, identity["nodeId"]), timestamp=sample["timestamp"])
         data = dict(devices=sample["devices"], timestamp=sample["timestamp"])
         if room.plugins and mesh.CALLER in request.scope:
             data["capabilities"] = room.plugins.capabilities()

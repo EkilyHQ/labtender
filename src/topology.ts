@@ -129,6 +129,7 @@ export function transportName(value?: Transport) {
 }
 export type SharedHost = {
   syncAge?: number;
+  automatic?: boolean;
   via?: string;
   path?: string[];
   slicer?: boolean;
@@ -162,6 +163,7 @@ export type Sharing = {
 };
 export type Host = {
   tailHint?: string;
+  automatic?: boolean;
   via?: string;
   path?: string[];
   transport?: Transport;

@@ -179,7 +179,10 @@ class Direct:
             ):
                 return
             link = next((v for v in room.links.values() if v["node"] == node), None)
-            if (not link and room.search_until < now) or (link and link["key"] != key):
+            member = room.studio.indirect().get(node) if not link and room.search_until < now else None
+            if ((not link and room.search_until < now and
+                    (not member or not member.contact or member.contact["key"] != key))
+                    or (link and link["key"] != key)):
                 return
             der = base64.b64decode(encoded, validate=True)
             pin = hashlib.sha256(der).hexdigest()
@@ -204,6 +207,8 @@ class Direct:
         if ip in self.probing:
             return
         self.hints[ip] = route
+        if not link and room.search_until < now:
+            return
         task = asyncio.create_task(room.probe_direct(route))
         self.probing[ip] = task
         task.add_done_callback(lambda _: self.probing.pop(ip, None))

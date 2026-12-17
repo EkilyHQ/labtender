@@ -736,7 +736,7 @@ class Library:
                 pk = next((k for k, v in self.room.links.items() if v["node"] == node), None)
                 if pk and self.room.connected(pk):
                     link = self.room.links[pk]
-                elif not pk and (member := self.room.studio.indirect().get(node)) and member.online:
+                elif not pk and (member := self.room.members().get(node)) and member.online:
                     pk, link = member.route, None
                 else:
                     raise HTTPException(503, "目标节点离线")

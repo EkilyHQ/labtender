@@ -19,6 +19,7 @@ type Options = {
   controls?: boolean;
   lanOnly?: boolean;
   surgeRoute?: boolean;
+  automatic?: boolean;
   origin?: string;
 };
 
@@ -56,8 +57,9 @@ export async function studioFixture(page: Page, opt: Options = {}) {
               node: pc,
               name: "小娜",
               transport: "lan",
-              via: pi,
-              path: [mac, pi, pc],
+              automatic: opt.automatic,
+              via: opt.automatic ? undefined : pi,
+              path: opt.automatic ? [mac, pc] : [mac, pi, pc],
               slicer: true,
               devices: [],
             },

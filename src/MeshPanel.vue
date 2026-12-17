@@ -15,7 +15,7 @@ import { transportName, type Transport, type Host } from "./topology";
 const props = defineProps<{ hosts?: Host[] }>();
 const indirect = computed(() => {
   const hosts = props.hosts ?? [];
-  return hosts.filter(h => h.via).map(h => ({
+  return hosts.filter(h => h.via || h.automatic).map(h => ({
     ...h, parent: hosts.find(parent => parent.id === h.via)?.name,
   }));
 });
@@ -331,10 +331,10 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <template v-if="state.enabled && indirect.length">
-        <p>间接连接的工作室主机</p>
+        <p>其他工作室主机</p>
         <div v-for="h in indirect" :key="h.id" class="peer indirect">
           <span class="symbol"><Monitor aria-hidden="true" /></span>
-          <div class="peer-name"><b>{{ h.name }}</b><span class="transport">经 {{ h.parent }}</span></div>
+          <div class="peer-name"><b>{{ h.name }}</b><span class="transport">{{ h.automatic ? "自动直连 · " + transportName(h.transport!) : "经 " + h.parent }}</span></div>
           <span class="badge" :data-tone="ready && h.online ? 'ready' : 'muted'">{{ ready && h.online ? '在线' : '离线' }}</span>
         </div>
       </template>

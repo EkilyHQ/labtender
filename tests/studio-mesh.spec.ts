@@ -169,3 +169,13 @@ test("three hops remain visible and searchable on a small phone, dark theme and 
     await expect(map.locator(".board")).toBeVisible();
   }
 });
+
+test("automatic peer and relayed peer keep separate routes without pairing controls", async ({page}) => {
+  const {map} = await studioFixture(page, {automatic:true});
+  await expect(map.locator(".map-host").filter({hasText:"小娜"})).toContainText("自动直连");
+  await map.locator(".tail-status").click();
+  const rows = page.locator(".mesh .indirect");
+  await expect(rows.filter({hasText:"小娜"})).toContainText("自动直连");
+  await expect(rows.filter({hasText:"ThinkPad"})).toContainText("经 树莓派 3");
+  await expect(rows.locator("button")).toHaveCount(0);
+});

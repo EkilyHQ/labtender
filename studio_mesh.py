@@ -24,7 +24,7 @@ INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, Recur
 
 
 def seal(link):
-    # The public pairing key itself stays on the directly paired machines.
+    # Bind the advertised installation key to this exact route.
     return hashlib.sha256(bytes.fromhex(link["key"])).hexdigest()
 
 
@@ -156,6 +156,7 @@ class Member:
     rows: list
     detail: dict | None
     slicer: bool
+    contact: dict | None = None
 
     @property
     def node(self):
@@ -176,7 +177,17 @@ class Member:
             devices=project(self.rows, self.node),
             detail=detail or None,
             slicer=self.slicer,
+            **({"contact": self.contact} if self.contact else {}),
         )
+
+
+def contact(value, digest):
+    # A contact is only a candidate, never a pairing or an arbitrary URL.
+    if (isinstance(value, dict) and isinstance(value.get("key"), str)
+            and SEAL.fullmatch(value["key"]) and seal(value) == digest
+            and isinstance(value.get("cert"), str) and 256 <= len(value["cert"]) <= 2048
+            and isinstance(value.get("ip"), str) and len(value["ip"]) <= 15):
+        return {k: value[k] for k in ("key", "cert", "ip")}
 
 
 def read_member(value, here, neighbour):
@@ -202,6 +213,7 @@ def read_member(value, here, neighbour):
         rows,
         detail,
         value.get("slicer") is True,
+        contact(value.get("contact"), value["seal"]),
     )
 
 
@@ -263,6 +275,7 @@ class Directory:
                 room.snapshots[pk],
                 room.details.get(pk),
                 any(c.get("capability") == "slice" for c in room.capabilities.get(pk, [])),
+                getattr(room, "contacts", {}).get(pk) if online else None,
             )
 
     def indirect(self):
