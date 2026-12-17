@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import TimelineDot from "./TimelineDot.vue";
 import { address, route } from "./mesh";
+import { readViews, syncText, AccessChanged } from "./viewCache";
 
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { ChevronRight, FileBox, FileImage, ScanLine } from "lucide-vue-next";
@@ -14,6 +15,7 @@ const props = defineProps<{
   now?: number;
   revision?: string;
   showCost?: boolean;
+  disconnected?: boolean;
   canReprint?: boolean;
 }>();
 const emit = defineEmits<{
@@ -25,12 +27,16 @@ function reprint(id: number) {
   selected.value = undefined;
   emit("reprint", id);
 }
+const snapshotAt = ref(0),
+  refreshing = ref(false);
 const rows = ref<Entry[]>([]),
   busy = ref(false),
   error = ref(""),
   more = ref(false);
 const displayed = computed(() =>
-  rows.value.filter((item) => !item.open || !props.active),
+  rows.value.filter(
+    (item) => !item.open || (!props.active && !props.disconnected),
+  ),
 );
 const periods = computed(() => {
   const now = props.now;
@@ -48,7 +54,15 @@ watch(displayed, (items) => {
   if (!items.some((r) => r.id === selected.value)) selected.value = undefined;
 });
 let controller: AbortController | undefined, interval: number;
-async function load(append = false) {
+let received = 0;
+function readOnly(at: number) {
+  snapshotAt.value = at;
+  selected.value = undefined;
+  more.value = false;
+  rows.value = rows.value.filter((row) => !row.open);
+  emit("current");
+}
+async function load(append = false, force = false) {
   controller?.abort();
   const c = (controller = new AbortController());
   busy.value = true;
@@ -59,70 +73,112 @@ async function load(append = false) {
   if (append && rows.value.length)
     params.set("before", String(rows.value[rows.value.length - 1].id));
   try {
-    const response = await fetch(
-      route(props.device, "/api/v1/print-history?" + params),
-      {
-        signal: c.signal,
-        cache: "no-store",
-      },
-    );
-    if (!response.ok) throw Error();
-    const data = await response.json();
-    if (c.signal.aborted) return;
-    if (!Array.isArray(data.items)) throw Error();
-    if (props.device.startsWith("@")) {
-      for (const r of data.items) {
-        if (r.device !== address(props.device).id) throw Error();
-        r.device = props.device;
+    const url = route(props.device, "/api/v1/print-history?" + params);
+    for await (const {
+      data,
+      snapshot,
+      refreshing: pending,
+      remember,
+    } of readViews(url, c.signal, !append && !rows.value.length, force)) {
+      if (c.signal.aborted) return;
+      refreshing.value = pending;
+      if (pending && !snapshot && !data.items?.length) {
+        if (received) readOnly(received);
+        continue;
       }
-    }
-    rows.value = append ? [...rows.value, ...data.items] : data.items;
-    if (!append)
-      emit(
-        "current",
-        rows.value.find((r) => r.open),
-      );
-    more.value = data.more;
-    const completed = rows.value.filter(
-      (r) =>
-        data.items.some((item: Entry) => item.id === r.id) &&
-        !r.open &&
-        !r.calibration &&
-        r.state === "FINISH",
-    );
-    if (props.showCost && !props.photo && completed.length) {
-      const query = new URLSearchParams({
-        device: address(props.device).id,
-        ids: completed.map((r) => r.id).join(","),
-      });
-      try {
-        const reply = await fetch(
-          route(props.device, "/manage/history-links/costs?" + query),
-          { signal: c.signal, cache: "no-store" },
+      if (!Array.isArray(data.items)) throw Error();
+      const origin = address(props.device);
+      if (
+        data.items.some(
+          (row: Entry & { nodeId?: string }) =>
+            !row ||
+            ((origin.node || row.device !== undefined) &&
+              row.device !== origin.id) ||
+            (origin.node && row.nodeId && row.nodeId !== origin.node),
+        )
+      )
+        throw new AccessChanged();
+      // Some local history responses omit the device. Render in the requesting
+      // view only and never reuse them as a device-scoped snapshot.
+      if (!append && data.items.every((row: Entry) => row.device === origin.id))
+        remember?.();
+      const incoming = origin.node
+        ? data.items.map((row: Entry) => ({ ...row, device: props.device }))
+        : data.items;
+      snapshotAt.value = snapshot;
+      rows.value = append ? [...rows.value, ...incoming] : incoming;
+      if (snapshot) {
+        readOnly(snapshot);
+        error.value = "";
+        continue;
+      }
+      if (!append) received = Date.now() / 1000;
+      if (!append)
+        emit(
+          "current",
+          rows.value.find((r) => r.open),
         );
-        if (!reply.ok) throw Error();
-        const costs = await reply.json();
-        if (!c.signal.aborted)
-          for (const row of completed) {
-            const value = costs[row.id];
-            if (Number.isFinite(value?.amount))
-              row.estimatedCost =
-                (value.partial ? "部分 " : "") +
-                "约 ¥" +
-                value.amount.toFixed(2);
-          }
-      } catch {
-        /* Older hosts can still show history. */
+      more.value = data.more;
+      const completed = rows.value.filter(
+        (r) =>
+          data.items.some((item: Entry) => item.id === r.id) &&
+          !r.open &&
+          !r.calibration &&
+          r.state === "FINISH",
+      );
+      if (props.showCost && !props.photo && completed.length) {
+        const query = new URLSearchParams({
+          device: address(props.device).id,
+          ids: completed.map((r) => r.id).join(","),
+        });
+        try {
+          const reply = await fetch(
+            route(props.device, "/manage/history-links/costs?" + query),
+            { signal: c.signal, cache: "no-store" },
+          );
+          if (!reply.ok) throw Error();
+          const costs = await reply.json();
+          if (!c.signal.aborted)
+            for (const row of completed) {
+              const value = costs[row.id];
+              if (Number.isFinite(value?.amount))
+                row.estimatedCost =
+                  (value.partial ? "部分 " : "") +
+                  (value.inferred ? "推断 " : "") +
+                  "约 ¥" +
+                  value.amount.toFixed(2);
+            }
+        } catch {
+          /* Older hosts can still show history. */
+        }
       }
+      error.value = data.error ? "历史记录暂未保存，正在重试" : "";
     }
-    error.value = data.error ? "历史记录暂未保存，正在重试" : "";
-  } catch {
-    if (!c.signal.aborted) error.value = "暂时无法读取打印历史";
+  } catch (cause) {
+    if (!c.signal.aborted) {
+      if (cause instanceof AccessChanged) {
+        rows.value = [];
+        selected.value = undefined;
+        snapshotAt.value = 0;
+        more.value = false;
+        emit("current");
+        received = 0;
+      } else if (!append && (snapshotAt.value || received)) {
+        readOnly(snapshotAt.value || received);
+      }
+      error.value = "暂时无法读取打印历史";
+    }
   } finally {
-    if (!c.signal.aborted) busy.value = false;
+    if (!c.signal.aborted) busy.value = refreshing.value = false;
   }
 }
-watch([() => props.active, () => props.revision], () => load());
+watch(
+  [() => props.active, () => props.revision, () => props.disconnected],
+  () => {
+    if (props.disconnected) selected.value = undefined;
+    load();
+  },
+);
 onMounted(() => {
   load();
   interval = window.setInterval(() => {
@@ -135,6 +191,10 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
+  <li v-if="snapshotAt || refreshing" class="empty history-sync" role="status">
+    {{ syncText({ oldest: snapshotAt, refreshing: refreshing ? 1 : 0 }) }}
+    <button v-if="!busy && !error" @click="load(false, true)">刷新</button>
+  </li>
   <template v-for="(r, i) in displayed" :key="r.id">
     <li v-if="periods[i] && periods[i] !== periods[i - 1]" class="period">
       <span>{{ periods[i] }}</span>
@@ -148,6 +208,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="history-line"
+        :disabled="!!snapshotAt || disconnected"
         aria-haspopup="dialog"
         @click="selected = r.id"
       >
@@ -171,10 +232,10 @@ onBeforeUnmount(() => {
             date(r.ended ?? r.seen)
           }}</time></span
         >
-        <ChevronRight class="arrow" />
+        <ChevronRight v-if="!snapshotAt && !disconnected" class="arrow" />
       </button>
       <HistoryTaskDialog
-        v-if="selected === r.id"
+        v-if="selected === r.id && !disconnected"
         :r="r"
         :photo="photo"
         :device-name="deviceName"
@@ -185,9 +246,9 @@ onBeforeUnmount(() => {
     </li>
   </template>
   <li v-if="error" class="empty error" role="alert">
-    {{ error }} <button @click="load()">刷新</button>
+    {{ error }} <button @click="load(false, true)">刷新</button>
   </li>
-  <li v-else-if="!active && !rows.length" class="empty">
+  <li v-else-if="!active && !rows.length && !refreshing" class="empty">
     {{ busy ? "正在读取任务…" : "暂无打印记录" }}
   </li>
   <li v-if="more">
@@ -213,7 +274,10 @@ onBeforeUnmount(() => {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-.history-line:hover {
+.history-line:disabled {
+  cursor: default;
+}
+.history-line:enabled:hover {
   background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 .photo .name {

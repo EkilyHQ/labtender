@@ -20,10 +20,16 @@ import {
   Scale,
   RefreshCw,
 } from "lucide-vue-next";
-import { sharedCatalog, type SharedNode } from "./mesh";
-const props = defineProps<{ manage?:boolean; offline: boolean; nodes: SharedNode[] }>();
+import { sharedCatalog, type Catalog, type SharedNode } from "./mesh";
+const props = defineProps<{
+  manage?: boolean;
+  offline: boolean;
+  nodes: SharedNode[];
+  connections?: string;
+}>();
 type Supply = FilamentColor & {
   id: string;
+  snapshot?: number;
   kind?: "ribbon";
   name: string;
   type: string;
@@ -35,6 +41,7 @@ type Supply = FilamentColor & {
   loaded: boolean;
   lastSeen: number;
   firstSeen: number;
+  pricePerGram?: number | null;
   remaining: number | null;
   remainingSupported: boolean;
   remainingAt: number | null;
@@ -49,6 +56,11 @@ function toggle(name: string) {
 const rolls = ref<Supply[]>([]),
   ribbons = ref<Supply[]>([]);
 const rows = computed(() => [...rolls.value, ...ribbons.value]);
+function refreshPrice(id: string, amount: number | null) {
+  const row = rows.value.find((item) => item.id === id);
+  if (row) row.pricePerGram = amount;
+}
+
 const query = ref(""),
   filter = ref("全部"),
   error = ref(""),
@@ -63,56 +75,64 @@ function age(timestamp: number) {
   return Math.floor(seconds / 86400) + " 天前";
 }
 let timer: number;
-const ctrl = new AbortController();
-async function load() {
+const catalogs = new Map<string, Catalog>();
+let ctrl: AbortController | undefined;
+const syncNote = ref("");
+async function load(force = false) {
   now.value = Date.now() / 1000;
-  if (loading.value) return;
+  ctrl?.abort();
+  const request = (ctrl = new AbortController());
   loading.value = true;
   try {
-    const r = await fetch("/api/v1/materials", {
-      signal: ctrl.signal,
-      cache: "no-store",
-    });
-    if (!r.ok) throw Error();
-    const data = await r.json();
-    const allRolls: Supply[] = data.items;
-    const allRibbons: Supply[] = data.ribbons ?? [];
-    error.value = data.error || "";
-    if (props.nodes.length) {
-      if (!ready.value && (allRolls.length || allRibbons.length)) {
-        rolls.value = allRolls.slice();
-        ribbons.value = allRibbons.slice();
+    await sharedCatalog(
+      props.nodes,
+      "materials",
+      request.signal,
+      catalogs,
+      (parts, note, localFailure) => {
+        const next: Supply[] = [],
+          nextRibbons: Supply[] = [];
+        for (const { node, data, snapshot } of parts) {
+          const project = (item: Supply) => ({
+            ...item,
+            id: node ? node.nodeId + ":" + item.id : item.id,
+            device: node ? item.device + " · " + node.name : item.device,
+            loaded: !snapshot && item.loaded,
+            snapshot,
+          });
+          next.push(...data.items.map(project));
+          nextRibbons.push(...(data.ribbons ?? []).map(project));
+        }
+        rolls.value = next;
+        ribbons.value = nextRibbons;
         ready.value = true;
-      }
-      const remote = await sharedCatalog(props.nodes, "materials", ctrl.signal);
-      if (ctrl.signal.aborted) return;
-      for (const result of remote) {
-        if (!result || result.data.error) error.value = "部分主机的耗材未同步";
-        if (!result) continue;
-        const {node, data:catalog} = result;
-        const project = (item:Supply) => ({...item,id:node.nodeId+":"+item.id,device:item.device+" · "+node.name});
-        allRolls.push(...catalog.items.map(project));
-        allRibbons.push(...(catalog.ribbons ?? []).map(project));
-      }
-    }
-    rolls.value = allRolls;
-    ribbons.value = allRibbons;
-    ready.value = true;
+        error.value = localFailure
+          ? "暂时无法更新耗材记录"
+          : parts.find((part) => part.data.error)?.data.error || "";
+        syncNote.value = note;
+      },
+      force,
+    );
   } catch {
-    error.value = "暂时无法更新耗材记录";
+    if (!request.signal.aborted) error.value = "暂时无法更新耗材记录";
   } finally {
-    loading.value = false;
+    if (!request.signal.aborted) loading.value = false;
   }
 }
+watch(
+  () =>
+    [props.connections, props.nodes.map((n) => n.nodeId).join(",")].join("|"),
+  () => load(),
+);
 onMounted(() => {
   load();
   timer = window.setInterval(() => {
-    if (!document.hidden) load();
+    if (!document.hidden && !loading.value) load();
   }, 10000);
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
-  ctrl.abort();
+  ctrl?.abort();
 });
 const format = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric",
@@ -187,18 +207,23 @@ const groups = computed(() => {
 });
 const modal = ref<HTMLDialogElement>();
 const selectedId = ref<string>();
+// A temporary refresh failure locks an already open editor without
+// unmounting the form. Never open an editor from a snapshot alone.
+const editStarted = ref(false);
 const detail = computed(() =>
   rows.value.find((r) => r.id === selectedId.value),
 );
 function inspect(r: Supply, event: MouseEvent) {
   (event.currentTarget as HTMLElement).focus({ preventScroll: true });
   selectedId.value = r.id;
+  editStarted.value = !r.snapshot && !props.offline;
   nextTick(() => {
     if (detail.value) modal.value?.showModal();
   });
 }
 watch(detail, (r) => {
   if (!r) modal.value?.close();
+  else if (!r.snapshot && !props.offline) editStarted.value = true;
 });
 function locationState(r: Supply) {
   return !r.loaded ? "历史" : r.slot.startsWith("外置") ? "已配置" : "当前";
@@ -215,19 +240,29 @@ function amount(r: Supply) {
     <span class="muted" v-if="ready"
       >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
     >
-    <button v-if="manage" class="row weights" aria-haspopup="dialog" @click="weights = true">
-      <Scale/>卷重与余量
+    <button
+      v-if="manage"
+      class="row weights"
+      aria-haspopup="dialog"
+      @click="weights = true"
+    >
+      <Scale />卷重与余量
     </button>
     <button
-      class="icon" :class="{push:!manage}"
+      class="icon"
+      :class="{ push: !manage }"
       aria-label="刷新耗材"
       :disabled="loading"
-      @click="load"
+      @click="load(true)"
     >
       <RefreshCw :class="{ spin: loading }" />
     </button>
   </div>
-  <RollWeights v-if="manage && weights" :rolls="rolls" @close="weights = false" />
+  <RollWeights
+    v-if="manage && weights"
+    :rolls="rolls.filter((r) => !r.snapshot)"
+    @close="weights = false"
+  />
   <div class="toolbar">
     <div class="filters" role="group" aria-label="按打印机类型筛选耗材">
       <button
@@ -255,6 +290,7 @@ function amount(r: Supply) {
       /></label>
     </div>
   </div>
+  <p v-if="syncNote" class="muted" role="status">{{ syncNote }}</p>
   <p v-if="error || offline" role="alert" class="error">
     {{ error || "看板连接中断，以下为上次读取结果" }}
   </p>
@@ -292,7 +328,8 @@ function amount(r: Supply) {
                 ><b :title="r.kind === 'ribbon' ? r.device : undefined">{{
                   r.kind === "ribbon" ? r.device : colorName(r)
                 }}</b>
-                <em v-if="r.loaded && r.slot.startsWith('外置')">{{
+                <em v-if="r.snapshot">快照</em>
+                <em v-else-if="r.loaded && r.slot.startsWith('外置')">{{
                   locationState(r)
                 }}</em>
                 <span
@@ -311,6 +348,9 @@ function amount(r: Supply) {
                 </template>
                 <template v-else>余量未知</template>
               </span>
+              <small v-if="r.pricePerGram != null">
+                {{ Number(r.pricePerGram.toPrecision(15)) }} 元 / 克
+              </small>
             </span>
           </button>
         </div>
@@ -438,10 +478,20 @@ function amount(r: Supply) {
           <dd>{{ time(detail.firstSeen) }}</dd>
         </div>
       </dl>
-      <RollPrice v-if="manage && detail.identified && detail.kind !== 'ribbon'" :id="detail.id.split(':').pop()!" :key="detail.id" />
-      <p v-else-if="!detail.identified && detail.kind !== 'ribbon'">没有独立卷 ID，无法自动按卷计价。可在「卷重与余量」登记无标签卷。</p>
+      <RollPrice
+        v-if="manage && (editStarted || (!detail.snapshot && !offline))"
+        :locked="!!detail.snapshot || offline"
+        :id="detail.id.split(':').pop()!"
+        :key="detail.id"
+        @saved="refreshPrice(detail.id, $event)"
+      />
+      <p v-if="detail.kind === 'ribbon'">单价按打印机的色带槽位登记。</p>
+      <p v-else-if="!detail.identified">
+        单价按当前设备、槽位和耗材资料登记。可在「卷重与余量」登记无标签卷。
+      </p>
       <p v-if="detail.kind === 'ribbon'">色带按设备记录，不推算相纸张数。</p>
-      <p v-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
+      <p v-if="detail.snapshot">只读快照 · {{ time(detail.snapshot) }}</p>
+      <p v-else-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
       <p v-if="offline || error" role="alert">
         暂时无法更新，显示上次读取结果。
       </p>

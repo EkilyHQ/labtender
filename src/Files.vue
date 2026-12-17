@@ -62,6 +62,7 @@ import {
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
 import FileFolders from "./FileFolders.vue";
+import { AccessChanged, readViews, syncText } from "./viewCache";
 import FileTabs from "./FileTabs.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import { useExplorer } from "./useExplorer";
@@ -107,9 +108,14 @@ function queued(queue: PrintQueue) {
 }
 watch(
   () => props.connections,
-  () => refresh(),
+  () => {
+    if (busy.value) reloadPending = true;
+    else refresh();
+  },
 );
 const items = shallowRef<PrintFile[]>();
+const memory = ref(false),
+  syncNote = ref("");
 const busy = ref(false),
   error = ref(""),
   query = ref(""),
@@ -225,7 +231,7 @@ function switchPane(id: Pane) {
 }
 function openItem(e: Entry) {
   if (e.folder) enter(e.folder.id);
-  else {
+  else if (!memory.value) {
     selected.value = e.key;
     visited(e.key);
   }
@@ -294,7 +300,13 @@ async function importFiles() {
   const parent = location.value;
   results.value = [];
   for (const [index, file] of files.entries()) {
-    if (controller.signal.aborted || !props.manage) break;
+    if (
+      controller.signal.aborted ||
+      !props.manage ||
+      memory.value ||
+      props.offline
+    )
+      break;
     uploading.value =
       "正在上传 " + (index + 1) + "/" + files.length + " · " + file.name;
     try {
@@ -344,29 +356,72 @@ async function importFiles() {
   if (busy.value) reloadPending = true;
   else await load();
 }
-async function load() {
+async function load(force = false) {
   if (busy.value) return;
   busy.value = true;
   try {
-    const response = await fetch("/api/v1/files", {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    if (!response.ok) throw Error();
-    const data = await response.json();
-    if (!Array.isArray(data.items)) throw Error();
-    if (props.manage) updateFolders(data.organization);
-    cache.value = props.manage ? data.cache : undefined;
-    error.value = data.partial
-      ? "部分主机的文件未同步"
-      : data.error
-        ? "部分任务尚未同步"
-        : "";
-    items.value = data.items;
-    if (selected.value && !detail.value) selected.value = undefined;
-  } catch {
-    if (!controller.signal.aborted)
-      error.value = items.value ? "文件列表未更新" : "暂时无法读取文件列表";
+    for await (const view of readViews(
+      "/api/v1/files",
+      controller.signal,
+      !items.value,
+      force,
+    )) {
+      const { data } = view;
+      if (
+        !Array.isArray(data.items) ||
+        data.items.some(
+          (f: PrintFile) =>
+            typeof f?.sha256 !== "string" ||
+            !Array.isArray(f.uses) ||
+            !f.uses.length,
+        )
+      )
+        throw Error();
+      if (
+        items.value &&
+        view.refreshing &&
+        !view.memory &&
+        !data.sync?.denied &&
+        !data.sync?.snapshots &&
+        data.partial
+      ) {
+        // A cold server can reply with just its own files while the peer
+        // loads. Keep the known directory, including the current filter.
+        memory.value = true;
+        syncNote.value ||= "上次的文件目录 · 后台更新中";
+        continue;
+      }
+      view.remember?.();
+      if (props.manage) updateFolders(data.organization);
+      cache.value = props.manage ? data.cache : undefined;
+      memory.value = view.memory;
+      syncNote.value = syncText(
+        view.memory ? { oldest: view.snapshot, refreshing: 1 } : data.sync,
+      );
+      error.value =
+        data.partial && !syncNote.value
+          ? "部分主机的文件未同步，列表可能包含上次同步的记录"
+          : data.error
+            ? "部分任务尚未同步"
+            : "";
+      items.value = data.items;
+      if (selected.value && !detail.value) selected.value = undefined;
+    }
+  } catch (cause) {
+    if (cause instanceof AccessChanged) {
+      items.value = undefined;
+      cache.value = undefined;
+      updateFolders();
+      selected.value = undefined;
+    }
+    if (!controller.signal.aborted) {
+      syncNote.value = "";
+      memory.value = true;
+      clear();
+      error.value = items.value
+        ? "文件列表未更新，当前只读"
+        : "暂时无法读取文件列表";
+    }
   } finally {
     busy.value = false;
     if (reloadPending) {
@@ -522,12 +577,16 @@ const shown = computed(() => {
 const entries = computed(() =>
   groups.value.flatMap((g) => [
     ...g.dirs,
-    ...g.files.map((r) => ({
-      key: r.file.sha256,
-      name: r.alias || filename(r.use),
-      plate: r.plate,
-      size: r.file.size,
-    })),
+    // The explorer supplies drag, context menus, shift/select all and keyboard
+    // commands. Directory-only rows have no live file reference.
+    ...g.files
+      .filter((r) => !r.file.snapshotOnly)
+      .map((r) => ({
+        key: r.file.sha256,
+        name: r.alias || filename(r.use),
+        plate: r.plate,
+        size: r.file.size,
+      })),
   ]),
 );
 const {
@@ -553,7 +612,7 @@ const {
   visited,
 } = useExplorer(
   entries,
-  () => props.manage && !!organization.value,
+  () => props.manage && !!organization.value && !memory.value && !props.offline,
   openItem,
   () => trash.value,
   feedback,
@@ -577,7 +636,7 @@ function retry() {
   feedback.value = "";
   album.value?.refresh();
   unavailable.value.clear();
-  load();
+  load(true);
 }
 function compactTime(seconds: number) {
   const m = Math.ceil(seconds / 60);
@@ -603,7 +662,7 @@ function displayName(use: FileUse) {
         class="import-files"
         aria-label="上传文件"
         title="上传任意类型文件到当前目录，每个文件最大 24 MiB"
-        :disabled="!!uploading || offline"
+        :disabled="!!uploading || offline || memory"
         @click="picker?.click()"
       >
         <Upload /><span>上传文件</span>
@@ -682,6 +741,10 @@ function displayName(use: FileUse) {
           /></label>
         </div>
       </div>
+      <div v-if="syncNote && !error && !offline" class="notice" role="status">
+        {{ syncNote }}
+        <button v-if="!busy" type="button" @click="retry">刷新</button>
+      </div>
       <div class="notice" v-if="error || offline" role="alert">
         {{ error || "看板连接中断，正在重新连接…"
         }}<button type="button" :disabled="busy" @click="retry">重试</button>
@@ -697,7 +760,7 @@ function displayName(use: FileUse) {
           ref="editor"
           :data="organization"
           :location="location"
-          :offline="offline"
+          :offline="offline || memory"
           @done="clear"
           @changed="updateFolders"
           @error="feedback = $event"
@@ -764,8 +827,10 @@ function displayName(use: FileUse) {
               v-if="trash"
               class="warn"
               :disabled="
-                !Object.keys(organization.trash ?? {}).length &&
-                !Object.keys(organization.hidden ?? {}).length
+                memory ||
+                offline ||
+                (!Object.keys(organization.trash ?? {}).length &&
+                  !Object.keys(organization.hidden ?? {}).length)
               "
               @click="command('empty', [])"
             >
@@ -774,12 +839,14 @@ function displayName(use: FileUse) {
             <button
               v-if="pane === 'studio'"
               class="new-folder"
+              :disabled="memory || offline"
               @click="command('create')"
             >
               <FolderPlus />新建文件夹
             </button>
             <button
               :aria-pressed="multi"
+              :disabled="memory || offline || (!multi && !entries.length)"
               @click="
                 multi
                   ? clear()
@@ -972,7 +1039,7 @@ function displayName(use: FileUse) {
           >
             <button
               class="folder-open"
-              :draggable="!trash"
+              :draggable="!memory && !offline && !trash"
               @dragstart="startDrag(item.key, $event)"
               @dragend="endDrag"
               :aria-pressed="!!selection?.includes(item.key)"
@@ -1040,18 +1107,31 @@ function displayName(use: FileUse) {
             <button
               class="file"
               :title="alias || filename(use)"
-              :draggable="manage && !!organization && !trash"
+              :draggable="
+                manage &&
+                !!organization &&
+                !trash &&
+                !memory &&
+                !offline &&
+                !file.snapshotOnly
+              "
               @dragstart="startDrag(file.sha256, $event)"
               @dragend="endDrag"
-              @contextmenu="context(file.sha256, $event)"
+              @contextmenu="!file.snapshotOnly && context(file.sha256, $event)"
               :aria-haspopup="selection ? undefined : 'dialog'"
               :aria-pressed="selection?.includes(file.sha256)"
               :disabled="
-                !!selection &&
-                selection.length >= 512 &&
-                !selection.includes(file.sha256)
+                memory ||
+                (file.snapshotOnly && (trash || !!selection)) ||
+                (!!selection &&
+                  selection.length >= 512 &&
+                  !selection.includes(file.sha256))
               "
-              @click="clicked(file.sha256, $event)"
+              @click="
+                file.snapshotOnly
+                  ? openItem({ key: file.sha256, name: filename(use) })
+                  : clicked(file.sha256, $event)
+              "
               @dblclick="dbl(file.sha256)"
             >
               <span class="picture">
@@ -1059,6 +1139,13 @@ function displayName(use: FileUse) {
                   v-if="
                     !file.attachment &&
                     base &&
+                    (!memory ||
+                      file.cachedOriginal ||
+                      file.cachedParts?.[plate]?.includes('cover') ||
+                      file.uses.some((u) => !u.device.startsWith('@'))) &&
+                    (!file.snapshotOnly ||
+                      file.cachedOriginal ||
+                      file.cachedParts?.[plate]?.includes('cover')) &&
                     !(file.project && /\.stl$/i.test(use.filename)) &&
                     !unavailable.has(base)
                   "
@@ -1134,7 +1221,10 @@ function displayName(use: FileUse) {
                         : use.kind === "cached"
                           ? file.cachedParts?.[plate]?.includes("paths")
                             ? "仅预览"
-                            : "仅缩略图"
+                            : file.snapshotOnly &&
+                                !file.cachedParts?.[plate]?.length
+                              ? "目录快照"
+                              : "仅缩略图"
                           : "共享"
                   }}
                 </span>
@@ -1238,7 +1328,7 @@ function displayName(use: FileUse) {
         :key="detail.sha256"
         :file="detail"
         :devices="props.devices"
-        :offline="offline"
+        :offline="offline || memory || !!detail.snapshotOnly"
         :mesh-filter="mesh"
         @detected="refresh"
         @resliced="

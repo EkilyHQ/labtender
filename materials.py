@@ -363,6 +363,7 @@ class Inventory:
 class PriceBook:
     """Merge each spool independently. A cleared price retains its revision."""
     endpoint = "/manage/material-prices"
+    purchase_endpoint = "/manage/material-purchases"
 
     def __init__(self, config, home, lock, persist):
         self.config, self.home = config, home
@@ -372,7 +373,11 @@ class PriceBook:
             if re.fullmatch("[0-9a-f]{24}", key) and self.valid(price):
                 # Legacy prices rank below any explicit edit, including a clear.
                 self.rows.setdefault(key, [0, hashlib.sha256(str(price).encode()).hexdigest()[:32], price])
-        self.version = self.digest(self.rows)
+        for key, purchase in config.get("rollPurchases", {}).items():
+            row = self.rows.get(key)
+            if row and purchase[0] == row[1]:
+                self.rows[key] = [*row, purchase[1:]]
+        self.refresh_versions()
 
     @staticmethod
     def valid(value):
@@ -382,45 +387,77 @@ class PriceBook:
     def digest(rows):
         return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+    @staticmethod
+    def purchase_rate(total, grams):
+        if type(grams) is not int or not 1 <= grams <= 100000:
+            raise ValueError()
+        if total is None:
+            return None
+        if type(total) not in (int, float) or not 0 <= total <= grams * 100:
+            raise ValueError()
+        return total * 1000 / grams
+
+    def legacy_rows(self):
+        return {key: row[:3] for key, row in self.rows.items()}
+
+    def refresh_versions(self):
+        self.version = self.digest(self.rows)
+        self.legacy_version = self.digest(self.legacy_rows())
+
     def price(self, key):
-        _, revision, amount = self.rows.get(key, [0, "", None])
-        return dict(revision=revision, amount=amount)
+        row = self.rows.get(key, [0, "", None])
+        result = dict(revision=row[1], amount=row[2])
+        if len(row) == 4:
+            total, grams = row[3]
+            result.update(rollPrice=total, netGrams=grams)
+        return result
 
     def save(self, rows):
         if len(rows) > 10000:
             raise HTTPException(409, "价格记录已达上限")
-        data = dict(rollPriceLedger=rows,
+        data = dict(rollPriceLedger={k: row[:3] for k, row in rows.items()},
+                    rollPurchases={k: [row[1], *row[3]] for k, row in rows.items() if len(row) == 4},
                     materialPrices={k: r[2] for k,r in rows.items() if r[2] is not None})
         if self.home:
             self.persist(self.home / "config.json", self.config | data)
         self.config.update(data)
         self.rows = rows
-        self.version = self.digest(rows)
+        self.refresh_versions()
 
-    def edit(self, key, amount, revision):
-        clock, current, _ = self.rows.get(key, [0, "", None])
+    def edit(self, key, amount, revision, purchase=None):
+        clock, current = self.rows.get(key, [0, ""])[:2]
         if current != revision:
             raise HTTPException(409, "这卷的价格已更新，请重新核对")
-        self.save(self.rows | {key: [max(clock + 1, time.time_ns() // 1000), uuid.uuid4().hex, amount]})
+        row = [max(clock + 1, time.time_ns() // 1000), uuid.uuid4().hex, amount]
+        if purchase is not None:
+            row.append(purchase)
+        self.save(self.rows | {key: row})
 
-    async def receive(self, room, peer, version):
+    async def receive(self, room, peer, version, *, purchase=False):
         if (not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version)
-                or version == self.version or self.lock.locked()):
+                or version == (self.version if purchase else getattr(self, "legacy_version", self.version))
+                or self.lock.locked()):
             return
         try:
             async with asyncio.timeout(3):
-                raw = await room.file_request(peer, self.endpoint, 1024 * 1024)
+                endpoint = self.purchase_endpoint if purchase else self.endpoint
+                raw = await room.file_request(peer, endpoint, 2 * 1024 * 1024 if purchase else 1024 * 1024)
             remote = json.loads(raw)
             if not isinstance(remote, dict) or len(remote) > 10000 or self.digest(remote) != version:
                 return
             rows = self.rows.copy()
             for key, item in remote.items():
-                if (not re.fullmatch("[0-9a-f]{24}", key) or not isinstance(item, list) or len(item) != 3
+                if (not re.fullmatch("[0-9a-f]{24}", key) or not isinstance(item, list) or len(item) not in ((3, 4) if purchase else (3,))
                         or type(item[0]) is not int or not 0 <= item[0] < 2**53
                         or not isinstance(item[1], str) or not re.fullmatch("[0-9a-f]{32}", item[1])
                         or (item[2] is not None and not self.valid(item[2]))):
                     return
-                if key not in rows or item[:2] > rows[key][:2]:
+                if len(item) == 4:
+                    if not isinstance(item[3], list) or len(item[3]) != 2 or self.purchase_rate(*item[3]) != item[2]:
+                        return
+                current = rows.get(key)
+                if (current is None or item[:2] > current[:2]
+                        or (item[:3] == current[:3] and len(item) > len(current))):
                     rows[key] = item
             # file_request rechecks pairing on return. Never wait behind a local edit.
             if rows != self.rows and not self.lock.locked():

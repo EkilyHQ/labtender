@@ -97,7 +97,7 @@ def pinned(der):
 
 @dataclass(frozen=True)
 class Route:
-    source: str
+    source: str | None  # None lets the OS route a paired Surge connection
     ip: str
     node: str
     key: str
@@ -121,6 +121,7 @@ class Discovery(asyncio.DatagramProtocol):
 class Direct:
     def __init__(self, room, config, dispatch):
         self.room, self.config, self.dispatch = room, config, dispatch
+        self.overlay = None
         self.nics = []
         self.der = b""
         self.pin = ""
@@ -216,10 +217,19 @@ class Direct:
             and scope["scheme"] == "https"
             and scope["path"].startswith("/mesh/v1/")
             and port == PORT
-            and self.local(scope["client"][0]) == dest
+            and (self.local(scope["client"][0]) == dest or self.overlay_client(scope))
         ):
             return await self.dispatch(dict(scope, **{TLS_MARKER: self.pin}), receive, send)
         await Response(status_code=403)(scope, receive, send)
+
+    def overlay_client(self, scope):
+        from mesh import NET
+        try:
+            return bool(self.overlay and self.room.tail and self.room.tail.ip == self.overlay
+                        and scope["server"][0] == self.overlay
+                        and ipaddress.IPv4Address(scope["client"][0]) in NET)
+        except ValueError:
+            return False
 
     async def open(self):
         loop = asyncio.get_running_loop()
@@ -238,7 +248,7 @@ class Direct:
         )
         config.load()
         state = uvicorn.Server(config).server_state
-        for network, ip in self.nics:
+        for network, ip in self.nics + ([(None, self.overlay)] if self.overlay else []):
             try:
                 server = await loop.create_server(
                     lambda: config.http_protocol_class(config=config, server_state=state, app_state={}),
@@ -248,6 +258,8 @@ class Direct:
                     ssl_handshake_timeout=4,
                 )
                 self.listeners.append(server)
+                if network is None:
+                    continue
                 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -293,12 +305,14 @@ class Direct:
                     nics = await asyncio.to_thread(interfaces, self.config)
                     if (
                         nics != self.nics
+                        or self.overlay != (self.room.tail.ip if self.room.tail else None)
                         or not self.room.lan_enabled
                         or time.monotonic() - self.round > 180 * 86400
                     ):
                         if self.listeners:
                             await self.close()
                         self.nics = nics
+                        self.overlay = self.room.tail.ip if self.room.tail else None
                         if not nics or not self.room.lan_enabled:
                             self.failure = False
                     self.room.refresh_routes()

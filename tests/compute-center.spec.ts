@@ -221,7 +221,8 @@ test("登记手动卷并显示切片余量和独立卷价", async ({ page }) => 
   await dialog.getByRole("button", { name: "保存净重" }).click();
   await expect(dialog).toContainText("已保存初始净重");
   await expect(dialog).toContainText("750 g");
-  await expect(dialog.getByLabel("本卷单价")).toBeEnabled();
+  await expect(dialog.getByLabel("每卷价格（元）")).toBeEnabled();
+  await expect(dialog.getByLabel("每卷净重（克）")).toBeEnabled();
   expect(
     await dialog
       .locator(".body")

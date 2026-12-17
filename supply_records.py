@@ -178,9 +178,9 @@ def read(history, idx, device, after, prices):
             if info["finished"] and sr.balanced(planned, sr._total(raw.get("grams"))):
                 ft.split_run(db, idx, current, row["sha"], plate, slice_stats.VERSION, planned,
                              row["layers"], history.split_cache)
-                for p in ft.portions(planned, current):
+                for p in ft.cost_portions(planned, current):
                     rate = prices.get(p.feed.tag)
-                    info["parts"].append(dict(**p.model_dump(), price=rate,
+                    info["parts"].append(dict(**p.model_dump(), inferred=current.partial, price=rate,
                         cost=rate*p.grams/1000 if rate is not None else None))
         return info
 
@@ -224,7 +224,13 @@ def estimate(info, prices):
             parts.append(rate * m.grams / 1000 if rate is not None else None)
     known = [v for v in parts if v is not None]
     if known:
-        return dict(amount=sum(known), partial=len(known) != len(parts))
+        result = dict(amount=sum(known), partial=len(known) != len(parts))
+        if info["tracked"]:
+            if any(p.get("inferred") for p in info["parts"]):
+                result["inferred"] = True
+            if len({p["filament"] for p in info["parts"]}) < len(info["planned"]):
+                result["partial"] = True
+        return result
 
 
 def estimates(history, device, ids, prices):

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { readModel, syncText } from "./viewCache";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   Activity,
@@ -67,6 +68,9 @@ type Task = {
   } | null;
 };
 type Summary = {
+  measuredAt?: number | null;
+  measuring?: boolean;
+  measureBlock?: string;
   scores: { single: number; multi: number; ai: number } | null;
   available: number | null;
   cpu: number | null;
@@ -101,6 +105,7 @@ type Limits = {
   offload: boolean;
 };
 type Model = { hosts: Host[]; limits: Limits; editable: boolean };
+const snapshotAt = ref(0);
 const data = ref<Model>(),
   draft = ref<Limits>(),
   saving = ref(false),
@@ -165,15 +170,30 @@ async function load() {
     return;
   reading = true;
   const version = generation;
+  const model = readModel("/manage/compute/center");
+  if (!data.value) {
+    const saved = model.previous();
+    if (saved) {
+      data.value = saved.data;
+      snapshotAt.value = saved.at;
+    }
+  }
   try {
     const res = await fetch("/manage/compute/center", {
       cache: "no-store",
       signal: signal(),
     });
+    if ([401, 403].includes(res.status)) {
+      model.forget();
+      data.value = undefined;
+      draft.value = undefined;
+    }
     if (!res.ok) throw Error();
     const next = await res.json();
     if (!Array.isArray(next.hosts) || !next.hosts[0]?.summary) throw Error();
-    if (version === generation) {
+    if (version === generation && model.current() && !lifetime.signal.aborted) {
+      model.remember({ hosts: next.hosts, editable: false });
+      snapshotAt.value = 0;
       data.value = next;
       error.value = false;
     }
@@ -198,8 +218,54 @@ onBeforeUnmount(() => {
   clearTimeout(timer);
   document.removeEventListener("visibilitychange", refresh);
 });
+const pending = ref(new Set<string>());
+const notices = ref<Record<string, string>>({});
+function disabled(h: Host) {
+  return (
+    !h.summary ||
+    h.status !== "online" ||
+    h.summary.measuredAt == null ||
+    !!h.summary.measureBlock ||
+    !!h.summary.measuring ||
+    pending.value.has(h.node) ||
+    !!snapshotAt.value ||
+    error.value
+  );
+}
+async function measure(h: Host) {
+  if (disabled(h)) return;
+  pending.value.add(h.node);
+  notices.value[h.node] = "";
+  try {
+    const res = await fetch("/manage/compute/measure", {
+      method: "POST",
+      headers: { "X-Labtender": "manage", "Content-Type": "application/json" },
+      body: JSON.stringify({ node: h.node }),
+      signal: signal(),
+    });
+    const result = await res.json();
+    if (!res.ok || !result.ok)
+      notices.value[h.node] =
+        res.status === 409
+          ? result.detail
+          : "未确认测量结果，请核对上次测量时间";
+    else readModel("/manage/compute/center").forget();
+  } catch {
+    notices.value[h.node] = "未确认测量结果，请核对上次测量时间";
+  } finally {
+    pending.value.delete(h.node);
+    refresh();
+  }
+}
 async function save() {
-  if (!data.value?.editable || saving.value || !draft.value) return;
+  if (
+    !data.value?.editable ||
+    error.value ||
+    snapshotAt.value ||
+    saving.value ||
+    !draft.value
+  )
+    return;
   generation++;
   saving.value = true;
   status.value = "";
@@ -218,6 +284,7 @@ async function save() {
       return;
     }
     data.value.limits = await res.json();
+    readModel("/manage/compute/center").forget();
     draft.value = undefined;
     status.value = "已保存本机限制";
   } catch {
@@ -238,7 +305,7 @@ async function save() {
       <button
         v-if="data?.editable"
         class="settings"
-        :disabled="saving"
+        :disabled="saving || error"
         :aria-expanded="!!draft"
         @click="
           draft = draft ? undefined : { ...data.limits };
@@ -285,10 +352,13 @@ async function save() {
         接收其他主机的任务需在主机详情启用插件。插件和本机限制中更严格的条件始终有效。清床训练至少需要
         4 GiB 可用内存和工作站级主机。
       </p>
-      <button class="save" :disabled="saving">
+      <button class="save" :disabled="saving || error">
         {{ saving ? "保存中" : "保存限制" }}
       </button>
     </form>
+    <p v-if="snapshotAt && !error" role="status">
+      {{ syncText({ oldest: snapshotAt, refreshing: 1 }) }}
+    </p>
     <p v-if="status" role="status">{{ status }}</p>
     <p role="alert" v-if="error">
       无法读取计算状态{{ data ? "，下方为上次结果" : "" }}。<button
@@ -337,7 +407,53 @@ async function save() {
               >单核 {{ h.summary.scores.single }} · 多核
               {{ h.summary.scores.multi }} · AI {{ h.summary.scores.ai }}</small
             >
-            <small v-else>等待空闲时测量</small>
+            <small v-else>尚未测量</small>
+            <template v-if="h.summary.measuredAt != null">
+              <small v-if="h.summary.measuredAt"
+                >上次测量
+                {{
+                  new Date(h.summary.measuredAt * 1000).toLocaleString(
+                    "zh-CN",
+                    {
+                      month: "numeric",
+                      day: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                      hour12: false,
+                    },
+                  )
+                }}</small
+              >
+              <button
+                class="measure"
+                type="button"
+                :aria-label="h.name + ' 立即测量'"
+                :disabled="disabled(h)"
+                @click="measure(h)"
+              >
+                <LoaderCircle
+                  v-if="pending.has(h.node) || h.summary.measuring"
+                  class="spin"
+                /><Activity v-else />
+                {{
+                  pending.has(h.node) || h.summary.measuring
+                    ? "测量中…"
+                    : "立即测量"
+                }}
+              </button>
+              <small
+                role="status"
+                v-if="
+                  !snapshotAt &&
+                  !error &&
+                  !h.summary.measuring &&
+                  !pending.has(h.node)
+                "
+                >{{ h.summary.measureBlock || notices[h.node] }}</small
+              >
+            </template>
+            <small v-else-if="h.transport !== 'local'">更新主机后可测量</small>
           </div>
           <div class="load">
             CPU {{ h.summary.cpu == null ? "—" : h.summary.cpu + "%" }}
@@ -723,6 +839,26 @@ progress[value]::-moz-progress-bar {
 }
 details {
   margin-top: 16px;
+}
+.measure {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--button-ink);
+  background: var(--button);
+}
+.measure svg {
+  width: 14px;
+  height: 14px;
+}
+.measure:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 summary {
   cursor: pointer;

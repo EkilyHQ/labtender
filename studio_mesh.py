@@ -254,7 +254,7 @@ class Directory:
             online = room.connected(pk)
             if not online and visible and not room.trusted(pk):
                 continue
-            transport = ("lan" if visible.direct else "tailscale") if visible else None
+            transport = ("lan" if visible.direct and visible.direct.source else "tailscale") if visible else None
             yield Member(
                 Route((self.here, link["node"]), seal(link)),
                 display_name(link["name"], room.details.get(pk)),

@@ -638,10 +638,20 @@ class BrandTests(unittest.IsolatedAsyncioTestCase):
             saved=json.loads(h.room.branding.path.read_text())
             self.assertEqual(saved["materialPrices"],{b:90})
             self.assertIsNone(saved["rollPriceLedger"][a][2])
+        async with self.mac.browser() as ui:
+            saved = await ui.post(path, json=dict(id=b, rollPrice=60.5, netGrams=500,
+                                                  revision=self.mac.room.prices.price(b)["revision"]))
+            self.assertEqual(saved.status_code, 200)
+        await self.poll()
+        for h in self.hosts.values():
+            entry = h.room.prices.price(b)
+            self.assertEqual((entry["rollPrice"], entry["netGrams"], entry["amount"]), (60.5, 500, 121))
+            self.assertEqual(len(h.room.prices.config["rollPriceLedger"][b]), 3)
+            self.assertEqual(type(h.room.prices)(h.room.prices.config, None, None, None).price(b), entry)
         self.assertFalse(mesh.permitted("POST",path))
         async with self.mac.browser() as ui:
             self.assertEqual((await ui.get(self.pi.base+path)).status_code,404)
-            self.assertEqual((await ui.get(path+"?spool="+b)).json()["amount"],90)
+            self.assertEqual((await ui.get(path+"?spool="+b)).json()["amount"],121)
         self.assertEqual((await put(self.mac,"PLA",15)).status_code,422)
         self.assertEqual((await put(self.mac,a,-1)).status_code,422)
 

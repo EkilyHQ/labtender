@@ -1,0 +1,538 @@
+"""Bounded local read models for paired dashboards. Never store commands or capabilities."""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import threading
+import time
+import zlib
+from collections import OrderedDict
+from contextlib import closing
+from dataclasses import dataclass
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi import HTTPException
+from starlette.responses import JSONResponse, Response
+
+from file_cache import MIB, cache_path
+from path_cache import RESERVE
+
+log = logging.getLogger("uvicorn.error")
+MAX_AGE = 7 * 86400
+MAX_ENTRY = 12 * MIB
+MAX_SIZE = 32 * MIB
+MAX_KEYS = 256
+# Identical successful checks advance freshness in RAM. Checkpoint only
+# occasionally on the Pi's SD card. Changed data is persisted immediately.
+CHECKPOINT = 300
+VIEW_HEADER = "x-lab-view"
+MODES = {"first", "settle", "refresh"}
+ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError)
+
+
+PACKED = "application/vnd.labtender.view+zlib"
+SAME = "application/vnd.labtender.unchanged"
+
+
+async def respond(req, data):
+    # Only signed paired GETs can negotiate compact transport. No browser cache.
+    if req.headers.get("accept") != PACKED or not req.scope.get("labtender.mesh", lambda: False)():
+        return data
+    def pack():
+        raw = data.model_dump_json().encode() if hasattr(data, "model_dump_json") else json.dumps(
+            data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        tag = hashlib.sha256(raw).hexdigest()
+        if req.headers.get("x-lab-base") == tag:
+            return Response(tag, media_type=SAME)
+        return Response(zlib.compress(raw, 1), media_type=PACKED)
+    return await asyncio.to_thread(pack)
+
+
+def unpack(mime, raw, previous, limit):
+    if mime == SAME:
+        if previous and len(previous) <= limit and hashlib.sha256(previous).hexdigest().encode() == raw:
+            return previous
+        raise HTTPException(502, "快照校验失败")
+    if mime == PACKED:
+        try:
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(raw, limit + 1)
+            if decoder.eof and not decoder.unused_data and 0 < len(data) <= limit:
+                return data
+        except zlib.error:
+            pass
+        raise HTTPException(502, "快照压缩数据不完整或超限")
+    return raw  # older nodes serve plain JSON
+
+
+def mode(request):
+    value = request.headers.get(VIEW_HEADER)
+    return value if value in MODES and not request.scope.get("labtender.mcp") and "labtender.mesh" not in request.scope else None
+
+
+@dataclass(frozen=True)
+class Record:
+    data: bytes
+    stamp: float
+    live: bool = False
+
+    @property
+    def age(self):
+        return time.time() - self.stamp
+
+
+@dataclass(frozen=True)
+class View:
+    record: Record | None = None
+    refreshing: bool = False
+    stale: bool = False
+    denied: bool = False
+
+    def headers(self):
+        h = {"Cache-Control": "private, no-store"}
+        if self.refreshing:
+            h["X-Lab-Refreshing"] = "1"
+        if self.record and self.stale:
+            h["X-Lab-Snapshot"] = str(int(self.record.stamp))
+        return h
+
+
+def summary(views):
+    stale = [v.record.stamp for v in views if v.stale and v.record]
+    return dict(denied=any(v.denied for v in views), refreshing=sum(v.refreshing for v in views),
+                snapshots=len(stale), oldest=int(min(stale)) if stale else None)
+
+
+class Store:
+    """Disposable encrypted cache, separate from archives, file LRU and recovery backups."""
+    def __init__(self, home):
+        self.path = cache_path(home).with_name("views.sqlite3") if home else None
+        self.lock = threading.Lock()
+
+    def _open(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.path.exists():
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        return sqlite3.connect(self.path, timeout=0.25)
+
+    def run(self, fn, default=None):
+        if not self.path:
+            return default
+        try:
+            with self.lock, closing(self._open()) as db, db:
+                db.execute("PRAGMA auto_vacuum=FULL")
+                db.execute("""CREATE TABLE IF NOT EXISTS views(
+                    peer BLOB, slot BLOB, stamp REAL, size INTEGER, body BLOB,
+                    PRIMARY KEY(peer,slot))""")
+                return fn(db)
+        except ERRORS:
+            log.warning("Dashboard snapshot storage unavailable")
+            return default
+
+    @staticmethod
+    def slot(key, name):
+        return hmac.digest(key, name.encode(), "sha256")
+
+    def read(self, name, key):
+        slot = self.slot(key, name)
+        def load(db):
+            row = db.execute("SELECT stamp,body FROM views WHERE slot=? AND length(body)<=?",
+                             (slot, MAX_ENTRY+64)).fetchone()
+            if row:
+                from cryptography.exceptions import InvalidTag
+                stamp, body = row
+                try:
+                    if 0 <= time.time()-stamp < MAX_AGE:
+                        packed = AESGCM(key).decrypt(body[:12], body[12:], slot + stamp.hex().encode())
+                        decoder = zlib.decompressobj()
+                        data = decoder.decompress(packed, MAX_ENTRY + 1)
+                        if decoder.eof and not decoder.unused_data and 0 < len(data) <= MAX_ENTRY:
+                            return Record(data, stamp)
+                except (InvalidTag, zlib.error, AttributeError, *ERRORS):
+                    pass
+                db.execute("DELETE FROM views WHERE slot=?", (slot,))
+        return self.run(load)
+
+    def save(self, pk, name, key, record, valid):
+        def write(db):
+            if not valid() or shutil.disk_usage(self.path.parent).free < RESERVE+2*len(record.data):
+                return
+            slot = self.slot(key, name)
+            nonce = os.urandom(12)
+            packed = zlib.compress(record.data, 1)
+            body = nonce + AESGCM(key).encrypt(nonce, packed, slot + record.stamp.hex().encode())
+            if not valid():
+                return
+            db.execute("INSERT OR REPLACE INTO views VALUES(?,?,?,?,?)",
+                       (hashlib.sha256(pk.encode()).digest(), slot, record.stamp, len(record.data), body))
+            total = 0
+            for i, (row, size, stamp) in enumerate(db.execute(
+                    "SELECT rowid,size,stamp FROM views ORDER BY stamp DESC").fetchall()):
+                total += size
+                if i >= MAX_KEYS or total > MAX_SIZE or not 0 <= time.time()-stamp < MAX_AGE:
+                    db.execute("DELETE FROM views WHERE rowid=?", (row,))
+            return True
+        return self.run(write)
+
+    def discard_slot(self, name, key):
+        if self.path and self.path.exists():
+            self.run(lambda db: db.execute("DELETE FROM views WHERE slot=?", (self.slot(key, name),)))
+
+    def discard(self, pk):
+        if self.path and self.path.exists():
+            if pk is None:
+                self.run(lambda db: db.execute("DELETE FROM views"))
+            else:
+                self.run(lambda db: db.execute("DELETE FROM views WHERE peer=?",
+                                              (hashlib.sha256(pk.encode()).digest(),)))
+
+
+class Views:
+    """Return a snapshot immediately. All browsers share one refresh per paired resource."""
+    def __init__(self, room, home):
+        self.room = room
+        self.store = Store(home)
+        self.records = OrderedDict()
+        self.failures = {}
+        self.pending = {}
+        self.reads = {}
+        self.saves = set()
+        self.dirty = OrderedDict()
+        self.written = {}
+        self.closed = False
+        self.slots = asyncio.Semaphore(4)
+        self.last_devices = {}
+        self.started = False
+        self.purged = False
+
+    async def start(self):
+        """Load only device names and last-seen state. Larger views are lazy."""
+        self.started = True
+
+        async def restore(pk):
+            saved = await self.lookup(pk, "devices")
+            if saved and pk not in self.room.snapshots and self.key(pk):
+                self.last_devices[pk] = (saved.stamp, json.loads(saved.data), self.key(pk))
+        await asyncio.gather(*(restore(pk) for pk in list(self.room.links)))
+
+    def devices(self, pk):
+        stamp, rows, key = self.last_devices.get(pk, (0, None, None))
+        if rows is not None and 0 <= time.time()-stamp < MAX_AGE and key and self.key(pk) == key:
+            return stamp, rows
+        return 0, None
+
+    def observe(self, pk, rows, stamp):
+        key = self.key(pk) if self.started else None
+        if not key:
+            return
+        # Keep the latest safe state in memory, independently of disk write frequency.
+        # No controls, jobs, camera, queue, addresses or live sensor values.
+        fields = ("id", "name", "kind", "state", "updated", "progress", "physical", "model",
+                  "templateId", "templateName", "categoryId", "categoryLabel", "openFrame")
+        safe = [dict({k: r[k] for k in fields if k in r and not isinstance(r[k], (list, dict))},
+                     online=False, panels=[], materials=[], errors=[], temperatures={}, task=None,
+                     minutes=None, layer=None, layers=None) for r in rows]
+        previous = self.last_devices.get(pk)
+        if previous and previous[2] != key:
+            previous = None
+        self.last_devices[pk] = stamp, safe, key
+        checkpoint = self.records.get((pk, "devices", key))
+
+        def signature(items):
+            return [(r["id"], r["name"], r.get("state")) for r in items]
+        if previous and signature(previous[1]) != signature(safe):
+            self.invalidate(pk)
+        elif checkpoint and 0 <= stamp-checkpoint.stamp < 60:
+            return
+        self._checkpoint_devices(pk, stamp, safe)
+
+    def _checkpoint_devices(self, pk, stamp, rows):
+        try:
+            data = json.dumps(rows, allow_nan=False, separators=(",", ":")).encode()
+        except ERRORS:
+            return
+        self.save(pk, "devices", Record(data, float(stamp)))
+
+    def invalidate(self, pk):
+        """A write or a new job supersedes even an in-flight read."""
+        self.disconnect(pk)
+        for k, task in list(self.pending.items()):
+            if k[0] == pk:
+                self.pending.pop(k)
+                task.cancel()
+
+    def scope(self):
+        # An opaque, non-authorizing invalidation tag for this dashboard tab.
+        scope = sorted((pk, link["node"], link.get("cacheEpoch", ""), self.room.can_snapshot(pk))
+                       for pk, link in self.room.links.items())
+        return hashlib.sha256(json.dumps([self.room.identity.get("nodeId"), scope]).encode()).hexdigest()[:24]
+
+    def key(self, pk):
+        if self.closed or not self.room.can_snapshot(pk):
+            return
+        state = self.room.state
+        link = self.room.links[pk]
+        scope = ["labtender-views-v1", state["host"], pk, link["owner"], link["node"],
+                 link["key"], link.get("cacheEpoch", "")]
+        return hmac.digest(self.room.key.private_bytes_raw(), json.dumps(scope).encode(), "sha256")
+
+    def forget(self, pk=None):
+        for d in (self.records, self.failures, self.pending, self.reads, self.dirty, self.written):
+            for k in list(d):
+                if pk is None or k[0] == pk:
+                    obj = d.pop(k)
+                    if isinstance(obj, asyncio.Task) and obj is not asyncio.current_task():
+                        obj.cancel()
+        if pk is None:
+            self.last_devices.clear()
+        else:
+            self.last_devices.pop(pk, None)
+        # Pair removal is rare. Serialize it behind any in-progress save so a
+        # late response cannot restore a removed pairing after process restart.
+        if not self.purged:
+            self.store.discard(pk)
+            self.purged = pk is None
+
+    def disconnect(self, pk):
+        for k, record in list(self.records.items()):
+            if k[0] == pk and record.live:
+                self.records[k] = Record(record.data, record.stamp)
+        for k in list(self.failures):
+            if k[0] == pk:
+                del self.failures[k]
+
+    def _remember(self, k, value):
+        self.purged = False
+        self.records[k] = value
+        self.records.move_to_end(k)
+        used = sum(len(r.data) for r in self.records.values())
+        while len(self.records) > MAX_KEYS or used > MAX_SIZE:
+            key, old = self.records.popitem(last=False)
+            self.dirty.pop(key, None)
+            self.written.pop(key, None)
+            used -= len(old.data)
+
+    async def _restore(self, k):
+        pk, name, key = k
+        try:
+            value = await asyncio.to_thread(self.store.read, name, key)
+            if value and self.key(pk) == key and k not in self.records:
+                self._remember(k, value)
+                self.written[k] = value.stamp
+        finally:
+            if self.reads.get(k) is asyncio.current_task():
+                del self.reads[k]
+
+    async def lookup(self, pk, name):
+        key = self.key(pk)
+        if not key:
+            return
+        k = pk, name, key
+        if self.denied(k):
+            return
+        if k not in self.records and self.store.path:
+            if k not in self.reads:
+                self.reads[k] = asyncio.create_task(self._restore(k))
+            await asyncio.wait([self.reads[k]])
+        value = self.records.get(k)
+        if value and self.key(pk) == key:
+            if 0 <= value.age < MAX_AGE:
+                self.records.move_to_end(k)
+                return value
+            self.records.pop(k, None)
+            self.dirty.pop(k, None)
+            self.written.pop(k, None)
+
+    def save(self, pk, name, value):
+        key = self.key(pk)
+        if not key or not 0 < len(value.data) <= MAX_ENTRY:
+            return
+        k = pk, name, key
+        old = self.records.get(k)
+        if old and old.data == value.data:
+            # Reuse bytes so a revalidation cannot invalidate an in-flight save.
+            value = Record(old.data, value.stamp, value.live)
+        else:
+            self.written.pop(k, None)
+        self._remember(k, value)
+        last = self.written.get(k)
+        if not self.started or not self.store.path or k not in self.records:
+            return
+        if last is not None and 0 <= value.stamp - last < CHECKPOINT:
+            return
+        # A single bounded writer coalesces rapid changes by slot. Never
+        # occupy the worker pool with threads waiting on the SQLite lock.
+        self.dirty[k] = None
+        if not self.saves:
+            self.saves.add(asyncio.create_task(self._flush()))
+
+    async def _flush(self):
+        try:
+            while self.dirty:
+                k, _ = self.dirty.popitem(last=False)
+                value = self.records.get(k)
+                if not value or not 0 <= value.age < MAX_AGE:
+                    continue
+                last = self.written.get(k)
+                if last is not None and 0 <= value.stamp - last < CHECKPOINT:
+                    continue
+
+                def valid():
+                    current = self.records.get(k)
+                    return current is not None and current.data is value.data
+
+                if await asyncio.to_thread(self.store.save, *k, value, valid) and valid():
+                    self.written[k] = value.stamp
+        finally:
+            self.saves.discard(asyncio.current_task())
+
+    def denied(self, k):
+        failure = self.failures.get(k)
+        return failure is not None and failure[2]
+
+    async def _fetch(self, k, fetch, link, prior):
+        pk, name, key = k
+        try:
+            async with self.slots:
+                if not self.room.connected(pk) or self.key(pk) != key or self.room.links.get(pk) is not link:
+                    return
+                data = await fetch(prior.data if prior else None)
+                if not isinstance(data, bytes) or not 0 < len(data) <= MAX_ENTRY:
+                    raise ValueError("Invalid dashboard view")
+                if (self.pending.get(k) is asyncio.current_task() and self.room.connected(pk)
+                        and self.key(pk) == key and self.room.links.get(pk) is link):
+                    self.save(pk, name, Record(data, time.time(), True))
+                    self.failures.pop(k, None)
+        except (HTTPException, AttributeError, *ERRORS) as exc:
+            if self.pending.get(k) is asyncio.current_task() and self.key(pk) == key:
+                n = min(self.failures.get(k, (0,))[0]+1, 5)
+                denied = isinstance(exc, HTTPException) and exc.status_code in (401, 403)
+                self.failures[k] = (n, time.monotonic() + 2**n, denied or self.denied(k))
+                if denied:
+                    # Do not serve old contents after a signed access denial.
+                    # Other resources from the same peer remain independent.
+                    self.records.pop(k, None)
+                    self.dirty.pop(k, None)
+                    self.written.pop(k, None)
+                    await asyncio.to_thread(self.store.discard_slot, name, key)
+                if len(self.failures) > MAX_KEYS:
+                    self.failures.pop(next(iter(self.failures)))
+        finally:
+            if self.pending.get(k) is asyncio.current_task():
+                del self.pending[k]
+
+    async def read(self, pk, name, fetch, ttl, action):
+        key = self.key(pk)
+        if not key:
+            return View()
+        k = pk, name, key
+        value = await self.lookup(pk, name)
+        if self.key(pk) != key:
+            return View()
+        online = self.room.connected(pk)
+        if not online:
+            self.disconnect(pk)
+            return View(value, stale=True)
+        due = not value or not value.live or value.age >= ttl or action == "refresh" or k in self.failures
+        if due and k not in self.pending and len(self.pending) < 64 and (
+                action == "refresh" or time.monotonic() >= self.failures.get(k, (0, 0))[1]):
+            self.pending[k] = asyncio.create_task(self._fetch(k, fetch, self.room.links[pk], value))
+        task = self.pending.get(k)
+        if task and action == "settle":
+            # Browser navigation/cancellation must not abort the refresh for everyone.
+            await asyncio.wait([task])
+            if self.key(pk) != key:
+                return View()
+            if self.denied(k):
+                return View(denied=True)
+            value = self.records.get(k)
+            if value and not 0 <= value.age < MAX_AGE:
+                value = None
+            return View(value, stale=not value or not value.live or k in self.failures
+                        or not self.room.connected(pk))
+        if self.denied(k):
+            return View(refreshing=bool(task), denied=True)
+        return View(value, refreshing=bool(task), stale=due or bool(task) or k in self.failures)
+
+    async def proxy(self, pk, path, request):
+        """Only explicitly allowlisted dashboard GETs can use a snapshot."""
+        if request.method != "GET" or request.scope.get("labtender.mcp") or "labtender.mesh" in request.scope:
+            return
+        action = mode(request)
+        query = request.query_params
+        device = query.get("device", "")
+        if (path == "/api/v1/print-history" and len(query.multi_items()) == 2
+                and query.get("limit") == "10" and 1 <= len(device) <= 96
+                and device.isascii() and device.replace("_", "").replace("-", "").isalnum()):
+            name, ttl = "history/"+device, 12
+        elif action and path == "/api/v1/materials" and not query:
+            name, ttl = "materials", 9
+        elif action and path == "/api/v1/print-timeline" and query.multi_items() == [("days", "7")]:
+            name, ttl = "timeline", 30
+        else:
+            return
+        if not action and self.room.connected(pk):
+            return  # ordinary live GETs keep streaming as before
+        key = self.key(pk)
+        if not key:
+            return
+        link = self.room.links[pk]
+        async def fetch(prior):
+            async with asyncio.timeout(22):
+                raw = await self.room.file_request(pk, path, 2*MIB, query=str(query), compact=True, previous=prior)
+            return projection(name, raw, link["node"])
+        view = await self.read(pk, name, fetch, ttl, action)
+        if not self.key(pk) == key or self.room.links.get(pk) is not link:
+            raise HTTPException(403)
+        if view.denied and not view.refreshing:
+            raise HTTPException(403, headers={"X-Lab-View-Denied": "1", "Cache-Control": "no-store"})
+        if not view.record:
+            if view.refreshing:
+                return JSONResponse(dict(nodeId=link["node"], items=[]), headers=view.headers())
+            raise HTTPException(503, "暂时无法读取对方节点")
+        if view.stale:
+            data = json.loads(view.record.data)
+            if name == "materials":
+                for row in data["items"] + data.get("ribbons", []):
+                    row["loaded"] = False
+            else:
+                data["items"] = [r for r in data["items"] if not r.get("open")]
+            return JSONResponse(data, headers=view.headers())
+        return Response(view.record.data, media_type="application/json", headers=view.headers())
+
+    async def close(self):
+        # A graceful restart can retain progress received since the last checkpoint.
+        # Never advance the timestamp of a node we did not hear from again.
+        for pk in self.last_devices:
+            stamp, rows = self.devices(pk)
+            if rows is not None:
+                self._checkpoint_devices(pk, stamp, rows)
+        self.closed = True
+        jobs = list(self.pending.values()) + list(self.reads.values())
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, *self.saves, return_exceptions=True)
+
+
+def projection(name, raw, node):
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+            or data.get("error") or data.get("partial")):
+        raise ValueError("Incomplete view")
+    if name.startswith("history/"):
+        if len(data["items"]) > 10 or any(
+                row["device"] != name[8:] or row["nodeId"] != node for row in data["items"]):
+            raise ValueError("History identity mismatch")
+    elif data.get("nodeId") != node:
+        raise ValueError("Wrong node")
+    if name == "materials":
+        for row in data["items"] + data.get("ribbons", []):
+            if not isinstance(row["id"], str) or row.get("nodeId", node) != node:
+                raise ValueError("Invalid supply")
+    if name == "timeline" and any(not isinstance(row["device"], str) for row in data["items"]):
+        raise ValueError("Invalid timeline")
+    return raw

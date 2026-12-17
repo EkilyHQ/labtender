@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lastSnapshot } from "./devices";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, ref, watch, watchEffect } from "vue";
 import {
@@ -61,8 +62,11 @@ import "./style.css";
 import "./sidebar.css";
 import { observeAlerts } from "./browserAlerts";
 import type { SharedNode } from "./mesh";
+import { clearViews, setViewScope } from "./viewCache";
 type Snapshot = {
   sharedNodes?: SharedNode[];
+  snapshotNodes?: SharedNode[];
+  viewScope?: string;
   hostName?: string;
   brandingRevision: string;
   system: {
@@ -79,16 +83,56 @@ type Snapshot = {
   timestamp: number;
 };
 const data = ref<Snapshot>();
-const distinct = computed(
-  () => data.value?.devices.filter((d) => !d.alternateOf) ?? [],
+// A cut to the browser's own event stream must not clear the dashboard
+// or leave an old queue, camera or an active control in the component tree.
+const failure = ref(false);
+const displayDevices = computed(() => {
+  const devices = data.value?.devices ?? [];
+  if (!failure.value) return devices;
+  return devices.map((d): Device => ({
+    id: d.id,
+    name: d.name,
+    model: d.model,
+    kind: d.kind,
+    alternateOf: d.alternateOf,
+    meshHost: d.meshHost,
+    meshNode: d.meshNode,
+    meshOnline: d.meshNode ? false : undefined,
+    nativeName: d.nativeName,
+    categoryId: d.categoryId,
+    categoryLabel: d.categoryLabel,
+    templateId: d.templateId,
+    templateName: d.templateName,
+    state: "OFFLINE",
+    online: false,
+    connection: "stale",
+    canReprint: false,
+    lastState: d.lastState ?? d.state,
+    progress: d.progress,
+    updated: d.updated,
+    task: null,
+    layer: null,
+    layers: null,
+    minutes: null,
+    errors: [],
+    panels: [],
+    materials: [],
+    temperatures: {},
+  }));
+});
+const distinct = computed(() =>
+  displayDevices.value.filter((d) => !d.alternateOf),
 );
 const shared = computed(() => data.value?.sharedNodes ?? []);
+const readable = computed(() => [
+  ...shared.value,
+  ...(data.value?.snapshotNodes ?? []),
+]);
 const catalogKey = computed(() => shared.value.map((n) => n.nodeId).join(","));
-const failure = ref(false);
 const selected = ref("");
 const task = ref<TaskTarget>();
 const taskDevice = computed(() =>
-  data.value?.devices.find((d) => d.id === task.value?.device),
+  displayDevices.value.find((d) => d.id === task.value?.device),
 );
 watch(selected, () => {
   task.value = undefined;
@@ -134,8 +178,10 @@ function updateQueue(id: string, queue: PrintQueue) {
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
     // A snapshot taken before a management reply can arrive afterwards.
+    const previous =
+      v.viewScope === data.value?.viewScope ? data.value : undefined;
     for (const device of v.devices) {
-      const prior = data.value?.devices.find(
+      const prior = previous?.devices.find(
         (d) => d.id === device.id,
       )?.printQueue;
       if (
@@ -150,24 +196,61 @@ function update(v: Snapshot) {
     syncBrand(v.brandingRevision);
     received = Date.now();
     failure.value = false;
+    retryAt = 0;
+    misses = 0;
   }
 }
-fetch("/api/v1/overview")
-  .then((r) => r.json())
-  .then(update)
-  .catch(() => {
+let retryAt = 0,
+  misses = 0,
+  checking = false;
+async function checkOverview() {
+  if (checking || (document.hidden && data.value) || Date.now() < retryAt)
+    return;
+  checking = true;
+  try {
+    const res = await fetch("/api/v1/overview", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      data.value = undefined;
+      manage.value = false;
+      failure.value = true;
+      clearViews();
+    }
+    if (!res.ok) throw Error();
+    const next: Snapshot = await res.json();
+    if (!Array.isArray(next.devices) || !Number.isFinite(next.timestamp))
+      throw Error();
+    // A delayed GET must not roll back a newer event or extend the lifetime
+    // of telemetry when the origin itself has stopped collecting.
+    if (!data.value || next.timestamp > data.value.timestamp) update(next);
+  } catch {
     if (!received) failure.value = true;
-  });
+  } finally {
+    checking = false;
+    if (!received || Date.now() - received > 12000) {
+      retryAt = Date.now() + 1000 * 2 ** Math.min(5, ++misses);
+    }
+  }
+}
+void checkOverview();
 const stream = new EventSource("/api/v1/events");
 stream.onmessage = (e) => update(JSON.parse(e.data));
 stream.onerror = () => {
   if (!received) failure.value = true;
 };
-setInterval(() => {
-  if (Date.now() - received > 12000) {
-    failure.value = true;
+function checkStream() {
+  if (Date.now() - received > 12000 && !document.hidden) {
+    if (received || !checking) failure.value = true;
+    void checkOverview();
   }
-}, 2000);
+}
+setInterval(checkStream, 2000);
+document.addEventListener("visibilitychange", checkStream);
+watch(failure, (offline) => {
+  if (offline) task.value = undefined;
+});
 function eta(p: Device) {
   if (p.minutes == null || p.state !== "RUNNING" || !data.value) return "";
   const base = new Date(data.value.timestamp * 1000);
@@ -180,6 +263,34 @@ function eta(p: Device) {
   );
 }
 const manage = ref<boolean | null>(null);
+watch(
+  () =>
+    manage.value === null || !data.value
+      ? ""
+      : [
+          manage.value,
+          data.value.viewScope,
+          readable.value
+            .map((n) => n.nodeId)
+            .sort()
+            .join(","),
+        ].join("|"),
+  setViewScope,
+  { immediate: true, flush: "sync" },
+);
+// Keep the same components across a transient link loss. Reset displayed
+// projections as well as memory on revocation or an identity change.
+const accessEpoch = ref(0);
+watch(
+  [() => data.value?.viewScope, manage],
+  ([next, allowed], [old, prior]) => {
+    if ((old && old !== next) || (prior === true && allowed === false)) {
+      accessEpoch.value++;
+      task.value = undefined;
+    }
+  },
+);
+window.addEventListener("pagehide", clearViews);
 const dataset = computed(() => selected.value === "dataset");
 const photoFolders = ref(false);
 watch(dataset, () => {
@@ -299,7 +410,7 @@ const visibleDevices = computed(() =>
     : distinct.value,
 );
 const current = computed(() =>
-  data.value?.devices.find(
+  displayDevices.value.find(
     (p) =>
       !files.value &&
       !dataset.value &&
@@ -401,6 +512,9 @@ function entryStatus(p: Device) {
 }
 function hint(p: Device) {
   if (failure.value) return "";
+  if (p.meshOnline === false && p.lastState) return lastSnapshot(p);
+  if (p.meshOnline && p.meshQuality?.slow)
+    return "网络较慢 · " + p.meshQuality.age + " 秒前";
   if (!p.online) return p.updated ? "上次上报 " + time(p.updated) : "暂无上报";
   if (p.kind === "generic") {
     const metric = p.metrics?.find((m) => m.value != null);
@@ -588,11 +702,13 @@ function hint(p: Device) {
       </div>
     </aside>
     <PrinterDetail
-      v-if="data && !failure && current?.kind === '3d'"
+      v-if="data && current?.kind === '3d'"
+      :key="accessEpoch"
+      :disconnected="failure"
       :device="current"
       @queue="updateQueue"
       :demo="data.demo"
-      :manage="manage === true && current.meshOnline !== false"
+      :manage="!failure && manage === true && current.meshOnline !== false"
       :eta="eta(current)"
       :now="data.timestamp"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
@@ -626,12 +742,16 @@ function hint(p: Device) {
           <ArrowLeft v-if="settings" /><SlidersHorizontal v-else />
         </button>
       </header>
-      <div class="content" :key="selected" :class="{ overview: !selected }">
+      <div
+        class="content"
+        :key="selected + '/' + (settings ? 0 : accessEpoch)"
+        :class="{ overview: !selected }"
+      >
         <Materials
           v-if="library"
           :manage="manage === true"
-          :key="catalogKey"
-          :nodes="shared"
+          :nodes="readable"
+          :connections="catalogKey"
           :offline="failure"
         />
         <template v-else-if="dataset">
@@ -690,7 +810,7 @@ function hint(p: Device) {
             />
           </template>
         </template>
-        <section v-else-if="failure" class="device-note" role="alert">
+        <section v-else-if="failure && !data" class="device-note" role="alert">
           <WifiOff aria-hidden="true" />
           看板连接中断，正在尝试重新连接…
         </section>
@@ -698,6 +818,10 @@ function hint(p: Device) {
           <LoaderCircle class="spin" aria-hidden="true" />正在获取设备状态…
         </section>
         <template v-else>
+          <section v-if="failure" class="device-note" role="alert">
+            <WifiOff aria-hidden="true" /> 看板正在重连 · 上次同步
+            {{ time(data.timestamp) }} · 暂不可操作
+          </section>
           <template v-if="!current">
             <div class="row title">
               <button
@@ -709,7 +833,7 @@ function hint(p: Device) {
                 <ArrowLeft />
               </button>
               <h1>{{ overviewTitle }}</h1>
-              <div v-if="visibleDevices.length" class="summary">
+              <div v-if="visibleDevices.length && !failure" class="summary">
                 <span data-tone="ready"
                   ><b
                     >{{ visibleDevices.filter((p) => p.online).length }} /
@@ -746,9 +870,10 @@ function hint(p: Device) {
                 前往网络拓扑
               </button>
             </section>
-            <SoftwareUpdate v-if="overview && manage" summary />
+            <SoftwareUpdate v-if="overview && manage && !failure" summary />
             <TaskGantt
               v-if="overview"
+              :disconnected="failure"
               :devices="visibleDevices"
               :now="data.timestamp"
               @select="openDevice"
@@ -756,7 +881,7 @@ function hint(p: Device) {
             />
             <template v-if="overview">
               <StudioReport
-                :manage="manage === true && !data.demo"
+                :manage="!failure && manage === true && !data.demo"
                 :devices="data.devices"
                 :now="data.timestamp"
               />
@@ -783,7 +908,10 @@ function hint(p: Device) {
                   />
                 </div>
               </FoldGroup>
-              <PendingPhotos v-if="manage" :devices="visibleDevices" />
+              <PendingPhotos
+                v-if="manage && !failure"
+                :devices="visibleDevices"
+              />
             </template>
             <div v-else class="grid">
               <DeviceCard
@@ -817,6 +945,7 @@ function hint(p: Device) {
               <NewJobButton
                 v-if="
                   current.kind === 'photo' &&
+                  !failure &&
                   manage &&
                   current.meshOnline !== false &&
                   !data.demo

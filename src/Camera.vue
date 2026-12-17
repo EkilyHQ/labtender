@@ -36,7 +36,7 @@ function stop() {
 }
 function arm(c: AbortController) {
   clearTimeout(watchdog);
-  watchdog = window.setTimeout(() => c.abort(), 15000);
+  watchdog = window.setTimeout(() => c.abort(), props.id.startsWith("@") ? 45000 : 15000);
 }
 function playing() {
   if (!controller || controller.signal.aborted) return;

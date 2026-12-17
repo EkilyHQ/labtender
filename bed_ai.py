@@ -154,6 +154,24 @@ def control_busy(state, *, include_staged=True):
                        for p in jobs.printers for key in ("saving", "inflight")))
 
 
+def measurement_block(state):
+    from software_update import device_block
+
+    if control_busy(state):
+        return "正在传输、保存任务或等待开印确认"
+    for printer in state.reprints.printers:
+        row = printer.snapshot()
+        # Only an explicit disconnected, inactive device can be ignored.
+        if (row.get("online") is False and row.get("state") in
+                (None, "UNKNOWN", "OFFLINE", "FINISH", "IDLE", "STOPPED", "CANCELLED", "FAILED")
+                and not row.get("queue") and not row.get("photoJobs")):
+            continue
+        reason = device_block([row])
+        if reason:
+            return reason
+    return ""
+
+
 def training_blocked(state):
     from software_update import device_block
 

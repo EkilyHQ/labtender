@@ -233,6 +233,7 @@ class Plugins:
         self.preview_slot = asyncio.Semaphore(1)
         self.scheduler = compute.Scheduler(self)
         self.models = bed_ai.Models(home if self.path else None)
+        self.measurement_block = lambda: "等待设备状态" if self.training_blocked() else ""
         self.training_blocked = self.archive_busy = self.control_busy = lambda: False
         self.analysis = self.matcher = None
         self.center_peers = set()
@@ -316,12 +317,41 @@ class Plugins:
                     and m["memory"] >= max(128, self.limits["minMemory"])
                     and m["free"] >= max(600, self.limits["minDisk"]))
 
+    def measure_reason(self):
+        if not self.path or self.degraded or self.scheduler.closing:
+            return "当前主机无法测量"
+        if self.scheduler.profile.measuring:
+            return "正在测量"
+        if self.busy or any(t.claimed for t in self.scheduler.tasks.values()):
+            return "正在处理计算任务"
+        try:
+            if reason := self.measurement_block():
+                return reason
+            if self.control_busy():
+                return "正在传输文件"
+            m = self.resources()
+            if not m:
+                return "等待主机资源数据"
+            if m["cpu"] >= min(60, self.limits["maxCpu"]):
+                return "CPU 占用过高"
+            if m["memory"] < max(128, self.limits["minMemory"]):
+                return "可用内存不足"
+            # The benchmark works in RAM. Only the profile is written to disk.
+            # /tmp may be a small tmpfs on Pi; retain the configured reserve there.
+            if m["free"] < self.limits["minDisk"]:
+                return "临时目录空间不足"
+            if shutil.disk_usage(self.path.parent).free >> 20 < max(600, self.limits["minDisk"]):
+                return "算力档案磁盘空间不足"
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            return "等待设备或资源状态"
+        return ""
+
     async def maintain(self):
         while not self.scheduler.closing:
             await asyncio.sleep(5)
             if self.scheduler.profile.scores is None and self.path:
                 try:
-                    if await self.scheduler.profile.measure(self.idle):
+                    if await self.scheduler.profile.measure(lambda: not self.measure_reason()):
                         self.scheduler.notify()
                 except (OSError, RuntimeError, ValueError):
                     self.scheduler.profile.warning = True
@@ -388,7 +418,7 @@ class Plugins:
         for pk, link in self.room.links.items():
             if self.room.connected(pk):
                 name = (self.room.details.get(pk) or {}).get("name") or link["name"]
-                add(link["node"], name, "lan" if self.room.visible[pk].direct else "tailscale",
+                add(link["node"], name, "lan" if self.room.visible[pk].direct and self.room.visible[pk].direct.source else "tailscale",
                     self.room.capabilities.get(pk, []))
         return rows
 

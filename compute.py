@@ -34,6 +34,7 @@ WORK_ID = re.compile(WORK + r"/[a-f0-9]{32}")
 ID = re.compile(r"[a-f0-9]{32}")
 CANCEL = re.compile(WORK_ID.pattern + "/cancel")
 FETCH = re.compile(WORK_ID.pattern + "(?:/download)?")
+MEASURE = WORK + "/measure"
 SUMMARY = WORK + "/summary"
 CACHE = re.compile(WORK + r"/plate/([0-9a-f]{64})/([1-9][0-9]{0,3})/([1-9][0-9]{0,5})")
 TTL = 600
@@ -47,7 +48,7 @@ BLOCKS = {"主机正在处理设备任务", "主机正在测量性能", "主机�
 
 def permitted(method, path):
     return bool(
-        (method == "POST" and (WORK_ID.fullmatch(path) or CANCEL.fullmatch(path)))
+        (method == "POST" and (path == MEASURE or WORK_ID.fullmatch(path) or CANCEL.fullmatch(path)))
         or (method == "GET" and (FETCH.fullmatch(path) or path == SUMMARY or CACHE.fullmatch(path)))
     )
 

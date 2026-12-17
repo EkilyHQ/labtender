@@ -302,6 +302,7 @@ const live = computed(() => {
         :now="now"
         @current="observed = $event"
         :device-name="device.name"
+        :disconnected="device.connection === 'stale' || device.meshOnline === false"
         :show-cost="showCost"
         :can-reprint="canReprint"
         @reprint="request = { record: $event }"
@@ -401,12 +402,14 @@ const live = computed(() => {
   padding-left: 28px;
 }
 .chronology :deep(.task-card),
+.chronology :deep(.history-sync),
 .chronology :deep(.period) {
   position: relative;
 }
 .chronology :deep(.period > span) {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 12px;
   font-size: 0.81rem;
   color: var(--sub);
@@ -421,8 +424,9 @@ const live = computed(() => {
   content: "";
   height: 1px;
   background: var(--line);
-  flex: 1;
+  flex: 0 1 48px;
 }
+.chronology :deep(.task-card ~ .history-sync:has(~ .task-card))::before,
 .chronology :deep(.task-card ~ .period)::before,
 .chronology :deep(.task-card)::before {
   content: "";
@@ -436,8 +440,7 @@ const live = computed(() => {
 .chronology :deep(.task-card:not(:has(~ .task-card)))::before {
   bottom: 50%;
 }
-.chronology :deep(.task-card:first-child)::before,
-.chronology :deep(.period:first-child + .task-card)::before {
+.chronology :deep(.task-card:not(.task-card ~ .task-card))::before {
   top: 50%;
 }
 .chronology :deep(.past) {

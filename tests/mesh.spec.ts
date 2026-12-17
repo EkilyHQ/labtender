@@ -320,7 +320,7 @@ test("materials with duplicate identifiers keep their host name in the combined 
     r.fulfill({
       json: {
         nodeId: r.request().url().includes(root) ? node : "a".repeat(32),
-        items: [item],
+        items: [{ ...item, nodeId: r.request().url().includes(root) ? node : "a".repeat(32) }],
         ribbons: [],
       },
     }),

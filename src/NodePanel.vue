@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { readModel, syncText } from "./viewCache";
 import ReplicaStatus from "./ReplicaStatus.vue";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
@@ -104,7 +105,7 @@ const hosts = computed<Host[]>(() => {
       tailHint:
         connected && peer.transport === "lan"
           ? detail?.tailscale === "Surge"
-            ? "Tailscale · Surge"
+            ? "已检测到 Surge"
             : detail?.tailscale === "Running"
               ? "Tailscale 已连接"
               : undefined
@@ -120,8 +121,11 @@ const hosts = computed<Host[]>(() => {
         connected && peer.transport
           ? parent
             ? "经 " + parent.name
-            : transportName(peer.transport)
-          : peerStatus(peer, !!direct.value?.mismatch, ready.value),
+            : transportName(peer.transport) +
+              (peer.syncAge == null ? "" : " · " + peer.syncAge + " 秒前")
+          : peer.syncAge != null && peer.syncAge < 180
+            ? "正在重连"
+            : peerStatus(peer, !!direct.value?.mismatch, ready.value),
       devices:
         peer.changed || direct.value?.mismatch
           ? []
@@ -254,21 +258,67 @@ const counts = computed(() => {
     ["停用", d.disabled],
   ];
 });
+const snapshotAt = ref(0);
 let timer: number, controller: AbortController | undefined;
 async function load() {
   if (!props.active) return;
   controller?.abort();
   const c = (controller = new AbortController());
   const timeout = window.setTimeout(() => c.abort(), 5000);
+  const url = props.manage ? "/manage/nodes" : "/api/v1/nodes";
+  const model = readModel(url);
+  if (!rows.value.length) {
+    const saved = model.previous();
+    if (saved) {
+      rows.value = saved.data;
+      snapshotAt.value = saved.at;
+    }
+  }
   try {
-    const res = await fetch(props.manage ? "/manage/nodes" : "/api/v1/nodes", {
+    const res = await fetch(url, {
       cache: "no-store",
       signal: c.signal,
     });
+    if (c !== controller) return;
+    if ([401, 403].includes(res.status)) {
+      rows.value = [];
+      snapshotAt.value = 0;
+      model.forget();
+    }
     if (!res.ok) throw Error();
     const nodes: NodeInfo[] = await res.json();
     if (c !== controller) return;
-    if (!Array.isArray(nodes)) throw Error();
+    if (!model.current() || !Array.isArray(nodes)) throw Error();
+    // Preserve just the topology projection, never settings, credentials,
+    // permissions, peer keys, operation receipts or edit revisions.
+    model.remember(
+      nodes.map((n) => ({
+        nodeId: n.nodeId,
+        local: n.local,
+        name: n.name,
+        locationName: n.locationName,
+        online: false,
+        hardware: { model: n.hardware?.model, os: n.hardware?.os },
+        sharing: n.sharing && {
+          ready: false,
+          peers: n.sharing.peers.map((p) => ({
+            node: p.node,
+            name: p.name,
+            via: p.via,
+            path: p.path,
+            connected: false,
+            online: false,
+            devices: p.devices?.map((d) => ({
+              id: d.id,
+              name: d.name,
+              kind: d.kind,
+              online: false,
+            })),
+          })),
+        },
+      })),
+    );
+    snapshotAt.value = 0;
     rows.value = nodes;
     failed.value = false;
     loaded.value = true;
@@ -300,7 +350,7 @@ watch(
 );
 onBeforeUnmount(stop);
 function choose(id: string) {
-  if (saving.value) return;
+  if (saving.value || snapshotAt.value) return;
   draft.value = undefined;
   deviceId.value = "";
   selected.value = id;
@@ -330,6 +380,7 @@ function deviceActivity(owner: Host, d: MappedDevice) {
   return deviceStatus(d, owner.online);
 }
 function openDevice(owner: string, d: MappedDevice) {
+  if (snapshotAt.value) return;
   if (props.manage && !d.displayOnly && local.value?.nodeId === owner) {
     emit("edit", d.id);
     return;
@@ -391,6 +442,9 @@ async function save() {
     节点连接中断，{{ rows.length ? "以下为上次读取结果" : "正在尝试重新连接" }}
     <button @click="load">重试</button>
   </p>
+  <p v-if="snapshotAt && !failed" class="stale-note" role="status">
+    {{ syncText({ oldest: snapshotAt, refreshing: 1 }) }}
+  </p>
   <NetworkMap
     v-if="hosts.length"
     :manage="manage"
@@ -398,7 +452,7 @@ async function save() {
     :tail="via"
     :ready="overlayLive"
     :tail-access="tailAccess"
-    :stale="failed"
+    :stale="failed || !!snapshotAt"
     @host="choose"
     @device="openDevice"
     @sharing="openLocal"
@@ -611,7 +665,13 @@ async function save() {
                 current.tailscale === "Running"
                   ? "已连接"
                   : current.tailscale === "Surge"
-                    ? "已连接 · Surge 代理"
+                    ? current.local &&
+                      direct?.peers.some(
+                        (p) =>
+                          !p.via && p.connected && p.transport === "tailscale",
+                      )
+                      ? "通过 Surge 已连接"
+                      : "已检测到 Surge 代理"
                     : current.tailscale === "Stopped"
                       ? "已停止"
                       : current.tailscale === "NeedsLogin"

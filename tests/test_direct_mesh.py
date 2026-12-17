@@ -75,6 +75,121 @@ class Routes(unittest.IsolatedAsyncioTestCase):
             lan_mesh.pinned(other.direct.der),
         )
 
+    async def test_remember_authenticated_overlay_across_restart(self):
+        self.enable()
+        await self.pair()
+        pk, = self.left.links
+        self.right.tail = B
+        self.assertTrue(await self.left.pull(pk))
+        recovered = mesh.Mesh(self.left.path, self.left.identity, self.left.persist)
+        self.assertEqual(recovered.links[pk]["overlay"], B.ip)
+        self.left.change(choice(self.left.status()["peers"][0], "remove"))
+        self.assertNotIn(pk, self.left.links)
+
+    async def test_surge_outbound_tls(self):
+        from test_mesh import sliced
+        self.enable()
+        await self.pair()
+        left, right = self.left, self.right
+        pk, = left.links
+        left.surge_until = time.monotonic() + 90
+        left.transport = None
+        left.clear_direct()
+        right.clear_direct()
+        self.assertFalse(right.visible)
+        left.remember_overlay(pk, "192.168.1.10")
+        self.assertNotIn("overlay", left.links[pk])
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with patch("lan_mesh.PORT", port), patch("mesh.NET", ipaddress.ip_network("127.0.0.0/8")):
+            target = right.direct
+            await target.open()
+            self.addAsyncCleanup(target.close)
+            right.tail = replace(B, ip="127.0.0.1")
+            target.overlay = right.tail.ip
+            target.local = lambda _: None
+            hint = choice(left.status()["peers"][0], "overlay")
+            with self.assertRaises(HTTPException):
+                left.change(dict(hint, ip="10.1.2.3"))
+            left.change(dict(hint, ip=target.overlay))
+            self.assertFalse(left.connected(pk))
+            real = right.key
+            right.key = mesh.X25519PrivateKey.generate()
+            await left.probe_overlay(pk)
+            self.assertNotIn(pk, left.visible)
+            right.key = real
+            left.backoff.clear()
+            await left.probe_overlay(pk)
+            self.assertTrue(await left.pull(pk))
+            self.assertEqual(left.status()["peers"][0]["transport"], "tailscale")
+            self.assertFalse(right.visible)
+            async with self.a.browser() as ui:
+                base = self.b.base
+                self.assertEqual((await ui.get(base + "/api/v1/devices/test/live")).content, b"test-camera")
+                upload = await ui.post(base + mesh.UPLOAD + "?device=test", content=sliced(),
+                    headers={"content-type":"application/octet-stream", "x-labtender-filename":"demo.3mf"})
+                self.assertEqual(upload.status_code, 200, upload.text)
+                job = dict(upload=upload.json()["upload"], plate=2, device="test", revision=0)
+                queued = await ui.post(base + "/manage/reprint/queue", json=job)
+                self.assertEqual(queued.status_code, 200, queued.text)
+                self.assertEqual(queued.json()["revision"], 1)
+            async def deliver(stamp):
+                data = dict(timestamp=stamp,devices=[dict(left.snapshots[pk][0], state="RUNNING", progress=31)])
+                return await left.accept_status(pk,left.visible[pk],left.here,left.links[pk],mesh.encode_status(data),None)
+            now = time.time()
+            self.assertFalse(await deliver(now-40))
+            self.assertTrue(await deliver(now-5))
+            last = left.reachable[pk]
+            self.assertTrue(left.congested(pk))
+            self.assertFalse(await deliver(now-6))
+            self.assertEqual(last,left.reachable[pk])
+            @self.b.dashboard.get("/api/v1/print-history")
+            async def read_history():
+                return {"items":[]}
+            history = base+"/api/v1/print-history?device=test&limit=10"
+            async with self.a.browser() as ui:
+                self.assertEqual((await ui.get(history)).status_code,200)
+            def dropped(request):
+                raise httpx.ReadTimeout("temporary interruption")
+            left.transport = httpx.MockTransport(dropped)
+            self.assertFalse(await left.pull(pk))
+            self.assertTrue(left.connected(pk))
+            self.assertEqual(left.reachable[pk], last)
+            left.reachable[pk] -= 31
+            self.assertFalse(left.connected(pk))
+            snapshot = left.devices()[0]
+            self.assertTrue(snapshot["meshQuality"]["reconnecting"])
+            self.assertFalse(snapshot["online"])
+            self.assertEqual(snapshot["lastState"], "RUNNING")
+            self.assertIsNone(snapshot["printQueue"])
+            async with self.a.browser() as ui:
+                cached = await ui.get(history)
+                self.assertIn("x-lab-snapshot",cached.headers)
+                self.assertEqual(cached.json()["items"],[])
+                self.assertEqual((await ui.post(base+"/manage/reprint/queue",json=job)).status_code,503)
+            left.quality[pk]["seen"] -= 31
+            self.assertTrue(await deliver(now))
+            self.assertEqual(left.quality[pk]["gaps"],1)
+            left.transport = None
+            self.assertTrue(await left.pull(pk))
+            left.surge_until = 0
+            left.refresh_routes()
+            self.assertFalse(left.connected(pk))
+            left.surge_until = time.monotonic()+90
+            await left.probe_overlay(pk)
+            self.assertTrue(await left.pull(pk))
+            await left.probe_direct(self.route(right))
+            self.assertEqual(left.status()["peers"][0]["transport"], "lan")
+            left.clear_direct()
+            await left.probe_overlay(pk)
+            self.assertTrue(await left.pull(pk))
+            right.change(choice(right.status()["peers"][0], "remove"))
+            self.assertFalse(await left.pull(pk))
+            self.assertFalse(left.connected(pk))
+            self.assertEqual(right.links, {})
+            self.assertEqual(right.identity, self.b.local)
+
     async def test_without_tailscale_pair_read_and_revoke(self):
         self.enable()
         await self.pair()

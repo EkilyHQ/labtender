@@ -308,7 +308,7 @@ def load(db, only=None):
                             and choice["plate"] == json.loads(meta)["plate"])
             tracks[idx] = Track(partial=bool(incomplete or idx in partial or choice and not verified),
                                 selected=choice["items"] if verified else [],
-                                observed=[annotate(s, tag) for s, tag in changes[idx]])
+                                observed=[] if idx in partial or choice and not verified else [annotate(s, tag) for s, tag in changes[idx]])
         except (ValueError, KeyError, TypeError, RecursionError):
             tracks[idx] = Track(partial=True)
     return tracks
@@ -323,7 +323,10 @@ def union(tracks):
     """
     candidates = [t for t in tracks if t and not t.partial]
     if not candidates:
-        return Track(partial=True) if any(tracks) else None
+        partials = [t for t in tracks if t]
+        if partials and all(t == partials[0] for t in partials):
+            return partials[0]
+        return Track(partial=True) if partials else None
     if len(candidates) == 1:
         return candidates[0]
     selected = next((t.selected for t in candidates if t.selected), [])
@@ -438,6 +441,44 @@ def portions(materials, track):
             single = len({_roll(f) for f in rows}) == 1
             result.append(Portion(filament=m.filament, grams=m.grams, low=m.grams, high=m.grams,
                                   method="single" if single else "unsplit", feed=_consensus(rows)))
+    return result
+
+
+def cost_portions(materials, track):
+    """Price projection only. Never use this inference for stock or measured totals."""
+    if not track or not track.partial:
+        return portions(materials, track)
+    if not track.observed or track.split or not materials:
+        return []
+    # A single material needs one unambiguous physical roll. For a multicolour
+    # plate also require explicit logical IDs on all observations of that tool.
+    result = []
+    for m in materials:
+        if not (m.nozzle and m.filament and m.grams and m.kind and m.rgb):
+            continue
+        if sum(x.filament == m.filament for x in materials) != 1:
+            continue
+        if len(materials) == 1:
+            rows = track.observed
+            selected = track.selected
+        else:
+            tool = [f for f in track.observed if f.nozzle == m.nozzle]
+            if any(not f.filament or not any(x.filament == f.filament and x.nozzle == f.nozzle
+                                             for x in materials) for f in tool):
+                continue
+            rows = [f for f in track.observed if f.filament == m.filament]
+            selected = [f for f in track.selected if f.filament == m.filament]
+        if not rows or len({_roll(f) for f in rows}) != 1 or not rows[0].tag:
+            continue
+        f = rows[0]
+        if (f.nozzle, f.kind, f.rgb) != (m.nozzle, m.kind, m.rgb):
+            continue
+        if any(o.filament not in (None, m.filament) for o in rows):
+            continue
+        if any(_roll(o) != _roll(f) or o.filament not in (None, m.filament) for o in selected):
+            continue
+        result.append(Portion(filament=m.filament, feed=f, method="single",
+                              grams=m.grams, low=m.grams, high=m.grams))
     return result
 
 

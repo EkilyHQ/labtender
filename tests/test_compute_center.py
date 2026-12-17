@@ -308,6 +308,71 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(service.task.phase, "ready", service.task.message)
             self.assertEqual(service.task.node, self.a.local["nodeId"])
 
+    async def test_measurement_guards_and_automatic_first_score(self):
+        p = self.pb
+        self.b.printer.snapshot = lambda: dict(kind="3d", state="UNKNOWN", online=False)
+        self.assertFalse(p.idle())
+        self.assertEqual(p.measure_reason(), "")
+        with patch.object(p, "control_busy", return_value=True):
+            self.assertTrue(p.measure_reason())
+        for field, value in [("cpu", 99), ("memory", 1), ("free", 1)]:
+            with patch.object(p, "resources", return_value=METRICS | {field: value}):
+                self.assertTrue(p.measure_reason())
+        with patch.object(p, "resources", return_value=METRICS | {"free": 150}), \
+                patch("host_plugins.shutil.disk_usage") as disk:
+            disk.return_value.free = 5600 << 20
+            self.assertEqual(p.measure_reason(), "")
+            disk.assert_called_with(p.path.parent)
+            disk.return_value.free = 512 << 20
+            self.assertIn("档案", p.measure_reason())
+            self.assertFalse(p.idle())
+        for state in ("PAUSE", "RUNNING", "PREPARE"):
+            self.b.printer.snapshot = lambda: dict(kind="3d", state=state, online=True)
+            self.assertTrue(p.measure_reason())
+        self.b.printer.snapshot = lambda: dict(kind="3d", state="UNKNOWN", online=False)
+        profile = p.scheduler.profile
+        profile.scores = None
+        with patch.object(perf, "benchmark", return_value=scores(65)) as bench:
+            task = asyncio.create_task(p.maintain())
+            try:
+                async with asyncio.timeout(9):
+                    while not profile.scores or profile.measuring:
+                        await asyncio.sleep(.05)
+                self.assertEqual(profile.scores, scores(65))
+                bench.assert_called_once()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_remote_measurement(self):
+        target = {"node": self.b.local["nodeId"]}
+        url = "/manage/compute/measure"
+        self.b.printer.snapshot = lambda: dict(kind="3d", state="UNKNOWN", online=False)
+        self.assertTrue(self.pb.training_blocked())
+        profile = self.pb.scheduler.profile
+        profile.scores = None
+        with patch.object(perf, "benchmark", return_value=scores(72)) as bench:
+            self.assertEqual((await self.local.post(compute.MEASURE, json=target)).status_code, 404)
+            self.assertEqual((await self.local.post(self.b.base + compute.MEASURE, json=target)).status_code, 404)
+            res = await self.local.post(url, json=target)
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(profile.scores, scores(72))
+            self.assertEqual(self.scheduler.profile.scores, scores(30))
+            self.assertGreater(profile.measured_at, 0)
+            self.assertEqual(perf.Profile(profile.path, persist).measured_at, profile.measured_at)
+            bench.return_value = scores(83)
+            self.assertEqual((await self.local.post(url, json=target)).status_code, 200)
+            self.assertEqual(profile.scores, scores(83))
+            self.pb.limits["offload"] = False
+            self.assertNotEqual((await self.local.post(url, json=target)).status_code, 200)
+            self.pb.limits["offload"] = True
+            profile.measuring = True
+            self.assertEqual((await self.local.post(url, json=target)).status_code, 409)
+            profile.measuring = False
+            self.b.printer.snapshot = lambda: dict(kind="3d", state="RUNNING", online=False)
+            self.assertEqual((await self.local.post(url, json=target)).status_code, 409)
+            self.assertEqual(bench.call_count, 2)
+
     async def test_permissions_host_limits_and_legacy_peer(self):
         self.assertEqual((await self.local.get(compute.SUMMARY)).status_code, 404)
         self.assertEqual((await self.local.get(self.b.base + compute.SUMMARY)).status_code, 404)

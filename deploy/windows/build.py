@@ -144,15 +144,18 @@ def build(cache, out, compiler, offline):
     with tempfile.TemporaryDirectory(prefix="labtender-setup-") as temp:
         tmp = Path(temp)
         stage(tmp / "image", cache, locked, version)
+        tray = tmp / "LabtenderTray.exe"
+        subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "-Wl,--subsystem,windows",
+                        str(HERE / "tray.c"), "-o", str(tray), "-lshell32", "-luser32", "-ladvapi32"], check=True)
         opt = "/" if os.name == "nt" else "-"
         subprocess.run([compiler, opt + "V2", opt + "DVERSION=" + version,
-                        opt + "DIMAGE=" + str(tmp / "image"), opt + "DOUTPUT=" + str(tmp / name),
+                        opt + "DTRAYFILE=" + str(tray), opt + "DIMAGE=" + str(tmp / "image"), opt + "DOUTPUT=" + str(tmp / name),
                         str(HERE / "installer.nsi")], cwd=HERE, check=True)
         shutil.copyfile(tmp / name, out / name)
     sources = out / f"Labtender-{version}-windows-sources.zip"
     with ZipFile(sources, "w") as z:
         for path in [*(cache / filename for filename in SOURCES),
-                     HERE / "build-media.sh", HERE / "README.md", cache / "FFmpeg-COPYING.txt"]:
+                     HERE / "build-media.sh", HERE / "tray.c", HERE / "README.md", cache / "FFmpeg-COPYING.txt"]:
             z.writestr(ZipInfo(path.name), path.read_bytes(), compress_type=ZIP_DEFLATED)
     sums = out / "SHA256SUMS"
     existing = sums.read_text().splitlines() if sums.exists() else []

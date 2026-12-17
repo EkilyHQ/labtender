@@ -19,6 +19,7 @@ import feed_tracker
 import file_folders
 import mesh
 import slice_stats
+import view_cache
 from diagnostics import decode_history, is_calibration
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -399,42 +400,64 @@ def combine(sources, month, week, prices=None, offset=480, now=None):
             for k, cutoff in (("all", 0), ("month", month), ("week", week))}
 
 
-async def sources_for(history, identities, room, printers=None):
-    # Request local projections only. Older or unreachable nodes are not zeros.
+async def sources_for(history, identities, room, printers=None, *, mode=None):
+    # Cache each peer's validated projection, not totals or host-specific prices.
     links = list(room.links.items()) if room else []
-    peers = [(pk, link) for pk, link in links if room.connected(pk)]
+    peers = [(pk, link) for pk, link in links if room.connected(pk) or (mode and room.can_snapshot(pk))]
     limit = asyncio.Semaphore(3)
 
     async def remote(pk):
-        async with limit:
-            try:
-                async with asyncio.timeout(3):
-                    current = pk in getattr(getattr(room, "plugins", None), "center_peers", ())
-                    raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2, query="v=3" if current else "v=2")
-                    return await asyncio.to_thread(Source.model_validate_json, raw)
-            except (OSError, ValueError, TypeError, HTTPException, TimeoutError):
-                return None
+        async def receive(previous):
+            async with limit, asyncio.timeout(22 if mode else 3):
+                current = pk in getattr(getattr(room, "plugins", None), "center_peers", ())
+                kwargs = dict(compact=True, previous=previous) if mode else {}
+                raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2,
+                                              query="v=3" if current else "v=2", **kwargs)
+                data = await asyncio.to_thread(Source.model_validate_json, raw)
+                if mode and data.incomplete:
+                    raise ValueError("Incomplete report source")
+                return raw if mode else data
+        try:
+            if not mode:
+                return await receive(None), None
+            view = await room.views.read(pk, "report", receive, 45, mode)
+            return (await asyncio.to_thread(Source.model_validate_json, view.record.data)
+                    if view.record else None), view
+        except (OSError, ValueError, TypeError, HTTPException):
+            return None, None
 
-    try:
-        own = await asyncio.to_thread(local, history, identities, printers)
-    except sqlite3.Error:
-        own = None
-    sources = [own] if own else []
     async with asyncio.TaskGroup() as group:
         requests = [group.create_task(remote(pk)) for pk, _ in peers]
+        try:
+            own = await asyncio.to_thread(local, history, identities, printers)
+        except sqlite3.Error:
+            own = None
+    sources = [own] if own else []
+    views = []
+    unavailable = int(own is None)
     for (pk, link), job in zip(peers, requests):
-        peer = job.result()
-        if peer and room.links.get(pk) is link and room.connected(pk):
+        peer, view = job.result()
+        if room.links.get(pk) is not link or (mode and not room.can_snapshot(pk)):
+            continue
+        online = room.connected(pk)
+        if view:
+            views.append(view)
+        if peer and (online or view):
             sources.append(peer)
-    return sources, dict(hosts=len(sources), offline=len(links) - len(peers),
-                         unavailable=len(peers) + 1 - len(sources),
-                         incomplete=own is None or any(s.incomplete for s in sources))
+        elif online and not (view and view.refreshing):
+            unavailable += 1
+    status = dict(hosts=len(sources), offline=sum(not room.connected(pk) for pk, _ in links),
+                  unavailable=unavailable, incomplete=own is None or any(s.incomplete for s in sources))
+    if mode:
+        status["sync"] = view_cache.summary(views)
+    return sources, status
 
 
-async def report(history, identities, room, month, week, printers=None, prices=None, offset=480):
-    sources, status = await sources_for(history, identities, room, printers)
+async def report(history, identities, room, month, week, printers=None, prices=None, offset=480, *, mode=None):
+    sources, status = await sources_for(history, identities, room, printers, mode=mode)
     periods = await asyncio.to_thread(combine, sources, month, week, prices, offset)
     return dict(periods=periods, **status)
+
 
 def _union(intervals):
     merged = []
@@ -516,6 +539,7 @@ def insights(runs, fleet, since, now, prices, offset):
     repeats = Counter(r.plate for r in done if r.plate)
     palette, materials, components = [], Counter(), Counter()
     priced = Counter()
+    inferred_cost = 0
     resolved_grams = tagged = legacy_priced = 0
     uncertain_cost = lower_delta = upper_delta = 0
     splits = ambiguous = 0
@@ -534,11 +558,16 @@ def insights(runs, fleet, since, now, prices, offset):
             continue
         if _balanced(r):
             if r.supply:
-                parts = feed_tracker.portions(d.materials, r.supply)
+                parts = feed_tracker.cost_portions(d.materials, r.supply)
                 splits += int(bool(r.supply.split))
                 ambiguous += int(any(p.method == "unsplit" for p in parts))
                 for p in parts:
                     source = p.feed
+                    if r.supply.partial:
+                        if source.tag in prices:
+                            priced[source.tag] += p.grams
+                            inferred_cost += p.grams * prices[source.tag] / 1000
+                        continue
                     if source.kind:
                         materials[source.kind] += p.grams
                     if source.kind and source.rgb:
@@ -586,7 +615,7 @@ def insights(runs, fleet, since, now, prices, offset):
                 repeat=max(repeats.values(), default=None), colors=max(palette, default=None),
                 multicolor=len(multi), tax=tax, components=dict(components), split=split,
                 materials=dict(materials.most_common()), meters=sum(lengths) if lengths else None,
-                supply=dict(tracked=tracked, legacy=len(done)-tracked, partial=partial,
+                supply=dict(inferredCost=inferred_cost, tracked=tracked, legacy=len(done)-tracked, partial=partial,
                             inferred=sum(r.inferred for r in done if not r.supply), legacyPriced=legacy_priced,
                             tagged=tagged, resolved=resolved_grams, grams=tracked_grams,
                             splits=splits, unsplit=ambiguous,

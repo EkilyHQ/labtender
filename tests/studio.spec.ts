@@ -537,3 +537,43 @@ test("dataset is a files tab, including direct links", async ({ page }) => {
   await expect(shots).toHaveCount(4);
   await expect(areas.locator('[aria-current="page"]')).toHaveText("数据集");
 });
+
+test("cached photo metadata cannot request images, edit, or survive an access denial", async ({
+  page,
+}) => {
+  const { shots, calls } = await board(page);
+  await expect(shots).toHaveCount(4);
+  await expect(page.locator(".gallery img")).toHaveCount(4);
+  await page.evaluate(() => {
+    location.hash = "files";
+  });
+  await expect(
+    page.getByRole("heading", { name: "文件", exact: true }),
+  ).toBeVisible();
+  await expect(shots).toHaveCount(0);
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/manage/dataset/list", async (r) => {
+    await delayed;
+    await r.fulfill({ status: 403 });
+  });
+  const start = calls.length;
+  await page.evaluate(() => {
+    location.hash = "dataset";
+  });
+  try {
+    await expect(shots).toHaveCount(4);
+    await expect(shots.first()).toBeDisabled();
+    await expect(page.locator(".gallery img")).toHaveCount(0);
+    await expect(page.getByText(/只读快照.*后台更新中/)).toBeVisible();
+    expect(
+      calls.slice(start).filter((r) => /edit|image|thumb|export/.test(r.path)),
+    ).toEqual([]);
+  } finally {
+    release();
+  }
+  await expect(shots).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("当前连接无权访问数据集");
+});

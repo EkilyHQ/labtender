@@ -53,7 +53,7 @@ const ready = computed(
 );
 const tip = computed(() => {
   if (state.value?.tailscaleProxy === "Surge")
-    return "Surge 的 Tailscale 代理已连接。请通过局域网与一台工作室主机配对，或启动独立的 Tailscale 客户端。";
+    return "已检测到 Surge。首次配对请在同一局域网操作。";
   switch (state.value?.backend) {
     case "NeedsLogin":
       return "请打开 Tailscale，使用受邀账号登录同一个网络。登录后这里会自动更新。";
@@ -92,11 +92,16 @@ function status(peer: Peer) {
   if (peer.approved) return peer.requesting ? "连接中" : "等对方确认";
   return peer.requesting ? "邀请你配对" : "可配对";
 }
+function address(peer: Peer) {
+  const ip = window.prompt("请输入对方的 Tailscale IPv4 地址。连接前仍会验证配对密钥。");
+  if (ip?.trim()) void update("overlay", peer, ip.trim());
+}
 let timer: number;
 let active: AbortController | undefined;
 async function update(
-  action?: "enable" | "lan" | Choice["action"],
+  action?: "overlay" | "enable" | "lan" | Choice["action"],
   peer?: Peer,
+  ip?: string,
 ) {
   if (pending.value || (!action && active)) return;
   active?.abort();
@@ -118,7 +123,7 @@ async function update(
               "X-Labtender": "manage",
             },
             body: JSON.stringify({
-              action,
+              action, ip,
               ...(action === "lan"
                 ? { enabled: !state.value?.lanEnabled }
                 : {}),
@@ -236,8 +241,7 @@ onBeforeUnmount(() => {
     <p
       v-if="state?.ready && !state.mismatch && state.tailscaleProxy === 'Surge'"
     >
-      本机已通过 Surge 接入
-      Tailscale。代理只提供出站连接，其他主机可通过已配对的局域网主机访问本机设备。
+      Surge 仅提供出站连接。优先局域网直连，离开后自动尝试已配对主机的 Tailscale 地址。
     </p>
     <template v-if="state?.enabled">
       <p v-if="state.peers.some((p) => p.approved)">
@@ -257,7 +261,7 @@ onBeforeUnmount(() => {
             {{
               state.lanEnabled
                 ? state.tailscaleProxy
-                  ? "使用同网段加密连接。关闭后会断开局域网主机。"
+                  ? "关闭后会同时停用局域网直连和 Surge 连接。"
                   : "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
                 : "开启后在本地网络发现主机，仍需双方确认配对。"
             }}
@@ -287,6 +291,7 @@ onBeforeUnmount(() => {
             }}</span></b
           >
           <code>{{ fingerprint(p.key) }}</code>
+          <button class="subtle" v-if="state.tailscaleProxy && state.lanEnabled && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
         </div>
         <span
           class="badge"

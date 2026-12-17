@@ -102,6 +102,8 @@ export type PrintFile = {
   size: number;
   uses: FileUse[];
   cachedOriginal?: boolean;
+  snapshotOnly?: boolean;
+  snapshotAt?: number;
   project?: boolean;
   attachment?: boolean;
   backup?: { hosts: string[]; pending: number };

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from "vue";
-const props = defineProps<{ id: string }>();
+const props = defineProps<{ id: string; locked?: boolean }>();
+const emit = defineEmits<{ saved: [pricePerGram: number | null] }>();
 const price = ref<number | string>(""),
+  grams = ref<number | string>(1000),
   busy = ref(false),
   saving = ref(false),
   ready = ref(false),
@@ -9,8 +11,12 @@ const price = ref<number | string>(""),
 let revision = "",
   dirty = false,
   timer = 0;
+function markDirty() {
+  dirty = true;
+  message.value = "";
+}
 async function request(save = false) {
-  if (busy.value) return;
+  if (busy.value || (save && (props.locked || !ready.value))) return;
   saving.value = save;
   busy.value = true;
   try {
@@ -26,7 +32,8 @@ async function request(save = false) {
             },
             body: JSON.stringify({
               id: props.id,
-              amount: price.value === "" ? null : Number(price.value),
+              rollPrice: price.value === "" ? null : Number(price.value),
+              netGrams: Number(grams.value),
               revision,
             }),
           }
@@ -56,7 +63,10 @@ async function request(save = false) {
           ? "已同步最新价格"
           : "";
       revision = result.revision;
-      price.value = result.amount ?? "";
+      grams.value = result.netGrams ?? 1000;
+      price.value = result.rollPrice ?? result.amount ?? "";
+      if (save)
+        emit("saved", result.amount == null ? null : result.amount / 1000);
       dirty = false;
       ready.value = true;
     }
@@ -77,22 +87,33 @@ onBeforeUnmount(() => clearInterval(timer));
 </script>
 <template>
   <form @submit.prevent="request(true)">
-    <label
-      >本卷单价（元 / kg）<input
+    <label>
+      每卷价格（元）
+      <input
         v-model.number="price"
         type="number"
         min="0"
-        max="100000"
-        step="0.01"
+        :max="Number(grams) * 100"
+        step="any"
         :disabled="!ready || saving"
-        placeholder="未计价"
-        @input="
-          dirty = true;
-          message = '';
-        "
-    /></label>
-    <button :disabled="!ready || busy">保存</button>
-    <small>同一卷在工作室内同步单价，留空保存可清除。{{ message }}</small>
+        @input="markDirty"
+      />
+    </label>
+    <label>
+      每卷净重（克）
+      <input
+        v-model.number="grams"
+        type="number"
+        min="1"
+        max="100000"
+        step="1"
+        required
+        :disabled="!ready || saving"
+        @input="markDirty"
+      />
+    </label>
+    <button :disabled="!ready || busy || locked">保存</button>
+    <small>留空保存可清除价格。{{ message }}</small>
   </form>
 </template>
 <style scoped>

@@ -336,10 +336,16 @@ def management(
     @admin.get("/manage/material-prices")
     async def prices(req: Request, spool: str = ""):
         if mesh.CALLER in req.scope:
-            return book.rows
+            return book.legacy_rows()
         if spool:
             return book.price(spool)
         return config.get("materialPrices", {})
+
+    @admin.get("/manage/material-purchases")
+    async def material_purchases(req: Request):
+        if mesh.CALLER not in req.scope:
+            raise HTTPException(404)
+        return book.rows
 
     @admin.post("/manage/material-prices")
     async def edit_price(req: Request):
@@ -350,15 +356,23 @@ def management(
             body.extend(chunk)
         try:
             data = json.loads(body)
-            spool, amount = data["id"], data["amount"]
-            if not isinstance(spool, str) or not re.fullmatch(r"[a-f0-9]{24}", spool) or (amount is not None and
-                    (type(amount) not in (float, int) or not 0 <= amount <= 100000)):
+            spool = data["id"]
+            if not isinstance(spool, str) or not re.fullmatch(r"[a-f0-9]{24}", spool):
                 raise ValueError
+            purchase = None
+            if "rollPrice" in data or "netGrams" in data:
+                total, grams = data["rollPrice"], data["netGrams"]
+                amount = book.purchase_rate(total, grams)
+                purchase = [total, grams]
+            else:
+                amount = data["amount"]
+                if amount is not None and not book.valid(amount):
+                    raise ValueError
         except (ValueError, KeyError, AttributeError, TypeError):
             raise HTTPException(422) from None
         async with lock:
             try:
-                book.edit(spool, amount, data.get("revision", ""))
+                book.edit(spool, amount, data.get("revision", ""), purchase)
             except OSError:
                 raise HTTPException(503, "单价未保存") from None
             return book.price(spool)
@@ -601,6 +615,7 @@ def management(
     admin.state.bed_sampler = bed_check.Sampler(photos, printers, lock)
     reprint.register(admin, printers, history, lock, demo, photos)
     if not demo and room is not None and history is not None and home is not None:
+        room.plugins.measurement_block = lambda: bed_ai.measurement_block(admin.state)
         room.plugins.training_blocked = lambda: bed_ai.training_blocked(admin.state)
         room.plugins.control_busy = lambda: bed_ai.control_busy(admin.state)
         room.plugins.archive_busy = lambda: bed_ai.control_busy(admin.state, include_staged=False)

@@ -69,6 +69,7 @@ type Info = {
     grams: number;
     low: number;
     high: number;
+    inferred?: boolean;
     cost: number | null;
     price: number | null;
   }[];
@@ -227,7 +228,7 @@ onBeforeUnmount(() => lifetime.abort());
       <p v-if="message" role="status">{{ message }}</p>
       <template v-if="data">
         <p v-if="data.partial" role="alert">
-          中途接入或记录不完整，仅展示已收到的供料信息，本盘不按卷计价。
+          供料记录不完整。仅对能匹配到唯一料卷的耗材推断成本，重量来自切片估算。
         </p>
         <p v-else-if="!data.tracked">
           历史卷关联可能包含推断，材料和颜色沿用切片。
@@ -349,7 +350,7 @@ onBeforeUnmount(() => lifetime.abort());
             </div>
             <div class="line">
               <span
-                >{{ methods[p.method]
+                >{{ p.inferred ? "推断" : methods[p.method]
                 }}<template v-if="p.high > p.low">
                   · {{ weight(p.low, true) }} –
                   {{ weight(p.high, true) }}</template

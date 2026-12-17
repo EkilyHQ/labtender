@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lastSnapshot, time } from "./devices";
 import DeviceConnections from "./DeviceConnections.vue";
 import { computed } from "vue";
 import {
@@ -36,6 +37,7 @@ const props = defineProps<{
   eta: string;
   now: number;
   backLabel: string;
+  disconnected?: boolean;
 }>();
 defineEmits<{
   back: [];
@@ -107,6 +109,12 @@ const temperatureRows = computed(() => {
       </div>
     </header>
     <div class="content" :key="device.id">
+      <p v-if="device.meshQuality && device.meshOnline" class="mesh-health">
+        {{ device.meshQuality.slow ? "网络较慢" : "远程同步" }} ·
+        {{ device.meshQuality.age }} 秒前更新 · 最近传输约
+        {{ device.meshQuality.delay }} 秒 · 同步间隔超过 12 秒
+        {{ device.meshQuality.gaps }} 次
+      </p>
       <DeviceConnections :device="device" @connect="$emit('connect', $event)" />
       <p
         v-for="err in deviceMessages(device)"
@@ -117,10 +125,27 @@ const temperatureRows = computed(() => {
       >
         {{ err }}
       </p>
-      <p v-if="!device.online" class="error device-alert" role="alert">
+      <p v-if="disconnected" class="error device-alert" role="alert">
+        看板正在重连 · 上次同步 {{ time(now)
+        }}<template
+          v-if="
+            device.progress != null &&
+            ['RUNNING', 'PAUSE'].includes(device.lastState || '')
+          "
+        >
+          · 进度 {{ device.progress }}%</template
+        >
+        · 暂不可操作
+      </p>
+      <p v-else-if="!device.online" class="error device-alert" role="alert">
         {{
           device.meshOnline === false
-            ? "共享主机离线，暂时无法操作这台打印机"
+            ? device.lastState
+              ? status(device) +
+                " · 上次同步 " +
+                lastSnapshot(device) +
+                "，暂不可操作"
+              : "共享主机离线，暂时无法操作这台打印机"
             : device.connection === "offline"
               ? "设备连接已断开"
               : "等待新鲜遥测"
@@ -272,7 +297,8 @@ const temperatureRows = computed(() => {
           :key="device.id"
           @queue="$emit('queue', device.id, $event)"
           :device="device"
-          :eta="eta" :now="now"
+          :eta="eta"
+          :now="now"
           :show-cost="manage"
           :can-reprint="manage && !demo && !!device.canReprint"
         />
@@ -281,6 +307,11 @@ const temperatureRows = computed(() => {
   </main>
 </template>
 <style scoped>
+.mesh-health {
+  font-size: 13px;
+  color: #526583;
+  margin: 0 0 12px;
+}
 .printer-page {
   min-width: 0;
   --gap: clamp(0.875rem, 1.5vw, 1.375rem);

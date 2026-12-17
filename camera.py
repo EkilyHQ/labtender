@@ -264,3 +264,27 @@ class Camera:
             if not self.frame:
                 raise OSError("Camera unavailable")
             return self.frame, self.timestamp
+
+
+def preview_chunk(chunk):
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(chunk.split(b"\r\n\r\n", 1)[1]), formats=["JPEG"]) as image:
+        image.draft("RGB", (384, 216))
+        image.thumbnail((480, 320))
+        buf = BytesIO()
+        image.save(buf, "JPEG", quality=55)
+        data = buf.getvalue()
+    return (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+            + str(len(data)).encode() + b"\r\n\r\n" + data + b"\r\n")
+
+
+async def limited_preview(source, slow=False):
+    # Drain frames even between samples. Never change the camera or stored photos.
+    from contextlib import aclosing
+    due = 0
+    async with aclosing(source):
+        async for chunk in source:
+            if time.monotonic() >= due:
+                yield await asyncio.to_thread(preview_chunk, chunk)
+                due = time.monotonic() + (9 if slow else 4)

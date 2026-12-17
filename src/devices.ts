@@ -42,6 +42,8 @@ export type Device = {
   meshHost?: string;
   nativeName?: string;
   meshOnline?: boolean;
+  meshQuality?: {age:number; delay:number; gaps:number; slow:boolean; reconnecting:boolean};
+  lastState?: string;
   printQueue?: PrintQueue;
   queueError?: boolean;
   pauseReason?: PauseReason;
@@ -129,10 +131,17 @@ export const status = (p: Device) =>
             labels[p.state] ||
             p.state
     : p.meshOnline === false
-      ? "主机离线"
+      ? p.meshQuality?.reconnecting ? "正在重连" : "主机离线"
       : p.connection === "stale"
         ? "数据过期"
         : "离线";
+export function lastSnapshot(p: Device) {
+  if (!p.lastState || !p.meshQuality) return "";
+  const age = p.meshQuality.age;
+  const last = labels[p.lastState] || "状态未知";
+  return (age < 60 ? age + " 秒前" : Math.floor(age / 60) + " 分钟前") + " · " +
+    (p.lastState === "RUNNING" && p.progress != null ? p.progress + "%" : last);
+}
 export const jobUrl = (p: Device) => deviceUrl(p.id) + "/job/" + p.jobId;
 export const active = (p: Device) =>
   ["RUNNING", "PREPARE", "PAUSE", "SLICING"].includes(p.state);

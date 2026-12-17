@@ -17,6 +17,7 @@ import {
   RotateCw,
   X,
 } from "lucide-vue-next";
+import { AccessChanged, readViews, syncText } from "./viewCache";
 import HistoryLinks from "./HistoryLinks.vue";
 import ReportInsights from "./ReportInsights.vue";
 import type { Device } from "./devices";
@@ -84,6 +85,7 @@ const status = computed(() => {
   if (failed.value) return r ? "未能刷新，保留上次统计" : "暂时无法读取战报";
   if (!r) return "正在汇总打印记录…";
   return [
+    syncText(r.sync),
     r.offline ? r.offline + " 台主机离线" : "",
     r.unavailable ? r.unavailable + " 台主机未返回统计" : "",
     r.incomplete ? "部分记录不完整" : "",
@@ -98,37 +100,58 @@ const status = computed(() => {
 
 let timer: number;
 let controller: AbortController | undefined;
-async function refresh() {
+async function refresh(force: unknown = false) {
   window.clearTimeout(timer);
   controller?.abort();
   if (document.hidden) return;
   const { signal } = (controller = new AbortController());
   try {
-    const response = await fetch(
+    const url =
       "/api/v1/studio-report?" +
-        range.value +
-        "&offset=" +
-        -new Date().getTimezoneOffset(),
-      {
-        cache: "no-store",
-        signal,
-      },
-    );
-    if (!response.ok) throw Error();
-    const data: StudioReport = await response.json();
-    if (signal.aborted) return;
-    if (
-      !data.hosts ||
-      !Object.values(data.periods).every(
-        (p) => p.seconds && p.grams && Array.isArray(p.palette?.top),
-      ) ||
-      !Object.keys(periods).every((p) => data.periods[p as Period])
-    )
-      throw Error();
-    report.value = data;
-    failed.value = false;
-  } catch {
-    if (!signal.aborted) failed.value = true;
+      range.value +
+      "&offset=" +
+      -new Date().getTimezoneOffset();
+    for await (const view of readViews(
+      url,
+      signal,
+      !report.value,
+      force === true,
+    )) {
+      const data: StudioReport = view.data;
+      if (
+        !data.hosts ||
+        !Object.values(data.periods).every(
+          (p) => p.seconds && p.grams && Array.isArray(p.palette?.top),
+        ) ||
+        !Object.keys(periods).every((p) => data.periods[p as Period])
+      )
+        throw Error();
+      view.remember?.();
+      if (
+        !report.value &&
+        view.refreshing &&
+        !data.periods.all.recorded &&
+        !data.periods.all.finished
+      )
+        continue;
+      if (view.memory) data.sync = { oldest: view.snapshot, refreshing: 1 };
+      if (
+        report.value &&
+        view.refreshing &&
+        !view.snapshot &&
+        !data.sync?.denied &&
+        !data.sync?.snapshots &&
+        data.hosts < report.value.hosts
+      )
+        continue;
+      report.value = data;
+      failed.value = false;
+    }
+  } catch (cause) {
+    if (!signal.aborted) {
+      if (cause instanceof AccessChanged) report.value = undefined;
+      failed.value = true;
+    }
   } finally {
     if (!signal.aborted)
       timer = window.setTimeout(
@@ -283,8 +306,7 @@ onBeforeUnmount(() => {
             stats.extra.cost == null
               ? "未计价"
               : "约 ¥" + stats.extra.cost.toFixed(2)
-          }}</b
-          ></span
+          }}</b></span
         >
       </button>
       <div v-if="stats && !total && !status" class="notice">
@@ -299,8 +321,13 @@ onBeforeUnmount(() => {
       <div v-if="status" class="notice" role="status">
         {{ status }}
         <button
-          v-if="failed || report?.unavailable || report?.incomplete"
-          @click="refresh"
+          v-if="
+            failed ||
+            report?.unavailable ||
+            report?.incomplete ||
+            (report?.sync?.snapshots && !report.sync.refreshing)
+          "
+          @click="refresh(true)"
         >
           <RotateCw />重试
         </button>
@@ -450,7 +477,13 @@ onBeforeUnmount(() => {
             :total="stats.grams.total"
             :finished="stats.finished"
             :partial="
-              !!(report.offline || report.unavailable || report.incomplete)
+              !!(
+                report.offline ||
+                report.unavailable ||
+                report.incomplete ||
+                report.sync?.snapshots ||
+                report.sync?.refreshing
+              )
             "
           />
           <div class="source">

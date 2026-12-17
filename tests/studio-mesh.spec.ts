@@ -36,18 +36,26 @@ test("a Mac sees two hosts through its paired Pi, including a host with no print
   await expect(panel.locator(".peer-device")).toHaveCount(4);
   await page.keyboard.press("Escape");
   await map.locator(".tail-status").click();
-  await expect(panel).toContainText("已连接 · Surge 代理");
-  await expect(panel).toContainText("代理只提供出站连接");
+  if (process.env.PHASE) await panel.screenshot({path:"artifacts/local-qa/surge/"+process.env.PHASE+".png"});
+  await expect(panel).toContainText("已检测到 Surge 代理");
+  await expect(panel).toContainText("Surge 仅提供出站连接");
   await expect(panel).not.toContainText("虚拟网地址");
 });
 
+test("a verified direct Surge path is distinct from detection", async ({page}) => {
+  const {map} = await studioFixture(page, {lanOnly:true, surgeRoute:true});
+  await expect(map.locator(".tail-status")).toHaveText("Surge 已连接");
+  await expect(map.locator("path.vpn").first()).toHaveCSS("stroke-width", /.+/);
+  await expect(map.locator(".map-relay")).toBeVisible();
+  if (process.env.PHASE) await map.screenshot({path:"artifacts/local-qa/surge/connected.png"});
+});
 test("Tailscale status stays separate from the path on a LAN", async ({
   page,
 }) => {
   for (const native of [false, true]) {
     const { map } = await studioFixture(page, { lanOnly: true, native });
     await expect(map.locator(".tail-status")).toHaveText(
-      native ? "Tailscale 已连接" : "Tailscale · Surge",
+      native ? "Tailscale 已连接" : "已检测到 Surge",
     );
     await expect(map.locator(".map-relay")).toHaveCount(0);
     await expect(map.locator("path.vpn")).toHaveCount(0);

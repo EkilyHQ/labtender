@@ -17,6 +17,8 @@ VIAddVersionKey "LegalCopyright" "Labtender contributors"
 !include "x64.nsh"
 !include "WinVer.nsh"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Labtender"
+!define TRAY "LabtenderTray-${VERSION}.exe"
+!define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define MUI_ICON "mark.ico"
 !define MUI_UNICON "mark.ico"
 !define MUI_ABORTWARNING
@@ -164,6 +166,15 @@ Section "Labtender"
   WriteRegStr HKLM "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKLM "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKLM "${REGKEY}" "NoRepair" 1
+  ; Keep the interactive process outside app so it cannot lock a service upgrade.
+  SetOutPath "$INSTDIR"
+  SetOverwrite off
+  File /oname=${TRAY} "${TRAYFILE}"
+  SetOverwrite on
+  WriteRegStr HKLM "${RUNKEY}" "LabtenderTray" '"$INSTDIR\${TRAY}"'
+  CreateShortcut "$SMPROGRAMS\Labtender 托盘.lnk" "$INSTDIR\${TRAY}" "" "$INSTDIR\app\mark.ico"
+  IfSilent +2
+    Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\Labtender 托盘.lnk"'
   CreateShortcut "$SMPROGRAMS\Labtender.lnk" "$WINDIR\explorer.exe" "http://127.0.0.1:8080/" "$INSTDIR\app\mark.ico" 0 SW_SHOWNORMAL "" "Labtender"
 SectionEnd
 
@@ -175,6 +186,9 @@ Section "Uninstall"
   MessageBox MB_OK|MB_ICONSTOP "未能停止看板服务，请查看卸载详情。" /SD IDOK
   SetErrorLevel 7
   Abort
+  DeleteRegValue HKLM "${RUNKEY}" "LabtenderTray"
+  Delete "$SMPROGRAMS\Labtender 托盘.lnk"
+  Delete /REBOOTOK "$INSTDIR\LabtenderTray-*.exe"
   Delete "$SMPROGRAMS\Labtender.lnk"
   DeleteRegKey HKLM "${REGKEY}"
   RMDir /r "$INSTDIR\app"

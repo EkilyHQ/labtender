@@ -35,6 +35,7 @@ type PeriodStats = {
   seconds: Metric;
 };
 export type StudioReport = {
+  sync?: import("./viewCache").Sync;
   periods: Record<Period, PeriodStats>;
   hosts: number;
   offline: number;
@@ -105,6 +106,7 @@ export type Extra = {
     legacy: number;
     partial: number;
     inferred: number;
+    inferredCost?: number;
     legacyPriced: number;
     tagged: number;
     resolved: number;

@@ -267,13 +267,13 @@ watch(
         class="tail-status"
         :title="
           tailAccess === 'Surge'
-            ? '本机已通过 Surge 接入 Tailscale，连线显示实际通信路径'
+            ? '已检测到 Surge 的 Tailscale 代理，连线显示实际通信路径'
             : '本机已连接 Tailscale，连线显示实际通信路径'
         "
         @click="emit('sharing')"
       >
         <NetworkIcon relay />{{
-          tailAccess === "Surge" ? "Tailscale · Surge" : "Tailscale 已连接"
+          tailAccess === "Surge" ? (hosts.some(h => !h.via && h.online && h.transport === "tailscale") ? "Surge 已连接" : "已检测到 Surge") : "Tailscale 已连接"
         }}
       </button>
       <label v-if="!computing" class="filter">

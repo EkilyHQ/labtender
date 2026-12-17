@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import time
+import zlib
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -26,12 +27,16 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 import compute
 import host_plugins
 import lan_mesh
+import view_cache
 import studio_mesh as studio
 from shared_devices import START_LOCK
 import peer_details
 from new_jobs import read_upload
 from jobs import LIMIT
 
+FEED = "application/vnd.labtender.status-stream"
+COMPACT = "application/vnd.labtender.overview+zlib"
+OVERLAY = "labtender.overlay"
 NET = ipaddress.IPv4Network("100.64.0.0/10")
 PORT = 8080
 PREFIX = "/mesh/v1"
@@ -122,7 +127,7 @@ def permitted(method, path):
     if host_plugins.permitted(method, path) or compute.permitted(method, path):
         return True
     if method == "GET":
-        return bool(path in (REPORT, "/manage/material-prices", "/manage/roll-weights", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
+        return bool(path in (REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
                     or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES or replica_path(path))
     return bool(method == "POST" and (WRITE.fullmatch(path) or path in (LOCAL_STAGE, START_LOCK, DATASET)))
 
@@ -199,6 +204,14 @@ class Machine:
     name: str
     direct: lan_mesh.Route | None = None
 
+    @property
+    def overlay(self):
+        return self.direct is not None and self.direct.source is None
+
+    @property
+    def connect_timeout(self):
+        return 15 if self.overlay else 4
+
 
 def machine(row):
     if not isinstance(row, dict) or row.get("Online") is False:
@@ -252,6 +265,78 @@ def identify(host, node):
     return [host.id, host.owner, node]
 
 
+def expand_overview(data):
+    limit = 2 * 1024**2 + studio.MAX_BYTES
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(data, limit + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid overview") from exc
+    if len(raw) > limit or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid overview size")
+    return raw
+
+
+def encode_status(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def status_delta(old, data, seq):
+    # Replace arrays atomically, except for devices with stable order and identity.
+    changes = {k:v for k,v in data.items() if k not in old or old[k] != v}
+    packet = dict(seq=seq, changes=changes, removed=sorted(old.keys()-data.keys()))
+    if "devices" in changes and [d["id"] for d in old["devices"]] == [d["id"] for d in data["devices"]]:
+        changes.pop("devices")
+        packet["rows"] = [[i, {k:v for k,v in b.items() if k not in a or a[k]!=v}, sorted(a.keys()-b.keys())]
+                          for i,(a,b) in enumerate(zip(old["devices"],data["devices"])) if a!=b]
+    return packet
+
+
+def merge_status(old, packet, seq):
+    if packet["seq"] != seq:
+        raise ValueError("Status gap")
+    if "full" in packet:
+        return packet["full"]
+    if old is None:
+        raise ValueError("Missing baseline")
+    data = old | packet["changes"]
+    for k in packet["removed"]:
+        del data[k]
+    if "rows" in packet:
+        rows = data["devices"] = list(data["devices"])
+        for i, fields, removed in packet["rows"]:
+            if not 0 <= i < len(rows):
+                raise ValueError("Unknown device")
+            rows[i] = rows[i] | fields
+            for k in removed:
+                del rows[i][k]
+    return data
+
+
+async def status_frames(response, delta=False):
+    base, seq = None, 0
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        pending.extend(chunk)
+        while len(pending) >= 4:
+            n = int.from_bytes(pending[:4], "big")
+            if not 0 < n <= 2 * 1024**2 + studio.MAX_BYTES:
+                raise ValueError("Invalid status frame")
+            if len(pending) < 4 + n:
+                break
+            raw = expand_overview(pending[4:4+n])
+            if delta:
+                base = merge_status(base, json.loads(raw), seq)
+                seq += 1
+                raw = encode_status(base)
+                if len(raw) > 2 * 1024**2 + studio.MAX_BYTES:
+                    raise ValueError("Oversize snapshot")
+            yield raw
+            del pending[:4+n]
+    if pending:
+        raise ValueError("Incomplete status frame")
+
+
 class Mesh:
     def __init__(self, path, identity, persist, transport=None):
         self.path, self.identity, self.persist = path, identity, persist
@@ -270,6 +355,9 @@ class Mesh:
         self.found = {}
         self.seen = {}
         self.snapshots = {}
+        self.quality = {}
+        self.writing = {}
+        self.views = view_cache.Views(self, path.parent if path else None)
         self.details = {}
         self.replication = None
         self.reachable = {}
@@ -306,6 +394,48 @@ class Mesh:
         self.aliases = {k: v for k, v in self.aliases.items() if visible.get(k) == v[0]}
         self.refresh_routes()
 
+    def remember_overlay(self, pk, ip):
+        if not isinstance(ip, str) or not ip or self.links[pk].get("overlay") == ip:
+            return
+        try:
+            if ipaddress.IPv4Address(ip) not in NET:
+                return
+            new = self.state | {"links": self.links | {pk: self.links[pk] | {"overlay": ip}}}
+            self.persist(self.path, new)
+            self.links[pk]["overlay"] = ip
+        except (ValueError, OSError):
+            return
+
+    async def probe_overlay(self, pk):
+        # Bootstrap only the certificate. probe_direct binds its hash to the
+        # existing pairing and a fresh challenge before any application data.
+        link = self.links.get(pk)
+        ip = link and link.get("overlay")
+        if (not ip or not self.tailscale_proxy or not self.lan_enabled or not self.direct.alive
+                or pk in self.visible or self.backoff.get(ip, 0) > time.monotonic()):
+            return
+        try:
+            if ipaddress.IPv4Address(ip) not in NET:
+                return
+            async with asyncio.timeout(30):
+                bootstrap = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                bootstrap.check_hostname = False
+                bootstrap.verify_mode = ssl.CERT_NONE
+                _, writer = await asyncio.open_connection(ip, lan_mesh.PORT, ssl=bootstrap)
+                try:
+                    der = writer.get_extra_info("ssl_object").getpeercert(True)
+                finally:
+                    writer.close()
+                route = lan_mesh.Route(None, ip, link["node"], link["key"],
+                                       hashlib.sha256(der).hexdigest(), lan_mesh.pinned(der))
+                if self.links.get(pk) is link:
+                    await self.probe_direct(route)
+        except (OSError, TimeoutError, ValueError, lan_mesh.InvalidSignature, lan_mesh.x509.DuplicateExtension,
+                lan_mesh.UnsupportedAlgorithm, lan_mesh.x509.ExtensionNotFound):
+            pass
+        if pk not in self.visible:
+            self.backoff[ip] = time.monotonic() + 15
+
     def refresh_routes(self):
         """Keep the paired identity independent from the route used for each call."""
         here = self.tail
@@ -325,7 +455,8 @@ class Mesh:
         now = time.monotonic()
         for pk, (machine, until) in list(self.routes.items()):
             if (until <= now or not self.lan_enabled or not self.direct.alive
-                    or self.direct.local(machine.ip) != machine.direct.source):
+                    or (not self.tailscale_proxy or self.links.get(pk, {}).get("overlay") != machine.ip
+                        if machine.direct.source is None else self.direct.local(machine.ip) != machine.direct.source)):
                 del self.routes[pk]
             elif pk not in visible or visible[pk].owner == machine.owner:
                 visible[pk] = machine
@@ -334,15 +465,20 @@ class Mesh:
             self.found.clear()
             self.studio.learned.clear()
             self.reachable.clear()
+            for pk in self.links:
+                self.views.disconnect(pk)
         # Keep offline printer names, never their previous "connected" status.
         for pk, before in self.visible.items():
             if before != visible.get(pk):
                 self.found.pop(pk, None)
                 self.studio.learned.pop(pk, None)
                 self.reachable.pop(pk, None)
+                self.views.disconnect(pk)
         self.here, self.visible = here, visible
         if here and self.key and not self.available:
             self.snapshots.clear()
+            self.quality.clear()
+            self.views.forget()
             self.details.clear()
         for pk, link in self.links.items():
             if pk in visible and visible[pk].owner != link["owner"]:
@@ -373,6 +509,8 @@ class Mesh:
             return Response(status_code=403)
         name = self.identity.get("name") or self.here.name
         accepts = any(v["node"] == sender and v["key"] == key for v in self.links.values())
+        if service.overlay_client(req.scope) and not accepts:
+            return Response(status_code=403)
         try:
             tag = proof(self.key, key, self.state["host"], [sender, key],
                         "DIRECT", name, str(accepts), "", nonce, service.pin)
@@ -393,7 +531,7 @@ class Mesh:
                 headers = {"x-lab-key": public(key), "x-lab-node": node, "x-lab-nonce": nonce}
                 transport = httpx.AsyncHTTPTransport(local_address=route.source, verify=route.context,
                                                      trust_env=False, retries=0)
-                async with asyncio.timeout(3), httpx.AsyncClient(transport=transport, trust_env=False) as client:
+                async with asyncio.timeout(15 if route.source is None else 3), httpx.AsyncClient(transport=transport, trust_env=False, timeout=15) as client:
                     async with client.stream("GET", route.url("/hello"), headers=headers) as res:
                         if res.status_code != 200 or res.headers.get("content-encoding"):
                             return
@@ -417,6 +555,9 @@ class Mesh:
                 if not hmac.compare_digest(expected, data["tag"]):
                     return
                 link = self.links.get(pk)
+                if route.source is None and (not self.tailscale_proxy or not accepts or not link
+                        or link.get("overlay") != route.ip or pk in self.visible):
+                    return
                 if link:
                     if (link["node"], link["key"], link["owner"]) != (other, route.key, owner):
                         return
@@ -427,7 +568,7 @@ class Mesh:
                 if pk not in self.routes and len(self.routes) >= MAX_PEERS + lan_mesh.MAX_CANDIDATES:
                     return
                 machine = Machine(pk, owner, route.ip, name, route)
-                self.routes[pk] = (machine, time.monotonic() + lan_mesh.TTL)
+                self.routes[pk] = (machine, time.monotonic() + (60 if machine.overlay else lan_mesh.TTL))
                 self.refresh_routes()
                 if self.visible.get(pk) == machine:
                     self.found[pk] = dict(machine=machine, key=route.key, node=other,
@@ -442,6 +583,8 @@ class Mesh:
         return next((m for m, alias in self.aliases.values() if alias.id == pk), self.tail_peers.get(pk))
 
     def forget(self, pk):
+        self.quality.pop(pk, None)
+        self.views.forget(pk)
         self.studio.learned.pop(pk, None)
         self.capabilities.pop(pk, None)
         if self.plugins:
@@ -459,8 +602,12 @@ class Mesh:
         return bool(self.available and link and peer and peer.owner == link["owner"]
                     and (not hit or (hit["key"] == link["key"] and hit["node"] == link["node"])))
 
+    def congested(self, pk):
+        q = self.quality.get(pk)
+        return pk in self.writing or bool(q and (q["delay"] > 4 or time.monotonic()-q["seen"] > 10))
+
     def connected(self, pk):
-        return self.trusted(pk) and time.monotonic() - self.reachable.get(pk, -100) < 12
+        return self.trusted(pk) and time.monotonic() - self.reachable.get(pk, -100) < (30 if self.visible[pk].overlay else 12)
 
     def incoming_peer(self, req):
         dest, port = req.scope["server"]
@@ -470,6 +617,14 @@ class Mesh:
         address = req.headers.get("x-lab-to")
         if lan_mesh.TLS_MARKER in req.scope:
             peer = self.visible.get(pk)
+            if self.direct and self.direct.overlay_client(req.scope):
+                link = self.links.get(pk)
+                if (link and self.lan_enabled and self.direct.alive and port == lan_mesh.PORT
+                        and self.direct.pin == req.scope[lan_mesh.TLS_MARKER] and address == self.here.id
+                        and req.headers.get("x-lab-key") == link["key"]):
+                    # An outbound-only laptop has no dialable reverse route.
+                    return Machine(pk, link["owner"], req.client.host, link["name"])
+                return None
             if (self.lan_enabled and self.direct.alive and self.direct.pin == req.scope[lan_mesh.TLS_MARKER]
                     and self.direct.local(req.client.host) == dest and port == lan_mesh.PORT
                     and address == self.here.id and peer):
@@ -580,8 +735,8 @@ class Mesh:
             rows.append(dict(id=pk, name=peer.name if peer else known["name"],
                              node=info["node"], key=info["key"],
                              approved=bool(known), requesting=bool(hit and hit["accepts"]),
-                             transport=("lan" if visible.direct else "tailscale") if visible else None,
-                             changed=changed, online=bool(hit and not changed),
+                             transport=("lan" if visible.direct and visible.direct.source else "tailscale") if visible else None,
+                             changed=changed, online=bool(not changed and (hit or self.connected(pk))),
                              connected=not changed and self.connected(pk)))
         return dict(enabled=bool(self.key), ready=bool(self.here and time.monotonic()-self.last < MAX_AGE),
                     mismatch=bool(self.key and self.here and not self.available),
@@ -627,6 +782,8 @@ class Mesh:
                 "node", "name", "connected", "changed", "online", "requesting", "transport"
             )}
             if not peer["changed"] and not state["mismatch"]:
+                if q := self.quality.get(peer["id"]):
+                    summary["syncAge"] = max(0, int(time.time()-q["stamp"]))
                 summary["name"] = studio.display_name(peer["name"], self.details.get(peer["id"]))
             if peer["connected"] and peer["id"] in self.capabilities:
                 summary["capabilities"] = self.capabilities[peer["id"]]
@@ -638,7 +795,13 @@ class Mesh:
                     summary["support"] = "available" if detail else (
                         "unsupported" if detail is None else "unavailable")
                 summary["copy"] = self.replication.receipt(peer["id"])
-            add(summary, self.snapshots.get(peer["id"]))
+            pk = peer["id"]
+            rows = self.snapshots.get(pk)
+            if rows is None and not summary["connected"] and not summary["changed"] and not state["mismatch"]:
+                stamp, rows = self.views.devices(pk)
+                if rows is not None:
+                    summary["syncAge"] = int(time.time()-stamp)
+            add(summary, rows)
         for member in self.studio.indirect().values():
             path = member.route.nodes
             summary = dict(node=member.node, name=member.name, transport=member.transport,
@@ -665,6 +828,18 @@ class Mesh:
         elif (data.get("action") == "lan" and set(data) == {"action", "enabled"}
               and type(data["enabled"]) is bool and self.key and self.direct):
             key, new = self.key, self.state | {"lan": data["enabled"]}
+        elif data.get("action") == "overlay" and self.tailscale_proxy and self.available:
+            pk = data.get("id")
+            link = self.links.get(pk) if isinstance(pk, str) else None
+            if not link or link["node"] != data.get("node") or link["key"] != data.get("key"):
+                raise HTTPException(409, "配对已变化")
+            try:
+                ip = str(ipaddress.IPv4Address(str(data.get("ip"))))
+                if ipaddress.IPv4Address(ip) not in NET:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(400, "请输入对方的 Tailscale IPv4 地址")
+            key, new = self.key, self.state | {"links": self.links | {pk: link | {"overlay": ip}}}
         elif data == {"action": "disable"}:
             key, new = None, {}
         elif (set(data) == {"action", "id", "key", "node"} and self.key
@@ -682,7 +857,7 @@ class Mesh:
                         or any(v["node"] == info["node"] or v["key"] == info["key"] for v in links.values())):
                     raise HTTPException(409, "节点已变化、已连接或已达连接上限")
                 links[pk] = dict(key=info["key"], node=info["node"], name=info["machine"].name,
-                                 owner=info["machine"].owner)
+                                 owner=info["machine"].owner, cacheEpoch=secrets.token_hex(16))
             # A removed peer must not reappear via a different neighbour.
             removed = set(self.state.get("removed", []))
             if data["action"] == "remove":
@@ -709,10 +884,13 @@ class Mesh:
             self.capabilities.clear()
             self.found.clear()
             self.snapshots.clear()
+            self.quality.clear()
+            self.views.forget()
             self.details.clear()
             self.reachable.clear()
         elif data["action"] == "remove":
             self.forget(pk)
+        self.refresh_routes()
         self.next_search = 0
         self.wake.set()
         return self.status()
@@ -732,9 +910,14 @@ class Mesh:
                                        else "application/json")
         return headers
 
+    def inbound_valid(self, peer, req):
+        if lan_mesh.TLS_MARKER in req.scope and self.direct and self.direct.overlay_client(req.scope):
+            return self.incoming_peer(req) == peer and (peer.id not in self.visible or self.trusted(peer.id))
+        return self.trusted(peer.id) and self.visible.get(peer.id) == peer
+
     def verify(self, peer, req, path):
         wrapped = studio.parse(path)
-        if (not peer or not self.trusted(peer.id)
+        if (not peer or not self.inbound_valid(peer, req)
                 or not (device_operation(req.method, wrapped[1]) if wrapped else permitted(req.method, path))):
             return False
         link = self.links[peer.id]
@@ -773,8 +956,7 @@ class Mesh:
         final = route is None or route.nodes[-1] == self.identity["nodeId"]
 
         def valid():
-            if not (self.trusted(peer.id) and self.links.get(peer.id) is link
-                    and self.visible.get(peer.id) == peer):
+            if not (self.inbound_valid(peer, req) and self.links.get(peer.id) is link):
                 return False
             if not route:
                 return True
@@ -799,9 +981,11 @@ class Mesh:
         # Reconstruct only the allowlisted request. Never relay browser credentials,
         # proxy headers, arbitrary hosts, admin configuration or other links.
         headers = [(k, v) for k, v in scope["headers"] if k in
-                   (b"host", b"content-type", b"accept", b"x-labtender-filename")]
+                   (b"host", b"content-type", b"accept", b"x-labtender-filename", b"x-lab-delta", b"x-lab-slow", b"x-lab-base")]
         headers.append((b"content-length", str(len(raw)).encode()))
         inner = dict(scope, path=operation, raw_path=operation.encode(), headers=headers)
+        if lan_mesh.TLS_MARKER in scope and self.direct and self.direct.overlay_client(scope):
+            inner[OVERLAY] = True
         inner[TUNNEL] = valid
         inner[CALLER] = peer.id
         unread = True
@@ -855,7 +1039,8 @@ class Mesh:
         legacy = self.links[pk]["node"] == route.nodes[-1] and pk not in self.studio.learned
         return pk, path if legacy else route.encode(path)
 
-    async def file_request(self, pk, path, limit, *, body=None, filename="", query=""):
+    async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
+                           compact=False, previous=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         route = pk if isinstance(pk, studio.Route) else None
@@ -866,7 +1051,7 @@ class Mesh:
             pk, wire = self.hop(route, path)
         if (not self.connected(pk) or not permitted(method, path)
                 or (body is not None and not 0 < len(body) <= (LIMIT if is_upload(path) else
-                    {LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
+                    {LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
         link, peer, here = self.links[pk], self.visible[pk], self.here
 
@@ -882,12 +1067,21 @@ class Mesh:
             _, wire = self.hop(route, path)
         url = httpx.URL(self.url(peer, wire), query=query.encode() or None)
         headers = self.sign(pk, method, wire, url.query.decode(), filename, body or b"")
-        timeout = 8 if path in ("/api/v1/files", DATASET) else 65
+        if compact and method == "GET":
+            headers["accept"] = view_cache.PACKED
+            if previous:
+                headers["x-lab-base"] = hashlib.sha256(previous).hexdigest()
+        timeout = 8 if path in ("/api/v1/files", DATASET, "/manage/studio-directories") else 65
+        if peer.overlay:
+            timeout = max(timeout, 20)
         try:
-            async with asyncio.timeout(timeout), self.client(peer, httpx.Timeout(timeout, connect=4)) as client:
+            async with asyncio.timeout(timeout), self.client(peer, httpx.Timeout(timeout, connect=peer.connect_timeout)) as client:
                 async with client.stream(method, url, headers=headers, content=body) as res:
                     if not valid() or not self.verified_reply(pk, headers, wire, res):
                         raise HTTPException(502, "无法核实文件来源")
+                    if compact and method == "GET" and res.status_code in (401, 403):
+                        # Only a verified peer reply can revoke a cached view.
+                        raise HTTPException(403, "来源主机已拒绝读取")
                     if res.status_code != 200 and (body is None or res.status_code not in (400, 409, 413)):
                         raise HTTPException(404 if res.status_code == 404 else 502, "来源文件不可用")
                     expected = "gzip" if path.endswith("/paths") else "identity"
@@ -906,6 +1100,9 @@ class Mesh:
                         except (ValueError, KeyError, TypeError, RecursionError):
                             detail = None
                         raise HTTPException(res.status_code, detail if isinstance(detail, str) else "目标节点无法读取文件")
+                    if compact and method == "GET":
+                        mime = res.headers.get("content-type", "").split(";")[0]
+                        return await asyncio.to_thread(view_cache.unpack, mime, bytes(buf), previous, limit)
                     return bytes(buf)
         except (httpx.HTTPError, TimeoutError, OSError):
             raise HTTPException(502, "文件传输中断，请检查节点连接") from None
@@ -936,25 +1133,140 @@ class Mesh:
         if (CALLER in scope and scope.get("query_string") == studio.QUERY.encode()
                 and scope.get(TUNNEL, lambda: False)()):
             result = {"studio": self.studio.advertise(scope[CALLER])}
+            if self.tail and self.lan_enabled:
+                result["overlayIP"] = self.tail.ip
             if self.plugins:
                 result["computeCenter"] = 1
+            if self.files:
+                result["directorySync"] = 1
             if self.branding:
                 result["brandVersion"] = self.branding.version()
             if self.prices:
-                result["priceVersion"] = self.prices.version
+                result["priceVersion"] = self.prices.legacy_version
+                result["purchasePriceVersion"] = self.prices.version
             if self.weights:
                 result["weightVersion"] = self.weights.version
             return result
         return {}
 
-    async def pull(self, pk):
+    async def sync_metadata(self, pk, link, payload):
+        if self.links.get(pk) is not link or not self.connected(pk):
+            return
+        if self.files and payload.get("directorySync") == 1:
+            await self.files.pull_folders(pk)
+        if self.branding:
+            await self.branding.receive(self, pk, payload.get("brandVersion"))
+        if self.prices:
+            if "purchasePriceVersion" in payload:
+                await self.prices.receive(self, pk, payload["purchasePriceVersion"], purchase=True)
+            else:
+                await self.prices.receive(self, pk, payload.get("priceVersion"))
+        if self.weights:
+            await self.weights.receive(self, pk, payload.get("weightVersion"))
+
+    async def accept_status(self, pk, peer, here, link, buf, schedule):
+        payload = json.loads(buf)
+        if peer.overlay and "timestamp" in payload and not abs(time.time()-payload["timestamp"]) < 90:
+            return
+        rows = payload["devices"]
+        details = None
+        if "host" in payload:
+            try:
+                details = peer_details.project(payload["host"], link["node"])
+            except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
+                # Keep receiving device rows even if this host's optional
+                # resource data is corrupt or newer than our protocol.
+                details = False
+        if not isinstance(rows, list) or len(rows) > 256:
+            return
+        ids = set()
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("nodeId") != link["node"]
+                    or not TOKEN.fullmatch(row["id"]) or row["id"] in ids
+                    or not isinstance(row["name"], str) or not isinstance(row["errors"], list)
+                    or not isinstance(row["panels"], list)):
+                return
+            ids.add(row["id"])
+        if (self.trusted(pk) and self.links.get(pk) is link and self.here == here
+                and self.visible.get(pk) == peer):
+            now = time.monotonic()
+            if peer.overlay and "timestamp" in payload:
+                stamp = payload["timestamp"]
+                last = self.quality.get(pk)
+                if last and stamp < last["stamp"]:
+                    return
+                if last and stamp == last["stamp"]:
+                    return time.time()-stamp < 12 and self.connected(pk)
+                delay = max(0, time.time()-stamp)
+                if delay > 25:
+                    return
+                self.quality[pk] = dict(stamp=stamp, seen=now, delay=round(delay, 1),
+                    gaps=(last["gaps"] + int(now-last["seen"] > 12)) if last else 0)
+
+            else:
+                self.quality.pop(pk, None)
+            if not self.connected(pk):
+                self.views.disconnect(pk)
+            self.reachable[pk] = now
+            if peer.direct and peer.direct.source is None and pk in self.routes:
+                self.routes[pk] = (peer, time.monotonic() + 60)
+            self.snapshots[pk] = rows
+            self.details[pk] = details
+            self.remember_overlay(pk, payload.get("overlayIP"))
+            self.studio.revoked.discard(link["node"])
+            self.views.observe(pk, rows, self.quality.get(pk, {}).get("stamp", time.time()))
+            if "studio" in payload:
+                self.studio.receive(pk, payload["studio"])
+            else:
+                self.studio.learned.pop(pk, None)
+            previous = self.capabilities.get(pk, [])
+            if "capabilities" in payload:
+                self.capabilities[pk] = host_plugins.public_capabilities(payload["capabilities"])
+            else:
+                self.capabilities.pop(pk, None)
+            if self.plugins:
+                if payload.get("computeCenter") == 1:
+                    self.plugins.center_peers.add(pk)
+                else:
+                    self.plugins.center_peers.discard(pk)
+                def availability(rows):
+                    return [(row["id"], row["busy"]) for row in rows]
+                if availability(previous) != availability(self.capabilities.get(pk, [])):
+                    self.plugins.scheduler.notify()
+            if schedule and peer.overlay:
+                schedule(("metadata", pk), self.sync_metadata, pk, link, payload)
+            else:
+                await self.sync_metadata(pk, link, payload)
+            return True
+
+    async def monitor(self, pk, schedule):
+        peer = self.visible.get(pk)
+        if not peer or not peer.overlay:
+            return await self.pull(pk)
+        # Reuse only this peer's pinned connection, only for read-only polls.
+        # Metadata transfers must not delay the next status update.
+        link = self.links.get(pk)
+        failures = 0
+        async with self.client(peer, httpx.Timeout(36, connect=peer.connect_timeout)) as client:
+            while (self.visible.get(pk) == peer and self.links.get(pk) is link
+                   and self.trusted(pk) and self.tailscale_proxy):
+                ok = await self.pull(pk, poll_client=client, schedule=schedule)
+                failures = 0 if ok or self.connected(pk) else min(5, failures + 1)
+                await asyncio.sleep(2 if ok else 0.5 * 2**failures)
+
+    async def pull(self, pk, *, poll_client=None, schedule=None):
         if not self.trusted(pk):
             return
         link, here, peer = self.links[pk], self.here, self.visible[pk]
         try:
             headers = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
+            if peer.overlay:
+                headers["accept"] = FEED if poll_client else COMPACT
+                if poll_client:
+                    headers["x-lab-delta"] = "1"
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
-            async with asyncio.timeout(5), self.client(peer, 4) as client:
+            session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
+            async with asyncio.timeout(36 if poll_client else 20 if peer.overlay else 5) as deadline, session as client:
                 async with client.stream("GET", url, headers=headers) as res:
                     if (res.status_code != 200 or res.headers.get("content-encoding")
                             or not self.verified_reply(pk, headers, OVERVIEW, res)):
@@ -962,70 +1274,37 @@ class Mesh:
                             self.reachable.pop(pk, None)
                             self.studio.learned.pop(pk, None)
                             if res.status_code == 403:
+                                if link["node"] not in self.studio.revoked:
+                                    self.views.forget(pk)
                                 self.studio.revoked.add(link["node"])
                                 # Explicit revocation is different from a link outage.
                                 self.snapshots.pop(pk, None)
+                                self.quality.pop(pk, None)
                                 self.details.pop(pk, None)
                                 if pk in self.found:
                                     self.found[pk]["accepts"] = False
+                        return
+                    if poll_client and peer.overlay and res.headers.get("content-type") == FEED:
+                        async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
+                            if not await self.accept_status(pk, peer, here, link, frame, schedule):
+                                return
+                            deadline.reschedule(asyncio.get_running_loop().time() + (35 if self.congested(pk) else 24))
                         return
                     buf = bytearray()
                     async for chunk in res.aiter_bytes():
                         if len(buf) + len(chunk) > 2 * 1024**2 + studio.MAX_BYTES:
                             return
                         buf.extend(chunk)
-            payload = json.loads(buf)
-            rows = payload["devices"]
-            details = None
-            if "host" in payload:
-                try:
-                    details = peer_details.project(payload["host"], link["node"])
-                except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
-                    # Keep receiving device rows even if this host's optional
-                    # resource data is corrupt or newer than our protocol.
-                    details = False
-            if not isinstance(rows, list) or len(rows) > 256:
+                    if peer.overlay and res.headers.get("content-type") == COMPACT:
+                        buf = expand_overview(buf)
+            return await self.accept_status(pk, peer, here, link, buf, schedule)
+        except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
+            if (peer.overlay and self.visible.get(pk) == peer and self.connected(pk)
+                    and isinstance(exc, (httpx.TransportError, TimeoutError, OSError))
+                    and not isinstance(exc.__cause__, ssl.SSLError) and not isinstance(exc, ssl.SSLError)):
+                # A transient read failure never refreshes the last verified time
+                # or counts as a successful preflight for a write.
                 return
-            ids = set()
-            for row in rows:
-                if (not isinstance(row, dict) or row.get("nodeId") != link["node"]
-                        or not TOKEN.fullmatch(row["id"]) or row["id"] in ids
-                        or not isinstance(row["name"], str) or not isinstance(row["errors"], list)
-                        or not isinstance(row["panels"], list)):
-                    return
-                ids.add(row["id"])
-            if (self.trusted(pk) and self.links.get(pk) is link and self.here == here
-                    and self.visible.get(pk) == peer):
-                self.reachable[pk] = time.monotonic()
-                self.snapshots[pk] = rows
-                self.details[pk] = details
-                self.studio.revoked.discard(link["node"])
-                if "studio" in payload:
-                    self.studio.receive(pk, payload["studio"])
-                else:
-                    self.studio.learned.pop(pk, None)
-                previous = self.capabilities.get(pk, [])
-                if "capabilities" in payload:
-                    self.capabilities[pk] = host_plugins.public_capabilities(payload["capabilities"])
-                else:
-                    self.capabilities.pop(pk, None)
-                if self.plugins:
-                    if payload.get("computeCenter") == 1:
-                        self.plugins.center_peers.add(pk)
-                    else:
-                        self.plugins.center_peers.discard(pk)
-                    def availability(rows):
-                        return [(row["id"], row["busy"]) for row in rows]
-                    if availability(previous) != availability(self.capabilities.get(pk, [])):
-                        self.plugins.scheduler.notify()
-                if self.branding:
-                    await self.branding.receive(self, pk, payload.get("brandVersion"))
-                if self.prices:
-                    await self.prices.receive(self, pk, payload.get("priceVersion"))
-                if self.weights:
-                    await self.weights.receive(self, pk, payload.get("weightVersion"))
-                return True
-        except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError):
             if peer.direct and self.visible.get(pk) == peer:
                 self.backoff[peer.ip] = time.monotonic() + 10
                 self.routes.pop(pk, None)
@@ -1045,15 +1324,42 @@ class Mesh:
     def shared_nodes(self):
         return [dict(nodeId=node, name=name) for node, name, online, _, _ in self.device_sources() if online]
 
-    def devices(self):
+    def snapshot_nodes(self):
+        return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.details.get(pk)))
+                for pk, link in self.links.items() if not self.connected(pk) and self.can_snapshot(pk)
+                and (pk in self.snapshots or self.views.devices(pk)[1] is not None)]
+
+    def devices(self, dashboard=False):
         result = []
+        by_node = {link["node"]:pk for pk, link in self.links.items()}
         for node, name, online, rows, via in self.device_sources():
+            pk = by_node.get(node)
+            q = self.quality.get(pk) if not via else None
+            if dashboard and pk and not via and not online:
+                if not self.can_snapshot(pk):
+                    continue
+                stamp, saved = self.views.devices(pk)
+                # Never present live panels or sensor readings from a disconnected peer.
+                if saved is not None:
+                    rows = saved
+                elif self.views.started:
+                    continue
+                if not q and stamp:
+                    q = dict(stamp=stamp, delay=0, gaps=0)
+                if q and time.time()-q["stamp"] >= view_cache.MAX_AGE:
+                    continue
             for row in rows:
                 # Keep the owning installation's ID even when the path changes.
                 device = row | dict(id="@" + node + ":" + row["id"], name=row["name"] + " · " + name,
                                     meshHost=name, nativeName=row["name"], meshNode=node, meshOnline=online)
                 if via:
                     device["meshVia"] = via
+                if q:
+                    age = max(0, int(time.time()-q["stamp"]))
+                    device["meshQuality"] = dict(age=age, delay=q["delay"], gaps=q["gaps"],
+                        slow=age >= 10 or q["delay"] > 4, reconnecting=not online and age < 180)
+                    if not online:
+                        device["lastState"] = row.get("state")
                 if not online:
                     device.update(online=False, state="OFFLINE", connection="offline",
                                   canReprint=False, printQueue=None, jobId=None, errors=[])
@@ -1082,7 +1388,9 @@ class Mesh:
                     schedule("surge", self.refresh_proxy)
                 if self.available:
                     for pk in self.links:
-                        schedule(("pull", pk), self.pull, pk)
+                        if self.tailscale_proxy and pk not in self.visible:
+                            schedule(("overlay", pk), self.probe_overlay, pk)
+                        schedule(("pull", pk), self.monitor, pk, schedule)
                     now = time.monotonic()
                     # If a LAN-only pairing later joins a tailnet, learn the
                     # Tailscale machine ID without repeatedly probing every
@@ -1104,19 +1412,34 @@ class Mesh:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.wake.wait(), 2.5)
         finally:
-            for task in tasks.values():
+            for task in list(tasks.values()):
                 task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    def can_snapshot(self, pk):
+        """An offline dashboard may read its own pairing's cache, never use it for routing."""
+        host = self.state.get("host")
+        link = self.links.get(pk)
+        hit = self.found.get(pk)
+        return bool(self.key and link and host and host[2] == self.identity.get("nodeId")
+                    and (not self.here or host == identify(self.here, host[2]))
+                    and link["node"] not in self.studio.revoked
+                    and link["node"] not in self.state.get("removed", ())
+                    and (pk not in self.visible or self.visible[pk].owner == link["owner"])
+                    and (not hit or (hit["node"] == link["node"] and hit["key"] == link["key"])))
 
     async def forward(self, node, path, req):
         if path.startswith(AGENT) and not req.scope.get("labtender.mcp"):
             raise HTTPException(403)
-        if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
+        if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
                 or (path == OVERVIEW and req.scope["query_string"])
                 or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
         if pk:
+            cached = await self.views.proxy(pk, path, req)
+            if cached is not None:
+                return cached
             return await self.send_device(pk, path, req)
         if not device_operation(req.method, path):
             raise HTTPException(404)
@@ -1156,10 +1479,21 @@ class Mesh:
         headers = self.sign(pk, req.method, wire, query, req.headers.get("x-labtender-filename", ""), body)
         if path.endswith("/live"):
             headers["accept"] = "application/octet-stream"
-        client = self.client(peer, httpx.Timeout(95 if req.method == "POST" else 25, connect=4))
+            if peer.overlay and self.congested(pk):
+                headers["x-lab-slow"] = "1"
+        client = self.client(peer, httpx.Timeout(95 if req.method == "POST" else 25, connect=peer.connect_timeout))
         try:
             request = client.build_request(req.method, url, headers=headers, content=body)
-            res = await client.send(request, stream=True)
+            if req.method == "POST":
+                self.writing[pk] = self.writing.get(pk, 0) + 1
+            try:
+                res = await client.send(request, stream=True)
+            finally:
+                if req.method == "POST":
+                    self.views.invalidate(pk)
+                    self.writing[pk] -= 1
+                    if not self.writing[pk]:
+                        del self.writing[pk]
         except (httpx.HTTPError, OSError):
             await client.aclose()
             # Never retry a printer command on a network failure.
@@ -1171,11 +1505,28 @@ class Mesh:
             raise HTTPException(502, "未收到对方节点确认，请核对设备和队列状态")
 
         async def stream():
+            remember = (peer.overlay and not route and path == "/api/v1/print-history"
+                        and req.method == "GET" and res.status_code == 200 and not upstream
+                        and not req.scope.get("labtender.mcp") and not res.headers.get("content-encoding")
+                        and req.query_params.get("limit") == "10" and set(req.query_params) == {"device", "limit"}
+                        and len(query) < 256)
+            buf = bytearray()
             try:
                 async for chunk in res.aiter_raw():
+                    if remember:
+                        remember = len(buf)+len(chunk) <= 128*1024
+                        if remember:
+                            buf.extend(chunk)
                     if not valid():
                         return
                     yield chunk
+                if remember and valid() and mime == "application/json" and self.can_snapshot(pk):
+                    device = req.query_params["device"]
+                    if TOKEN.fullmatch(device):
+                        name = "history/" + device
+                        with contextlib.suppress(*view_cache.ERRORS):
+                            data = view_cache.projection(name, bytes(buf), link["node"])
+                            self.views.save(pk, name, view_cache.Record(data, time.time(), True))
             finally:
                 await res.aclose()
                 await client.aclose()

@@ -260,6 +260,18 @@ class History(unittest.TestCase):
         self.assertEqual(result["extra"]["cost"], 3)
         self.assertNotIn("private", source.model_dump_json())
 
+    def test_partial_price_matches_report_without_counting_peer_twice(self):
+        self.tick(1, 2, BLUE.model_copy(update=dict(kind="TPU",rgb="00FF00")))
+        source = self.finish()
+        self.assertTrue(source.rows[0].supply.partial)
+        prices = {B: 108.5}
+        cost = supply_records.estimates(self.db,"a",[1],prices)[1]
+        self.assertTrue(cost["inferred"])
+        extra = sr.combine([source,source],0,0,prices)["all"]["extra"]
+        self.assertAlmostEqual(extra["cost"],1.085)
+        self.assertEqual(cost["amount"],extra["supply"]["inferredCost"])
+        self.assertEqual(ft.portions([MATERIAL],source.rows[0].supply),[])
+
     def test_swap_within_burst_and_persistent_remote_projection(self):
         self.tick(1, 1, RED, drain=False)
         self.tick(4, 2, RED, line="12", drain=False, progress=83)

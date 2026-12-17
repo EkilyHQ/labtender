@@ -20,6 +20,8 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 import file_folders
+import studio_folders
+import view_cache
 import jobs
 import mesh
 import model_mesh
@@ -162,12 +164,14 @@ class Library:
         self.projects = set()
         self.attachments = set()
         self.readers = asyncio.Semaphore(3)
+        self.local_previews = asyncio.Semaphore(2)
         self.indexing = asyncio.Lock()
         self.geometry = None
         self.mesh_lock = asyncio.Lock()
         self.mesh_reader = asyncio.Lock()
         self.pending = {}
         self.scanner = None
+        self.directory_checks = {}
         self.locks = [asyncio.Lock() for _ in range(128)]
 
     async def close(self):
@@ -232,7 +236,7 @@ class Library:
                 self.geometry = await asyncio.to_thread(self.cache.mesh_index)
             requests = []
             for item in items:
-                if item.get("project") or item.get("attachment"):
+                if item.get("project") or item.get("attachment") or (item.get("snapshotOnly") and not item.get("cachedOriginal")):
                     continue
                 sha = item["sha256"]
                 indexes = {n for u in item["uses"] for n in plates(u)}
@@ -292,45 +296,78 @@ class Library:
         for sha, item in files.items():
             item["backup"] = dict(hosts=[label for label, keys in hosts if sha in keys], pending=pending)
 
-    async def catalog(self, pk, link):
-        try:
-            raw = await self.room.file_request(pk, INDEX, 12 * MIB)
-            data = json.loads(raw)
-            if data["nodeId"] != link["node"] or not isinstance(data["items"], list):
+    @staticmethod
+    def decode_catalog(raw, link):
+        data = json.loads(raw)
+        if data["nodeId"] != link["node"] or not isinstance(data["items"], list):
+            raise ValueError
+        items = []
+        for item in data["items"]:
+            if (not mesh.KEY.fullmatch(item["sha256"]) or not number(item["size"], jobs.LIMIT)
+                    or not item["uses"] or not isinstance(item.get("slices", {}), dict)):
                 raise ValueError
-            items = []
-            for item in data["items"]:
-                if (not mesh.KEY.fullmatch(item["sha256"]) or not number(item["size"], jobs.LIMIT)
-                        or not item["uses"] or not isinstance(item.get("slices", {}), dict)):
-                    raise ValueError
-                uses = [check_use(u, link) for u in item["uses"]]
-                items.append(dict(sha256=item["sha256"], size=item["size"], uses=uses,
-                                  slices=item.get("slices", {}), meshPending=item.get("meshPending") is True,
-                                  mesh=geometry(item, {p for use in uses for p in plates(use)})))
-            if data.get("studioPins") and self.room.links.get(pk) is link and self.room.connected(pk):
-                await asyncio.to_thread(file_folders.merge_pins, self.history, data["studioPins"])
-            keys = data.get("verifiedCopies")
-            valid = isinstance(keys, list) and all(isinstance(k, str) and mesh.KEY.fullmatch(k) for k in keys)
-            return items, bool(data.get("error")), set(keys) if valid else None
-        except (HTTPException, *INVALID):
-            return [], True, None
+            uses = [check_use(u, link) for u in item["uses"]]
+            items.append(dict(sha256=item["sha256"], size=item["size"], uses=uses,
+                              slices=item.get("slices", {}), meshPending=item.get("meshPending") is True,
+                              mesh=geometry(item, {p for use in uses for p in plates(use)})))
+        keys = data.get("verifiedCopies")
+        valid = isinstance(keys, list) and all(isinstance(k, str) and mesh.KEY.fullmatch(k) for k in keys)
+        return items, bool(data.get("error") or data.get("partial")), set(keys) if valid else None, data.get("studioPins")
 
-    async def merged(self, local):
+    async def catalog(self, pk, link, mode):
+        async def receive(previous):
+            raw = (await self.room.file_request(pk, INDEX, 12*MIB, compact=True, previous=previous)
+                   if mode else await self.room.file_request(pk, INDEX, 12*MIB))
+            items, failed, copies, pins = await asyncio.to_thread(self.decode_catalog, raw, link)
+            if failed and mode:
+                raise ValueError("Incomplete file index")
+            if pins and self.room.links.get(pk) is link and self.room.connected(pk):
+                await asyncio.to_thread(file_folders.merge_pins, self.history, pins)
+            return raw if mode else (items, failed, copies, None)
+        try:
+            if not mode:
+                return await receive(None)
+            view = await self.room.views.read(pk, "files", receive, 24, mode)
+            if not view.record:
+                return [], True, None, view
+            items, _, copies, _ = await asyncio.to_thread(self.decode_catalog, view.record.data, link)
+            return items, False, copies, view
+        except (HTTPException, *INVALID):
+            return [], True, None, None
+
+    async def merged(self, local, *, mode=None, sync=None):
+        # Don't hold the index lock across network requests. Only the browser
+        # can opt into the read model. Matching, staging and MCP require live data.
+        peers = [(pk, link) for pk, link in self.room.links.items()
+                 if self.room.connected(pk) or (mode and self.room.can_snapshot(pk))]
+        results = await asyncio.gather(*(self.catalog(pk, link, mode) for pk, link in peers))
         async with self.indexing:
-            peers = [(pk, link) for pk, link in self.room.links.items() if self.room.connected(pk)]
-            results = await asyncio.gather(*(self.catalog(pk, link) for pk, link in peers))
             stats, cached = await asyncio.to_thread(self.cache.index)
             files = {f["sha256"]: f for f in local}
             names = {sha: item["uses"][0]["filename"] for sha, item in files.items()}
             sources, partial = {}, False
             inventories = {}
-            for (pk, link), (items, failed, copies) in zip(peers, results):
-                if self.room.links.get(pk) is not link or not self.room.connected(pk):
+            snapshots, views = [], []
+            for (pk, link), (items, failed, copies, view) in zip(peers, results):
+                if self.room.links.get(pk) is not link:
+                    continue
+                if view and self.room.can_snapshot(pk):
+                    views.append(view)
+                    if view.stale or not self.room.connected(pk):
+                        if view.record:
+                            snapshots.append((pk, link, items, view.record.stamp))
+                            partial = True
+                        continue
+                if not self.room.connected(pk) or (mode and not self.room.can_snapshot(pk)):
                     continue
                 partial |= failed
                 if not failed:
                     inventories[pk] = copies
                 for item in items:
+                    # Even a recently fetched staging handle may have expired.
+                    item["uses"] = [u for u in item["uses"] if u["kind"] != "staged" or u["expires"] > time.time()]
+                    if not item["uses"]:
+                        continue
                     sha = item["sha256"]
                     current = files.setdefault(sha, dict(sha256=sha, size=item["size"], uses=[]))
                     if current["size"] != item["size"]:
@@ -344,6 +381,20 @@ class Library:
                     for u in item["uses"]:
                         src = Source(pk, link, item, u, *addresses(sha, u))
                         sources.setdefault(sha, []).append(src)
+            if sync is not None:
+                sync.update(view_cache.summary(views))
+            # Never turn a snapshot into a routing source, a queue position,
+            # a backup receipt, a pending analysis or a live upload handle.
+            for pk, link, items, stamp in snapshots:
+                for item in items:
+                    sha = item["sha256"]
+                    if sha in files:
+                        continue
+                    item["uses"] = [u for u in item["uses"] if u["kind"] != "staged" or u["expires"] > time.time()]
+                    if item["uses"]:
+                        source = Source(pk, link, item, item["uses"][0], "", "")
+                        meta = source.metadata(None)
+                        files[sha] = dict(meta, sha256=sha, snapshotOnly=True, snapshotAt=int(stamp))
             self.sources, self.names = sources, names
             self.attachments = {f["sha256"] for f in local if f.get("attachment")}
             self.projects = {item["sha256"] for item in local if item.get("project")}
@@ -442,7 +493,8 @@ class Library:
         if not mesh.KEY.fullmatch(sha) or not number(plate, 9999) or part not in {*PART_LIMITS, "info"}:
             raise HTTPException(404)
         # Serialize misses for the same content, including simultaneous downloads of different plates.
-        async with self.locks[int(sha[:4], 16) % len(self.locks)], self.readers:
+        # Cache hits do not queue behind unrelated slow peer downloads.
+        async with self.locks[int(sha[:4], 16) % len(self.locks)]:
             candidates = [direct] if direct else self.sources.get(sha, [])
             peers = [s for s in candidates if self.connected(s)
                      and (part == "download" or plate in plates(s.use))]
@@ -477,55 +529,57 @@ class Library:
                     return reprint.download(raw, name, attachment=sha in self.attachments)
                 if sha in self.attachments:
                     raise HTTPException(404)
-                if sha in self.projects and part == "cover" and raw.startswith(b"PK"):
-                    def cover():
-                        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                            return jobs.png(z, f"Metadata/plate_{plate}.png") or jobs.png(z, f"Metadata/plate_no_light_{plate}.png")
-                    try:
-                        image = await asyncio.to_thread(cover)
-                        if image:
-                            return response(part, image, name)
-                    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, *INVALID):
-                        pass
-                value = await asyncio.to_thread(preview_bytes, raw, plate, part, self.history)
-                if part == "info":
-                    return JSONResponse(value | dict(filename=name))
-                if raw_meta:
-                    # A cached 3MF can rebuild its own previews after a parser
-                    # upgrade or partial eviction. Keep these under the same LRU.
-                    details = await asyncio.to_thread(preview_bytes, raw, plate, "info", self.history)
-                    meta = dict(raw_meta, info=details | dict(filename=name))
-                    meta["uses"] = [u for u in meta["uses"] if u["plate"] == plate]
-                    if meta["uses"]:
-                        await asyncio.to_thread(self.cache.put, sha, plate, part, meta, value)
-                return response(part, value, name)
+                async with self.local_previews:
+                    if sha in self.projects and part == "cover" and raw.startswith(b"PK"):
+                        def cover():
+                            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                                return jobs.png(z, f"Metadata/plate_{plate}.png") or jobs.png(z, f"Metadata/plate_no_light_{plate}.png")
+                        try:
+                            image = await asyncio.to_thread(cover)
+                            if image:
+                                return response(part, image, name)
+                        except (OSError, zipfile.BadZipFile, zlib.error, EOFError, *INVALID):
+                            pass
+                    value = await asyncio.to_thread(preview_bytes, raw, plate, part, self.history)
+                    if part == "info":
+                        return JSONResponse(value | dict(filename=name))
+                    if raw_meta:
+                        # A cached 3MF can rebuild its own previews after a parser
+                        # upgrade or partial eviction. Keep these under the same LRU.
+                        details = await asyncio.to_thread(preview_bytes, raw, plate, "info", self.history)
+                        meta = dict(raw_meta, info=details | dict(filename=name))
+                        meta["uses"] = [u for u in meta["uses"] if u["plate"] == plate]
+                        if meta["uses"]:
+                            await asyncio.to_thread(self.cache.put, sha, plate, part, meta, value)
+                    return response(part, value, name)
             if part == "info" and saved:
                 return JSONResponse(saved | dict(paths="paths" in parts, cover="cover" in parts,
                                                  top="top" in parts, cachedOnly=True))
-            failure = HTTPException(404, "来源未连接，本机没有所需内容")
-            for src in peers:
-                try:
-                    if part != "download":
-                        details = info or await self.info(src.pk, src.preview(plate))
-                        if (details["sha256"], details["plate"], details["size"]) != (sha, plate, src.item["size"]):
-                            raise HTTPException(409, "来源文件已变化，请刷新")
-                        if part == "info":
-                            return JSONResponse(details)
-                    else:
-                        details = None
-                    path = src.download if part == "download" else src.preview(plate) + "/" + part
-                    if not self.connected(src):
-                        continue
-                    data = await self.room.file_request(src.pk, path, PART_LIMITS[part])
-                    if not await asyncio.to_thread(valid_data, part, data, sha, src.item["size"]):
-                        raise HTTPException(502, "文件校验失败")
-                    if not self.connected(src):
-                        continue
-                    await asyncio.to_thread(self.cache.put, sha, plate, part, src.metadata(plate, details), data)
-                    return response(part, data, src.use.get("original") or src.use["filename"])
-                except HTTPException as exc:
-                    failure = exc
-            raise failure
+            async with self.readers:
+                failure = HTTPException(404, "来源未连接，本机没有所需内容")
+                for src in peers:
+                    try:
+                        if part != "download":
+                            details = info or await self.info(src.pk, src.preview(plate))
+                            if (details["sha256"], details["plate"], details["size"]) != (sha, plate, src.item["size"]):
+                                raise HTTPException(409, "来源文件已变化，请刷新")
+                            if part == "info":
+                                return JSONResponse(details)
+                        else:
+                            details = None
+                        path = src.download if part == "download" else src.preview(plate) + "/" + part
+                        if not self.connected(src):
+                            continue
+                        data = await self.room.file_request(src.pk, path, PART_LIMITS[part])
+                        if not await asyncio.to_thread(valid_data, part, data, sha, src.item["size"]):
+                            raise HTTPException(502, "文件校验失败")
+                        if not self.connected(src):
+                            continue
+                        await asyncio.to_thread(self.cache.put, sha, plate, part, src.metadata(plate, details), data)
+                        return response(part, data, src.use.get("original") or src.use["filename"])
+                    except HTTPException as exc:
+                        failure = exc
+                raise failure
 
     async def bundle(self, files):
         if not isinstance(files, list) or not 1 <= len(files) <= 100:
@@ -574,7 +628,26 @@ class Library:
             work.close()
             raise
 
+    async def pull_folders(self, pk):
+        link = self.room.links.get(pk)
+        if not link or time.monotonic() < self.directory_checks.get(pk, 0):
+            return
+        self.directory_checks[pk] = time.monotonic() + 20
+        try:
+            data = json.loads(await self.room.file_request(pk, studio_folders.PATH, 8*MIB))
+            if self.room.links.get(pk) is link and self.room.connected(pk):
+                await asyncio.to_thread(studio_folders.exchange, self.history, data)
+        except (HTTPException, sqlite3.Error, ValueError, TypeError, OSError, KeyError, RecursionError):
+            self.directory_checks[pk] = time.monotonic() + 10
+
     def install(self, admin):
+        @admin.get(studio_folders.PATH)
+        async def directories(req: Request):
+            if (req.scope.get("labtender.mcp") or mesh.CALLER not in req.scope
+                    or not req.scope.get(mesh.TUNNEL, lambda: False)()):
+                raise HTTPException(403)
+            return await asyncio.to_thread(studio_folders.exchange, self.history)
+
         @admin.post("/manage/files/bundle")
         async def download_selection(req: Request):
             if req.scope.get("labtender.mcp"):

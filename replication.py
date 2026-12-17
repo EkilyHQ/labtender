@@ -134,6 +134,7 @@ class Replication:
             # A newly scheduled update waits for this transfer to finish. Only an
             # active installer lease, loss of the connection or revocation interrupts it.
             if (self.room.links.get(pk) is not link or not self.room.connected(pk)
+                    or getattr(self.room, "congested", lambda _: False)(pk)
                     or self.updates.switching or self.updates.lease):
                 raise ConnectionError("Interrupted replication")
 

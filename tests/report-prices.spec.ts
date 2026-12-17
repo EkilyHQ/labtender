@@ -5,13 +5,18 @@ test("逐卷价格与战报明细", async ({ page }) => {
   await page.getByRole("button", { name: "耗材库", exact: true }).click();
   const cards = page.locator(".supply:not(.ribbon)").filter({ hasText: "49%" });
   await cards.first().click();
-  const input = page.getByLabel("本卷单价");
-  await input.fill("118.5");
+  const input = page.getByLabel("每卷价格");
+  const grams = page.getByLabel("每卷净重");
+  await expect(grams).toHaveValue("1000");
+  await grams.fill("500");
+  await input.fill("59.25");
   await page.locator("dialog form button").click();
   await expect(page.locator("dialog form")).toContainText("已保存");
+  await expect(cards.first()).toContainText("0.1185 元 / 克");
   await page.reload();
   await cards.first().click();
-  await expect(input).toHaveValue("118.5");
+  await expect(input).toHaveValue("59.25");
+  await expect(grams).toHaveValue("500");
   await page.keyboard.press("Escape");
   await page
     .locator(".supply:not(.ribbon)")
@@ -23,11 +28,12 @@ test("逐卷价格与战报明细", async ({ page }) => {
   await expect(input).toHaveValue("");
   await page.keyboard.press("Escape");
   await cards.first().click();
-  await expect(input).toHaveValue("118.5");
+  await expect(input).toHaveValue("59.25");
   await input.fill("");
   await page.locator("dialog form button").click();
   await expect(page.locator("dialog form")).toContainText("已清除");
   await page.keyboard.press("Escape");
+  await expect(cards.first()).not.toContainText("元 / 克");
   await page.goto("/#");
   await page.getByRole("button", { name: "战报明细" }).click();
   const extra = page.locator(".report-dialog .extra");
@@ -42,7 +48,7 @@ test("其他主机改价后自动刷新，编辑中保留草稿并拒绝过期�
   await page.clock.install();
   await page.goto("/#materials");
   const dialog = page.getByRole("dialog");
-  const input = page.getByLabel("本卷单价");
+  const input = page.getByLabel("每卷价格");
   await page
     .locator(".supply:not(.ribbon)")
     .filter({ hasText: "49%" })

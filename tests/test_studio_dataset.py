@@ -70,6 +70,20 @@ class Studio(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.photos.list("test")[0]["label"], "clear")
         self.assertEqual(self.photos.catalog(shared=True)["items"], [])
 
+    async def test_first_read_can_render_existing_replica_before_peer_list(self):
+        await self.seed(2)
+        await self.rescan()
+        async with self.a.browser() as c:
+            with patch.object(self.left, "file_request", side_effect=AssertionError("unexpected network")):
+                first = await c.post("/manage/dataset/list", json={}, headers={"X-Lab-View":"first"})
+            data = first.json()
+            self.assertTrue(data["refreshing"])
+            early = data["sources"][1]
+            self.assertEqual(len(early["items"]), 2)
+            self.assertFalse(early["writable"])
+            self.assertTrue(early["replica"])
+            self.assertTrue((await self.view(c))["writable"])
+
     async def test_collaborative_labels_dedupe_offline_and_recovery(self):
         one, two = await self.seed(2)
         self.config["devices"][0].pop("bed_photo_opt_in")

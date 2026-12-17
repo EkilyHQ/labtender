@@ -18,6 +18,7 @@ type Options = {
   native?: boolean;
   controls?: boolean;
   lanOnly?: boolean;
+  surgeRoute?: boolean;
   origin?: string;
 };
 
@@ -44,7 +45,7 @@ export async function studioFixture(page: Page, opt: Options = {}) {
         ...connected,
         node: pi,
         name: "树莓派 3",
-        transport: "lan",
+        transport: opt.surgeRoute ? "tailscale" : "lan",
         devices: piDevices,
       },
       ...(old || lanOnly

@@ -98,11 +98,18 @@ const plate = ref(
 const selected = computed(() =>
   options.value.includes(plate.value) ? plate.value : options.value[0],
 );
-const view = computed(
-  () =>
+const view = computed(() => {
+  if (
+    props.file.snapshotOnly &&
+    !props.file.cachedOriginal &&
+    !props.file.cachedParts?.[selected.value]?.length
+  )
+    return;
+  return (
     plates.value.get(selected.value) ??
-    stagedPreview(props.file, selected.value),
-);
+    stagedPreview(props.file, selected.value)
+  );
+});
 const spec = computed(() => {
   const info = props.file.slices?.[selected.value];
   return info && Object.keys(info).length ? info : undefined;
@@ -197,15 +204,17 @@ watch(
 const kind = computed(() =>
   props.file.project
     ? "未切片工程"
-    : props.use.kind === "cached"
-      ? props.use.device === "project"
-        ? "已切片"
-        : "本机缓存"
-      : archive.value
-        ? "已归档"
-        : stored.value.length
-          ? "排队中"
-          : "暂存中",
+    : props.file.snapshotOnly && !props.file.cachedOriginal
+      ? "目录快照"
+      : props.use.kind === "cached"
+        ? props.use.device === "project"
+          ? "已切片"
+          : "本机缓存"
+        : archive.value
+          ? "已归档"
+          : stored.value.length
+            ? "排队中"
+            : "暂存中",
 );
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
@@ -233,7 +242,10 @@ const facts = computed<[string, string][]>(() => {
             ? "完整原件"
             : props.file.cachedParts?.[selected.value]?.includes("paths")
               ? "3D 预览"
-              : "缩略图",
+              : props.file.snapshotOnly &&
+                  !props.file.cachedParts?.[selected.value]?.length
+                ? "仅目录快照"
+                : "缩略图",
       ],
     );
   } else if (u.kind === "staged") {

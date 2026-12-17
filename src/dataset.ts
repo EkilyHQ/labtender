@@ -1,3 +1,4 @@
+import { AccessChanged } from "./viewCache";
 export type BedLabel = "pending" | "clear" | "occupied" | "uncertain";
 export type Action =
   | Exclude<BedLabel, "pending">
@@ -40,6 +41,7 @@ export type Source = {
   online: boolean;
   local: boolean;
   writable: boolean;
+  placeholder?: boolean;
   lastSync?: number;
   replica?: boolean;
   items: PhotoEntry[];
@@ -100,7 +102,12 @@ export const identity = (item: DatasetRow) => ({
   id: item.id,
   revision: item.revision,
 });
-export async function post(action: string, body: object, signal: AbortSignal) {
+export async function post(
+  action: string,
+  body: object,
+  signal: AbortSignal,
+  first = false,
+) {
   const res = await fetch("/manage/dataset/" + action, {
     method: "POST",
     signal: AbortSignal.any([
@@ -108,10 +115,15 @@ export async function post(action: string, body: object, signal: AbortSignal) {
       AbortSignal.timeout(action === "export" ? 180000 : 20000),
     ]),
     cache: "no-store",
-    headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Labtender": "manage",
+      ...(action === "list" && first ? { "X-Lab-View": "first" } : {}),
+    },
     body: JSON.stringify(body),
   });
-  if (res.status === 403) throw Error("当前连接无权访问数据集");
+  if ([401, 403].includes(res.status))
+    throw new AccessChanged("当前连接无权访问数据集");
   if (!res.ok)
     throw Error(
       (await res.json().catch(() => null))?.detail || "暂时无法访问数据集",

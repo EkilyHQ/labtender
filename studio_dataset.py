@@ -14,6 +14,7 @@ from starlette.background import BackgroundTask
 import bed_check
 import mesh
 import studio_data
+import view_cache
 from replica_data import MAX_DOCUMENT, encode, sha
 from replication import identity
 
@@ -76,7 +77,7 @@ class Dataset:
     async def remote(self, pk, body, limit=MAX_DOCUMENT):
         return await self.room.file_request(pk, mesh.DATASET, limit, body=encode(body))
 
-    async def index(self):
+    async def index(self, *, first=False):
         data = await asyncio.to_thread(self.photos.catalog)
         marker = digest(data)
         room, sync = self.room, self.room.replication
@@ -110,7 +111,7 @@ class Dataset:
                           place=(detail or {}).get("locationName", ""), online=online, writable=False,
                           items=[], lastSync=report.get("lastSync"), status="offline" if not online else
                           "unsupported" if pk in room.details and not self.available(pk) else "pending")
-            if self.available(pk):
+            if not first and self.available(pk):
                 try:
                     async with self.reads:
                         raw = await self.remote(pk, {"action": "list"})
@@ -263,7 +264,12 @@ class Dataset:
             data = await mesh.settings_body(req, limit=16384)
             try:
                 if action == "list" and not data:
-                    return await self.index()
+                    # The existing replica already handles deletions and retention.
+                    # Render it first, without another persistent cache of private photos.
+                    first = (view_cache.mode(req) == "first" and
+                             any(self.available(pk) for pk in self.room.links))
+                    data = await self.index(first=first)
+                    return dict(data, refreshing=True) if first else data
                 if action in ("image", "thumb") and data.keys() == {"node", "id"}:
                     raw = await self.image(data["node"], data["id"], action == "thumb")
                     return Response(raw, media_type="image/jpeg")

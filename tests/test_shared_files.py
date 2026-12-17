@@ -79,6 +79,66 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
             return Response(obj.cover, media_type="image/png")
 
+    async def test_weak_catalog_is_read_only_and_forgotten(self):
+        room = self.a.room
+        room.quality[B.id] = dict(stamp=time.time(), seen=time.monotonic(), gaps=0, delay=0)
+        fresh, _, partial = await self.lib.merged([], mode="settle")
+        self.assertFalse(partial)
+        self.assertEqual(fresh[0]["sha256"], self.sha)
+        room.reachable[B.id] -= 60
+        saved, _, partial = await self.lib.merged([], mode="first")
+        self.assertTrue(partial)
+        self.assertTrue(saved[0]["snapshotOnly"])
+        self.assertFalse(self.lib.sources)
+        room.forget(B.id)
+        self.assertFalse(room.views.records)
+        self.assertEqual((await self.lib.merged([], mode="first"))[0], [])
+
+    async def test_slow_directory_does_not_block_returns_or_duplicate_network_reads(self):
+        room = self.a.room
+        await room.views.start()
+        self.addAsyncCleanup(room.views.close)
+        live, _, _ = await self.lib.merged([], mode="settle")
+        self.assertEqual(live[0]["sha256"], self.sha)
+        request = room.file_request
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await request(*args, **kwargs)
+
+        with patch.object(room, "file_request", side_effect=delayed) as wire:
+            sync = {}
+            await self.lib.merged([], mode="refresh", sync=sync)
+            await started.wait()
+            self.assertEqual(sync["refreshing"], 1)
+            self.assertEqual(sync["snapshots"], 1)
+            try:
+                async with asyncio.timeout(3):
+                    results = await asyncio.gather(*(self.lib.merged([], mode="first") for _ in range(10)))
+                for items, _, partial in results:
+                    self.assertTrue(partial)
+                    self.assertTrue(items[0]["snapshotOnly"])
+                    self.assertEqual(items[0]["uses"][0]["kind"], "cached")
+                self.assertFalse(self.lib.sources)
+                self.assertEqual(wire.await_count, 1)
+            finally:
+                release.set()
+            fresh, _, partial = await self.lib.merged([], mode="settle")
+            self.assertFalse(partial)
+            self.assertNotIn("snapshotOnly", fresh[0])
+            self.assertEqual(wire.await_count, 1)
+            self.assertIn(self.sha, self.lib.sources)
+
+    async def test_paired_directory_transport(self):
+        a,b = self.a,self.b
+        file_folders.change(b.db, dict(action="create", parent=0, name="shared", revision=file_folders.read(b.db)["revision"]))
+        self.lib.directory_checks.clear()
+        await self.lib.pull_folders(B.id)
+        self.assertEqual(file_folders.read(a.db)["folders"][0]["name"], "shared")
+        self.assertFalse(self.calls["download"])
+
     async def test_pins_merge_across_paired_hosts_without_copying_model(self):
         def edit(db, action, **kwargs):
             rev = file_folders.read(db)["revision"]

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { scopedId, sharedCatalog } from "./mesh";
+import { scopedId, sharedCatalog, type Catalog } from "./mesh";
 
 import {
   computed,
@@ -29,7 +29,11 @@ import {
   type TimelineTask,
 } from "./timeline";
 
-const props = defineProps<{ devices: Device[]; now: number }>();
+const props = defineProps<{
+  devices: Device[];
+  now: number;
+  disconnected?: boolean;
+}>();
 const emit = defineEmits<{
   select: [device: Device];
   task: [target: Bar["target"]];
@@ -43,49 +47,62 @@ const warning = ref("");
 const limited = ref(false);
 let controller: AbortController | undefined;
 let timer: number;
-async function refresh() {
+const catalogs = new Map<string, Catalog>();
+const staleDevices = shallowRef(new Set<string>());
+async function refresh(force: unknown = false) {
   controller?.abort();
   if (!printers.value.length || document.hidden) return;
   const request = (controller = new AbortController());
+  const peers = new Map(
+    printers.value
+      .filter((d) => d.meshNode && (d.meshOnline || d.meshQuality))
+      .map((d) => [d.meshNode!, { nodeId: d.meshNode!, name: d.name }]),
+  );
   try {
-    const response = await fetch("/api/v1/print-timeline?days=7", {
-      signal: request.signal,
-      cache: "no-store",
-    });
-    if (!response.ok) throw Error();
-    const data = await response.json();
-    if (!Array.isArray(data.items)) throw Error();
-    if (request.signal.aborted) return;
-    const merged: TimelineTask[] = [...data.items];
-    let truncated = data.more;
-    let issue = data.error ? "任务记录未同步" : "";
-    const peers = new Map(
-      printers.value.filter(d=>d.meshNode && d.meshOnline)
-        .map(d=>[d.meshNode!,{nodeId:d.meshNode!, name:d.name}])
-    );
-    if (peers.size) {
-      if (!history.value) history.value = data.items;
-      const results = await sharedCatalog([...peers.values()], "print-timeline?days=7", request.signal);
-      if (request.signal.aborted) return;
-      for(const result of results) {
-        if (!result || result.data.error) issue = "部分节点的任务记录未同步";
-        if (!result) continue;
-        const {node,data:timeline} = result;
-        truncated ||= timeline.more;
-        try {
-          merged.push(...timeline.items.map((r:TimelineTask)=>({...r, device: scopedId(node.nodeId, r.device)})));
-        } catch {
-          issue = "部分节点的任务记录未同步";
+    await sharedCatalog(
+      [...peers.values()],
+      "print-timeline?days=7",
+      request.signal,
+      catalogs,
+      (parts, note, localFailure) => {
+        const merged: TimelineTask[] = [],
+          stale = new Set<string>();
+        let issue = localFailure
+          ? history.value
+            ? "任务记录未更新"
+            : "暂时无法加载任务记录"
+          : note;
+        for (const { node, data, snapshot } of parts) {
+          try {
+            for (const row of data.items as TimelineTask[]) {
+              if (snapshot && row.open) continue;
+              const device = node
+                ? scopedId(node.nodeId, row.device)
+                : row.device;
+              if (snapshot) stale.add(device);
+              merged.push({ ...row, device });
+            }
+          } catch {
+            issue = "部分节点的任务记录未同步";
+          }
         }
-      }
-    }
-    history.value = merged;
-    limited.value = truncated;
-    warning.value = issue;
+        staleDevices.value = stale;
+        history.value = merged;
+        limited.value = parts.some((p) => p.data.more);
+        warning.value = issue;
+      },
+      force === true,
+    );
   } catch {
     if (!request.signal.aborted)
       warning.value = history.value ? "任务记录未更新" : "暂时无法加载任务记录";
   }
+}
+function readOnly(bar: Bar) {
+  return (
+    !!props.disconnected ||
+    (bar.target.kind === "record" && staleDevices.value.has(bar.target.device))
+  );
 }
 // Snapshot events arrive every two seconds. Refresh only on task changes;
 // clocks, progress and estimates can use the streamed data directly.
@@ -273,7 +290,7 @@ function track(event: PointerEvent, id: string) {
   if (!dragging.value && event.pointerType !== "touch") hovered.value = id;
 }
 function openTask(event: MouseEvent, bar: Bar) {
-  if (wasDrag(event)) return;
+  if (wasDrag(event) || readOnly(bar)) return;
   (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
   dismiss();
   emit("task", bar.target);
@@ -465,6 +482,7 @@ function note(device: Device) {
                     @focus="focused = bar.id"
                     @blur="focused = undefined"
                     aria-haspopup="dialog"
+                    :aria-disabled="readOnly(bar)"
                     @click="openTask($event, bar)"
                   >
                     <span
@@ -524,7 +542,12 @@ function note(device: Device) {
     </div>
     <div class="warning" role="status" v-if="warning || limited">
       {{ warning || "仅显示最近 500 条任务" }}
-      <button v-if="warning" @click="refresh"><RotateCw />重试</button>
+      <button
+        v-if="warning && !warning.includes('后台更新中')"
+        @click="refresh(true)"
+      >
+        <RotateCw />重试
+      </button>
     </div>
   </section>
 </template>
@@ -776,7 +799,9 @@ h3 svg,
   max-width: 100%;
   line-height: 1.2;
 }
-.who .linked span { display: block; }
+.who .linked span {
+  display: block;
+}
 .who .linked span + span {
   color: var(--sub);
   font-size: 11px;

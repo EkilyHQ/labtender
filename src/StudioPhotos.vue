@@ -44,6 +44,7 @@ import {
   type Source,
 } from "./dataset";
 import StudioImage from "./StudioImage.vue";
+import { AccessChanged, readModel, syncText } from "./viewCache";
 import BedModels from "./BedModels.vue";
 import BedPrediction from "./BedPrediction.vue";
 const cameras = shallowRef<Record<string, string>>({});
@@ -200,13 +201,105 @@ function shortcuts(event: KeyboardEvent) {
     if (opened.value.label !== value) change(value, [opened.value]);
   }
 }
-async function read() {
-  const body = await (await post("list", {}, controller.signal)).json();
-  sources.value = body.sources;
-  revision.value++;
-  days.value = body.retentionDays ?? 30;
-  if (!devices.value.has(device.value) && device.value) device.value = "";
-  if (current.value && !opened.value) close();
+const restoring = ref(false),
+  savedAt = ref(0);
+const indexKey = "/manage/dataset/list";
+// Keep only a small listing for navigation. Never store images, annotation
+// history, edit revisions, backup receipts or writable flags in the view cache.
+function listing(sources: Source[]) {
+  return sources.map((s) => ({
+    node: s.node,
+    name: s.name,
+    place: s.place,
+    local: s.local,
+    online: false,
+    writable: false,
+    placeholder: true,
+    items: s.items.map(
+      ({
+        id,
+        device,
+        printer,
+        captured,
+        label,
+        shared,
+        excluded,
+        trashed,
+      }) => ({
+        id,
+        device,
+        printer,
+        captured,
+        label,
+        shared,
+        excluded,
+        trashed,
+      }),
+    ),
+  }));
+}
+async function read(first = false) {
+  const model = readModel(indexKey);
+  if (first) {
+    const prior = model.previous();
+    if (prior) {
+      savedAt.value = prior.at;
+      sources.value = prior.data;
+    }
+  }
+  try {
+    const body = await (
+      await post("list", {}, controller.signal, first)
+    ).json();
+    if (controller.signal.aborted) return;
+    if (!model.current()) throw new AccessChanged("访问范围已改变，请刷新");
+    if (
+      !Array.isArray(body.sources) ||
+      !body.sources.every((s: Source) => Array.isArray(s.items))
+    )
+      throw Error("暂时无法读取照片目录");
+    days.value = body.retentionDays ?? 30;
+    if (first && body.refreshing) {
+      // Show verified replicas immediately. Keep old placeholders only
+      // for hosts still awaiting a reply and still in this studio.
+      const known = new Map(sources.value.map((s) => [s.node, s]));
+      sources.value = body.sources.map((s: Source) =>
+        s.status === "pending" &&
+        !s.replica &&
+        !s.items.length &&
+        known.has(s.node)
+          ? known.get(s.node)
+          : s,
+      );
+      if (!sources.value.some((s) => s.placeholder)) savedAt.value = 0;
+      restoring.value = true;
+      try {
+        await read();
+      } finally {
+        restoring.value = false;
+      }
+      return;
+    }
+    const next: Source[] = body.sources;
+    sources.value = next;
+    savedAt.value = 0;
+    model.remember(listing(next));
+    revision.value++;
+    if (!devices.value.has(device.value) && device.value) device.value = "";
+    if (current.value && !opened.value) close();
+  } catch (e) {
+    if (e instanceof AccessChanged) {
+      model.forget();
+      sources.value = [];
+      savedAt.value = 0;
+      choice.value = [];
+      close();
+    } else {
+      // A failed refresh cannot authorize subsequent edits.
+      sources.value = sources.value.map((s) => ({ ...s, writable: false }));
+    }
+    throw e;
+  }
 }
 const failure = (e: unknown) =>
   e instanceof Error ? e.message : "读取失败，请刷新后重试";
@@ -215,7 +308,7 @@ async function refresh() {
   error.value = "";
   phase.value = "read";
   try {
-    await read();
+    await read(!sources.value.length);
     choice.value = [];
   } catch (e) {
     error.value = failure(e);
@@ -263,6 +356,7 @@ async function change(action: Action, list: DatasetRow[]) {
   const grouped = new Map<string, DatasetRow[]>();
   for (const r of list)
     grouped.set(r.host.node, [...(grouped.get(r.host.node) ?? []), r]);
+  readModel(indexKey).forget();
   phase.value = "write";
   error.value = notice.value = "";
   let saved = 0;
@@ -491,7 +585,17 @@ defineExpose({ refresh });
       {{ days }}
       天后永久删除，已配对主机会在同步时清除相应副本。离线主机在重新连接后处理。
     </p>
-    <p v-for="s in incomplete" :key="s.node" class="warning">
+    <p v-if="savedAt" role="status" class="hint">
+      {{ syncText({ oldest: savedAt, refreshing: phase === "read" ? 1 : 0 }) }}
+    </p>
+    <p v-else-if="restoring" role="status" class="hint">
+      已显示本机和已同步的照片，后台更新中
+    </p>
+    <p
+      v-for="s in restoring || savedAt ? [] : incomplete"
+      :key="s.node"
+      class="warning"
+    >
       {{ s.name }} ·
       {{ s.status && s.status !== "live" ? phases[s.status] : "暂不可用"
       }}{{ s.replica ? "，显示只读恢复点" : "，暂未读取照片" }}
@@ -631,16 +735,25 @@ defineExpose({ refresh });
         >
           <input
             class="pick"
+            :disabled="r.host.placeholder"
             type="checkbox"
             :aria-label="'选择 ' + r.printer + ' ' + date(r.captured)"
             :checked="choice.includes(r.key)"
             @change="choose(r)"
           />
-          <button class="shot" @click="choice.length ? choose(r) : open(r.key)">
+          <button
+            class="shot"
+            :disabled="r.host.placeholder"
+            @click="choice.length ? choose(r) : open(r.key)"
+          >
             <span class="screen"
-              ><StudioImage :item="r" /><span class="tag" :class="r.label">{{
-                r.excluded ? "已移出" : labels[r.label]
-              }}</span></span
+              ><span v-if="r.host.placeholder" class="placeholder"
+                ><Photo />上次记录</span
+              ><StudioImage v-else :item="r" /><span
+                class="tag"
+                :class="r.label"
+                >{{ r.excluded ? "已移出" : labels[r.label] }}</span
+              ></span
             >
             <span class="body">
               <b>{{ r.printer }}</b><span
@@ -841,6 +954,17 @@ defineExpose({ refresh });
   </section>
 </template>
 <style scoped>
+.placeholder {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--sub);
+  font-size: 0.83rem;
+  background: var(--soft, var(--card));
+}
+
 .photos {
   container: photos / inline-size;
   color: var(--ink);

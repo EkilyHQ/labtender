@@ -102,6 +102,7 @@ class Profile:
         self.series = {}
         self.day = ""
         self.completed = 0
+        self.measured_at = 0
         self.measuring = False
         self.warning = False
         self.lock = asyncio.Lock()
@@ -112,6 +113,9 @@ class Profile:
                     raise ValueError
                 if doc.get("machine") == self.machine():
                     self.scores = public(doc.get("scores"))
+                    stamp = doc.get("measuredAt")
+                    if self.scores and type(stamp) is int and 0 < stamp < 10**11:
+                        self.measured_at = stamp
                     self.series = {k: v for k, v in doc["series"].items()
                                    if SERIES.fullmatch(k) and _valid(v)}
                     if len(self.series) > MAX_SERIES:
@@ -134,7 +138,7 @@ class Profile:
         if not self.path:
             return
         async with self.lock:
-            doc = dict(machine=self.machine(), scores=self.scores, series=self.series.copy(),
+            doc = dict(machine=self.machine(), scores=self.scores, measuredAt=self.measured_at, series=self.series.copy(),
                        day=self.day, completed=self.completed)
             try:
                 await asyncio.to_thread(self.persist, self.path, doc)
@@ -147,10 +151,16 @@ class Profile:
             return False
         self.measuring = True
         try:
-            result = await asyncio.to_thread(benchmark)
+            work = asyncio.create_task(asyncio.to_thread(benchmark))
+            try:
+                result = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                await work
+                raise
             # A host may already have completed remote tasks before becoming
             # idle for the first time. Keep those route observations.
             self.scores = result
+            self.measured_at = int(time.time())
             await self.save()
             return True
         finally:

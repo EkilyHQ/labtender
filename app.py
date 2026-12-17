@@ -1,4 +1,6 @@
 import asyncio
+import zlib
+from camera import limited_preview
 import atexit
 import ipaddress
 import json
@@ -20,6 +22,7 @@ import peer_details
 import mesh
 import shared_devices
 import studio_report
+import view_cache
 import windows_host
 from agent_mcp.gateway import Gateway
 from admin import persist
@@ -496,6 +499,8 @@ async def warm_previews():
 @asynccontextmanager
 async def lifespan(app):
     identity.update(nodes.initialize(None if demo else home / "node.json", persist))
+    if not demo:
+        await room.views.start()
     if demo and history.db is None:
         for i, (device, task, state) in enumerate(
             [
@@ -599,6 +604,7 @@ async def lifespan(app):
             mesh_task.cancel()
             with suppress(asyncio.CancelledError):
                 await mesh_task
+            await room.views.close()
         if warmer:
             warmer.cancel()
             with suppress(asyncio.CancelledError):
@@ -630,7 +636,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.30.5",
+    version="0.30.15",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -732,17 +738,42 @@ def dashboard_sample(request):
     if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
             and can_manage(request)):
         return sample | dict(hostName=identity.get("name"),
-            devices=shared_devices.aggregate(sample["devices"], room.devices(),
+            devices=shared_devices.aggregate(sample["devices"], room.devices(dashboard=True),
                                               room.shared.identities() if room.shared else {},
                                               identity.get("name", "本机")),
-            sharedNodes=room.shared_nodes(),
+            sharedNodes=room.shared_nodes(), snapshotNodes=room.snapshot_nodes(),
+            viewScope=room.views.scope(),
         )
     return sample | dict(hostName=identity.get("name")) if can_manage(request) else sample
 
 
 @app.get("/api/v1/overview")
 async def overview(request: Request):
-    return dashboard_sample(request)
+    if request.scope.get(mesh.OVERLAY) and request.headers.get("accept") == mesh.FEED:
+        delta = request.headers.get("x-lab-delta") == "1"
+        async def updates():
+            base, seq = None, 0
+            previous = None
+            while request.scope[mesh.TUNNEL]():
+                if sample["timestamp"] != previous:
+                    previous = sample["timestamp"]
+                    data = dashboard_sample(request)
+                    raw = mesh.encode_status(data)
+                    if delta:
+                        current = json.loads(raw)
+                        packet = (mesh.status_delta(base, current, seq) if seq % 60
+                                  else dict(seq=seq, full=current))
+                        base, seq = current, seq + 1
+                        raw = mesh.encode_status(packet)
+                    chunk = zlib.compress(raw, 1)
+                    yield len(chunk).to_bytes(4, "big") + chunk
+                await asyncio.sleep(3)
+        return StreamingResponse(updates(), media_type=mesh.FEED, headers={"x-lab-delta":"1"} if delta else {})
+    data = dashboard_sample(request)
+    if request.scope.get(mesh.OVERLAY) and request.headers.get("accept") == mesh.COMPACT:
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        return Response(zlib.compress(raw, 1), media_type=mesh.COMPACT)
+    return data
 
 
 @app.get("/api/v1/devices")
@@ -798,8 +829,11 @@ async def live(device_id: str, request: Request):
         mime = "video/mp4"
     elif request.headers.get("accept") == "application/octet-stream":
         mime = "application/octet-stream"
+    stream = p.camera.live(valid)
+    if request.scope.get(mesh.OVERLAY) and runtime(p).stream == "mjpeg":
+        stream = limited_preview(stream, request.headers.get("x-lab-slow") == "1")
     return StreamingResponse(
-        p.camera.live(valid),
+        stream,
         media_type=mime,
         headers={"Vary": "Accept", "X-Content-Type-Options": "nosniff"},
     )
@@ -949,7 +983,7 @@ def archived_job(record: int, part: str = "info"):
 
 
 @app.get("/api/v1/files")
-async def files(request: Request):
+async def files(request: Request, response: Response):
     names = {d["id"]: d["name"] for d in sample.get("devices", [])}
     admin = getattr(app.state, "management", None)
     uploads = getattr(admin.state, "job_uploads", None) if admin else None
@@ -966,13 +1000,18 @@ async def files(request: Request):
             extra["studioPins"] = await asyncio.to_thread(file_folders.pin_catalog, history)
         if manager:
             if room.files:
-                items, extra["cache"], extra["partial"] = await room.files.merged(items)
+                mode = view_cache.mode(request)
+                sync = {}
+                items, extra["cache"], extra["partial"] = await room.files.merged(items, mode=mode, sync=sync)
+                if mode:
+                    extra["sync"] = sync
+                    response.headers.update(view_cache.View(refreshing=bool(sync.get("refreshing"))).headers())
             extra["organization"] = await asyncio.to_thread(file_folders.read, history, references=True)
         if room.files:
             await room.files.annotate(items)
     except (sqlite3.Error, ValueError, KeyError):
         raise HTTPException(503, "暂时无法读取文件列表") from None
-    return dict(items=items, error=history.error, **extra) | nodes.source(identity)
+    return await view_cache.respond(request, dict(items=items, error=history.error, **extra) | nodes.source(identity))
 
 
 def report_identities():
@@ -994,7 +1033,7 @@ async def report_source(request: Request):
     source = await asyncio.to_thread(studio_report.local, history, report_identities(), report_printers())
     version = request.query_params.get("v")
     if version == "3":
-        return source
+        return await view_cache.respond(request, source)
     # Downlevel consumers reject unknown fields. Do not let them treat
     # unconfirmed planned colours or rolls as actual supplies.
     for run in source.rows:
@@ -1004,40 +1043,46 @@ async def report_source(request: Request):
                 run.detail.materials = []
                 run.detail.colors = []
     if version == "2":
-        return source.model_dump(exclude={"rows": {"__all__": {
+        return await view_cache.respond(request, source.model_dump(exclude={"rows": {"__all__": {
             "supply": True, "inferred": True,
-            "detail": {"extrusion": True, "materials": {"__all__": {"filament", "nozzle"}}}}}})
+            "detail": {"extrusion": True, "materials": {"__all__": {"filament", "nozzle"}}}}}}))
     return source.model_dump(exclude={"printers": True, "rows": {"__all__": {
         "supply": True, "inferred": True, "rolls": True, "detail": {"model", "support", "materials", "extrusion"}}}})
 
 
 @app.get("/api/v1/studio-report")
-async def report_summary(request: Request, offset: int = Query(480, ge=-840, le=840), month: int = Query(ge=0, le=10**11),
+async def report_summary(request: Request, response: Response, offset: int = Query(480, ge=-840, le=840), month: int = Query(ge=0, le=10**11),
                          week: int = Query(ge=0, le=10**11)):
     shared = (mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
               and can_manage(request))
-    return await studio_report.report(history, report_identities(), room if shared else None, month, week,
-                                      report_printers(), config.get("materialPrices", {}) if shared else {}, offset)
+    mode = view_cache.mode(request) if shared else None
+    data = await studio_report.report(history, report_identities(), room if shared else None, month, week,
+                                      report_printers(), config.get("materialPrices", {}) if shared else {}, offset,
+                                      mode=mode)
+    if mode:
+        response.headers.update(view_cache.View(refreshing=bool(data["sync"]["refreshing"])).headers())
+    return data
 
 
 @app.get("/api/v1/print-timeline")
-async def print_timeline(days: int = Query(1, ge=1, le=7)):
+async def print_timeline(request: Request, days: int = Query(1, ge=1, le=7)):
     ids = [d["id"] for d in sample.get("devices", []) if d.get("kind") in ("3d", "photo")]
     try:
         result = await asyncio.to_thread(history.timeline, ids, time.time() - days * 86400)
     except sqlite3.Error:
         raise HTTPException(503, "暂时无法读取任务时间线") from None
-    return result | nodes.source(identity)
+    return await view_cache.respond(request, result | nodes.source(identity))
 
 
 @app.get("/api/v1/print-history")
 async def print_records(
+    request: Request,
     device: str = "",
     q: str = Query("", max_length=128),
     before: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(20, ge=1, le=100),
 ):
-    return await read_history(device=device, query=q.strip(), before=before, limit=limit)
+    return await view_cache.respond(request, await read_history(device=device, query=q.strip(), before=before, limit=limit))
 
 
 @app.get("/api/v1/print-history/{record}")
@@ -1063,11 +1108,13 @@ async def read_history(**filters):
 
 
 @app.get("/api/v1/materials")
-async def materials():
+async def materials(request: Request):
     result = inventory.response()
+    prices = config.get("materialPrices", {})
     for row in result["items"] + result["ribbons"]:
-        row.update(nodes.source(identity))
-    return result | nodes.source(identity)
+        amount = prices.get(row["id"])
+        row.update(nodes.source(identity), pricePerGram=amount / 1000 if amount is not None else None)
+    return await view_cache.respond(request, result | nodes.source(identity))
 
 
 @app.get("/api/v1/studio")

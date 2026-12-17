@@ -255,6 +255,7 @@ const stamp = (s: number) => new Date(s * 1000).toLocaleDateString("zh-CN");
       的用量不计价。
     </p>
     <template v-if="x.supply">
+      <p v-if="x.supply.inferredCost">含供料记录不完整时按切片用量和已识别料卷推断的成本，约 ¥{{ x.supply.inferredCost.toFixed(2) }}。</p>
       <p v-if="x.supply.costLow != null && x.supply.costHigh != null">
         换卷位置有误差，已计价部分约 ¥{{ x.supply.costLow.toFixed(2) }} – ¥{{
           x.supply.costHigh.toFixed(2)
@@ -280,7 +281,7 @@ const stamp = (s: number) => new Date(s * 1000).toLocaleDateString("zh-CN");
           {{
             x.supply.partial
           }}
-          盘记录中断或中途接入，未分配到具体卷。</template
+          盘记录中断或中途接入，仅对可识别的用料推断成本。</template
         >
       </p>
       <p v-if="x.supply.legacy">

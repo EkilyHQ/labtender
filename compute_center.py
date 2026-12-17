@@ -1,5 +1,6 @@
-"""A read-only view of each paired scheduler. Only the origin counts a job."""
+"""A dashboard view of each paired scheduler. Only the origin counts a job."""
 import asyncio
+import json
 import sqlite3
 import time
 from typing import Annotated, Literal
@@ -55,6 +56,9 @@ class Scores(Strict):
 
 
 class Summary(Strict):
+    measuredAt: int | None = Field(default=None, ge=0, lt=10**11)
+    measuring: bool = False
+    measureBlock: Text = ""
     node: str = Field(pattern=r"^[a-f0-9]{32}$")
     scores: Scores | None
     available: Points | None
@@ -128,6 +132,8 @@ def local(plugins):
         benchmark = sum(profile.scores[k] for k in compute_profile.FIELDS) / 3
         available = 0 if reason or current else round(benchmark * (1 - m["cpu"] / 100))
     return Summary(node=plugins.room.identity["nodeId"], scores=profile.scores,
+                   measuredAt=profile.measured_at, measuring=profile.measuring,
+                   measureBlock=plugins.measure_reason(),
                    available=available, cpu=m and m["cpu"], memory=m and m["memory"],
                    capabilities=capabilities, current=current, reason=reason,
                    localOnly=plugins.analyzing and "filament-analysis" not in plugins.drivers,
@@ -161,7 +167,7 @@ class Center:
         result = dict(status="unavailable")
         try:
             async with asyncio.timeout(4), self.slots:
-                raw = await room.file_request(pk, compute.SUMMARY, 32768)
+                raw = await room.file_request(pk, compute.SUMMARY, 32768, query="measurement=1")
                 summary = Summary.model_validate_json(raw)
                 if summary.node == peer["node"]:
                     result = dict(status="online", summary=summary)
@@ -203,7 +209,60 @@ def install(plugins, admin):
     @admin.get(compute.SUMMARY)
     async def summary(req: Request):
         caller(req)
-        return local(plugins)
+        result = local(plugins)
+        if req.query_params.get("measurement") != "1":
+            return result.model_dump(exclude={"measuredAt", "measuring", "measureBlock"})
+        if not plugins.limits["offload"]:
+            result.measureBlock = "该主机未开放远程计算"
+        return result
+
+    async def run_measurement():
+        if reason := plugins.measure_reason():
+            raise HTTPException(409, reason)
+        try:
+            if not await plugins.scheduler.profile.measure(lambda: True):
+                raise HTTPException(409, "正在测量")
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(409, "测量失败，请稍后重试") from None
+        plugins.scheduler.notify()
+        return {"node": plugins.room.identity["nodeId"], "ok": True}
+
+    @admin.post(compute.MEASURE)
+    async def receive_measurement(req: Request):
+        body = await mesh.settings_body(req, limit=128)
+        caller(req)
+        if not plugins.limits["offload"] or body != {"node": plugins.room.identity["nodeId"]}:
+            raise HTTPException(403)
+        return await run_measurement()
+
+    @admin.post("/manage/compute/measure")
+    async def measure(req: Request):
+        if mesh.TUNNEL in req.scope or req.scope.get("labtender.mcp"):
+            raise HTTPException(403)
+        body = await mesh.settings_body(req, limit=128)
+        room = plugins.room
+        node = body.get("node")
+        if len(body) != 1 or not isinstance(node, str) or not mesh.NODE.fullmatch(node):
+            raise HTTPException(400, "目标主机无效")
+        if node == room.identity["nodeId"]:
+            return await run_measurement()
+        matches = [k for k, v in room.links.items() if v["node"] == node]
+        if len(matches) != 1 or matches[0] not in plugins.center_peers or not room.connected(matches[0]):
+            raise HTTPException(409, "需要直接配对且在线的计算主机")
+        pk = matches[0]
+        try:
+            async with asyncio.timeout(10):
+                raw = await room.file_request(pk, compute.MEASURE, 512, body=json.dumps(body).encode())
+            if raw and json.loads(raw) == {"node": node, "ok": True}:
+                return {"ok": True}
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise
+        except (ValueError, TimeoutError, OSError):
+            pass
+        finally:
+            center.cache.pop(pk, None)
+        raise HTTPException(502, "未确认测量结果，请查看上次测量时间")
 
     @admin.get(compute.WORK + "/plate/{digest}/{plate}/{version}")
     async def cached(req: Request, digest: str, plate: str, version: str):
