@@ -137,7 +137,10 @@ test("prompt sound never retries on a missing confirmation", async ({
   page,
 }) => {
   let calls = 0;
-  await page.clock.install();
+  // Keep the 10s acknowledgement timeout separate from the 12s stale feed.
+  const start = Date.now();
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 60000);
   await page.addInitScript(() =>
     Object.assign(window, {
       EventSource: class {

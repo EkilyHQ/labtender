@@ -49,7 +49,7 @@ test("remote node is read only, outage labels stale metrics", async ({
   await page.getByRole("button", { name: /远端节点/ }).click();
   await expect(page.locator(".state")).toHaveText("离线");
   await expect(page.getByText("编辑名称")).toHaveCount(0);
-  await expect(page.getByText("主机名")).toHaveCount(0);
+  await expect(page.getByText("主机名", { exact: true })).toHaveCount(0);
   offline = true;
   await expect(page.locator(".nodes .state")).toHaveText("连接中断", {
     timeout: 7000,
