@@ -10,6 +10,7 @@ import {
 import {
   List,
   Workflow,
+  Cpu,
   Minus,
   Plus,
   Scan,
@@ -17,6 +18,7 @@ import {
   ChevronRight,
   X,
 } from "lucide-vue-next";
+import ComputeCenter from "./ComputeCenter.vue";
 import NetworkIcon from "./NetworkIcon.vue";
 import {
   layout,
@@ -32,12 +34,15 @@ const props = defineProps<{
   tailAccess?: "Surge" | "native";
   ready: boolean;
   stale: boolean;
+  manage?: boolean;
 }>();
 const emit = defineEmits<{
   host: [id: string];
   device: [owner: string, device: MappedDevice];
   sharing: [];
 }>();
+const center = ref(false);
+const computing = computed(() => props.manage && center.value);
 const query = ref(""),
   listMode = ref(false),
   manualScale = ref<number>();
@@ -225,23 +230,39 @@ watch(
       <div class="switch" role="group" aria-label="显示方式">
         <button
           type="button"
-          :aria-pressed="!listing"
+          :aria-pressed="!computing && !listing"
           @click="
+            center = false;
             listMode = false;
             query = '';
           "
         >
           <Workflow />拓扑
         </button>
-        <button type="button" :aria-pressed="listing" @click="listMode = true">
+        <button
+          type="button"
+          :aria-pressed="!computing && listing"
+          @click="
+            center = false;
+            listMode = true;
+          "
+        >
           <List />列表
         </button>
+        <button
+          v-if="manage"
+          type="button"
+          :aria-pressed="computing"
+          @click="center = true"
+        >
+          <Cpu />计算中心
+        </button>
       </div>
-      <div class="scope">
+      <div v-if="!computing" class="scope">
         <b>{{ hosts.length }}</b> 台主机 <span /> <b>{{ total }}</b> 台设备
       </div>
       <button
-        v-if="tailAccess && !stale"
+        v-if="!computing && tailAccess && !stale"
         type="button"
         class="tail-status"
         :title="
@@ -255,7 +276,7 @@ watch(
           tailAccess === "Surge" ? "Tailscale · Surge" : "Tailscale 已连接"
         }}
       </button>
-      <label class="filter">
+      <label v-if="!computing" class="filter">
         <Search aria-hidden="true" />
         <input
           type="search"
@@ -269,7 +290,8 @@ watch(
         </button>
       </label>
     </div>
-    <div v-if="listing" class="rows">
+    <ComputeCenter v-if="computing" @host="emit('host', $event)" />
+    <div v-else-if="listing" class="rows">
       <div
         v-for="{ h, devices } in results"
         :key="h.id"
@@ -323,7 +345,7 @@ watch(
       </div>
     </div>
     <div
-      v-show="!listing"
+      v-show="!computing && !listing"
       ref="board"
       class="board"
       :class="{
@@ -454,7 +476,7 @@ watch(
         </div>
       </div>
     </div>
-    <div v-if="!listing && graph.wires.length" class="foot">
+    <div v-if="!computing && !listing && graph.wires.length" class="foot">
       <div class="legend">
         <span>局域网</span
         ><span v-if="hosts.some((h) => h.transport === 'lan')" class="direct"
@@ -527,6 +549,7 @@ watch(
   justify-content: space-between;
 }
 .tools {
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--hairline);
 }
 .switch {
@@ -536,6 +559,7 @@ watch(
   gap: 2px;
 }
 .switch button {
+  white-space: nowrap;
   border-radius: 8px;
   gap: 6px;
   color: var(--sub);

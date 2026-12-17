@@ -346,3 +346,24 @@ class CacheTests(unittest.TestCase):
                     conn.execute("UPDATE copies SET data=x'00'")
                 self.assertIsNone(updated.get(sha,1,"download"))
                 self.assertEqual(updated.index()[0]["used"],0)
+
+class BackupCounts(unittest.TestCase):
+    def test_verified_hosts_only(self):
+        from types import SimpleNamespace
+        from replication import identity
+        links = {i:dict(node=str(i),key="key",name=str(i)) for i in range(6)}
+        links[5] = links[0]
+        store = SimpleNamespace(copies={},library={})
+        lib = object.__new__(Library)
+        lib.room = SimpleNamespace(links=links,identity=dict(locationName="上海"),
+            details={i:dict(locationName="上海" if i==1 else "南宁") for i in links},
+            connected=lambda i:i!=3,replication=SimpleNamespace(store=store))
+        for i in range(2):
+            key=identity(links[i])
+            store.copies[key]=dict(recoverable=True,damaged=bool(i))
+            store.library[key]=[dict(sha256=str(i))]*2
+        self.assertEqual(lib.verified_copies(),["0"])
+        files={"0":{},"1":{}}
+        lib.backup_summary(files,{0:{"0"},1:{"1"},2:set(),3:{"1"},5:{"0"}})
+        self.assertEqual(files["0"]["backup"],dict(hosts=["南宁 · 0"],pending=2))
+        self.assertEqual(files["1"]["backup"],dict(hosts=[],pending=2))

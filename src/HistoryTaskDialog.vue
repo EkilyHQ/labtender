@@ -7,6 +7,7 @@ import {
   Printer,
 } from "lucide-vue-next";
 import TaskDialog from "./TaskDialog.vue";
+import SupplyRecord from "./SupplyRecord.vue";
 import JobPreview from "./JobPreview.vue";
 import { cameraWarning, pauseLabel } from "./devices";
 import { archiveUrl, date, title, outcome, type Entry } from "./taskDetails";
@@ -28,6 +29,7 @@ function facts(r: Entry) {
       "最后层数",
       (r.layer ?? "—") + " / " + (r.layers ?? "—") + " 层",
     ]);
+  if (r.estimatedCost) result.push(["耗材成本估算", r.estimatedCost]);
   if (r.slice && !r.archived) {
     result.push([
       "切片文件",
@@ -82,6 +84,12 @@ function facts(r: Entry) {
         {{ msg }}
       </p>
     </div>
+    <SupplyRecord
+      v-if="canReprint && !photo && !r.calibration"
+      :key="r.device + '/' + r.id"
+      :record="r.id"
+      :device="r.device"
+    />
     <div v-if="r.archived" class="archive">
       <JobPreview archived :base="archiveUrl(r.id, r.device)" :layer="r.layer">
         <template #archive="{ filename }">

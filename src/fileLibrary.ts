@@ -103,6 +103,8 @@ export type PrintFile = {
   uses: FileUse[];
   cachedOriginal?: boolean;
   project?: boolean;
+  attachment?: boolean;
+  backup?: { hosts: string[]; pending: number };
   durable?: boolean;
   mesh?: Record<number, boolean>;
   meshPending?: boolean;
@@ -217,7 +219,7 @@ export const filters = [
 export const filename = (u: FileUse) => u.original || u.filename;
 export const label = (u: FileUse) =>
   u.kind === "cached"
-    ? u.source === "web" && u.device === "project"
+    ? u.source === "web" && ["project", "attachment"].includes(u.device)
       ? "网页上传"
       : "本机缓存"
     : u.source === "mcp"
@@ -288,6 +290,7 @@ export function target(u: StoredUse): TaskTarget {
 }
 export function matchesMesh(f: PrintFile, n: number, filter: string) {
   if (!filter) return true;
+  if (f.attachment) return false;
   const status = f.mesh?.[n];
   return filter === "unknown"
     ? typeof status !== "boolean"
@@ -322,5 +325,14 @@ export function matches(
           .toLowerCase()
           .includes(search) ||
         findPlate(f, u, search, mesh) != null),
+  );
+}
+export function backupLabel(f: PrintFile) {
+  const b = f.backup;
+  if (!b) return "异地副本待核实";
+  return (
+    (b.hosts.length || !b.pending
+      ? "异地副本 " + b.hosts.length + " 份"
+      : "异地副本") + (b.pending ? " · " + b.pending + " 台待核实" : "")
   );
 }

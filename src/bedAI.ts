@@ -62,6 +62,8 @@ export type BedModelsStatus = {
     phase: string;
     progress: number;
     attempts: number;
+    reasons?: { name: string; reason: string }[];
+    waiting?: number;
     message: string;
     worker: string;
   }[];

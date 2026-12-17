@@ -27,6 +27,7 @@ MIB = 1024 * 1024
 # supplied by a dashboard, a peer, a mirror, or a release note.
 DOWNLOAD_SOURCES = {
     "github": "",
+    "auto": "",
     "ghfast": "https://ghfast.top/",
     "ghproxy": "https://gh-proxy.com/",
 }
@@ -101,13 +102,13 @@ def download(release, platform, dest, stopped=lambda: False, *, source="github")
     if source not in DOWNLOAD_SOURCES:
         raise ValueError("Unknown download source")
     url = asset_url(release["version"], platform)
-    if source != "github":
+    for mirror in (("ghfast", "ghproxy") if source == "auto" else (() if source == "github" else (source,))):
         # The mirror knows only the public binary URL. Discard any partial or
         # mismatched response before making a fresh request to GitHub.
         with tempfile.TemporaryDirectory(dir=dest.parent) as work:
             tmp = Path(work) / "verified"
             try:
-                _receive(release, DOWNLOAD_SOURCES[source] + url, tmp, stopped)
+                _receive(release, DOWNLOAD_SOURCES[mirror] + url, tmp, stopped)
             except (OSError, ValueError, http.client.HTTPException):
                 if stopped():
                     raise InterruptedError() from None

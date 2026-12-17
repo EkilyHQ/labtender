@@ -107,8 +107,17 @@ test("real demo history, aggregate only and no invented costs", async ({
   await expect(card).toContainText("暂无可拆分");
   await expect(card.locator(".reading").first()).toContainText("未知");
   await expect(card.locator(".insights")).toContainText("4 小时");
+  const quick = card.locator(".quick");
+  await expect(quick).not.toContainText("成功率");
+  await expect(quick.locator(":scope > span")).toHaveCount(3);
+  await expect(quick).toContainText("未计价");
+  await expect(quick).not.toContainText("¥");
+  await quick.click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(card.locator(".ratio")).toHaveCount(0);
   await card.getByRole("button", { name: "工作室战报" }).click();
+  await expect(quick).toBeHidden();
   await expect(card.locator(".readings")).toBeHidden();
   await page.goto("/#a1");
   await expect(card).toHaveCount(0);

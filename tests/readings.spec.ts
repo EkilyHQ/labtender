@@ -6,7 +6,7 @@ for (const width of [320, 740, 741, 961, 1268, 1440, 1680]) {
     await expect(page.locator(".progress .speed-mode")).toHaveText("标准 100%");
     await page.locator(".device").first().click();
     await expect(page.locator(".task-progress .speed-mode")).toHaveText(
-      "标准 100%",
+      "标准",
     );
     const panel = page.locator(".temperature-card .readings");
     const camera = page.locator(".camera");

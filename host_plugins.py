@@ -22,13 +22,17 @@ import jobs
 import bed_ai
 import bed_model
 import compute
+import compute_policy
+import compute_profile
+import filament_analysis
+import slice_stats
 import new_jobs
 import reprint
 from slice_info import read_slices
 
 # Register reviewed adapters here. Only capability-specific, versioned operations
 # below are callable from another machine. Installation state is always local.
-PROVIDERS = {d.id: d for d in (bambu.BambuStudio, bed_model.Trainer, bed_model.Inspector)}
+PROVIDERS = {d.id: d for d in (bambu.BambuStudio, bed_model.Trainer, bed_model.Inspector, filament_analysis.Analyzer)}
 PREFIX = "/manage/slicing/jobs"
 JOB = re.compile(PREFIX + r"/([0-9a-f]{32})")
 DOWNLOAD = re.compile(JOB.pattern + r"/download")
@@ -87,6 +91,8 @@ def public_capabilities(value):
                     compute=compute.public(item.get("compute")),
                     reslice=item.get("reslice") is True,
                     busy=item.get("busy") is True,
+                    blocked=item["blocked"] if isinstance(item.get("blocked"), str) and item["blocked"] in compute.BLOCKS else "",
+                    analysisVersion=item.get("analysisVersion") if item.get("analysisVersion") == str(slice_stats.VERSION) else None,
                     presets=presets,
                 )
             )
@@ -210,10 +216,12 @@ class Job:
     scheduled: bool = False
     retryable: bool = False
     progress: int = 5
+    seconds: float | None = None
+    interrupted: bool = False
 
     def public(self):
         return dict(
-            id=self.id, phase=self.phase, message=self.message, result=self.result,
+            id=self.id, seconds=self.seconds, phase=self.phase, message=self.message, result=self.result,
             inputSha256=self.digest, retryable=self.retryable, progress=self.progress
         )
 
@@ -225,7 +233,12 @@ class Plugins:
         self.preview_slot = asyncio.Semaphore(1)
         self.scheduler = compute.Scheduler(self)
         self.models = bed_ai.Models(home if self.path else None)
-        self.training_blocked = lambda: False
+        self.training_blocked = self.archive_busy = self.control_busy = lambda: False
+        self.analysis = self.matcher = None
+        self.center_peers = set()
+        self.local_analyzer = filament_analysis.Analyzer()
+        self.limits = compute_policy.LIMITS.copy()
+        self.limit_path = self.path and self.path.with_name("compute-limits.json")
         self.preparing = False
         self.preferences = {}
         self.degraded = False
@@ -233,6 +246,11 @@ class Plugins:
         self.items = {}
         self.uploading = False
         self.changing = False
+        if self.limit_path and self.limit_path.exists():
+            try:
+                self.limits = compute_policy.limits(json.loads(self.limit_path.read_bytes()))
+            except (OSError, ValueError, RecursionError):
+                self.degraded = True
         if self.path and self.path.exists():
             try:
                 data = json.loads(self.path.read_bytes())
@@ -249,8 +267,68 @@ class Plugins:
         provider = PROVIDERS[key]
         return provider(self.models) if provider is bed_model.Inspector else provider()
 
+    @property
+    def analyzing(self):
+        # Local reports previously ran on this host. Keep that local-only
+        # ability unless explicitly disabled. Serving peers requires opt-in.
+        return (self.analysis is not None and not self.degraded
+                and self.preferences.get(filament_analysis.Analyzer.id, True))
+
+    def allow_analysis(self, transport):
+        return (self.analyzing and not self.control_busy()
+                and (transport == "local" or self.limits["offload"]))
+
     def blocked(self, capability):
-        return capability == "bed-train" and self.training_blocked()
+        if self.degraded:
+            return "主机计算设置不可用"
+        if self.scheduler.profile.measuring:
+            return "主机正在测量性能"
+        if self.control_busy():
+            return "主机正在传输文件"
+        if capability in ("bed-train", "filament-analysis"):
+            try:
+                if self.training_blocked():
+                    return "主机正在处理设备任务"
+            except (AttributeError, TypeError, ValueError, OSError):
+                # Missing printer telemetry must fail closed for background work,
+                # without taking down unrelated device and plugin endpoints.
+                return "主机正在处理设备任务"
+        return ""
+
+    def resources(self):
+        stats = compute.resources()
+        if stats:
+            return stats | {"class": compute_profile.machine_class(),
+                            "limits": self.limits.copy(), "profile": self.scheduler.profile.scores}
+
+    def idle(self, *, archive=False):
+        m = self.resources()
+        if archive:
+            try:
+                if self.degraded or self.archive_busy() or self.training_blocked():
+                    return False
+            except (AttributeError, TypeError, ValueError, OSError):
+                return False
+        elif self.blocked("bed-train"):
+            return False
+        return bool(m and not self.busy
+                    and m["cpu"] < min(60, self.limits["maxCpu"])
+                    and m["memory"] >= max(128, self.limits["minMemory"])
+                    and m["free"] >= max(600, self.limits["minDisk"]))
+
+    async def maintain(self):
+        while not self.scheduler.closing:
+            await asyncio.sleep(5)
+            if self.scheduler.profile.scores is None and self.path:
+                try:
+                    if await self.scheduler.profile.measure(self.idle):
+                        self.scheduler.notify()
+                except (OSError, RuntimeError, ValueError):
+                    self.scheduler.profile.warning = True
+            if self.analysis:
+                await self.analysis.maintain()
+            if self.matcher:
+                await self.matcher.maintain()
 
     @property
     def busy(self):
@@ -269,6 +347,7 @@ class Plugins:
                 capability=v.capability,
                 installed=k in self.preferences,
                 enabled=self.preferences.get(k, False),
+                localOnly=k == filament_analysis.Analyzer.id and self.analyzing and k not in self.drivers,
                 available=bool(k in self.drivers and (v.capability != "slice" or self.drivers[k].presets)),
                 busy=self.busy,
                 error=self.degraded,
@@ -276,50 +355,41 @@ class Plugins:
             for k, v in PROVIDERS.items()
         ]
 
-    def capabilities(self):
-        stats = compute.resources() if self.drivers else None
-        return [
-            dict(id=k, name=d.name, capability=d.capability, presets=getattr(d, "presets", []), busy=self.busy or self.blocked(d.capability), compute=stats,
-                 reslice=getattr(d, "reslice", False))
-            for k, d in self.drivers.items()
-            if self.preferences.get(k) and (d.capability != "slice" or d.presets)
-        ]
+    def capabilities(self, *, local=False):
+        drivers = self.drivers.copy()
+        if local and self.analyzing:
+            drivers.setdefault(filament_analysis.Analyzer.id, self.local_analyzer)
+        stats = self.resources() if drivers else None
+        result = []
+        for k, d in drivers.items():
+            if d.capability == "slice" and not d.presets:
+                continue
+            blocked = self.blocked(d.capability)
+            result.append(dict(id=k, name=d.name, capability=d.capability,
+                               presets=getattr(d, "presets", []), busy=self.busy or bool(blocked),
+                               blocked=blocked, compute=stats, reslice=getattr(d, "reslice", False),
+                               analysisVersion=str(slice_stats.VERSION) if d.capability == "filament-analysis" else None))
+        return result
 
     def choices(self, *, all_capabilities=False):
         local = self.room.identity
-        rows = [
-            dict(
-                node=local["nodeId"],
-                name=local.get("name", "本机"),
-                transport="local",
-                provider=d["id"],
-                engine=d["name"],
-                capability=d["capability"], compute=d.get("compute"),
-                reslice=d.get("reslice", False),
-                presets=d["presets"],
-                busy=d["busy"],
-            )
-            for d in self.capabilities() if all_capabilities or d["capability"] == "slice"
-        ]
-        for pk, link in self.room.links.items():
-            if not self.room.connected(pk):
-                continue
-            for d in self.room.capabilities.get(pk, []):
+        rows = []
+
+        def add(node, name, transport, capabilities):
+            for d in capabilities:
                 if not all_capabilities and d["capability"] != "slice":
                     continue
-                rows.append(
-                    dict(
-                        node=link["node"],
-                        name=link["name"],
-                        provider=d["id"],
-                        engine=d["name"],
-                        capability=d["capability"], compute=d.get("compute"),
-                        reslice=d.get("reslice", False),
-                        presets=d["presets"],
-                        busy=d["busy"],
-                        transport="lan" if self.room.visible[pk].direct else "tailscale",
-                    )
-                )
+                rows.append(dict(node=node, name=name, transport=transport, provider=d["id"],
+                                 engine=d["name"], capability=d["capability"], compute=d.get("compute"),
+                                 reslice=d.get("reslice", False), presets=d["presets"], busy=d["busy"],
+                                 blocked=d.get("blocked", ""), analysisVersion=d.get("analysisVersion")))
+
+        add(local["nodeId"], local.get("name", "本机"), "local", self.capabilities(local=True))
+        for pk, link in self.room.links.items():
+            if self.room.connected(pk):
+                name = (self.room.details.get(pk) or {}).get("name") or link["name"]
+                add(link["node"], name, "lan" if self.room.visible[pk].direct else "tailscale",
+                    self.room.capabilities.get(pk, []))
         return rows
 
     async def change(self, data):
@@ -360,6 +430,9 @@ class Plugins:
             self.drivers.pop(k, None)
             # Already completed, origin-scoped downloads expire normally.
             # Disabling the provider prevents any new work immediately.
+        self.scheduler.notify()
+        if self.analysis and not self.analyzing and self.analysis.task:
+            self.scheduler.cancel(self.analysis.task)
         return self.catalog()
 
     def owner(self, req):
@@ -396,6 +469,7 @@ class Plugins:
         return job
 
     async def execute(self, item, raw, driver):
+        start = time.monotonic()
         try:
             if driver.capability != "slice":
                 loop = asyncio.get_running_loop()
@@ -405,11 +479,20 @@ class Plugins:
                         item.phase, item.progress = phase, progress
 
                 def report(phase, progress):
+                    if item.interrupted:
+                        raise InterruptedError
                     if item.cancelled or not self.authorized(item):
                         raise bed_model.Invalid("计算任务已取消")
                     loop.call_soon_threadsafe(update, phase, progress)
 
-                content = await asyncio.to_thread(driver.run, raw, item.options, report)
+                future = asyncio.create_task(asyncio.to_thread(driver.run, raw, item.options, report))
+                while not future.done():
+                    await asyncio.wait([future], timeout=1)
+                    if not future.done() and (self.blocked(driver.capability) or time.monotonic() - start > TIME_LIMIT):
+                        item.interrupted = True
+                content = await future
+                if item.interrupted:
+                    raise InterruptedError
                 item.result = dict(size=len(content), sha256=hashlib.sha256(content).hexdigest())
                 item.data, item.phase, item.progress = content, "ready", 100
                 return
@@ -435,7 +518,10 @@ class Plugins:
                 ):
                     raise ValueError
             item.data, item.result, item.phase, item.progress = content, result, "ready", 100
-        except (bambu.Invalid, bed_model.Invalid) as exc:
+        except InterruptedError:
+            item.retryable = True
+            item.phase, item.message = "failed", "已让出资源，等待主机空闲"
+        except (bambu.Invalid, bed_model.Invalid, filament_analysis.Invalid) as exc:
             item.phase, item.message = "failed", str(exc)
         except TimeoutError:
             item.retryable = True
@@ -449,7 +535,11 @@ class Plugins:
         finally:
             if item.cancelled or not self.authorized(item):
                 item.data, item.result, item.phase = None, None, "cancelled"
+            item.seconds = time.monotonic() - start
             item.expires = time.monotonic() + TTL
+            self.scheduler.notify()
+            if item.phase == "ready" and not item.scheduled:
+                await self.scheduler.profile.complete()
             if item.cancelled:
                 self.prune()
             else:
@@ -464,6 +554,8 @@ class Plugins:
 
     async def submit(self, ident, req, options, raw=None, *, scheduled=False):
         driver = self.drivers.get(options["provider"])
+        if req is None and scheduled and options["provider"] == filament_analysis.Analyzer.id and self.analyzing:
+            driver = driver or self.local_analyzer
         if not driver or (driver.capability == "slice" and not any(
                 p["model"] == options["model"] and ("diameter" not in options
                 or p["diameter"] == options["diameter"]) for p in driver.presets)):
@@ -476,7 +568,7 @@ class Plugins:
             if driver.capability != "slice" and not scheduled:
                 raise HTTPException(400, "请通过计算调度提交")
             if raw is None:
-                raw = await new_jobs.read_upload(req, jobs.LIMIT if driver.capability == "slice" else 1024**2)
+                raw = await new_jobs.read_upload(req, jobs.LIMIT if driver.capability in ("slice", "filament-analysis") else 1024**2)
             owner = self.owner(req)
             digest = hashlib.sha256(raw).hexdigest()
             if ident in self.items:
@@ -494,11 +586,13 @@ class Plugins:
                         break
             if len(self.items) >= CAPACITY:
                 raise HTTPException(409, "暂存空间已满，请先取回已有切片，或等待十分钟")
+            if self.blocked(driver.capability):
+                raise HTTPException(409, "主机当前无法接收计算任务")
+            # Manually naming the worker cannot bypass its admission policy.
+            row = dict(capability=driver.capability, compute=self.resources(), busy=False, transport="local")
+            if reason := compute_policy.hard(row, driver.policy):
+                raise HTTPException(409, reason)
             if scheduled:
-                stats = compute.resources()
-                if self.blocked(driver.capability) or not stats or compute.score(dict(capability=driver.capability, compute=stats,
-                                                   busy=False, transport="local")) is None:
-                    raise HTTPException(409, "计算资源暂时不足")
                 self.scheduler.receipts.reserve("worker", ident)
             job = self.items[ident] = Job(ident, owner, digest, options, scheduled=scheduled)
             job.task = asyncio.create_task(self.execute(job, raw, driver))
@@ -509,6 +603,9 @@ class Plugins:
     def install(self, admin):
         import mesh
 
+        import compute_center
+
+        compute_center.install(self, admin)
         self.scheduler.install(admin)
 
         @admin.get("/manage/plugins")

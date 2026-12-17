@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import type { Organization } from "../src/fileFolders";
 import type { PrintFile } from "../src/fileLibrary";
@@ -817,7 +818,9 @@ test("cached previews remain visible offline, but only a verified original can c
       },
     }),
   );
-  await page.getByRole("button", { name: "存储管理", exact: true }).click();
+  const storage = page.getByRole("button", { name: "存储管理", exact: true });
+  await expect(storage).toHaveCSS("border-radius", "999px");
+  await storage.click();
   const modal = page.getByRole("dialog", { name: "存储管理" });
   await expect(modal).toContainText("12 MB / 2 GiB");
   await expect(
@@ -943,7 +946,11 @@ test("40 studio files show 3 at root, searchable folders, multi-select and rever
   await expect(dialog).toContainText("底座 • 定稿");
   await expect(dialog).toContainText(base.filename);
   await page.keyboard.press("Escape");
-  await expect(areas.getByRole("button")).toHaveText(["工作室文件", "回收站"]);
+  await expect(areas.getByRole("button")).toHaveText([
+    "工作室文件",
+    "数据集",
+    "回收站",
+  ]);
   await areas.getByText("工作室文件").click();
   await tiles.first().dragTo(folder);
   await expect(tiles).toHaveCount(2);
@@ -1386,4 +1393,81 @@ test("studio pins precede ordinary folders and files in both views", async ({
   await page.locator(".folder-open").first().click({ button: "right" });
   await page.getByRole("menuitem", { name: "取消置顶" }).click();
   await expect(page.locator(".pin-icon")).toHaveCount(1);
+});
+test("library upload imports files directly without a printer and reports each result", async ({
+  page,
+}) => {
+  const requests = await openFiles(page, {
+    items: [],
+    organization: { revision: 0, folders: [], placements: {} },
+  });
+  const names: string[] = [];
+  await page.route("**/manage/files/upload?folder=0", (r) => {
+    const name = decodeURIComponent(
+      r.request().headers()["x-labtender-filename"],
+    );
+    names.push(name);
+    return r.fulfill({
+      json: {
+        added: true,
+        attachment: name.endsWith(".txt"),
+        project: name.endsWith(".stl"),
+      },
+    });
+  });
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "上传文件" }).click();
+  await (
+    await chooser
+  ).setFiles(
+    ["把手.stl", "bad.txt", "工作室.3mf"].map((name) => ({
+      name,
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from("test"),
+    })),
+  );
+  await expect(
+    page.getByRole("status").filter({ hasText: "已保存切片" }),
+  ).toContainText("已保存未切片模型");
+  await expect(page.locator(".import-status")).toContainText("已保存文件");
+  expect(names).toEqual(["把手.stl", "bad.txt", "工作室.3mf"]);
+  expect(requests.filter((p) => p.startsWith("POST"))).toEqual([]);
+});
+
+test("STEP attachment preview and backup count", async ({ page }) => {
+  const body = readFileSync(
+    "node_modules/occt-import-js/test/testfiles/rounded-cube/rounded-cube.step",
+  );
+  await openFiles(page, {
+    items: [
+      {
+        sha256: "d".repeat(64),
+        size: body.length,
+        attachment: true,
+        cachedOriginal: true,
+        backup: { hosts: ["南宁 · ThinkPad"], pending: 0 },
+        uses: [
+          {
+            kind: "cached",
+            device: "attachment",
+            printer: "STEP",
+            filename: "D5.step",
+            at: 1760000000,
+            plate: 1,
+          },
+        ],
+      },
+    ],
+    organization: { revision: 0, folders: [], placements: {} },
+  });
+  await page.route("**/manage/files/library/**", (r) =>
+    r.fulfill({ body, contentType: "application/octet-stream" }),
+  );
+  await expect(page.locator(".file-grid .backup")).toContainText(
+    "异地副本 1 份",
+  );
+  await page.locator(".file-grid .file").dblclick();
+  await expect(page.getByText(/尺寸为/)).toBeVisible({ timeout: 12000 });
+  if (process.env.PHASE)
+    await page.screenshot({ path: "artifacts/local-qa/step/preview.png" });
 });

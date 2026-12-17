@@ -5,6 +5,7 @@ import {
   Layers3,
   RefreshCw,
   BrainCircuit,
+  ChartNoAxesCombined,
   ScanEye,
 } from "lucide-vue-next";
 import type { HostPlugin, SharedHost } from "./topology";
@@ -15,11 +16,13 @@ defineProps<{
 }>();
 const emit = defineEmits<{ changed: [] }>();
 const icon = (kind: string) =>
-  kind === "bed-train"
-    ? BrainCircuit
-    : kind === "bed-infer"
-      ? ScanEye
-      : Layers3;
+  kind === "filament-analysis"
+    ? ChartNoAxesCombined
+    : kind === "bed-train"
+      ? BrainCircuit
+      : kind === "bed-infer"
+        ? ScanEye
+        : Layers3;
 const busy = ref(false);
 const issue = ref("");
 async function change(id: string, action: string) {
@@ -75,15 +78,17 @@ async function change(id: string, action: string) {
             {{
               plugin.error
                 ? "配置无法读取"
-                : !plugin.installed
-                  ? "未启用"
-                  : !plugin.enabled
-                    ? "已停用"
-                    : !plugin.available
-                      ? "未找到切片软件"
-                      : plugin.busy
-                        ? "忙碌"
-                        : "可供工作室使用"
+                : plugin.localOnly
+                  ? "仅分析本机归档"
+                  : !plugin.installed
+                    ? "未启用"
+                    : !plugin.enabled
+                      ? "已停用"
+                      : !plugin.available
+                        ? "未找到切片软件"
+                        : plugin.busy
+                          ? "忙碌"
+                          : "可供工作室使用"
             }}
           </div>
         </div>
@@ -102,6 +107,9 @@ async function change(id: string, action: string) {
       <p v-else-if="plugin.capability === 'bed-infer'">
         接收工作室模型，在本机离线判断。请到数据集选择版本，开印仍需本人确认。
       </p>
+      <p v-else-if="plugin.capability === 'filament-analysis'">
+        启用后可接收配对主机的切片，分析耗材、冲刷、擦料塔和逐层用量。停用会暂停本机分析，移除配置可恢复仅处理本机归档。
+      </p>
       <p v-else-if="plugin.enabled && !plugin.available">
         请在这台电脑上安装 Bambu Studio 和官方预设，再点「重新检测」。
       </p>
@@ -109,9 +117,16 @@ async function change(id: string, action: string) {
         在本机用已安装的 Bambu Studio 处理 3MF 工程和 STL
         模型。配对主机可以提交切片，完成后由你核对结果。
       </p>
-      <div v-if="plugin.installed" class="row actions">
+      <div v-if="plugin.installed || plugin.localOnly" class="row actions">
         <button
-          v-if="plugin.enabled && plugin.capability === 'slice'"
+          v-if="plugin.localOnly"
+          :disabled="busy || plugin.busy"
+          @click="change(plugin.id, 'disable')"
+        >
+          停用本机分析
+        </button>
+        <button
+          v-else-if="plugin.enabled && plugin.capability === 'slice'"
           :disabled="busy || plugin.busy"
           @click="change(plugin.id, 'refresh')"
         >

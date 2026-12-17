@@ -96,6 +96,9 @@ def reconstruct(store, spec, path):
                 for row in opened:
                     row[5], row[8], row[14] = "UNKNOWN", row[7], 0
             db.executemany(f"INSERT INTO {table}({cols}) VALUES ({values})", records[table])
+        if "supply" in docs:
+            import supply_backup
+            supply_backup.restore(db, json.loads(store.read(spec, docs["supply"])), records)
         if "organization" in docs:
             extras = json.loads(store.read(spec, docs["organization"]))
             db.executemany("INSERT INTO file_info VALUES (?,?,?)", extras["files"])

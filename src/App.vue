@@ -14,7 +14,6 @@ import {
   LoaderCircle,
   LayoutGrid,
   FolderOpen,
-  Database,
   Radio,
   WifiOff,
   ListChecks,
@@ -26,6 +25,7 @@ import { formatReading, kindIcon } from "./templates";
 import PendingPhotos from "./PendingPhotos.vue";
 import FoldGroup from "./FoldGroup.vue";
 import Materials from "./Materials.vue";
+import FileTabs from "./FileTabs.vue";
 import Files from "./Files.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import NodePanel from "./NodePanel.vue";
@@ -59,7 +59,7 @@ import {
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import "./style.css";
 import "./sidebar.css";
-import {observeAlerts} from "./browserAlerts";
+import { observeAlerts } from "./browserAlerts";
 import type { SharedNode } from "./mesh";
 type Snapshot = {
   sharedNodes?: SharedNode[];
@@ -191,6 +191,7 @@ function showDataset(key?: string) {
   requestedPhoto.value = key;
   show("dataset");
 }
+const initialTrash = ref(false);
 const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
@@ -219,13 +220,15 @@ function closeNav() {
 function back() {
   show(current.value && category.value ? category.value.path : "");
 }
-function show(id = "") {
+function show(id = "", trash = false) {
+  initialTrash.value = trash;
   closeNav();
   location.hash = id ? id.split("/").map(encodeURIComponent).join("/") : "";
   selected.value = id;
   window.scrollTo(0, 0);
 }
 function restore() {
+  initialTrash.value = false;
   closeNav();
   try {
     selected.value = decodeURIComponent(location.hash.slice(1));
@@ -415,12 +418,7 @@ function hint(p: Device) {
   <div class="shell" :class="{ dark }">
     <aside id="navigation" ref="sidebar" :popover="mobile ? 'auto' : undefined">
       <div class="brand">
-        <img
-          :src="brand.logo || '/mark.svg'"
-          width="32"
-          height="32"
-          alt=""
-        />
+        <img :src="brand.logo || '/mark.svg'" width="32" height="32" alt="" />
         <div class="brand-label">
           <span :title="brand.name">{{ brand.name }}</span>
           <div v-if="data?.hostName" class="brand-host" :title="data.hostName">
@@ -458,20 +456,11 @@ function hint(p: Device) {
         </button>
         <button
           class="navlink"
-          :class="{ chosen: files }"
-          :aria-current="files ? 'page' : undefined"
+          :class="{ chosen: files || dataset }"
+          :aria-current="files || dataset ? 'page' : undefined"
           @click="show('files')"
         >
           <FolderOpen />文件
-        </button>
-        <button
-          v-if="manage && !data?.demo"
-          class="navlink"
-          :class="{ chosen: dataset }"
-          :aria-current="dataset ? 'page' : undefined"
-          @click="showDataset()"
-        >
-          <Database />数据集
         </button>
       </nav>
       <div v-if="data && groups.length" class="device-heading">
@@ -541,10 +530,15 @@ function hint(p: Device) {
               >
                 <b class="entry-name"
                   ><span :title="p.name">
-                    <span class="entry-device">{{ p.nativeName ?? p.name }}</span>
-                    <span v-if="p.meshHost" class="entry-host" :title="p.meshHost">{{
-                      p.meshHost
+                    <span class="entry-device">{{
+                      p.nativeName ?? p.name
                     }}</span>
+                    <span
+                      v-if="p.meshHost"
+                      class="entry-host"
+                      :title="p.meshHost"
+                      >{{ p.meshHost }}</span
+                    >
                   </span>
                   <span
                     v-if="p.online && !failure && p.readings?.wifiDbm != null"
@@ -600,6 +594,7 @@ function hint(p: Device) {
       :demo="data.demo"
       :manage="manage === true && current.meshOnline !== false"
       :eta="eta(current)"
+      :now="data.timestamp"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
       @back="back"
       @connect="connectDevice"
@@ -640,15 +635,26 @@ function hint(p: Device) {
           :offline="failure"
         />
         <template v-else-if="dataset">
-          <StudioPhotos
-            v-if="manage && !data?.demo"
-            :key="photoFolders ? 'folders' : 'studio'"
-            :mode="photoFolders ? 'files' : 'studio'"
-            :initial="photoFolders ? undefined : requestedPhoto"
-            @folders="photoFolders = true"
-            @dataset="showDataset"
-            :connections="catalogKey"
-          />
+          <template v-if="manage && !data?.demo">
+            <div class="row title"><h1>文件</h1></div>
+            <FileTabs
+              pane="dataset"
+              @select="
+                (id) =>
+                  id === 'dataset'
+                    ? showDataset()
+                    : show('files', id === 'trash')
+              "
+            />
+            <StudioPhotos
+              :key="photoFolders ? 'folders' : 'studio'"
+              :mode="photoFolders ? 'files' : 'studio'"
+              :initial="photoFolders ? undefined : requestedPhoto"
+              @folders="photoFolders = true"
+              @dataset="showDataset"
+              :connections="catalogKey"
+            />
+          </template>
           <section v-else>
             {{
               manage === null
@@ -659,6 +665,8 @@ function hint(p: Device) {
         </template>
         <Files
           v-else-if="files"
+          :initial-trash="initialTrash"
+          @dataset="showDataset()"
           :manage="manage === true && !!data && !data.demo"
           :devices="data?.devices ?? []"
           :connections="catalogKey"
@@ -747,7 +755,11 @@ function hint(p: Device) {
               @task="task = $event"
             />
             <template v-if="overview">
-              <StudioReport :devices="data.devices" :now="data.timestamp" />
+              <StudioReport
+                :manage="manage === true && !data.demo"
+                :devices="data.devices"
+                :now="data.timestamp"
+              />
               <FoldGroup
                 v-for="section in overviewSections"
                 :key="section.id"

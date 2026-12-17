@@ -223,7 +223,7 @@ test("one collection, paired source edits, corrections and quick labels never sk
 test("trash, selection warnings, restore, and exclude are consistent between files and dataset", async ({
   page,
 }) => {
-  const { shots, viewer, sources, nav, openPhotos } = await board(page);
+  const { shots, viewer, sources, areas, openPhotos } = await board(page);
   const original = structuredClone(sources[0].items[2]);
   const notices: string[] = [];
   page.on("dialog", async (d) => {
@@ -251,14 +251,14 @@ test("trash, selection warnings, restore, and exclude are consistent between fil
   await page.getByRole("button", { name: "移入回收站", exact: true }).click();
   await expect(page.locator(".dirs button")).toHaveCount(1);
   expect(notices[0]).toMatch(/将 3 张照片.*其中 1 张已有标注.*30 天/);
-  await nav.getByText("数据集").click();
+  await areas.getByText("数据集").click();
   await expect(shots).toHaveCount(1);
   await openPhotos(true);
   await expect(shots).toHaveCount(3);
   await page.getByText("选择本页").click();
   await page.locator(".bulk").getByText("恢复").click();
   await expect(shots).toHaveCount(0);
-  await nav.getByText("数据集").click();
+  await areas.getByText("数据集").click();
   await expect(shots).toHaveCount(4);
   expect(sources[0].items[2].task).toEqual(original.task);
   expect(sources[0].items[2].history).toEqual(original.history);
@@ -525,4 +525,15 @@ test("empty and error states still leave photos available on a narrow screen", a
   await page.getByRole("button", { name: "刷新模型状态" }).click();
   await expect(panel.getByRole("alert")).toBeVisible();
   await expect(shots).toHaveCount(4);
+});
+test("dataset is a files tab, including direct links", async ({ page }) => {
+  const { nav, areas, shots } = await board(page);
+  await expect(nav.getByText("数据集")).toHaveCount(0);
+  await expect(nav.locator('[aria-current="page"]')).toHaveText("文件");
+  await areas.getByText("回收站").click();
+  await expect(areas.locator('[aria-current="page"]')).toHaveText("回收站");
+  await areas.getByText("工作室文件").click();
+  await areas.getByText("数据集").click();
+  await expect(shots).toHaveCount(4);
+  await expect(areas.locator('[aria-current="page"]')).toHaveText("数据集");
 });

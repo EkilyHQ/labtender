@@ -122,6 +122,12 @@ test("path geometry survives reload and is scoped by plate, digest and parser", 
   let paths = 0,
     workers = 0;
   const meta = { plate: 1, pathVersion: 1, sha256: "a".repeat(64) };
+  await page.route("**/job/sample/timeline", async (r) => {
+    const response = await r.fetch();
+    const body = await response.json();
+    Object.assign(body.preview, meta);
+    await r.fulfill({ response, json: body });
+  });
   await page.route("**/job/sample", async (route) => {
     const response = await route.fetch();
     await route.fulfill({
@@ -195,6 +201,22 @@ test("dense plate survives the old 600k segment ceiling and reload", async ({
   });
   const block = "G1 X10 Y10 E1\nG1 X20 Y20 E1\n".repeat(10001);
   const body = ("L\nZ0.2\n" + block).repeat(31);
+  await page.route("**/job/sample/timeline", async (r) => {
+    const response = await r.fetch();
+    const body = await response.json();
+    Object.assign(body.preview, {
+      plate: 1,
+      pathVersion: 1,
+      sha256: "d".repeat(64),
+    });
+    await r.fulfill({ response, json: body });
+  });
+  // The card can start parsing before the viewer mounts. Hold the cold
+  // response until its progress UI is visible.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   let requests = 0;
   await page.route("**/job/sample", async (r) => {
     const resp = await r.fetch();
@@ -208,7 +230,8 @@ test("dense plate survives the old 600k segment ceiling and reload", async ({
       },
     });
   });
-  await page.route("**/job/sample/paths", (r) => {
+  await page.route("**/job/sample/paths", async (r) => {
+    await gate;
     requests++;
     return r.fulfill({ body });
   });
@@ -216,6 +239,13 @@ test("dense plate survives the old 600k segment ceiling and reload", async ({
   for (let n = 0; n < 2; n++) {
     if (n) await page.reload();
     await page.locator("button.task-line").click();
+    if (!n) {
+      try {
+        await expect(page.locator(".job progress")).toBeVisible();
+      } finally {
+        release();
+      }
+    }
     const slider = page.getByLabel("预览层");
     await expect(slider).toHaveValue("31", { timeout: 12000 });
     await expect(page.locator(".job progress")).toHaveCount(0);
@@ -346,7 +376,7 @@ test("printed coordinates, orbit and multi-color layers share one plate", async 
   await page.mouse.move(box.x + 120, box.y + 40);
   await page.mouse.up();
   await expect(model).toHaveAttribute("data-view", "orbit");
-  const rail = page.locator(".color-track");
+  const rail = page.locator(".layers .color-track");
   expect(
     await rail.evaluate(async (el) => {
       const img = new Image();
@@ -419,4 +449,91 @@ test("loading a path has no guessed percentage and failure clears progress", asy
   }
   await expect(page.locator(".job .loading")).toContainText("无法生成三维预览");
   await expect(bar).toHaveCount(0);
+});
+
+test("live rail matches preview colors and retains a past pause at layer 5 of 13", async ({
+  page,
+}) => {
+  const data = await (await page.request.get("/api/v1/overview")).json();
+  Object.assign(
+    data.devices.find((x: any) => x.id === "a1"),
+    { minutes: 81, layer: 5, layers: 13, progress: 41, nextPause: null },
+  );
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "EventSource", { value: class {} });
+  });
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  const filaments = ["000000", "FFFFFF", "91928E", "9B452C"].map(
+    (color, i) => ({
+      id: i + 1,
+      color,
+      type: "PLA Basic",
+      slot: i,
+      colorName: ["黑色", "白色", "灰色", "棕色"][i],
+    }),
+  );
+  const preview = {
+    paths: true,
+    plate: 1,
+    pathVersion: 1,
+    sha256: "f".repeat(64),
+    pauseLayers: [5],
+    filaments: filaments.map((f) => ({ ...f, grams: 1, color: "#" + f.color })),
+  };
+  await page.route("**/job/sample/timeline", (r) =>
+    r.fulfill({
+      json: {
+        start: data.timestamp - 3000,
+        filaments,
+        preview,
+        bands: [
+          [0, 1],
+          [0.76, 3],
+          [0.8, 2],
+          [0.84, 3],
+        ],
+      },
+    }),
+  );
+  await page.route("**/job/sample", (r) =>
+    r.fulfill({ json: { ...preview, filename: "test.3mf" } }),
+  );
+  let reads = 0;
+  await page.route("**/job/sample/paths", (r) => {
+    reads++;
+    return r.fulfill({
+      body:
+        "M83\n" +
+        Array.from(
+          { length: 13 },
+          (_, i) =>
+            "L\nZ" +
+            (i + 1) * 0.2 +
+            "\n" +
+            (i < 7 ? [3] : i < 9 ? [0, 3] : i < 11 ? [0] : [1, 2])
+              .map((n) => "F" + n + "\nG1 X20 Y20\nG1 X90 Y20 E1\n")
+              .join(""),
+        ).join(""),
+    });
+  });
+  await page.goto("/#a1");
+  const area = page.locator(".task-line");
+  const rail = area.locator(".color-track");
+  await expect(rail).toHaveCSS("background-image", /data:image/);
+  await expect(area.locator(".pause-mark")).toHaveText("5");
+  await page.locator("button.task-line").click();
+  await expect(page.getByLabel("预览层")).toHaveValue("13");
+  expect(
+    await rail.evaluate((e) => getComputedStyle(e).backgroundImage),
+  ).toEqual(
+    await page
+      .locator(".job .color-track")
+      .evaluate((e) => getComputedStyle(e).backgroundImage),
+  );
+  expect(reads).toBe(1);
+  const thumb = await area.locator(".live-thumb").boundingBox();
+  const mark = await area.locator(".pause-mark").boundingBox();
+  expect(
+    Math.abs(thumb!.x + thumb!.width / 2 - mark!.x - mark!.width / 2),
+  ).toBeLessThan(1);
 });

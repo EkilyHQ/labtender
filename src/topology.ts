@@ -116,6 +116,7 @@ export type HostPlugin = {
   version: string;
   capability: string;
   installed: boolean;
+  localOnly?: boolean;
   enabled: boolean;
   available: boolean;
   busy: boolean;

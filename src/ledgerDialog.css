@@ -1,0 +1,96 @@
+dialog {
+  width: min(560px, calc(100vw - 24px));
+  padding: 0;
+  max-width: none;
+  max-height: none;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--panel-radius);
+  box-shadow: 0 16px 60px #081b4233;
+  overflow: hidden;
+  font-size: 14px;
+}
+.frame small {
+  background: transparent;
+  font-weight: 400;
+  padding: 0;
+}
+dialog::backdrop {
+  background: #09142a66;
+  backdrop-filter: blur(4px);
+}
+.frame {
+  --pad: clamp(14px, 4vw, 22px);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 28px);
+  overflow-wrap: anywhere;
+}
+.body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--pad);
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  padding: 12px var(--pad);
+}
+h2 {
+  font-size: 18px;
+  margin: 0;
+}
+p {
+  font-size: 13px;
+  color: var(--sub);
+  margin: 10px 0;
+}
+.body > p:first-child {
+  margin-top: 0;
+}
+select,
+input:not([type="file"]) {
+  width: 100%;
+  max-width: 100%;
+  font-size: 14px;
+  padding: 9px;
+  border-radius: 9px;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--field-line);
+}
+label {
+  display: block;
+  font-weight: 550;
+}
+label select,
+label input {
+  display: block;
+  margin-top: 6px;
+  font-weight: 400;
+}
+.body > label {
+  margin-top: 12px;
+}
+.primary {
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--button);
+  color: var(--button-ink);
+  font-weight: 600;
+}
+.success {
+  color: var(--positive);
+}
+[role="alert"] {
+  color: var(--alert);
+}
+@media (max-width: 640px) {
+  select,
+  input:not([type="file"]) {
+    font-size: 16px;
+  }
+}

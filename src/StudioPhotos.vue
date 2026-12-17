@@ -370,7 +370,7 @@ defineExpose({ refresh });
 <template>
   <section class="photos">
     <div v-if="studio" class="row title">
-      <h1>数据集</h1>
+      <h2>清床照片</h2>
       <button class="push" :disabled="!!phase" @click="emit('folders')">
         按设备浏览</button
       ><button

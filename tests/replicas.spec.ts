@@ -249,7 +249,7 @@ test("local download source uses an opaque choice, retains the last selection on
   const sheet = await open(page, sample, true);
   await expect(sheet.locator(".replicas")).toContainText("本机副本占用");
   await expect(sheet.locator(".replicas")).toContainText("2 GiB");
-  const select = sheet.getByLabel("安装包下载源");
+  const select = sheet.getByLabel("下载源");
   await expect(select).toHaveValue("github");
   await select.selectOption("ghfast");
   await expect(select).toHaveValue("ghfast");

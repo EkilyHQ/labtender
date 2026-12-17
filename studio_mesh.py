@@ -96,10 +96,11 @@ type remaining active cachedRemaining nozzle colorName materialName speed mode p
 phase filePreparation changeStep wifiDbm fanLevels part hotend aux chamber nozzles index
 material diameter heatingEnabled feeding rfid amsEnvironment temperature humidity lights
 chamber_light work_light promptSound printerRecording timelapse resolution firmwareUpdate
-healthAlerts tool0 tool1 bed
+layer minutes healthAlerts tool0 tool1 bed
 """.split()
 )
 COLLECTIONS = (
+    "nextPause",
     "errors",
     "panels",
     "photoJobs",

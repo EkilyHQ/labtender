@@ -44,6 +44,9 @@ def main(on_server=None):
         private=port,
     )
     updates.install(admin)
+    admin.state.compute_paused = lambda: (
+        updates.switching or not healthy() or bool(getattr(getattr(mcp, "uploads", None), "pending", None))
+    )
     if not demo:
         admin.state.replication = replication.Replication(room, home, history, updates, config)
         room.replication.install(admin)

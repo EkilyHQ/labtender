@@ -42,13 +42,14 @@ TUNNEL = "labtender.mesh"
 CALLER = "labtender.peer"
 BACKUP = "/manage/replica/manifest"
 STUDIO = "/manage/replica/studio"
+SUPPLY = "/manage/replica/supply"
 PURGED = "/manage/replica/deletions"
 DATASET = "/manage/dataset/shared"
 BLOCK = re.compile(r"/manage/replica/[a-f0-9]{64}/[0-9]{1,8}")
 
 
 def replica_path(path):
-    return path in (BACKUP, STUDIO, PURGED) or BLOCK.fullmatch(path) is not None
+    return path in (BACKUP, STUDIO, SUPPLY, PURGED) or BLOCK.fullmatch(path) is not None
 
 
 MAX_PEERS = 12
@@ -58,7 +59,7 @@ NODE = re.compile("[a-f0-9]{32}")
 KEY = re.compile("[a-f0-9]{64}")
 READ = re.compile(
     r"/api/v1/(?:overview|files|materials|print-timeline|print-history(?:/[0-9]+(?:/archive(?:/(?:info|cover|top|paths|download))?)?)?"
-    r"|devices/[a-zA-Z0-9_-]+/(?:live|(?:job/[0-9a-f]{24}|queue/[0-9]+)(?:/(?:info|cover|top|paths))?))"
+    r"|devices/[a-zA-Z0-9_-]+/(?:live|job/[0-9a-f]{24}/timeline|(?:job/[0-9a-f]{24}|queue/[0-9]+)(?:/(?:info|cover|top|paths))?))"
 )
 FILE_DOWNLOAD = re.compile(r"/manage/files/(?:job/[a-zA-Z0-9_-]+/[a-f0-9]{24}|queue/[a-zA-Z0-9_-]+/[0-9]+|staged/[a-f0-9]{64})/download")
 WRITE = re.compile(
@@ -102,16 +103,26 @@ def device_operation(method, path):
 
 
 def is_upload(path):
-    return path in (UPLOAD, AGENT + UPLOAD) or bool(host_plugins.JOB.fullmatch(path) or compute.WORK_ID.fullmatch(path))
+    return path in (UPLOAD, AGENT + UPLOAD, "/manage/history-links/upload") or bool(host_plugins.JOB.fullmatch(path) or compute.WORK_ID.fullmatch(path))
 
 
 def permitted(method, path):
     if path.startswith(AGENT):
         return agent_operation(method, path[len(AGENT):])
+    # Only direct paired administrators can review or attach an archive.
+    # No MCP, generic file writes, printer actions or multi-hop relay.
+    if method in ("GET", "POST") and re.fullmatch(r"/manage/history-links/[1-9][0-9]{0,18}/feeds", path):
+        return True
+    if method == "GET" and path in ("/manage/history-links", "/manage/history-links/costs"):
+        return True
+    if method == "POST" and path in ("/manage/history-links/inspect",
+                                     "/manage/history-links/upload",
+                                     "/manage/history-links/confirm"):
+        return True
     if host_plugins.permitted(method, path) or compute.permitted(method, path):
         return True
     if method == "GET":
-        return bool(path in (REPORT, "/manage/material-prices", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
+        return bool(path in (REPORT, "/manage/material-prices", "/manage/roll-weights", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
                     or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES or replica_path(path))
     return bool(method == "POST" and (WRITE.fullmatch(path) or path in (LOCAL_STAGE, START_LOCK, DATASET)))
 
@@ -267,7 +278,7 @@ class Mesh:
         self.offset = 0
         self.wake = asyncio.Event()
         self.pending = asyncio.Semaphore(6)
-        self.prices = None
+        self.prices = self.weights = None
         self.branding = None
         self.studio = studio.Directory(self)
         self.surge_until = 0
@@ -433,6 +444,9 @@ class Mesh:
     def forget(self, pk):
         self.studio.learned.pop(pk, None)
         self.capabilities.pop(pk, None)
+        if self.plugins:
+            self.plugins.center_peers.discard(pk)
+            self.plugins.scheduler.notify()
         self.found.pop(pk, None)
         self.snapshots.pop(pk, None)
         self.details.pop(pk, None)
@@ -685,6 +699,8 @@ class Mesh:
         self.key, self.state = key, new
         if self.plugins:
             self.plugins.prune()
+            self.plugins.center_peers.intersection_update(self.links)
+            self.plugins.scheduler.notify()
         if not self.lan_enabled:
             self.clear_direct()
         if not key:
@@ -920,10 +936,14 @@ class Mesh:
         if (CALLER in scope and scope.get("query_string") == studio.QUERY.encode()
                 and scope.get(TUNNEL, lambda: False)()):
             result = {"studio": self.studio.advertise(scope[CALLER])}
+            if self.plugins:
+                result["computeCenter"] = 1
             if self.branding:
                 result["brandVersion"] = self.branding.version()
             if self.prices:
                 result["priceVersion"] = self.prices.version
+            if self.weights:
+                result["weightVersion"] = self.weights.version
             return result
         return {}
 
@@ -984,14 +1004,26 @@ class Mesh:
                     self.studio.receive(pk, payload["studio"])
                 else:
                     self.studio.learned.pop(pk, None)
+                previous = self.capabilities.get(pk, [])
                 if "capabilities" in payload:
                     self.capabilities[pk] = host_plugins.public_capabilities(payload["capabilities"])
                 else:
                     self.capabilities.pop(pk, None)
+                if self.plugins:
+                    if payload.get("computeCenter") == 1:
+                        self.plugins.center_peers.add(pk)
+                    else:
+                        self.plugins.center_peers.discard(pk)
+                    def availability(rows):
+                        return [(row["id"], row["busy"]) for row in rows]
+                    if availability(previous) != availability(self.capabilities.get(pk, [])):
+                        self.plugins.scheduler.notify()
                 if self.branding:
                     await self.branding.receive(self, pk, payload.get("brandVersion"))
                 if self.prices:
                     await self.prices.receive(self, pk, payload.get("priceVersion"))
+                if self.weights:
+                    await self.weights.receive(self, pk, payload.get("weightVersion"))
                 return True
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError):
             if peer.direct and self.visible.get(pk) == peer:
@@ -1079,7 +1111,7 @@ class Mesh:
     async def forward(self, node, path, req):
         if path.startswith(AGENT) and not req.scope.get("labtender.mcp"):
             raise HTTPException(403)
-        if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
+        if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
                 or (path == OVERVIEW and req.scope["query_string"])
                 or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)

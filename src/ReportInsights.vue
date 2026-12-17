@@ -254,6 +254,46 @@ const stamp = (s: number) => new Date(s * 1000).toLocaleDateString("zh-CN");
       {{ weight(total) }}。按工作室耗材库当前卷价估算，缺价或无法确认卷 ID
       的用量不计价。
     </p>
+    <template v-if="x.supply">
+      <p v-if="x.supply.costLow != null && x.supply.costHigh != null">
+        换卷位置有误差，已计价部分约 ¥{{ x.supply.costLow.toFixed(2) }} – ¥{{
+          x.supply.costHigh.toFixed(2)
+        }}。
+      </p>
+      <h3>供料追踪 <small>重量均为切片估算</small></h3>
+      <div v-if="x.supply.tracked" class="notes">
+        <span
+          >已核实材料和颜色<b>{{ weight(x.supply.resolved) }}</b></span
+        >
+        <span
+          >已识别具体卷<b>{{ weight(x.supply.tagged) }}</b></span
+        >
+      </div>
+      <p v-if="x.supply.tracked">
+        追踪 {{ x.supply.tracked }} 盘，已知总重
+        {{ weight(x.supply.grams) }}。{{ x.supply.splits }} 盘按换卷位置分摊，{{
+          x.supply.unsplit
+        }}
+        盘有未能分摊的用量。
+        <template v-if="x.supply.partial"
+          >其中
+          {{
+            x.supply.partial
+          }}
+          盘记录中断或中途接入，未分配到具体卷。</template
+        >
+      </p>
+      <p v-if="x.supply.legacy">
+        历史
+        {{
+          x.supply.legacy
+        }}
+        盘按切片登记，沿用原有卷关联，可能包含人工推断。<template
+          v-if="x.supply.inferred"
+          >已标记 {{ x.supply.inferred }} 条推断关联。</template
+        >计价覆盖 {{ weight(x.supply.legacyPriced) }}。
+      </p>
+    </template>
   </div>
 </template>
 <style scoped>

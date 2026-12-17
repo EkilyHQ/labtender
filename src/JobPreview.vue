@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import SliceRail from "./SliceRail.vue";
+
 import {
   ref,
   shallowRef,
+  inject,
   watch,
   onMounted,
   onBeforeUnmount,
@@ -20,7 +23,13 @@ import {
   Expand,
   Minimize,
 } from "lucide-vue-next";
-import { cachedPlot, plotKey, savePlot, type Plot } from "./toolpathCache";
+import type { Plot } from "./toolpathCache";
+import {
+  activeReader,
+  createReader,
+  sliceColors,
+  pauseMarks,
+} from "./slicePlot";
 import {
   initialView,
   extrusionRenderer,
@@ -64,11 +73,7 @@ const error = ref(""),
   total = ref(0),
   single = ref(false),
   large = ref(false);
-const pauses = computed(() =>
-  (info.value?.pauseLayers ?? []).filter(
-    (n) => Number.isInteger(n) && n >= 1 && n <= total.value,
-  ),
-);
+const pauses = computed(() => pauseMarks(info.value?.pauseLayers, total.value));
 const canvas = ref<HTMLCanvasElement>(),
   bed = ref<HTMLCanvasElement>(),
   box = ref<HTMLDivElement>();
@@ -104,8 +109,7 @@ const top = computed(
 const materials = computed(() =>
   Array.from(new Set(info.value?.filaments?.map((x) => x.type))).join(" / "),
 );
-let frame = 0,
-  worker: Worker | undefined;
+let frame = 0;
 let plot: Plot | undefined;
 const segment = ref(0);
 const segmentCount = computed(() => {
@@ -173,8 +177,17 @@ const tints = computed(() =>
 const controller = new AbortController();
 const signal = controller.signal;
 let reading = false;
-const step = ref("");
-const percent = ref<number>();
+const shared = inject(activeReader, undefined);
+const reader = createReader();
+const live =
+  shared &&
+  !props.archived &&
+  !props.queued &&
+  typeof props.base === "string" &&
+  props.base.includes("/job/")
+    ? shared
+    : undefined;
+const { step, percent } = live ?? reader;
 const rendered = ref(false);
 const loadingLabel = computed(() =>
   info.value ? step.value : props.archived ? "正在读取归档…" : "正在加载切片…",
@@ -218,88 +231,46 @@ async function readPlot() {
   previewFailure.value = "";
   reading = true;
   percent.value = undefined;
-  step.value = "正在检查浏览器缓存…";
-  function show(data: Plot) {
+  const base = props.base,
+    meta = info.value!;
+  try {
+    const data =
+      live && typeof base === "string"
+        ? await live.load(base, meta)
+        : await reader.read(
+            meta,
+            async () =>
+              typeof base === "string"
+                ? fetch(base + "/paths", { signal })
+                : "motion" in base
+                  ? new Response(base.motion)
+                  : uploadPaths(base, signal),
+            signal,
+            typeof base === "string",
+          );
+    if (signal.aborted) return;
     step.value = "正在绘制 3D 预览…";
     percent.value = undefined;
     plot = data;
     renderer = extrusionRenderer(data);
-    const colors = new Map<number, string>();
-    for (const item of used.value) {
-      if (item.color && /^#[0-9a-f]{6}/i.test(item.color)) {
-        const color = item.color.slice(0, 7);
-        if (item.id) colors.set(item.id - 1, color);
-        if (used.value.length === 1) colors.set(-1, color);
-      }
-    }
-    for (const f of info.value?.slice?.filaments ?? []) {
-      if (!colors.has(f.id - 1) && f.color && /^[0-9a-f]{6}$/i.test(f.color))
-        colors.set(f.id - 1, "#" + f.color);
-    }
+    const colors = sliceColors(meta);
     passes = colorRuns(data, colors);
     track.value = layerTrack(data, colors);
     total.value = data.layers.length - 1;
     current.value = total.value;
-    reading = false;
-    worker?.terminate();
     schedule();
-  }
-  function failed() {
-    worker?.terminate();
+  } catch (e) {
+    if (!signal.aborted)
+      previewFailure.value =
+        e instanceof Error && e.message === "too-large"
+          ? tooLargeMessage
+          : e instanceof Error &&
+              e.message === "409" &&
+              typeof base !== "string"
+            ? "暂存切片不可用，请重新选择文件"
+            : "无法生成三维预览";
+  } finally {
     reading = false;
-    if (!signal.aborted) previewFailure.value = "无法生成三维预览";
-  }
-  try {
-    const key = info.value && plotKey(info.value);
-    if (key) {
-      const hit = await cachedPlot(key);
-      if (signal.aborted) return;
-      if (hit) return show(hit);
-    }
-    step.value = "正在从看板读取打印路径…";
-    const response =
-      typeof props.base === "string"
-        ? await fetch(props.base + "/paths", { signal })
-        : "motion" in props.base
-          ? new Response(props.base.motion)
-          : await uploadPaths(props.base, signal);
-    if (response.status === 409 && typeof props.base !== "string") {
-      failed();
-      previewFailure.value = "暂存切片不可用，请重新选择文件";
-      return;
-    }
-    if (!response.ok) throw Error();
-    step.value = "正在下载打印路径…";
-    const source = await response.text();
-    if (signal.aborted) return;
-    step.value = "浏览器正在解析打印路径…";
-    percent.value = 0;
-    worker = new Worker(new URL("./toolpath.worker.ts", import.meta.url), {
-      type: "module",
-    });
-    worker.onmessage = ({ data }) => {
-      if (signal.aborted) return;
-      if (typeof data?.percent === "number") {
-        percent.value = data.percent;
-        return;
-      }
-      if (data === "too-large") {
-        failed();
-        if (!signal.aborted) previewFailure.value = tooLargeMessage;
-        return;
-      }
-      if (!data) {
-        failed();
-        return;
-      }
-      // Reuse an already cached archive but don't persist unconfirmed uploads.
-      if (key && typeof props.base === "string") void savePlot(key, data);
-      show(data);
-    };
-    worker.onerror = failed;
-    worker.postMessage(source);
-  } catch {
-    failed();
   }
 }
 function schedule() {
@@ -415,7 +386,7 @@ onBeforeUnmount(() => {
   renderer?.dispose();
   controller.abort();
   observer.disconnect();
-  worker?.terminate();
+
   cancelAnimationFrame(frame);
   window.removeEventListener("keydown", escape, true);
 });
@@ -533,33 +504,12 @@ onBeforeUnmount(() => {
           }}</span>
           / {{ total }} 层</span
         >
-        <div class="layer-slider">
-          <span
-            class="color-track"
-            :style="{ backgroundImage: track?.image }"
-            aria-hidden="true"
-          ></span>
-          <div v-if="pauses.length" class="pause-rail">
-            <button
-              v-for="n in pauses"
-              :key="n"
-              type="button"
-              class="pause-mark"
-              :style="{
-                left: total === 1 ? '50%' : ((n - 1) / (total - 1)) * 100 + '%',
-              }"
-              :title="'第 ' + n + ' 层暂停 · 点击预览'"
-              :aria-label="'预览第 ' + n + ' 层暂停点'"
-              :aria-pressed="current === n"
-              @click="current = n"
-            >
-              <Pause
-                :size="11"
-                fill="currentColor"
-                aria-hidden="true"
-              /><span>{{ n }}</span>
-            </button>
-          </div>
+        <SliceRail
+          :image="track?.image"
+          :marks="pauses"
+          :selected="current"
+          @select="current = $event"
+        >
           <div v-if="dragging" class="tip-rail" aria-hidden="true">
             <span
               class="layer-tip"
@@ -587,7 +537,7 @@ onBeforeUnmount(() => {
             @pointerdown="dragging = true"
             @blur="hideTip"
           />
-        </div>
+        </SliceRail>
         <button v-if="layer && layer <= total" @click="current = layer">
           {{ archived ? "最后层" : "当前层" }}
         </button>
@@ -804,6 +754,14 @@ canvas:active {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+.layers:has(.pause-rail) {
+  padding-bottom: 32px;
+}
+@container (max-width:435px) {
+  .layers:has(.pause-rail) {
+    padding-bottom: 30px;
+  }
+}
 .layers {
   border-bottom: 1px solid var(--line);
 }
@@ -889,68 +847,6 @@ canvas:active {
   display: inline-block;
   text-align: right;
 }
-.layer-slider {
-  min-width: 78px;
-  flex: 1;
-  position: relative;
-}
-.layers:has(.pause-rail) {
-  padding-bottom: 32px;
-}
-.pause-rail {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  top: 100%;
-  height: 24px;
-}
-.layers .pause-mark {
-  position: absolute;
-  bottom: 0;
-  /* Keep centering independent of the shared button press transform. */
-  translate: -50% 0;
-  height: 21px;
-  width: max-content;
-  white-space: nowrap;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 0 5px;
-  background: var(--amber);
-  color: var(--alert);
-  font-size: 11px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-.pause-mark::after {
-  content: "";
-  position: absolute;
-  bottom: 100%;
-  left: 50%;
-  transform: translateX(-50%);
-  border: 4px solid transparent;
-
-  border-bottom-color: var(--amber);
-}
-.layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"]) {
-  background: #ffbf52;
-  color: #472800;
-  z-index: 1;
-}
-.layers .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"])::after {
-  border-bottom-color: #ffbf52;
-}
-.layers .pause-mark:is(:hover, :focus-visible) {
-  z-index: 2;
-}
-@container (max-width:435px) {
-  .layers:has(.pause-rail) {
-    padding-bottom: 30px;
-  }
-  .layers .pause-mark {
-    padding: 0 3px;
-  }
-}
 .tip-rail {
   position: absolute;
   inset: auto -4px calc(100% + 4px);
@@ -995,52 +891,7 @@ canvas:active {
   box-shadow: inset 0 0 0 1px #ffffff70;
   flex: none;
 }
-.color-track {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 10px;
-  border-radius: 6px;
-  background-size: 100% 100%;
-  box-shadow:
-    0 0 0 1px #8191aa99,
-    inset 0 1px 2px #0002;
-  pointer-events: none;
-}
-.layers input[type="range"]::-webkit-slider-thumb {
-  appearance: none;
-  width: 16px;
-  height: 20px;
-  border: 2px solid white;
-  border-radius: 6px;
-  box-shadow:
-    0 0 0 1px #172a49,
-    0 2px 4px #08132c55;
-  background: #20365a44;
-}
-.layers input[type="range"]::-moz-range-thumb {
-  width: 12px;
-  height: 16px;
-  border: 2px solid white;
-  border-radius: 6px;
-  box-shadow:
-    0 0 0 1px #172a49,
-    0 2px 4px #08132c55;
-  background: #20365a44;
-}
-.layers input[type="range"] {
-  appearance: none;
-  position: relative;
-  background: transparent;
-  cursor: pointer;
-  height: 24px;
-  width: 100%;
-  display: block;
-  margin: 0;
-  accent-color: var(--accent);
-}
+
 .large {
   position: fixed;
   inset: 0;

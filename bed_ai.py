@@ -142,6 +142,18 @@ class Models:
         return result
 
 
+def control_busy(state, *, include_staged=True):
+    jobs = state.reprints
+    now = time.monotonic()
+    return bool(jobs.busy or jobs.lock.locked() or state.bed_sampler.tasks
+                or any(t.expires > now for t in jobs.tickets.values())
+                or (include_staged and any(expires > now for _, expires in jobs.uploads.items.values()))
+                or getattr(state, "compute_paused", lambda: False)()
+                or (getattr(state, "replication", None) and state.replication.transferring)
+                or any((task := getattr(getattr(p, "job", None), key, None)) and not task.done()
+                       for p in jobs.printers for key in ("saving", "inflight")))
+
+
 def training_blocked(state):
     from software_update import device_block
 
@@ -250,7 +262,7 @@ class Service:
                     worker=t.worker,
                     attempts=t.attempts,
                     progress=t.progress,
-                    message=t.message,
+                    message=t.message, reasons=t.reasons, waiting=int(t.age()),
                     action="train" if t.options["provider"] == model.Trainer.id else "distribute",
                 )
                 for t in self.scheduler.tasks.values()
@@ -283,8 +295,6 @@ class Service:
 
     async def train(self, ident, camera, device, target):
         options = dict(provider=model.Trainer.id, camera=camera)
-        if not self.scheduler.candidates(options, target):
-            raise HTTPException(409, "请先在一台主机上启用清床模型训练")
         if self.plugins.preparing:
             raise HTTPException(409, "正在读取标注照片")
         self.plugins.preparing = True
@@ -336,6 +346,7 @@ class Service:
     async def change(self, data):
         args = {
             "train": {"id", "target"},
+            "queue-train": {"id", "target"},
             "distribute": {"id", "target", "version"},
             "activate": {"version", "expected"},
             "rollback": {"version", "expected"},
@@ -357,14 +368,16 @@ class Service:
                 raise HTTPException(400, "请重新选择设备或版本")
         camera = data["camera"]
         d = self.devices().get(camera)
-        if action in ("train", "predict") and not d:
+        if action in ("train", "queue-train", "predict") and not d:
             raise HTTPException(404, "请在采集照片的主机上操作")
         if action == "predict":
             raw = await asyncio.to_thread(
                 self.photos.raw, data["photo"], device=d["id"], shared=True, active=True
             )
             return {"prediction": await self.assist(d["id"], raw)}
-        if action == "train":
+        if action in ("train", "queue-train"):
+            if action == "train" and not self.scheduler.candidates({"provider": model.Trainer.id}, data["target"]):
+                raise HTTPException(409, "请先启用清床模型训练，或选择排队等待")
             task = await self.train(data["id"], camera, d["id"], data["target"])
             return {"id": task.id}
         if action == "distribute":

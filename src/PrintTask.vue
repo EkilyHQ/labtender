@@ -1,11 +1,24 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import TimelineDot from "./TimelineDot.vue";
+import SliceRail from "./SliceRail.vue";
+
+import {
+  activeReader,
+  taskReader,
+  sliceColors,
+  layerPercent,
+  pauseMarks,
+} from "./slicePlot";
+import { layerTrack } from "./plateView";
+import type { PreviewInfo } from "./fileLibrary";
+import { provide, computed, nextTick, ref, watch } from "vue";
 import { ChevronRight, FileBox, Layers, ScanLine } from "lucide-vue-next";
 import QueueList from "./QueueList.vue";
 import PrintHistory from "./PrintHistory.vue";
 import ReprintDialog from "./ReprintDialog.vue";
 import CurrentTaskDialog from "./CurrentTaskDialog.vue";
 import {
+  jobUrl,
   pauseEta,
   type Device,
   type PrintQueue,
@@ -17,8 +30,19 @@ import {
 const props = defineProps<{
   device: Device;
   eta: string;
+  now: number;
+  showCost?: boolean;
   canReprint: boolean;
 }>();
+const observed = ref<{ device: string; task: string; first: number }>();
+const start = computed(
+  () =>
+    axis.value?.start ||
+    (observed.value?.device === props.device.id &&
+    observed.value.task === props.device.task
+      ? observed.value.first
+      : undefined),
+);
 const viewing = ref(false);
 const title = computed(() =>
   props.device.calibration ? "自动校准" : props.device.task || "暂无任务信息",
@@ -44,6 +68,116 @@ watch(
       viewing.value = false;
   },
 );
+
+import { liveReel, type Reel } from "./liveReels";
+type Axis = { start?: number; filaments: Reel[]; preview?: PreviewInfo };
+const reader = taskReader();
+provide(activeReader, reader);
+const image = ref<string>();
+const count = ref(0);
+const axis = ref<Axis>();
+const tip = ref<Reel>();
+watch(
+  () =>
+    active(props.device) && props.device.jobId && !props.device.calibration
+      ? jobUrl(props.device)
+      : "",
+  (url, _, cleanup) => {
+    axis.value = undefined;
+    image.value = undefined;
+    count.value = 0;
+    tip.value = undefined;
+    if (!url) return;
+    const c = new AbortController();
+    let timer: number | undefined;
+    cleanup(() => {
+      c.abort();
+      reader.reset();
+      clearTimeout(timer);
+    });
+    async function load() {
+      try {
+        const res = await fetch(url + "/timeline", {
+          signal: c.signal,
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const value = await res.json();
+          if (c.signal.aborted || !Array.isArray(value?.filaments)) return;
+          axis.value = value;
+          let preview: PreviewInfo | undefined = value.preview;
+          if (!preview && value.bands) {
+            const old = await fetch(url + "/info", { signal: c.signal });
+            if (old.ok) preview = await old.json();
+          }
+          if (preview?.paths && !c.signal.aborted) {
+            axis.value = { ...value, preview };
+            const data = await reader.load(url, preview);
+            if (c.signal.aborted) return;
+            count.value = data.layers.length - 1;
+            image.value = layerTrack(data, sliceColors(preview)).image;
+          }
+          return;
+        }
+        if (res.status < 500) return;
+      } catch {}
+      if (!c.signal.aborted) timer = window.setTimeout(load, 30000);
+    }
+    void load();
+  },
+  { immediate: true },
+);
+function clock(epoch: number) {
+  const d = new Date(epoch * 1000);
+  // Compare local calendar days even across DST and year boundaries.
+  const day = (v: Date) => Date.UTC(v.getFullYear(), v.getMonth(), v.getDate());
+  const delta = (day(d) - day(new Date(props.now * 1000))) / 86400000;
+  const prefix =
+    ["前天 ", "昨天 ", "", "明天 ", "后天 "][delta + 2] ??
+    d.getMonth() + 1 + "/" + d.getDate() + " ";
+  return prefix + d.toTimeString().slice(0, 5);
+}
+
+const pause = computed(() =>
+  pauseEta(props.device) ? props.device.nextPause?.minutes : null,
+);
+const total = computed(() => count.value || props.device.layers || 0);
+const position = computed(() => {
+  const layer = props.device.layer;
+  return layer && layer > 0 && layer <= total.value
+    ? layerPercent(layer, total.value)
+    : null;
+});
+const marks = computed(() =>
+  pauseMarks(
+    axis.value?.preview?.pauseLayers ??
+      (props.device.nextPause ? [props.device.nextPause.layer] : []),
+    total.value,
+  ),
+);
+function paint(f?: Reel) {
+  return f && /^[a-f0-9]{6}$/i.test(f.color)
+    ? "#" + f.color
+    : "var(--hairline)";
+}
+const ink = computed(
+  () => image.value ?? "linear-gradient(var(--hairline),var(--hairline))",
+);
+const live = computed(() => {
+  const rows = axis.value?.filaments ?? [];
+  const tools = axis.value?.preview?.slice?.filaments;
+  return new Map(
+    rows.map((f) => [
+      f.id,
+      liveReel(
+        f,
+        rows,
+        props.device,
+        (id) => tools?.find((t) => t.id === id)?.nozzle,
+      ),
+    ]),
+  );
+});
 </script>
 <template>
   <div ref="list" class="task-list" role="region" aria-label="打印任务">
@@ -58,12 +192,14 @@ watch(
       @queue="emit('queue', $event)"
       @review="request = { record: $event.record, entry: $event.id }"
     />
-    <ul role="list">
+    <ul role="list" class="chronology">
+      <li v-if="active(device)" class="period present"><span>现在</span></li>
       <li
         v-if="active(device)"
         class="task-card"
         :data-tone="deviceTone(device)"
       >
+        <TimelineDot :stamp="start" label="开始" />
         <button
           type="button"
           class="task-line"
@@ -78,29 +214,80 @@ watch(
           <div class="task-progress">
             <div class="row">
               <b>{{ device.progress ?? "—" }}%</b>
+              <span class="remaining"
+                >剩余
+                <span class="wide">{{ duration(device.minutes) }}</span><span
+                  class="compact"
+                  >{{
+                    duration(device.minutes)
+                      .replace(" 小时 ", "时")
+                      .replace(" 分钟", "分")
+                  }}</span
+                ></span
+              >
               <span
                 class="speed-mode"
                 v-if="speed(device)"
-                title="打印速度模式与倍率"
-                >{{ speed(device) }}</span
+                :title="speed(device)"
+                >{{
+                  device.readings?.speed?.mode === "标准"
+                    ? "标准"
+                    : speed(device)
+                }}</span
               >
               <span v-if="!device.calibration" class="push layers"
                 ><Layers />第 {{ device.layer ?? "—" }} /
                 {{ device.layers ?? "—" }} 层</span
               >
             </div>
-            <div class="track">
-              <div :style="{ width: (device.progress ?? 0) + '%' }" />
-            </div>
           </div>
           <div class="task-time">
-            <span>剩余 {{ duration(device.minutes) }}</span>
-            <b v-if="eta">预计 {{ eta }} 完成</b>
+            <span title="以首次记录该任务的时间为准">{{
+              start ? clock(start) : "—"
+            }}</span>
+            <b v-if="eta && device.minutes != null" title="预计完成时间">{{
+              clock(now + device.minutes * 60)
+            }}</b>
           </div>
-          <div v-if="pauseEta(device)" class="pause-eta">
-            {{ pauseEta(device) }}
-          </div>
+          <SliceRail
+            live
+            :image="ink"
+            :progress="position"
+            :marks="marks"
+            :title="image ? '按层显示切片配色和暂停点' : '打印层数'"
+          />
         </button>
+        <div class="foot" v-if="pauseEta(device) || axis?.filaments.length">
+          <button
+            v-if="pauseEta(device)"
+            class="notice"
+            @click="viewing = true"
+          >
+            <strong v-if="pause != null"
+              >预计 {{ clock(now + pause * 60) }} 暂停 </strong
+            >{{ pauseEta(device) }}
+          </button>
+          <div
+            class="palette"
+            @mouseleave="tip = undefined"
+            @keydown.esc="tip = undefined"
+          >
+            <button
+              v-for="f in axis?.filaments"
+              :key="f.id"
+              class="reel"
+              :class="{ using: live.get(f.id)?.active }"
+              :aria-label="live.get(f.id)?.label"
+              @mouseenter="tip = f"
+              @focus="tip = f"
+              @click="tip = f"
+              @blur="tip = undefined"
+            >
+              <i :style="{ background: paint(f) }" />
+            </button>
+            <span v-if="tip" role="tooltip">{{ live.get(tip.id)?.label }}</span>
+          </div>
+        </div>
         <KeepAlive :key="device.jobId ?? title">
           <CurrentTaskDialog
             :manage="canReprint"
@@ -112,7 +299,10 @@ watch(
         </KeepAlive>
       </li>
       <PrintHistory
+        :now="now"
+        @current="observed = $event"
         :device-name="device.name"
+        :show-cost="showCost"
         :can-reprint="canReprint"
         @reprint="request = { record: $event }"
         :device="device.id"
@@ -185,6 +375,11 @@ watch(
   letter-spacing: -0.035em;
   font-weight: 630;
 }
+.task-progress b,
+.task-progress .remaining,
+.task-progress .speed-mode {
+  align-self: baseline;
+}
 .task-progress .speed-mode {
   border-radius: 2rem;
   padding: 0.14rem 0.5rem;
@@ -199,36 +394,173 @@ watch(
   width: 1rem;
   height: 1rem;
 }
-.track {
-  margin-top: 0.6rem;
-  height: 0.5rem;
-  border-radius: 1rem;
-  background: var(--hairline);
+
+.task-list > ul.chronology {
+  --gap: clamp(0.75rem, 2.5cqi, 1rem);
+  gap: var(--gap);
+  padding-left: 28px;
 }
-.track div {
-  border-radius: inherit;
+.chronology :deep(.task-card),
+.chronology :deep(.period) {
+  position: relative;
+}
+.chronology :deep(.period > span) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.81rem;
+  color: var(--sub);
+  font-weight: 600;
+  line-height: 20px;
+}
+.chronology .present > span {
+  color: var(--accent);
+}
+.chronology :deep(.period > span)::before,
+.chronology :deep(.period > span)::after {
+  content: "";
+  height: 1px;
+  background: var(--line);
+  flex: 1;
+}
+.chronology :deep(.task-card ~ .period)::before,
+.chronology :deep(.task-card)::before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  top: 0;
+  bottom: calc(-1 * var(--gap));
+  width: 2px;
+  background: var(--line);
+}
+.chronology :deep(.task-card:not(:has(~ .task-card)))::before {
+  bottom: 50%;
+}
+.chronology :deep(.task-card:first-child)::before,
+.chronology :deep(.period:first-child + .task-card)::before {
+  top: 50%;
+}
+.chronology :deep(.past) {
+  --dot: var(--sub);
+}
+.chronology :deep(.past:has(.FINISH)) {
+  --dot: #1aae92;
+}
+.chronology :deep(.past:has(.FAILED)) {
+  --dot: #e25a64;
+}
+.foot,
+.palette {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.foot {
+  padding: 0 var(--inset) 0.8rem;
+  gap: 5px;
+}
+.notice {
+  font-size: 0.8rem;
+  color: var(--sub);
+  text-align: left;
+}
+.notice strong {
+  color: #cf761d;
+  margin-right: 0.4em;
+}
+.palette {
+  margin-left: auto;
+  position: relative;
+  justify-content: flex-end;
+}
+.reel {
+  padding: 5px 3px;
+}
+.reel i {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #64708855;
+}
+.reel.using i {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.reel:hover i,
+.reel:focus-visible i {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.palette span {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  background: #14223c;
+  color: white;
+  font-size: 0.8rem;
+  padding: 8px 12px;
+  border-radius: 9px;
+  width: max-content;
+  max-width: min(75cqi, 320px);
+  pointer-events: none;
+  z-index: 3;
+}
+.task-progress .row {
+  flex-wrap: wrap;
+  row-gap: 5px;
+}
+.remaining,
+.layers,
+.speed-mode {
+  white-space: nowrap;
+}
+.remaining {
+  color: var(--sub);
+  font-size: 0.85rem;
 }
 .task-time {
+  margin: 3px 0 0;
   justify-content: space-between;
-  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
 }
 .task-time b {
   color: var(--accent);
   font-weight: 580;
 }
-@container (max-width:360px) {
-  .layers svg {
+.compact {
+  display: none;
+}
+@container (max-width:400px) {
+  .compact {
+    display: inline;
+  }
+  .wide {
     display: none;
-  }
-  .task-progress .row {
-    column-gap: 0.4rem;
-  }
-  .layers,
-  .task-time {
-    font-size: 0.76rem;
   }
   .task-progress b {
     font-size: 1.32rem;
+  }
+  .task-time {
+    gap: 2px;
+  }
+
+  .task-time {
+    font-size: 0.75rem;
+  }
+  .remaining,
+  .layers {
+    font-size: 0.75rem;
+  }
+  .task-progress .row {
+    column-gap: 0.35rem;
+  }
+  .task-progress .speed-mode {
+    font-size: 0.68rem;
+    padding-inline: 0.35rem;
+  }
+  .layers svg {
+    display: none;
   }
 }
 </style>

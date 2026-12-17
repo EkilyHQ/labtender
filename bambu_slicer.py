@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import compute_policy
 import jobs
 import model_mesh
 import reprint
@@ -395,6 +396,7 @@ def verify_rebuild(obj, plan, plate, expected):
 
 
 class BambuStudio:
+    policy = compute_policy.SLICE
     reslice = True
     id = "bambu-studio"
     name = "Bambu Studio"

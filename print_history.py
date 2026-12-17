@@ -4,11 +4,14 @@ import hashlib
 import io
 import json
 import logging
+import re
+import secrets
 import sqlite3
 import time
 from collections import deque
 from threading import Lock
 
+import feed_tracker
 from path_cache import PathCache
 from jobs import Archive, LIMIT, filename
 from slice_info import read_slices
@@ -50,6 +53,12 @@ class Events:
     def __init__(self):
         self.queue = deque(maxlen=128)
         self.terminal = None
+        self.new_session()
+
+    def new_session(self):
+        self.session = secrets.token_hex(8)
+        self.previous = None
+        self.clock = feed_tracker.Clock()
 
     def restore_cancel(self, data, stamp):
         """A fresh subscription discards MQTT fields, including dismissed codes."""
@@ -74,7 +83,7 @@ class Events:
                 return
         data["gcode_state"] = "CANCELLED"
 
-    def put(self, info, row, data, stamp, rolls=None):
+    def put(self, info, row, data, stamp, rolls=None, *, track=False, feed=None, line=None):
         state = row["state"]
         if state == "IDLE" and number_code(data.get("print_error")) == CANCEL:
             # A device can go straight to idle after cancellation.
@@ -97,7 +106,20 @@ class Events:
             layers=row["layers"],
             errors=row["errors"][:8],
         )
-        if state == "RUNNING" and rolls:
+        if track:
+            item["session"] = self.session
+            # A restart or subscription gap can hide an entire spool change.
+            continuous = (self.clock.task and (not name or name == self.clock.task)
+                          and not (self.clock.identity and item["identity"]
+                                   and self.clock.identity != item["identity"]))
+            item["gap"] = bool(continuous and self.previous is not None
+                               and not 0 <= stamp - self.previous <= 60)
+            item["late"] = state == "PAUSE" or (state == "RUNNING" and (
+                (item["layer"] or 0) > 1 or (item["progress"] or 0) > 1
+                or (item["layer"] is None and item["progress"] is None)))
+            self.previous = stamp if state in ACTIVE else None
+            self.clock.track(item, data, feed, line)
+        elif state == "RUNNING" and rolls:
             item["rolls"] = rolls
         prior = self.terminal
         same = prior and all(
@@ -130,6 +152,18 @@ class Events:
                 item["pause"] = merge_pause(self.queue[-1]["pause"], item["pause"])
             if "rolls" in self.queue[-1]:
                 item["rolls"] = item.get("rolls", set()) | self.queue[-1]["rolls"]
+            if track:
+                prior = self.queue[-1]
+                item["gap"] |= prior.get("gap", False) or prior.get("session") != self.session
+                item["late"] = prior.get("late", True)
+                changes = prior.get("feeds", [])
+                if item.get("feeds"):
+                    if len(changes) >= 128:
+                        item["gap"] = True
+                    else:
+                        changes.extend(item["feeds"])
+                item["feeds"] = changes
+                item["windows"] = (prior.get("windows", []) + item.get("windows", []))[-128:]
             self.queue[-1] = item
         else:
             self.queue.append(item)
@@ -148,6 +182,9 @@ class History:
         self.paths = PathCache(path)
         self.launches = None
         self.stats_pending = {}
+        self.split_cache = {}  # Small derived portions only, never expanded path indexes.
+        self.stats_dirty = True
+        self.match_revision = 0
         self.previews = deque(maxlen=32)
         self.spec_lock = Lock()
         self.slice_specs = {}
@@ -168,6 +205,9 @@ class History:
 
              CREATE TABLE IF NOT EXISTS slice_files (
                 sha TEXT PRIMARY KEY, content BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS library_slices (sha TEXT PRIMARY KEY);
+             CREATE TRIGGER IF NOT EXISTS remove_library_slice AFTER DELETE ON slice_files
+                BEGIN DELETE FROM library_slices WHERE sha=OLD.sha; END;
              CREATE TABLE IF NOT EXISTS model_projects (
                 sha TEXT PRIMARY KEY, filename TEXT NOT NULL, model TEXT NOT NULL,
                 plates TEXT NOT NULL, stamp REAL NOT NULL);
@@ -185,9 +225,25 @@ class History:
                 BEGIN
                     DELETE FROM plate_stats WHERE sha=OLD.sha;
                 END;
+             CREATE TABLE IF NOT EXISTS plate_usage (
+                sha TEXT NOT NULL, plate INTEGER NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(sha,plate));
+             CREATE TRIGGER IF NOT EXISTS remove_usage AFTER DELETE ON slice_files
+                BEGIN DELETE FROM plate_usage WHERE sha=OLD.sha; END;
+             CREATE TABLE IF NOT EXISTS analysis_queue (
+                sha TEXT NOT NULL, plate INTEGER NOT NULL, version INTEGER NOT NULL,
+                queued INTEGER NOT NULL, retry INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(sha,plate,version));
+             CREATE TRIGGER IF NOT EXISTS remove_analysis AFTER DELETE ON slice_files
+                BEGIN DELETE FROM analysis_queue WHERE sha=OLD.sha; END;
              CREATE TABLE IF NOT EXISTS print_files (
                 print_id INTEGER PRIMARY KEY REFERENCES prints(id),
                 sha TEXT NOT NULL REFERENCES slice_files(sha));
+             CREATE TABLE IF NOT EXISTS slice_proofs (
+                print_id INTEGER NOT NULL, sha TEXT NOT NULL, plate INTEGER NOT NULL, model TEXT NOT NULL,
+                PRIMARY KEY(print_id,sha,plate,model));
+             CREATE TABLE IF NOT EXISTS removed_archives (
+                print_id INTEGER PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS folder_revision (
                 id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
              INSERT OR IGNORE INTO folder_revision VALUES(1,0);
@@ -216,12 +272,18 @@ class History:
                 END;
              CREATE TABLE IF NOT EXISTS dispatched_files (
                 device TEXT PRIMARY KEY,sha TEXT NOT NULL,task TEXT NOT NULL,entry INTEGER,sent REAL NOT NULL);
+             CREATE TABLE IF NOT EXISTS readback_receipts (
+                device TEXT PRIMARY KEY, task TEXT NOT NULL, sha TEXT NOT NULL, plate INTEGER NOT NULL,
+                model TEXT NOT NULL, sent REAL NOT NULL, selection TEXT);
+             CREATE TRIGGER IF NOT EXISTS expire_readback AFTER DELETE ON dispatched_files
+                BEGIN DELETE FROM readback_receipts WHERE device=OLD.device; END;
              CREATE TABLE IF NOT EXISTS recycled_files (
                 sha TEXT PRIMARY KEY,last_print INTEGER NOT NULL,device TEXT,filename TEXT,plate INTEGER,stamp INTEGER);
              CREATE TABLE IF NOT EXISTS reprint_sends (
                 device TEXT PRIMARY KEY, sent REAL NOT NULL);
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
             """)
+            db.executescript(feed_tracker.DDL)
             # The one-open-task constraint applies only to 3D printers.
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -235,6 +297,10 @@ class History:
                     ON prints(device) WHERE open=1 AND format IS NULL""")
                 db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS photo_identity
                     ON prints(device,identity) WHERE format IS NOT NULL""")
+                # Keep finished history unchanged. A run crossing the upgrade
+                # cannot be reconstructed from only the remaining layers.
+                db.execute("""INSERT OR IGNORE INTO run_supply(print_id,session,partial)
+                           SELECT id,'migration',1 FROM prints WHERE open=1 AND format IS NULL""")
             self.db = db
             if self.paths.path and not self.previews:
                 # Recover recent work if the service stopped before its idle tick.
@@ -265,7 +331,23 @@ class History:
             try:
                 with self.connection() as db:
                     for event in self.pending:
-                        self.apply(db, event)
+                        count = db.total_changes
+                        if event.get("state") in ENDED:
+                            feed_tracker.save(db, event, False)
+                        created = self.apply(db, event)
+                        if created and event.get("state") in ACTIVE:
+                            self.consume_transfer(db, event)
+                        if event.get("state") in ACTIVE:
+                            feed_tracker.save(db, event, created)
+                        if event.get("state") == "FINISH" and db.total_changes != count:
+                            self.stats_dirty = True
+                            self.match_revision += 1
+                        proof = event.get("proof")
+                        if proof and event.get("state") in ACTIVE:
+                            db.execute("""INSERT OR IGNORE INTO slice_proofs(print_id,sha,plate,model)
+                                SELECT id,?,?,? FROM prints WHERE device=? AND task=? AND open=1
+                                AND format IS NULL AND first>=? AND first<=?""",
+                                (*proof[:3], event["device"], event["task"], proof[3], proof[3]+120))
                         if event.get("rolls") and event.get("task"):
                             db.executemany("""INSERT OR IGNORE INTO run_rolls
                                 SELECT id,?,?,? FROM prints WHERE device=? AND task=? AND open=1 AND format IS NULL""",
@@ -373,7 +455,7 @@ class History:
               VALUES(:device,:printer,:task,:identity,:state,:first,:seen,:progress,:layer,:layers,:errors,:slice,:last_pause)""",
                 values,
             )
-            return
+            return True
         # Flash-friendly checkpoints. Never defer terminal states or new metadata.
         if (
             active
@@ -461,11 +543,15 @@ class History:
                            and obj.local_match != (row["task"], row["layers"])):
                 raise ValueError("Wrong print")
             previous = json.loads(row["slice"] or "{}")
+            if "sha256" in previous:
+                meta["sha256"] = digest
             if any(meta.get(k) != v for k, v in previous.items() if v is not None):
                 raise ValueError("Slice metadata mismatch")
             db.execute("INSERT OR IGNORE INTO slice_files VALUES(?,?)",
                        (digest, obj.buf.getbuffer()))
             db.execute("INSERT INTO print_files VALUES(?,?)", (record, digest))
+            self.stats_dirty = True
+            self.match_revision += 1
             db.execute("UPDATE prints SET slice=? WHERE id=?", (json.dumps(meta), record))
 
         if obj.info["paths"]:
@@ -523,8 +609,8 @@ class History:
             obj.upload_info = json.loads(row["info"])
         return obj
 
-    @staticmethod
-    def _store_upload(db, device, entry, upload):
+    def _store_upload(self, db, device, entry, upload):
+        self.match_revision += 1
         size = db.execute("SELECT coalesce(sum(length(content)),0) FROM queued_uploads").fetchone()[0]
         if size + upload.info["size"] > 256 * 1024**2:
             raise QueueConflict("排队文件已达 256 MiB 上限，请先移除不需要的任务")
@@ -699,6 +785,42 @@ class History:
             return self._queue_item(db, device, dict(id=ticket.entry, record=ticket.record,
                                                      plate=ticket.plate)) == ticket.digest
 
+    def remember_transfer(self, device, task, proof, choice):
+        """Bridge the interval between a verified, published copy and the first sample.
+
+        A reservation, filename, or a queue entry on its own is not a receipt.
+        This local, short-lived table is deliberately excluded from recovery.
+        """
+        digest, plate, model, sent = proof
+        if (not re.fullmatch("[0-9a-f]{64}", digest)
+                or not re.search("-R[0-9a-f]{12}-" + digest[:8] + "$", task)
+                or type(plate) is not int or plate <= 0 or not model):
+            return False
+        with self.lock, self.connection() as db:
+            return db.execute("""INSERT OR IGNORE INTO readback_receipts
+                SELECT device,task,sha,?,?,?,? FROM dispatched_files
+                WHERE device=? AND task=? AND sha=? AND ? BETWEEN sent AND sent+120
+                AND NOT EXISTS (SELECT 1 FROM prints WHERE device=? AND task IN (?,?)
+                                AND first>=? AND format IS NULL)""",
+                (plate, model, sent, json.dumps(choice) if choice else None,
+                 device, task, digest, sent, device, task, task+".gcode.3mf", sent)).rowcount == 1
+
+    @staticmethod
+    def consume_transfer(db, event):
+        saved = db.execute("""SELECT task,sha,plate,model,sent,selection FROM readback_receipts
+                              WHERE device=?""", (event["device"],)).fetchone()
+        if not saved or event["first"] < saved["sent"]:
+            return
+        # The first new run on that device consumes the opportunity even when
+        # its name differs. A second run must never inherit the same receipt.
+        db.execute("DELETE FROM readback_receipts WHERE device=?", (event["device"],))
+        if (event["first"] > saved["sent"] + 120
+                or event["task"] not in (saved["task"], saved["task"] + ".gcode.3mf")):
+            return
+        event.setdefault("proof", (saved["sha"], saved["plate"], saved["model"], saved["sent"]))
+        if saved["selection"]:
+            event.setdefault("selection", json.loads(saved["selection"]))
+
     def reject_dispatch(self, device, digest):
         with self.lock, self.connection() as db:
             db.execute("DELETE FROM dispatched_files WHERE device=? AND sha=?", (device, digest))
@@ -716,6 +838,8 @@ class History:
                    ON CONFLICT(device) DO UPDATE SET sent=excluded.sent
                    WHERE reprint_sends.sent<=?""", (device, now, now - 120),
             ).rowcount == 1
+            if reserved:
+                db.execute("DELETE FROM readback_receipts WHERE device=?", (device,))
             if reserved and digest:
                 db.execute("INSERT OR REPLACE INTO dispatched_files VALUES(?,?,?,?,?)",
                            (device, digest, task, entry, now))
@@ -748,18 +872,29 @@ class History:
             raise ValueError("Corrupt archive")
         return obj
 
-    def save_project(self, data, info):
-        from file_folders import _roots
+    def save_project(self, data, info, parent=0):
+        from file_folders import _roots, _place
+        from fastapi import HTTPException
         sha = info["sha256"]
         with self.lock, self.connection() as db:
             if self.error:
                 raise sqlite3.OperationalError
             folders = {r["id"]: r for r in db.execute("SELECT * FROM file_folders")}
-            if sha in _roots(db, folders)[0]:
+            trashed, hidden = _roots(db, folders)
+            if parent and (parent not in folders or parent in hidden):
+                raise HTTPException(409, "目标文件夹已不存在，请刷新后重试")
+            if sha in trashed:
                 raise QueueConflict
             db.execute("INSERT OR IGNORE INTO slice_files VALUES (?,?)", (sha, data))
             added = db.execute("INSERT OR IGNORE INTO model_projects VALUES (?,?,?,?,?)",
                                (sha, info["filename"], info["model"], json.dumps(info["plates"]), time.time()))
+            if added.rowcount:
+                if not info.get("project", True) and not info.get("attachment"):
+                    db.execute("INSERT INTO library_slices VALUES (?)", (sha,))
+                if parent and not db.execute("SELECT 1 FROM file_placements WHERE sha=?", (sha,)).fetchone():
+                    _place(db, [sha], parent)
+                    db.execute("UPDATE folder_revision SET revision=revision+1 WHERE id=1")
+                self.match_revision += 1
             return bool(added.rowcount)
 
     def original(self, sha):
@@ -772,6 +907,24 @@ class History:
             ).fetchone()
         if row and hashlib.sha256(row["content"]).hexdigest() == sha:
             return row["content"]
+
+    def job_timeline(self, device, task, obj):
+        info = self.preview_info(obj)
+        raw = info.get("slice", {}).get("filaments") or info.get("filaments", [])
+        with self.lock, self.connection() as db:
+            row = db.execute("""SELECT p.first,r.selection FROM prints p
+                LEFT JOIN run_supply r ON p.id=r.print_id
+                WHERE p.device=? AND p.task=? AND p.open=1 AND p.format IS NULL""",
+                (device, task)).fetchone()
+        selection = json.loads(row[1]) if row and row[1] else {}
+        slots = {}
+        if selection.get("sha") == info["sha256"] and selection.get("plate") == info["plate"]:
+            slots = {s["filament"]: s["slot"] for s in selection["items"]}
+        colors = [dict(id=f["id"], slot=slots.get(f["id"]), type=f.get("type"),
+                       colorName=f.get("colorName"), color=(f.get("color") or "").lstrip("#")[:6])
+                  for f in raw if f.get("id")]
+        return dict(start=row[0] if row else None, filaments=colors,
+                    preview=info)
 
     def preview_info(self, obj):
         """Only the verified plate being previewed, sharing the file library's summaries."""
@@ -792,7 +945,7 @@ class History:
         with self.spec_lock:
             cached = {}
             for sha, item in files.items():
-                if item.get("project"):
+                if item.get("project") or item.get("attachment"):
                     continue
                 plates = {u["plate"] for u in item["uses"] if u["kind"] != "staged"}
                 if not plates or not 0 < item["size"] <= LIMIT:
@@ -810,7 +963,7 @@ class History:
                 item.setdefault("slices", {}).update(cached[sha])
             self.slice_specs = cached
 
-    def files(self, device_names, staged=(), *, retained=False):
+    def files(self, device_names, staged=(), *, retained=False, describe=True):
         """Index only backed print files. Keep BLOBs and credentials out of the listing."""
         with self.lock:
             db = self.connection()
@@ -823,7 +976,7 @@ class History:
                 SELECT q.device,q.entry,q.filename,q.plate,q.sha,length(q.content) size,s.info
                 FROM queued_uploads q LEFT JOIN queued_file_info s USING(device,entry)""").fetchall()
             plans = db.execute("SELECT device,items FROM print_queues").fetchall()
-            projects = db.execute("""SELECT m.*,length(f.content) size FROM model_projects m
+            projects = db.execute("""SELECT m.*,length(f.content) size, EXISTS(SELECT 1 FROM library_slices s WHERE s.sha=m.sha) sliced FROM model_projects m
                                      JOIN slice_files f USING(sha)""").fetchall() if retained else ()
             saved = db.execute("""SELECT r.*,length(f.content) size FROM recycled_files r
                                   JOIN slice_files f USING(sha) WHERE r.filename IS NOT NULL""").fetchall() if retained else ()
@@ -870,11 +1023,18 @@ class History:
 
         for row in projects:
             sha = row["sha"]
+            # An empty plate list denotes an opaque library attachment.
+            if row["plates"] == "[]":
+                add(sha, row["size"], dict(kind="cached", device="attachment", source="web",
+                    printer=row["model"], filename=row["filename"], plate=1, at=row["stamp"]))
+                files[sha].update(attachment=True, cachedOriginal=True)
+                continue
             for n in json.loads(row["plates"]):
                 add(sha, row["size"], dict(kind="cached", device="project", source="web",
                     printer=row["model"] or "STL", filename=row["filename"], plate=n, at=row["stamp"]))
-            files[sha].update(project=True, cachedOriginal=True,
-                              mesh={str(n): True for n in json.loads(row["plates"])})
+            files[sha]["cachedOriginal"] = True
+            if not row["sliced"]:
+                files[sha].update(project=True, mesh={str(n): True for n in json.loads(row["plates"])})
         for row in saved:
             if row["sha"] not in files:
                 add(row["sha"], row["size"], dict(kind="cached", device=row["device"],
@@ -888,7 +1048,8 @@ class History:
                 at=doc["uploaded"], expires=doc["expires"], plates=doc["plates"],
             ))
             files[doc["sha256"]].setdefault("slices", {}).update(doc.get("slices") or {})
-        self._describe_files(files)
+        if describe:
+            self._describe_files(files)
         for item in files.values():
             item["uses"].sort(key=lambda ref: ref["at"] or 0, reverse=True)
         return sorted(files.values(), key=lambda item: item["uses"][0]["at"] or 0, reverse=True)
@@ -980,8 +1141,30 @@ def collect(printers):
                 info = p.job.archive.info
                 rows[-1]["slice"] = {
                     k: info[k]
-                    for k in ("filename", "plate", "grams", "seconds", "size")
+                    for k in ("filename", "plate", "grams", "seconds", "size", "sha256")
                     if k in info
                 }
+                if getattr(p.job.archive, "upload_info", None):
+                    rows[-1]["slice"]["uploadInfo"] = p.job.archive.upload_info
+            # A successful readback and an observed, *unique* transfer id
+            # bind the full digest to exactly one run. Do not consume an
+            # ordinary filename, an idle packet, or a command echo as proof.
+            receipt = getattr(p, "dispatch", None)
+            if isinstance(receipt, dict) and receipt.get("proof") and receipt["status"] != "rejected":
+                task, proof = receipt["proof"]
+                for row in rows:
+                    if (row["state"] in ACTIVE and row["task"] in (task, task + ".gcode.3mf")
+                            and proof[3] <= row["first"] <= proof[3] + 120):
+                        row["proof"] = proof
+                        receipt.pop("proof")
+                        break
+            if isinstance(receipt, dict) and receipt.get("selected") and receipt["status"] != "rejected":
+                task, stamp, choice = receipt["selected"]
+                for row in rows:
+                    if (row["state"] in ACTIVE and row["task"] in (task, task + ".gcode.3mf")
+                            and stamp <= row["first"] <= stamp + 120):
+                        row["selection"] = choice
+                        receipt.pop("selected")
+                        break
             batch.extend(rows)
     return sorted(batch, key=lambda r: r["first"])

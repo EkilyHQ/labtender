@@ -34,6 +34,7 @@ const props = defineProps<{
   demo: boolean;
   manage: boolean;
   eta: string;
+  now: number;
   backLabel: string;
 }>();
 defineEmits<{
@@ -271,7 +272,8 @@ const temperatureRows = computed(() => {
           :key="device.id"
           @queue="$emit('queue', device.id, $event)"
           :device="device"
-          :eta="eta"
+          :eta="eta" :now="now"
+          :show-cost="manage"
           :can-reprint="manage && !demo && !!device.canReprint"
         />
       </div>

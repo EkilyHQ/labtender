@@ -272,6 +272,13 @@ def _references(history, db):
     return {sha: dict(Counter(tasks.values())) for sha, tasks in refs.items()}
 
 
+def trashed_files(db):
+    if not db.execute("SELECT 1 FROM hidden_folders LIMIT 1").fetchone():
+        return {sha for sha, in db.execute("SELECT sha FROM file_info WHERE trashed>0")}
+    folders = {r["id"]: r for r in db.execute("SELECT id,parent FROM file_folders")}
+    return set(_roots(db, folders)[0])
+
+
 def _roots(db, folders):
     """Each independently trashed child keeps its own retention clock."""
     stamps = dict(db.execute("SELECT id,trashed FROM hidden_folders"))
@@ -347,6 +354,11 @@ def _purge(history, db, folders, selected=None, cutoff=None):
         if ceiling is None:
             ceiling = db.execute("SELECT coalesce(max(id),0) FROM prints WHERE first<=?",
                                  (stamps[files[sha]],)).fetchone()[0]
+        # A deliberately purged archive must not be re-imported from an
+        # offline peer or a recovery copy by the background matcher.
+        db.execute("""INSERT OR IGNORE INTO removed_archives
+                   SELECT print_id FROM print_files WHERE sha=? AND print_id<=?
+                   AND print_id IN (SELECT id FROM prints WHERE open=0)""", (sha, ceiling))
         db.execute("""DELETE FROM print_files WHERE sha=? AND print_id<=?
                      AND print_id IN (SELECT id FROM prints WHERE open=0)""", (sha, ceiling))
         db.execute("""DELETE FROM slice_files WHERE sha=?

@@ -10,19 +10,20 @@ import math
 import re
 import zipfile
 
+import extrusion_index
 from jobs import LIMIT
 from slice_info import read_slices
 
-VERSION = 2
+VERSION = 3
 _MAX_PATH = 128 * 1024**2
 _TOOL = re.compile(rb"(?:T|M621\s+S)([0-9]{1,2})A?(?=\s|;|$)")
 _FIELD = re.compile(rb"\b([XYIJEF])([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|$)")
 
 
-def _vector(line):
+def _vector(line, limit=30):
     try:
         values = [float(v) for v in re.split(rb"[,;]", re.split(rb"[:=]", line, maxsplit=1)[1])]
-        if 1 <= len(values) <= 64 and all(0 < v <= 30 for v in values):
+        if 1 <= len(values) <= 64 and all(0 < v <= limit for v in values):
             return values
     except (ValueError, IndexError):
         pass
@@ -90,7 +91,7 @@ class _Usage:
         return {k: v if known else None for k, v in vars(self).items()}
 
 
-def estimate(stream):
+def estimate(stream, progress=None, indexer=None):
     """Stream one plate. Never evaluate macros or count commands in the config block."""
     density, diameter = [], []
     tool = None
@@ -104,11 +105,13 @@ def estimate(stream):
     layers = features = bambu = tagged = tower_tag = False
     tower_feature = in_tower = False
     flush_motion = tower_motion = False
-    retracted = 0
-    # The overwhelming majority of moves are ordinary model lines. Remember
-    # the most recent absolute coordinates and feed without parsing each one.
-    last = {}
+    if indexer is None:
+        indexer = extrusion_index.Builder()
+    lines = 0
     while raw := stream.readline(65537):
+        lines += 1
+        if progress and lines % 4096 == 0:
+            progress(stream.tell())
         if len(raw) > 65536:
             raise ValueError("Oversized G-code line")
         line = raw.strip()
@@ -117,6 +120,8 @@ def estimate(stream):
         virtual_line = False
         if line.startswith(b";"):
             comment = line[1:].strip()
+            if comment == b"CHANGE_LAYER":
+                indexer.start(lines)
             if not layers:
                 if comment.startswith(b"BambuStudio "):
                     bambu = True
@@ -127,7 +132,13 @@ def estimate(stream):
                     density = _vector(comment) or density
                 elif comment.startswith((b"filament_diameter:", b"filament_diameter =")):
                     diameter = _vector(comment) or diameter
+                elif comment.startswith((b"nozzle_volume =", b"nozzle_volume:")):
+                    indexer.nozzle_volume = _vector(comment, 5000)
+                elif comment.startswith((b"filament_map =", b"filament_map:")):
+                    indexer.filament_map = _vector(comment, 32)
                 if comment == b"CHANGE_LAYER":
+                    indexer.density, indexer.diameter = density, diameter
+                    indexer.switch(tool)
                     layers = True
                 continue
             if comment == b"MACHINE_END_GCODE_START":
@@ -158,7 +169,6 @@ def estimate(stream):
                 if marker:
                     raise ValueError
                 marker, tagged, flush_motion = comment, True, False
-                retracted = 0
             elif comment in (b"FLUSH_END", b"VFLUSH_END"):
                 if not marker or marker.replace(b"START", b"END") != comment or not flush_motion:
                     raise ValueError
@@ -175,27 +185,18 @@ def estimate(stream):
             if match and (index := int(match[1])) < 64:
                 if layers and tool is not None and tool != index:
                     changes += 1
+                if layers:
+                    indexer.switch(index)
                 tool = index
             continue
         if line in (b"M82", b"M83"):
             motion.relative_e = line == b"M83"
             continue
+        if layers and line.startswith((b"M", b"G4")) and line.split(None, 1)[0] in (
+                b"M400", b"M109", b"G4", b"M190"):
+            indexer.timed = False
         if line not in (b"G90", b"G91") and not line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 ", b"G92 ")):
             continue
-        if (not (marker or in_tower or tower_feature or feature or motion.relative or not motion.relative_e)
-                and line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 "))):
-            for axis in (b"X", b"Y", b"F"):
-                if axis in line:
-                    last[axis] = line
-            if b"E" in line:
-                motion.e = None
-            continue
-        if last:
-            for axis, prior in last.items():
-                value = dict(_FIELD.findall(prior)).get(axis)
-                if value is not None:
-                    motion.move(b"G1 " + axis + value)
-            last.clear()
         if line in (b"G90", b"G91"):
             motion.relative = line == b"G91"
             continue
@@ -204,6 +205,12 @@ def estimate(stream):
             continue
         current = virtual if virtual_line else motion
         fields, start, e = current.move(line)
+        if layers and (marker != b"VFLUSH_START" or virtual_line):
+            spatial = any(k in fields for k in (b"X", b"Y", b"I", b"J"))
+            distance = _length(line.split(None, 1)[0], start, current.xy, fields) if spatial else abs(e or 0)
+            active = tool if tool is not None else 0 if len(density) == len(diameter) == 1 else None
+            e = indexer.net(active, virtual_line, e)
+            indexer.move(active, lines, e, spatial, bool(marker), distance, current.feed)
         if (not layers or b"E" not in fields
                 or (marker == b"VFLUSH_START" and not virtual_line)):
             continue
@@ -216,12 +223,6 @@ def estimate(stream):
             flush_motion = True
             if e is None:
                 raise ValueError
-            if e < 0:
-                retracted -= e
-                continue
-            take = min(retracted, e)
-            retracted -= take
-            e -= take
             usage, distance = flush, e
         elif spatial and (in_tower or tower_feature):
             if e is None:
@@ -244,6 +245,10 @@ def estimate(stream):
         usage.add(e, factor, distance, current.feed)
     if not layers or marker or in_tower:
         raise ValueError
+    indexer.close(lines)
+    if flush.grams is not None:
+        flush.grams += indexer.flush_correction
+    indexer.valid &= bambu and features
     known = bambu and features and (tool is not None or len(density) == len(diameter) == 1)
     return dict(model=model.grams if model.grams and known else None,
                 support=support.grams if model.grams and known else None,
@@ -252,7 +257,7 @@ def estimate(stream):
                 changes=changes if known and tool is not None else None)
 
 
-def analyze(content, sha, plate):
+def analyze(content, sha, plate, report=None):
     if len(content) > LIMIT or hashlib.sha256(content).hexdigest() != sha:
         raise ValueError
     with zipfile.ZipFile(io.BytesIO(content)) as z:
@@ -260,15 +265,27 @@ def analyze(content, sha, plate):
         if z.getinfo(path).file_size > _MAX_PATH or z.namelist().count(path) != 1:
             raise ValueError
         with z.open(path) as stream:
-            result = estimate(stream)
+            total = max(1, z.getinfo(path).file_size)
+            def progress(count):
+                report("analyzing", min(88, 10 + int(78 * count / total)))
+            indexer = extrusion_index.Builder()
+            result = estimate(stream, progress if report else None, indexer)
+    if report:
+        report("verifying", 92)
     # Only keep the selected plate's used colours, not the configured spool list.
     plate_info = read_slices(content, [plate]).get(plate, {})
     result["materials"] = [
-        dict(rgb=f.get("color"), kind=(f.get("type") or "未知").strip().upper(), grams=f.get("grams"), meters=f.get("meters"))
+        dict(filament=f.get("id"), nozzle=f.get("nozzle"), rgb=f.get("color"),
+             kind=(f.get("type") or "未知").strip().upper(), grams=f.get("grams"), meters=f.get("meters"))
         for f in plate_info.get("filaments", [])
     ]
     result["colors"] = [
         dict(rgb=f["color"], name=f.get("colorName"), grams=f["grams"])
         for f in plate_info.get("filaments", []) if f.get("color") and f.get("grams", 0) > 0
     ]
+    try:
+        result["extrusion"] = indexer.result(result["materials"])
+    except (ValueError, OverflowError):
+        # A malformed optional curve cannot invalidate ordinary plate totals.
+        result["extrusion"] = None
     return result

@@ -312,6 +312,7 @@ footer button {
   color: var(--button-ink);
 }
 .cache-settings > .icon {
+  border-radius: 999px;
   width: auto;
   gap: 7px;
   padding-inline: 12px;

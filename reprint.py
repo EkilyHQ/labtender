@@ -20,6 +20,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 import bed_check
+import feed_tracker
 import jobs
 import new_jobs
 import photo_print
@@ -774,6 +775,11 @@ class Reprints:
                             self.uploads.remove(ticket.upload)
                         if ticket.record is None:
                             p.job.remember_upload(obj, name)
+                        try:
+                            choice = feed_tracker.selection(plan, slots, supplies(p.data, runtime(p))[0],
+                                                            getattr(p, "reports", None), ticket.digest, ticket.plate)
+                        except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
+                            choice = None
                         p.dispatch = receipt
                         if lease:
                             lease.sent = True
@@ -783,6 +789,20 @@ class Reprints:
                             sent_ok = sent.rc == 0
                         except Exception:
                             sent_ok = False
+                        if sent_ok and choice:
+                            receipt["selected"] = (command["subtask_name"], time.time(), choice)
+                        # Only a verified, nonce-bearing copy can identify a new
+                        # run without trusting a user-chosen filename.
+                        if (sent_ok and (ticket.record is None or runtime(p).files == "ftps")
+                                and re.search(r"-R[0-9a-f]{12}-" + ticket.digest[:8] + r"\.gcode\.3mf$", name)):
+                            receipt["proof"] = (command["subtask_name"],
+                                                (ticket.digest, ticket.plate, plan["model"], time.time()))
+                    if verified := receipt.get("proof"):
+                        try:
+                            await asyncio.to_thread(self.history.remember_transfer, device, *verified, choice)
+                        except sqlite3.Error:
+                            # Successful publish must never be retried on a history error.
+                            logging.warning("Readback receipt only available for this session")
                 except HTTPException:
                     await asyncio.to_thread(self.history.reject_dispatch, device, ticket.digest)
                     if ticket.entry is not None:
@@ -849,10 +869,10 @@ class Reprints:
         return "uncertain"
 
 
-def download(data, name):
+def download(data, name, *, attachment=False):
     # Legacy archives can carry an already suffixed long task name. Preserve
     # safe 3MF names without applying the narrower upload naming limits.
-    if not isinstance(name, str) or not name.lower().endswith((".3mf", ".stl")) or not name.isprintable() or any(
+    if not isinstance(name, str) or not name or name in (".", "..") or (not attachment and not name.lower().endswith((".3mf", ".stl"))) or not name.isprintable() or any(
             char in name for char in "/\\"):
         name = "model.3mf"
     safe = quote(name, safe="")
@@ -919,6 +939,7 @@ def register(admin, printers, history, lock, demo, photos):
                 raise HTTPException(409, EXPIRED)
             return dict(upload=service.uploads.put(doc), **info)
 
+    @admin.post("/manage/files/upload")
     @admin.post("/manage/files/projects")
     async def save_project(req: Request):
         if demo or not history or req.scope.get("labtender.mcp"):
@@ -927,14 +948,19 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(409, "正在读取其他文件，请稍后再试")
         async with service.readers:
             raw = await new_jobs.read_upload(req, jobs.LIMIT)
-            info = await asyncio.to_thread(new_jobs.inspect_project, raw, req.headers.get("x-labtender-filename", ""))
+            library = req.url.path == "/manage/files/upload"
+            parent = req.query_params.get("folder", "0") if library else "0"
+            if not parent.isascii() or not parent.isdecimal() or len(parent) > 16:
+                raise HTTPException(400, "目标文件夹无效")
+            inspect = new_jobs.inspect_library if library else new_jobs.inspect_project
+            info = await asyncio.to_thread(inspect, raw, req.headers.get("x-labtender-filename", ""))
             try:
-                added = await asyncio.to_thread(history.save_project, raw, info)
+                added = await asyncio.to_thread(history.save_project, raw, info, int(parent))
             except QueueConflict:
-                raise HTTPException(409, "工程已在回收站，请先恢复") from None
+                raise HTTPException(409, "文件已在回收站，请先恢复") from None
             except sqlite3.Error:
-                raise HTTPException(503, "未能保存工程，请检查存储空间") from None
-            return dict(added=added, sha256=info["sha256"])
+                raise HTTPException(503, "未能保存文件，请检查存储空间") from None
+            return dict(added=added, sha256=info["sha256"], project=info["project"], attachment=bool(info.get("attachment")))
 
     @admin.post("/manage/jobs/paths")
     async def upload_paths(req: Request):

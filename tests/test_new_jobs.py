@@ -94,6 +94,44 @@ class UploadAPI(unittest.TestCase):
                          None, 8081, demo=demo, history=self.history)
         return self.enterContext(TestClient(app, base_url=self.origin, client=("127.0.0.1", 4600)))
 
+    def test_library_attachment(self):
+        raw = b"arbitrary payload"
+        response = self.client.post("/manage/files/upload?folder=0", content=raw,
+            headers=self.headers | {"content-type":"application/octet-stream",
+                                    "x-labtender-filename":quote("设计.step")})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["attachment"])
+        item = next(f for f in self.history.files({}, retained=True) if f.get("attachment"))
+        self.assertEqual(item["uses"][0]["filename"], "设计.step")
+        self.assertEqual(self.history.original(item["sha256"]), raw)
+
+    def test_direct_library_upload(self):
+        from file_folders import read, change
+        folder = change(self.history, dict(action="create", revision=read(self.history)["revision"],
+                                          parent=0, name="Models"))["folders"][0]["id"]
+        def send(raw, parent=folder):
+            return self.client.post(f"/manage/files/upload?folder={parent}", content=raw,
+                headers=self.headers | {"content-type":"application/octet-stream",
+                                        "x-labtender-filename":quote("把手.3mf")})
+        raw = sliced()
+        self.assertEqual(send(sliced(corrupt=True)).status_code,400)
+        self.assertEqual(send(sliced(extra={"Metadata/plate_2.gcode.md5": None})).status_code,400)
+        self.assertEqual(self.client.post("/manage/files/upload", content=raw).status_code,403)
+        self.assertEqual(send(raw,9999).status_code,409)
+        self.assertEqual(self.history.files({},retained=True),[])
+        result = send(raw)
+        self.assertEqual(result.status_code,200,result.text)
+        sha = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.history.original(sha),raw)
+        self.assertFalse(send(raw,0).json()["added"])
+        self.assertEqual(read(self.history)["placements"][sha],folder)
+        item, = self.history.files({},retained=True)
+        self.assertFalse(item.get("project"))
+        self.assertEqual(item["uses"][0]["source"],"web")
+        self.assertEqual(item["uses"][0]["filename"],"把手.3mf")
+        self.assertEqual(self.history.print_queues(["test"]),{})
+        self.ftps.assert_not_called()
+
     def test_stl_library_save_keeps_original_and_rejects_invalid_file(self):
         path = "/manage/files/projects"
         headers = self.headers | {"content-type": "application/octet-stream", "x-labtender-filename": "part.stl"}
@@ -125,7 +163,10 @@ class UploadAPI(unittest.TestCase):
             return self.client.post(path,content=data,headers=self.headers | {
                 "x-labtender-filename":quote(name),"content-type":"application/octet-stream"})
         self.assertEqual(self.client.post(path, content=raw).status_code, 403)
-        self.assertTrue(save(raw).json()["added"])
+        upload = self.client.post("/manage/files/upload", content=raw, headers=self.headers | {
+            "x-labtender-filename": quote(name), "content-type":"application/octet-stream"})
+        self.assertTrue(upload.json()["project"])
+        self.assertTrue(upload.json()["added"])
         self.assertFalse(save(raw).json()["added"])
         self.assertEqual(save(sliced()).status_code,400)
         self.assertEqual(save(b"invalid").status_code,400)

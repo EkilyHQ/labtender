@@ -183,7 +183,7 @@ class Updates:
         else:
             phase = "available" if item else "idle"
         return dict(current=self.current, supported=bool(self.platform), auto=self.data["auto"],
-                    source=self.data["source"],
+                    source=self.data["source"], linuxDependencies=self.platform == "linux",
                     checked=self.data["checked"], latest=item, phase=phase,
                     reason=self.hold if phase == "waiting" else "", error=self.data["error"],
                     failed=bool(item and item["version"] == self.data["attempted"] and not pending))

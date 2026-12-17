@@ -15,6 +15,7 @@ from diagnostics import diagnose, is_calibration, merge_diagnostics
 from filament_catalog import MATERIAL_NAMES
 from hms_catalog import family
 from jobs import CurrentJob
+import feed_tracker
 from print_history import Events, identifier
 from materials import Reports, color_fields, tray_color
 from telemetry import FIELDS, MODES, integer, objects, prompt_sound, readings
@@ -308,6 +309,8 @@ class Printer:
                     self.reports = Reports()
                 if not hasattr(self, "events"):
                     self.events = Events()
+                self.events.new_session()
+                self.feeder_seen = False
                 self.reports.slots.clear()
                 self.connected = True
                 self.refresh()
@@ -445,6 +448,9 @@ class Printer:
                     "mc_remaining_time",
                     "vir_slot",
                     "vt_tray",
+                    "mc_print_line_number",
+                    "ams_mapping",
+                    "ams_mapping2",
                     "device",
                     "subtask_name",
                     "total_layer_num",
@@ -496,6 +502,11 @@ class Printer:
                 changed_job = old_id and new_id and old_id != new_id
                 if changed_job:
                     self.job_generation += 1
+                if changed_job or reset_job:
+                    self.feeder_seen = False
+                    for key in ("ams_mapping", "ams_mapping2"):
+                        if key not in patch:
+                            merged.pop(key, None)
                 self.cancel_until = merge_diagnostics(
                     previous, patch, merged, reset_job or changed_job, self.cancel_until
                 )
@@ -525,8 +536,23 @@ class Printer:
                     self.updated,
                     model=profile,
                 )
-                self.events.put(self.info, normalized, merged, self.updated,
-                                self.reports.active_rolls(normalized["materials"]))
+                feed = None
+                if normalized["state"] == "RUNNING":
+                    try:
+                        dual = supports(profile, "dual")
+                        fresh = ("extruder" in (patch.get("device") or {}) if dual
+                                 else "tray_now" in (patch.get("ams") or {}))
+                        if fresh:
+                            self.feeder_seen = True
+                        if getattr(self, "feeder_seen", False) and (fresh or
+                                patch.keys() & {"ams", "vir_slot", "vt_tray", "ams_mapping", "ams_mapping2"}):
+                            feed = feed_tracker.observation(normalized["materials"], self.reports,
+                                                            patch if fresh else merged, merged, dual)
+                    except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
+                        # Unusable optional fields must not suppress print history.
+                        pass
+                self.events.put(self.info, normalized, merged, self.updated, track=True, feed=feed,
+                                line=patch.get("mc_print_line_number"))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
 

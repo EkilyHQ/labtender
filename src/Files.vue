@@ -8,6 +8,7 @@ import {
   onBeforeUnmount,
 } from "vue";
 import {
+  Upload,
   Pin,
   PinOff,
   ChevronDown,
@@ -30,6 +31,7 @@ import {
   Ellipsis,
   Check,
   Folder,
+  File,
   FileBox,
   Box,
   FolderOpen,
@@ -47,6 +49,7 @@ import {
   matches,
   matchesMesh,
   meshLabel,
+  backupLabel,
   type SlicedFile,
   plateNumbers,
   findPlate,
@@ -59,6 +62,7 @@ import {
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
 import FileFolders from "./FileFolders.vue";
+import FileTabs from "./FileTabs.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import { useExplorer } from "./useExplorer";
 import {
@@ -70,14 +74,17 @@ import {
 import FileDialog from "./FileDialog.vue";
 import type { Device, PrintQueue } from "./devices";
 import ReprintDialog from "./ReprintDialog.vue";
+import { maxFile } from "./jobUpload";
 import CacheSettings, { type CacheStats } from "./CacheSettings.vue";
 const props = defineProps<{
+  initialTrash?: boolean;
   offline: boolean;
   manage: boolean;
   devices: Device[];
   connections: string;
 }>();
 const emit = defineEmits<{
+  dataset: [];
   task: [target: TaskTarget];
   queue: [id: string, queue: PrintQueue];
 }>();
@@ -114,16 +121,12 @@ const selected = ref<string>();
 const pageSize = 24;
 const organization = shallowRef<Organization>();
 const location = ref(0);
-const pane = ref<Pane>("studio");
+const pane = ref<Pane>(props.initialTrash ? "trash" : "studio");
 const sort = ref("recent");
 const grid = ref(true);
 const feedback = ref("");
 const album = ref<InstanceType<typeof StudioPhotos>>();
 const trash = computed(() => pane.value === "trash");
-const navigation = [
-  { id: "studio", icon: FolderOpen, label: "工作室文件" },
-  { id: "trash", icon: Trash2, label: "回收站" },
-] as const;
 const byId = computed(
   () => new Map((organization.value?.folders ?? []).map((f) => [f.id, f])),
 );
@@ -278,6 +281,69 @@ function scheduleCheck() {
   if (detecting.value && !controller.signal.aborted)
     progressTimer = window.setTimeout(refresh, 3500);
 }
+const picker = ref<HTMLInputElement>();
+const uploading = ref("");
+const results = ref<string[]>([]);
+let reloadPending = false;
+async function importFiles() {
+  const input = picker.value;
+  if (!input?.files?.length || uploading.value || !props.manage || trash.value)
+    return;
+  const files = Array.from(input.files);
+  input.value = "";
+  const parent = location.value;
+  results.value = [];
+  for (const [index, file] of files.entries()) {
+    if (controller.signal.aborted || !props.manage) break;
+    uploading.value =
+      "正在上传 " + (index + 1) + "/" + files.length + " · " + file.name;
+    try {
+      if (!file.size || file.size > maxFile)
+        throw Error("文件为空或超过 24 MiB");
+      const response = await fetch("/manage/files/upload?folder=" + parent, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Labtender": "manage",
+          "X-Labtender-Filename": encodeURIComponent(file.name),
+        },
+        body: file,
+        signal: controller.signal,
+      });
+      if (response.status === 403) throw Error("没有上传权限");
+      const data = await response.json().catch(() => null);
+      if (!response.ok || typeof data?.added !== "boolean")
+        throw Error(
+          typeof data?.detail === "string"
+            ? data.detail
+            : "未能确认上传结果，请刷新查看",
+        );
+      results.value.push(
+        file.name +
+          " · " +
+          (!data.added
+            ? "已存在，保留原位置"
+            : data.attachment
+              ? "已保存文件"
+              : data.project
+                ? "已保存未切片模型"
+                : "已保存切片"),
+      );
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      results.value.push(
+        file.name +
+          " · " +
+          (e instanceof Error && !(e instanceof TypeError)
+            ? e.message
+            : "连接中断，请刷新核对"),
+      );
+    }
+  }
+  uploading.value = "";
+  if (busy.value) reloadPending = true;
+  else await load();
+}
 async function load() {
   if (busy.value) return;
   busy.value = true;
@@ -303,7 +369,10 @@ async function load() {
       error.value = items.value ? "文件列表未更新" : "暂时无法读取文件列表";
   } finally {
     busy.value = false;
-    scheduleCheck();
+    if (reloadPending) {
+      reloadPending = false;
+      void load();
+    } else scheduleCheck();
   }
 }
 function refresh() {
@@ -527,6 +596,19 @@ function displayName(use: FileUse) {
       >{{ filtered.length }} 个文件 · {{ total }}</span
     >
     <CacheSettings v-if="manage" class="push" :stats="cache" @changed="retry" />
+    <template v-if="manage && !trash">
+      <input hidden ref="picker" type="file" multiple @change="importFiles" />
+      <button
+        type="button"
+        class="import-files"
+        aria-label="上传文件"
+        title="上传任意类型文件到当前目录，每个文件最大 24 MiB"
+        :disabled="!!uploading || offline"
+        @click="picker?.click()"
+      >
+        <Upload /><span>上传文件</span>
+      </button>
+    </template>
     <button
       class="icon"
       :class="{ push: !manage }"
@@ -539,16 +621,18 @@ function displayName(use: FileUse) {
     </button>
   </div>
   <div class="library" :class="{ rows: !grid }">
-    <nav v-if="manage" class="areas" aria-label="文件导航">
-      <button
-        v-for="nav in navigation"
-        :key="nav.id"
-        :aria-current="pane === nav.id ? 'page' : undefined"
-        @click="switchPane(nav.id)"
-      >
-        <component :is="nav.icon" />{{ nav.label }}
+    <FileTabs
+      v-if="manage"
+      :pane="pane"
+      @select="(id) => (id === 'dataset' ? emit('dataset') : switchPane(id))"
+    />
+    <div v-if="uploading || results.length" class="import-status" role="status">
+      <button v-if="!uploading" aria-label="关闭上传结果" @click="results = []">
+        <X />
       </button>
-    </nav>
+      <div v-if="uploading">{{ uploading }}</div>
+      <div v-for="(result, index) in results" :key="index">{{ result }}</div>
+    </div>
     <div class="file-browser">
       <div class="toolbar">
         <div class="filters" role="group" aria-label="筛选文件">
@@ -973,6 +1057,7 @@ function displayName(use: FileUse) {
               <span class="picture">
                 <img
                   v-if="
+                    !file.attachment &&
                     base &&
                     !(file.project && /\.stl$/i.test(use.filename)) &&
                     !unavailable.has(base)
@@ -985,8 +1070,10 @@ function displayName(use: FileUse) {
                   :src="base + '/cover'"
                   @error="unavailable.add(base)"
                 />
+                <File v-else-if="file.attachment" aria-hidden="true" />
                 <FileBox v-else aria-hidden="true" />
                 <span
+                  v-if="!file.attachment"
                   class="mesh-state"
                   :class="{ positive: file.mesh?.[plate] === true }"
                 >
@@ -1024,7 +1111,7 @@ function displayName(use: FileUse) {
                     aria-label="已置顶"
                   />{{ alias || displayName(use) }}</b
                 >
-                <span v-if="!grid" class="mesh-row">{{
+                <span v-if="!grid && !file.attachment" class="mesh-row">{{
                   meshLabel(file, plate)
                 }}</span>
                 <span v-if="!grid" class="origin moment">{{
@@ -1054,6 +1141,22 @@ function displayName(use: FileUse) {
                 <span v-if="path && all" class="file-path" :title="path"
                   ><Folder aria-hidden="true" />{{ path }}</span
                 >
+                <span
+                  v-if="file.backup"
+                  class="origin backup"
+                  :title="
+                    [
+                      ...file.backup.hosts,
+                      file.backup.pending
+                        ? file.backup.pending + ' 台主机待核实'
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  "
+                >
+                  {{ backupLabel(file) }}
+                </span>
                 <span class="info">
                   <span
                     :title="
@@ -1188,6 +1291,55 @@ function displayName(use: FileUse) {
   </div>
 </template>
 <style scoped>
+.import-files {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: white;
+  height: 36px;
+  padding: 0 13px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.import-files:disabled {
+  opacity: 0.55;
+}
+.import-files svg,
+.import-status svg {
+  width: 17px;
+  height: 17px;
+}
+.import-status {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+  max-height: 150px;
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.import-status button {
+  float: right;
+  color: var(--sub);
+}
+@media (max-width: 600px) {
+  .import-files {
+    width: 36px;
+    padding: 0;
+    flex: none;
+  }
+  .import-files span {
+    display: none;
+  }
+}
+
 .origin {
   display: block;
   color: var(--sub);
@@ -1740,8 +1892,6 @@ select {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-.areas,
-.areas button,
 .directory,
 .actions,
 .actions button,
@@ -1757,29 +1907,6 @@ select {
   align-items: center;
   gap: 7px;
 }
-.areas {
-  gap: 20px;
-  margin: -3px 0 19px;
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-  overflow: auto;
-  scrollbar-width: none;
-}
-.areas button {
-  color: var(--sub);
-  font-size: 14px;
-  font-weight: 550;
-  padding: 10px 4px 13px;
-  border-bottom: 3px solid transparent;
-}
-.areas button[aria-current="page"],
-.areas button:hover {
-  color: var(--accent);
-}
-.areas button[aria-current="page"] {
-  border-color: var(--accent);
-}
-.areas svg,
 .actions svg,
 .file-menu svg,
 .crumbs button svg {
@@ -2108,7 +2235,7 @@ select {
   margin: 0;
 }
 .rows .caption > .file-path,
-.rows .caption > .origin:not(.moment) {
+.rows .caption > .origin:not(.moment):not(.backup) {
   margin: 0;
   grid-column: 1;
   grid-row: auto;
@@ -2140,15 +2267,6 @@ select {
   }
 }
 @container files (max-width:740px) {
-  .areas {
-    gap: 12px;
-    margin: 0 0 14px;
-  }
-  .areas button {
-    font-size: 13px;
-    padding-inline: 2px;
-    gap: 5px;
-  }
   .directory .actions {
     gap: 4px;
     justify-content: space-between;
@@ -2197,13 +2315,6 @@ select {
   }
 }
 @container files (max-width:485px) {
-  .areas {
-    gap: 20px;
-  }
-  .areas button {
-    font-size: clamp(12px, 3.65cqi, 13px);
-    padding-inline: 0;
-  }
   .folder-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
@@ -2226,8 +2337,7 @@ select {
     padding-right: 3px;
     gap: 0;
   }
-  .sort svg,
-  .areas svg {
+  .sort svg {
     display: none;
   }
   .sort select {

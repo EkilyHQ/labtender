@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RollWeights from "./RollWeights.vue";
 import RollPrice from "./RollPrice.vue";
 import FoldGroup from "./FoldGroup.vue";
 import { colorName, type FilamentColor } from "./filamentColors";
@@ -16,6 +17,7 @@ import {
   Spool,
   Palette,
   ChevronDown,
+  Scale,
   RefreshCw,
 } from "lucide-vue-next";
 import { sharedCatalog, type SharedNode } from "./mesh";
@@ -38,6 +40,7 @@ type Supply = FilamentColor & {
   remainingAt: number | null;
   remainingSource?: string;
 };
+const weights = ref(false);
 const collapsed = ref(new Set<string>());
 function toggle(name: string) {
   if (collapsed.value.has(name)) collapsed.value.delete(name);
@@ -212,8 +215,11 @@ function amount(r: Supply) {
     <span class="muted" v-if="ready"
       >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
     >
+    <button v-if="manage" class="row weights" aria-haspopup="dialog" @click="weights = true">
+      <Scale/>卷重与余量
+    </button>
     <button
-      class="icon push"
+      class="icon" :class="{push:!manage}"
       aria-label="刷新耗材"
       :disabled="loading"
       @click="load"
@@ -221,6 +227,7 @@ function amount(r: Supply) {
       <RefreshCw :class="{ spin: loading }" />
     </button>
   </div>
+  <RollWeights v-if="manage && weights" :rolls="rolls" @close="weights = false" />
   <div class="toolbar">
     <div class="filters" role="group" aria-label="按打印机类型筛选耗材">
       <button
@@ -432,7 +439,7 @@ function amount(r: Supply) {
         </div>
       </dl>
       <RollPrice v-if="manage && detail.identified && detail.kind !== 'ribbon'" :id="detail.id.split(':').pop()!" :key="detail.id" />
-      <p v-else-if="!detail.identified && detail.kind !== 'ribbon'">没有独立卷 ID，无法按卷计价。</p>
+      <p v-else-if="!detail.identified && detail.kind !== 'ribbon'">没有独立卷 ID，无法自动按卷计价。可在「卷重与余量」登记无标签卷。</p>
       <p v-if="detail.kind === 'ribbon'">色带按设备记录，不推算相纸张数。</p>
       <p v-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
       <p v-if="offline || error" role="alert">
@@ -442,6 +449,15 @@ function amount(r: Supply) {
   </dialog>
 </template>
 <style scoped>
+.weights {
+  margin-left: auto;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 550;
+  white-space: nowrap;
+}
 .toolbar,
 .filters,
 label,
@@ -748,6 +764,15 @@ dd {
   }
 }
 @media (max-width: 600px) {
+  .title:has(.weights) .muted {
+    width: 100%;
+    order: 1;
+  }
+  .weights {
+    font-size: 13px;
+    gap: 5px;
+    padding: 7px 9px;
+  }
   label,
   input {
     width: 100%;

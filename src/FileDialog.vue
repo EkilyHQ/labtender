@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount, nextTick } from "vue";
 import type { Device } from "./devices";
+import StepPreview from "./StepPreview.vue";
 import FileDownload from "./FileDownload.vue";
 import {
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   matchesMesh,
   libraryUrl,
   meshLabel,
+  backupLabel,
   type SlicedFile,
   type ResliceSource,
   type ReslicePreview,
@@ -196,7 +198,9 @@ const kind = computed(() =>
   props.file.project
     ? "未切片工程"
     : props.use.kind === "cached"
-      ? "本机缓存"
+      ? props.use.device === "project"
+        ? "已切片"
+        : "本机缓存"
       : archive.value
         ? "已归档"
         : stored.value.length
@@ -206,7 +210,18 @@ const kind = computed(() =>
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
   const rows: [string, string][] = [["来源", label(u)]];
+  if (props.file.backup)
+    rows.push([
+      "异地副本",
+      [backupLabel(props.file), ...props.file.backup.hosts].join(" · "),
+    ]);
   if (props.alias) rows.push(["原文件", filename(u)]);
+  if (props.file.attachment)
+    return [
+      ...rows,
+      ["文件大小", bytes(props.file.size)],
+      ["上传时间", u.at ? date(u.at) : "未知"],
+    ];
   if (u.kind === "cached") {
     rows.push(
       ["文件大小", bytes(props.file.size)],
@@ -241,12 +256,25 @@ const facts = computed<[string, string][]>(() => {
     kind="文件"
     :title="alias || filename(use)"
     :device="use.printer"
-    :state="kind"
+    :state="file.attachment ? '普通文件' : kind"
     :tone="archive ? 'ready' : stored.length ? 'queue' : 'neutral'"
     :facts="facts"
     @close="$emit('close')"
   >
-    <div class="layout" :class="{ split: (spec && view) || redoing }">
+    <template v-if="file.attachment">
+      <FileDownload
+        v-if="download"
+        :href="download"
+        :name="filename(use)"
+        @requested="emit('downloaded')"
+      />
+      <StepPreview
+        v-if="download && /\.(step|stp)$/i.test(filename(use))"
+        :key="file.sha256"
+        :url="download"
+      />
+    </template>
+    <div v-else class="layout" :class="{ split: (spec && view) || redoing }">
       <div class="preview">
         <div
           v-if="options.length > 1 || download || (spec && view) || file.mesh"

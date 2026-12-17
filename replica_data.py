@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
 import bed_check
 import studio_data
+import supply_backup
 import jobs
 import template_catalog
 from device_templates import CUSTOM_ID, MAX_TEMPLATES, normalize
@@ -78,8 +79,8 @@ def database(path):
 
 def validate(spec, node):
     require(isinstance(node, str) and NODE.fullmatch(node))
-    require(isinstance(spec, dict) and type(spec["format"]) is int and spec["format"] in (1, 2))
-    current = spec["format"] == 2
+    require(isinstance(spec, dict) and type(spec["format"]) is int and spec["format"] in (1, 2, 3))
+    current = spec["format"] >= 2
     require(set(spec) == ({"format", "node", "documents", "photos", "slices", "sizes"}
             | ({"images"} if current else set())) and spec["node"] == node)
     images = spec.get("images", [])
@@ -91,7 +92,9 @@ def validate(spec, node):
     require(isinstance(sizes, dict) and 3 <= len(sizes) <= MAX_PARTS)
     require(isinstance(docs, dict) and {"history", "templates", "materials"} <= set(docs)
             <= ({"history", "templates", "materials", "sealed"}
-                | ({"dataset", "organization"} if current else set())))
+                | ({"dataset", "organization"} if current else set())
+                | ({"supply"} if spec["format"] == 3 else set())))
+    require(("supply" in docs) == (spec["format"] == 3))
     require(not images or "dataset" in docs)
     # Camera retention is per device. A host can legitimately have over 500 samples.
     require(isinstance(photos, list) and len(photos) <= MAX_PARTS and (not photos or "sealed" in docs))
@@ -276,6 +279,11 @@ class Snapshot:
         self.legacy = encode(self.spec)
         self.capture_studio()
         validate(self.spec, node)
+        self.studio = encode(self.spec)
+        if self.supplies:
+            self.add("supply", self.supplies)
+            self.spec.update(format=3, images=sorted(self.images))
+            validate(self.spec, node)
         self.raw = encode(self.spec)
         self.revision = sha(self.raw)
 
@@ -288,6 +296,8 @@ class Snapshot:
     def capture_prints(self):
         with closing(database(self.home / HISTORY)) as db:
             records = read_tables(db)
+            evidence = supply_backup.snapshot(db, records)
+            self.supplies = encode(evidence) if evidence else None
             sizes = self.spec["sizes"]
             for table in ("slice_files", "queued_uploads"):
                 for key, n in db.execute(f"SELECT sha,length(content) FROM {table} ORDER BY sha"):

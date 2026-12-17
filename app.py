@@ -25,6 +25,7 @@ from agent_mcp.gateway import Gateway
 from admin import persist
 import print_history
 import file_folders
+import history_match
 import reprint
 from branding import DEFAULT
 from hms_catalog import family
@@ -490,8 +491,6 @@ async def warm_previews():
                 and stats.get("memoryAvailableMB", 0) >= 128 and stats.get("diskFreeGB", 0) >= 0.6):
             if history.previews:
                 await asyncio.to_thread(history.warm_next)
-            elif history.stats_pending:
-                await asyncio.to_thread(studio_report.warm_next, history)
 
 
 @asynccontextmanager
@@ -556,6 +555,7 @@ async def lifespan(app):
                     history.last_cancellation, printer.info["id"]
                 )
         printer.start()
+    compute_task = asyncio.create_task(room.plugins.maintain()) if not demo and room.plugins else None
     mesh_task = None if demo else asyncio.create_task(room.run())
     syncing = asyncio.create_task(room.replication.run()) if room.replication else None
     task = asyncio.create_task(collect())
@@ -583,6 +583,10 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if compute_task:
+            compute_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await compute_task
         if room.files:
             await room.files.close()
         if room.plugins:
@@ -626,7 +630,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.29.1",
+    version="0.30.5",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -653,6 +657,8 @@ async def restrict(request: Request, call_next):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
     )
+    if request.url.path.startswith("/assets/step.worker-") and request.url.path.endswith(".js"):
+        response.headers["Content-Security-Policy"] += "; script-src 'self' 'wasm-unsafe-eval'"
     return response
 
 
@@ -820,7 +826,7 @@ async def snapshot(device_id: str, manual: bool = False):
 @app.get("/api/v1/devices/{device_id}/job/{job_id}")
 @app.get("/api/v1/devices/{device_id}/job/{job_id}/{part}")
 async def job(device_id: str, job_id: str, part: str = "info"):
-    if part not in {"cover", "top", "paths", "info"}:
+    if part not in {"cover", "top", "paths", "info", "timeline"}:
         raise HTTPException(404)
     if (
         demo
@@ -830,6 +836,8 @@ async def job(device_id: str, job_id: str, part: str = "info"):
             for row in sample["devices"]
         )
     ):
+        if part == "timeline":
+            return dict(filaments=[dict(id=1, type="PLA", color="24AC94")], preview=dict(paths=True,plate=1,filaments=[dict(id=1, grams=42.6, color="#24AC94")]))
         if part == "info":
             return dict(
                 filename="Gridfinity.gcode.3mf",
@@ -872,9 +880,13 @@ async def job(device_id: str, job_id: str, part: str = "info"):
         ) from None
     if part == "info":
         info = await asyncio.to_thread(history.preview_info, obj)
+    elif part == "timeline":
+        if not cache.current(printer, job_id):
+            raise HTTPException(404)
+        info = await asyncio.to_thread(history.job_timeline, device_id, cache.identity[0], obj)
     if printer not in printers or not cache.current(printer, job_id):
         raise HTTPException(404)
-    if part == "info":
+    if part in ("timeline", "info"):
         return info
     if part == "paths":
         return Response(
@@ -948,6 +960,9 @@ async def files(request: Request):
     try:
         items = await asyncio.to_thread(history.files, names, staged, retained=manager)
         if peer:
+            items = await asyncio.to_thread(history_match.visible, history, items)
+            if room.files and getattr(room, "replication", None):
+                extra["verifiedCopies"] = room.files.verified_copies()
             extra["studioPins"] = await asyncio.to_thread(file_folders.pin_catalog, history)
         if manager:
             if room.files:
@@ -977,10 +992,23 @@ async def report_source(request: Request):
     if mesh.CALLER not in request.scope or not request.scope.get(mesh.TUNNEL, lambda: False)():
         raise HTTPException(403)
     source = await asyncio.to_thread(studio_report.local, history, report_identities(), report_printers())
-    if request.query_params.get("v") == "2":
+    version = request.query_params.get("v")
+    if version == "3":
         return source
+    # Downlevel consumers reject unknown fields. Do not let them treat
+    # unconfirmed planned colours or rolls as actual supplies.
+    for run in source.rows:
+        if run.supply:
+            run.rolls = []
+            if run.detail:
+                run.detail.materials = []
+                run.detail.colors = []
+    if version == "2":
+        return source.model_dump(exclude={"rows": {"__all__": {
+            "supply": True, "inferred": True,
+            "detail": {"extrusion": True, "materials": {"__all__": {"filament", "nozzle"}}}}}})
     return source.model_dump(exclude={"printers": True, "rows": {"__all__": {
-        "rolls": True, "detail": {"model", "support", "materials"}}}})
+        "supply": True, "inferred": True, "rolls": True, "detail": {"model", "support", "materials", "extrusion"}}}})
 
 
 @app.get("/api/v1/studio-report")

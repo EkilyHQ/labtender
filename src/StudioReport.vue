@@ -17,6 +17,7 @@ import {
   RotateCw,
   X,
 } from "lucide-vue-next";
+import HistoryLinks from "./HistoryLinks.vue";
 import ReportInsights from "./ReportInsights.vue";
 import type { Device } from "./devices";
 import {
@@ -29,7 +30,12 @@ import {
   type StudioReport,
 } from "./studioReport";
 
-const props = defineProps<{ devices: Device[]; now: number }>();
+const props = defineProps<{
+  devices: Device[];
+  now: number;
+  manage?: boolean;
+}>();
+const matching = ref(false);
 const report = shallowRef<StudioReport>();
 const period = ref<Period>("all");
 const stats = computed(() => report.value?.periods[period.value]);
@@ -250,8 +256,45 @@ onBeforeUnmount(() => {
           >
         </span>
       </button>
-      <div v-else-if="stats && !status" class="notice">
+      <button
+        v-if="stats?.extra && total && stats.finished"
+        class="quick"
+        aria-haspopup="dialog"
+        @click="modal?.showModal()"
+      >
+        <span
+          >平均每盘<b>{{ duration(stats.extra.average) }}</b
+          ><small v-if="stats.extra.timed < stats.finished"
+            >{{ stats.extra.timed }} 盘有记录</small
+          ></span
+        >
+        <span
+          >挤出长度<b>{{
+            stats.extra.meters == null
+              ? "未知"
+              : stats.extra.meters.toFixed(1) + " m"
+          }}</b
+          ><small v-if="stats.extra.lengthCount < stats.finished"
+            >{{ stats.extra.lengthCount }} 盘有记录</small
+          ></span
+        >
+        <span
+          >耗材成本<b>{{
+            stats.extra.cost == null
+              ? "未计价"
+              : "约 ¥" + stats.extra.cost.toFixed(2)
+          }}</b
+          ></span
+        >
+      </button>
+      <div v-if="stats && !total && !status" class="notice">
         这段时间还没有已结束的 3D 打印任务。
+      </div>
+      <div v-if="stats?.unlinked" class="notice">
+        <button v-if="manage" aria-haspopup="dialog" @click="matching = true">
+          {{ stats.unlinked }} 盘待关联切片<ChevronRight />
+        </button>
+        <span v-else>{{ stats.unlinked }} 盘待关联切片</span>
       </div>
       <div v-if="status" class="notice" role="status">
         {{ status }}
@@ -263,6 +306,14 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    <HistoryLinks
+      v-if="matching && manage"
+      @close="
+        matching = false;
+        refresh();
+      "
+      @linked="refresh"
+    />
     <dialog
       v-if="report && stats"
       ref="modal"
@@ -370,7 +421,7 @@ onBeforeUnmount(() => {
               <h3>
                 用色排行 · 工作室代表色 {{ stats.palette.top[0]?.name }}
                 <span
-                  >切片颜色 · {{ stats.palette.known }} /
+                  >颜色完整 · {{ stats.palette.known }} /
                   {{ stats.finished }} 盘</span
                 >
               </h3>
@@ -384,7 +435,7 @@ onBeforeUnmount(() => {
             <details>
               <summary>如何计算耗材和用时</summary>
               <p>
-                总量和颜色取自切片。冲刷和擦料塔按标记内的挤出量与指令速度估算，不含换料等待。冲入模型或支撑的用料不单列为冲刷。总量已知但分项不可靠的部分列为“未拆分”。
+                总量取自切片。新任务按可核实的实际供料统计颜色，历史任务按切片登记。冲刷和擦料塔按标记内的挤出量与指令速度估算，不含换料等待。冲入模型或支撑的用料不单列为冲刷。总量已知但分项不可靠的部分列为“未拆分”。
               </p>
               <p>
                 换料次数覆盖 {{ stats.changeCoverage }} /
@@ -570,6 +621,48 @@ h3 button[aria-expanded="false"] .fold-icon {
   gap: clamp(16px, 3cqw, 32px);
   margin: 10px 0 2px;
   border-radius: 5px;
+}
+.quick {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  padding: 11px 0 0;
+  margin-top: 13px;
+  text-align: left;
+  gap: 10px 16px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.quick span {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  overflow-wrap: anywhere;
+}
+.quick b {
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 650;
+}
+.quick small {
+  font-size: 11px;
+}
+.quick:hover b {
+  color: var(--rest);
+}
+@container (max-width: 560px) {
+  .quick {
+    column-gap: 6px;
+    grid-template-columns: 1.2fr 1fr 1fr;
+  }
+  .quick b {
+    font-size: clamp(11px, 3.65cqi, 14px);
+  }
+  .quick span {
+    flex-direction: column;
+  }
 }
 .reading {
   min-width: 0;

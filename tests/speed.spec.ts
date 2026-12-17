@@ -23,6 +23,10 @@ test("speed sends once on release and follows device reports", async ({
   });
   await page.route("**/api/v1/devices/*/live", (r) => r.abort());
   await page.route("**/manage/**", (r) => {
+    if (new URL(r.request().url()).pathname === "/manage/history-links/costs") {
+      expect(r.request().method()).toBe("GET");
+      return r.fulfill({ json: {} });
+    }
     expect(r.request().url()).toMatch(/\/manage\/speed$/);
     expect(r.request().headers()["x-labtender"]).toBe("manage");
     calls.push(r.request().postDataJSON());

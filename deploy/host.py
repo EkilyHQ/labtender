@@ -100,6 +100,44 @@ def atomic(path, content):
     os.replace(out.name, path)
 
 
+def install_dependencies(python, target, wheelhouse):
+    # Both manual upgrades and scheduled workers use this host's saved preference.
+    # Never inherit extra indexes, credentials or pip.conf from the service user.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}
+    env["PIP_CONFIG_FILE"] = os.devnull
+    base = [python, "-I", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
+    lock = target / "deploy/linux.lock"
+    requirements = ["--require-hashes", "--only-binary=:all:", "-r", lock,
+                    "-r", target / "requirements.txt"]
+    def install(directory):
+        subprocess.run(base + ["install", "--no-index", "--find-links", directory,
+                               *requirements], env=env, check=True)
+    if wheelhouse:
+        install(wheelhouse.resolve(strict=True))
+        return
+    try:
+        source = json.loads((DATA / "software-update.json").read_bytes()).get("source")
+    except (OSError, ValueError, AttributeError):
+        source = "github"
+    official = "https://pypi.org/simple"
+    indexes = [official]
+    if source in ("auto", "ghfast", "ghproxy"):
+        indexes.insert(0, "https://pypi.tuna.tsinghua.edu.cn/simple")
+    for index in indexes:
+        with tempfile.TemporaryDirectory(dir=target) as folder:
+            try:
+                subprocess.run(base + ["download", "--dest", folder, "--index-url", index,
+                                       "--retries", "1", "--timeout", "12", *requirements],
+                               env=env, check=True, timeout=600)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if index == official:
+                    raise
+                print("Dependency mirror unavailable or invalid, retrying PyPI")
+                continue
+            install(folder)
+            return
+
+
 def prepare(release, wheelhouse):
     target = RELEASES / release["version"]
     if target.exists():
@@ -119,11 +157,7 @@ def prepare(release, wheelhouse):
         env = target / "venv"
         python = env / "bin/python"
         subprocess.run([sys.executable, "-I", "-m", "venv", env], check=True)
-        pip = [python, "-I", "-m", "pip", "--disable-pip-version-check", "install",
-               "--only-binary=:all:", "-r", target / "requirements.txt"]
-        if wheelhouse:
-            pip += ["--no-index", "--find-links", wheelhouse.resolve(strict=True)]
-        subprocess.run(pip, check=True)
+        install_dependencies(python, target, wheelhouse)
         subprocess.run([python, "-I", "-m", "pip", "check"], check=True)
         # No live data, MQTT, IPP or UDP during preflight.
         with tempfile.TemporaryDirectory() as scratch:

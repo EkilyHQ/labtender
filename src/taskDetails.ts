@@ -6,6 +6,7 @@ export type TaskTarget = { device: string; task: string } & (
   | { kind: "record"; record: number; live?: boolean; jobId?: string }
 );
 export type Entry = {
+  estimatedCost?: string;
   id: number;
   device: string;
   printer: string;

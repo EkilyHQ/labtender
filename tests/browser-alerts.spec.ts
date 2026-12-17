@@ -23,9 +23,12 @@ test("browser alerts and planned pause", async ({ page }) => {
   await page.goto("/#a1");
   const button = page.getByRole("switch", { name: "浏览器提醒" });
   await expect(button).toHaveAttribute("aria-checked", "false");
-  await expect(page.locator(".task-line")).toContainText(
+  await expect(page.locator(".task-card .notice")).toContainText(
     "距暂停 约 13 分钟 · 第 180 层",
   );
+  const rail = page.locator(".task-line .layer-slider");
+  await expect(rail.locator(".pause-mark")).toHaveText("180");
+  await expect(rail.locator(".color-track .live-thumb")).toBeVisible();
   await button.click();
   const change = async (state: string) => {
     printer.state = state;

@@ -6,11 +6,17 @@ for (const width of [320, 1440])
       await page.setViewportSize({ width, height: 850 });
       await page.goto("/#a1");
       const list = page.locator(".task-list");
-      const rows = list.locator("ul > li");
+      const rows = list.locator("ul > li.task-card");
       await expect(rows).toHaveCount(4);
       await expect(list).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
       await expect(list).toHaveCSS("box-shadow", "none");
-      await expect(list.locator("ul > li.task-card")).toHaveCount(4);
+      await expect(list.locator(".period").first()).toHaveText("现在");
+      await expect(list.locator(".history-line time")).toHaveCount(0);
+      const dot = rows.nth(1).locator(".time-dot");
+      await dot.focus();
+      await expect(dot.getByRole("tooltip")).toContainText(/\d{2}:\d{2}/);
+      await dot.press("Escape");
+      await expect(dot.getByRole("tooltip")).toHaveCount(0);
       await expect(rows.first()).toContainText("Gridfinity");
       await expect(rows.nth(1)).toContainText("收纳盒底座");
       const failed = rows.nth(2);
@@ -22,7 +28,7 @@ for (const width of [320, 1440])
           const row = el.getBoundingClientRect();
           return [
             row.height,
-            ...[".name", ".result", "time", ".arrow"].flatMap((sel) => {
+            ...[".name", ".result", ".arrow"].flatMap((sel) => {
               const r = el.querySelector(sel)!.getBoundingClientRect();
               return [r.left - row.left, r.top - row.top, r.width, r.height];
             }),

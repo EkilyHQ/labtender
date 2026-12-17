@@ -181,6 +181,20 @@ def inspect_file(printer, data, filename, *, source="web"):
             if not isinstance(model, str) or not 0 < len(model) <= 80 or not model.isprintable():
                 raise ValueError
             slices = describe_plates(z, plates, project, root)
+            if printer is None:
+                # Library imports have no target. Recheck compatibility when staging for print.
+                for n in plates:
+                    path = f"Metadata/plate_{n}.gcode"
+                    expected = jobs.member(z, path + ".md5", 128).decode("ascii").strip().lower()
+                    if not 0 < z.getinfo(path).file_size <= 32 * 1024**2:
+                        raise ValueError
+                    digest = hashlib.md5(usedforsecurity=False)
+                    with z.open(path) as stream:
+                        while chunk := stream.read(262144):
+                            digest.update(chunk)
+                    if digest.hexdigest() != expected:
+                        raise HTTPException(400, f"第 {n} 盘切片校验失败，请重新导出")
+                return Document(None, data, original, tuple(plates), sha256=sha), model
         profile = runtime(printer)
         if model.removeprefix("Bambu Lab ") != profile.model.removeprefix("Bambu Lab "):
             raise HTTPException(409, f"此文件为 {model} 切片，当前设备为 {profile.model}。请切换设备或重新切片")
@@ -238,3 +252,24 @@ def check_metadata(project, fields, used, header):
             tool = int(values["filament_map"].split(",")[index])
             if tool != int(fields["filament_maps"].split()[index]):
                 raise ValueError
+
+def inspect_library(data, filename):
+    try:
+        name = unquote(filename, errors="strict").strip()
+    except UnicodeError:
+        raise HTTPException(400, "文件名编码无效") from None
+    if (not name or name in (".", "..") or not name.isprintable() or len(name.encode()) > 255
+            or "/" in name or chr(92) in name):
+        raise HTTPException(400, "文件名无效")
+    if not name.lower().endswith((".stl", ".3mf")):
+        suffix = name.rpartition(".")[2] if "." in name else ""
+        kind = suffix.upper() if re.fullmatch("[a-zA-Z0-9]{1,15}", suffix) else "文件"
+        return dict(project=False, attachment=True, filename=name, model=kind, plates=[],
+                    sha256=hashlib.sha256(data).hexdigest())
+    if name.lower().endswith(".stl"):
+        return inspect_project(data, filename)
+    try:
+        doc, model = inspect_file(None, data, filename)
+    except NoToolpath:
+        return inspect_project(data, filename)
+    return dict(project=False, filename=doc.name, sha256=doc.sha256, model=model, plates=doc.plates)

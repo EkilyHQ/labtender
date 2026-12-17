@@ -423,6 +423,10 @@ test("new jobs use the shared interactive layer viewer without dispatching or le
     release = resolve;
   });
   await page.route("**/manage/**", async (r) => {
+    if (new URL(r.request().url()).pathname === "/manage/history-links/costs") {
+      expect(r.request().method()).toBe("GET");
+      return r.fulfill({ json: {} });
+    }
     const url = new URL(r.request().url());
     expect(url.href).not.toContain("private-handle");
     if (url.pathname.endsWith("/upload"))

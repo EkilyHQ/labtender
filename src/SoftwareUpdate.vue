@@ -10,7 +10,8 @@ import {
 defineProps<{ summary?: boolean }>();
 type Status = {
   current: string;
-  source?: "github" | "ghfast" | "ghproxy";
+  linuxDependencies?: boolean;
+  source?: "auto" | "github" | "ghfast" | "ghproxy";
   supported: boolean;
   auto: boolean;
   checked: number;
@@ -210,7 +211,7 @@ onBeforeUnmount(() => {
       v-if="!summary && status.supported && status.source"
       class="preference source"
     >
-      <label for="source"><strong>安装包下载源</strong></label>
+      <label for="source"><strong>下载源</strong></label>
       <select
         id="source"
         :value="status.source"
@@ -218,13 +219,17 @@ onBeforeUnmount(() => {
         :disabled="checking || queued"
         aria-describedby="scope"
       >
-        <option value="github">GitHub 官方直连</option>
-        <option value="ghfast">GH Fast · ghfast.top</option>
-        <option value="ghproxy">GH-Proxy · gh-proxy.com</option>
+        <option value="auto">自动选择</option>
+        <option value="github">官方直连</option>
+        <option value="ghfast">国内加速 · GH Fast</option>
+        <option value="ghproxy">国内加速 · GH-Proxy</option>
       </select>
       <p id="scope">
-        加速源仅下载公开安装包，失败时回退到直连。版本和校验值始终从 GitHub
-        官方获取。
+        <template v-if="status.source === 'auto'">依次尝试 GH Fast、GH-Proxy 和 GitHub。</template>
+        <template v-else-if="status.source === 'github'">安装包从 GitHub 直连下载。</template>
+        <template v-else>加速源仅下载公开安装包，失败时回退到 GitHub。</template>
+        <template v-if="status.linuxDependencies">{{ status.source === 'github' ? 'Python 依赖从 PyPI 官方下载。' : 'Python 依赖优先使用清华镜像，失败时回退到 PyPI。' }}仅影响 Labtender，依赖按 SHA-256 校验。</template>
+        版本和安装包校验值始终从 GitHub 官方获取。
       </p>
     </div>
   </section>

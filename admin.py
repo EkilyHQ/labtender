@@ -24,6 +24,7 @@ import studio_dataset
 import shared_files
 import shared_devices
 import host_plugins
+import filament_analysis
 import compute
 import nodes
 import mesh
@@ -31,6 +32,7 @@ import reprint
 import template_catalog
 import windows_host
 from lan_discovery import Nearby
+import supply_records
 from materials import PriceBook
 from branding import DEFAULT, changed, Sync
 from device_adapters import DRIVERS, adapter, bind
@@ -253,7 +255,7 @@ def management(
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
-                "application/octet-stream" if req.url.path == "/manage/files/projects" or (
+                "application/octet-stream" if req.url.path in ("/manage/files/projects", "/manage/files/upload") or (
                     req.url.path.startswith(compute.PREFIX + "/") and not req.url.path.endswith("/cancel")
                     and req.query_params.get("format") != "mesh") or mesh.is_upload(re.sub(
                     r"^/manage/mesh/peer/[a-f0-9]{32}", "", req.url.path)) else "application/json"
@@ -600,6 +602,9 @@ def management(
     reprint.register(admin, printers, history, lock, demo, photos)
     if not demo and room is not None and history is not None and home is not None:
         room.plugins.training_blocked = lambda: bed_ai.training_blocked(admin.state)
+        room.plugins.control_busy = lambda: bed_ai.control_busy(admin.state)
+        room.plugins.archive_busy = lambda: bed_ai.control_busy(admin.state, include_staged=False)
+        room.plugins.analysis = filament_analysis.Coordinator(room.plugins, history)
         photos.ai = bed_ai.Service(room.plugins, photos, history)
         photos.ai.install(admin)
         admin.state.dataset = studio_dataset.Dataset(room, photos)
@@ -609,6 +614,12 @@ def management(
         admin.state.reprints.shared = room.shared
         room.files = shared_files.Library(home, room, history, admin.state.reprints)
         room.files.install(admin)
+        import history_match
+        room.plugins.matcher = history_match.Matcher(room.plugins, history)
+        room.plugins.matcher.install(admin)
+    if room is not None and history is not None and (demo or home is not None):
+        room.weights = supply_records.WeightBook(config, None if demo else home, lock, persist)
+        supply_records.install(admin, room, history, config, room.weights)
 
     async def control(req: Request, label: str, send, *, speed=False):
         try:

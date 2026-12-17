@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TimelineDot from "./TimelineDot.vue";
 import { address, route } from "./mesh";
 
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
@@ -10,10 +11,15 @@ const props = defineProps<{
   deviceName: string;
   active: boolean;
   photo?: boolean;
+  now?: number;
   revision?: string;
+  showCost?: boolean;
   canReprint?: boolean;
 }>();
-const emit = defineEmits<{ reprint: [record: number] }>();
+const emit = defineEmits<{
+  current: [entry?: Entry];
+  reprint: [record: number];
+}>();
 const selected = ref<number>();
 function reprint(id: number) {
   selected.value = undefined;
@@ -26,6 +32,18 @@ const rows = ref<Entry[]>([]),
 const displayed = computed(() =>
   rows.value.filter((item) => !item.open || !props.active),
 );
+const periods = computed(() => {
+  const now = props.now;
+  if (now == null || props.photo) return [];
+  return displayed.value.map((r) => {
+    const hours = Math.floor((now - (r.ended ?? r.seen)) / 3600);
+    if (hours < 1) return "最近 1 小时";
+    if (hours < 12) return "最近 12 小时";
+    if (hours < 24) return "最近 1 天";
+    if (hours < 168) return "最近 1 周";
+    return "更早";
+  });
+});
 watch(displayed, (items) => {
   if (!items.some((r) => r.id === selected.value)) selected.value = undefined;
 });
@@ -34,14 +52,20 @@ async function load(append = false) {
   controller?.abort();
   const c = (controller = new AbortController());
   busy.value = true;
-  const params = new URLSearchParams({ device: address(props.device).id, limit: "10" });
+  const params = new URLSearchParams({
+    device: address(props.device).id,
+    limit: "10",
+  });
   if (append && rows.value.length)
     params.set("before", String(rows.value[rows.value.length - 1].id));
   try {
-    const response = await fetch(route(props.device, "/api/v1/print-history?" + params), {
-      signal: c.signal,
-      cache: "no-store",
-    });
+    const response = await fetch(
+      route(props.device, "/api/v1/print-history?" + params),
+      {
+        signal: c.signal,
+        cache: "no-store",
+      },
+    );
     if (!response.ok) throw Error();
     const data = await response.json();
     if (c.signal.aborted) return;
@@ -53,7 +77,44 @@ async function load(append = false) {
       }
     }
     rows.value = append ? [...rows.value, ...data.items] : data.items;
+    if (!append)
+      emit(
+        "current",
+        rows.value.find((r) => r.open),
+      );
     more.value = data.more;
+    const completed = rows.value.filter(
+      (r) =>
+        data.items.some((item: Entry) => item.id === r.id) &&
+        !r.open &&
+        !r.calibration &&
+        r.state === "FINISH",
+    );
+    if (props.showCost && !props.photo && completed.length) {
+      const query = new URLSearchParams({
+        device: address(props.device).id,
+        ids: completed.map((r) => r.id).join(","),
+      });
+      try {
+        const reply = await fetch(
+          route(props.device, "/manage/history-links/costs?" + query),
+          { signal: c.signal, cache: "no-store" },
+        );
+        if (!reply.ok) throw Error();
+        const costs = await reply.json();
+        if (!c.signal.aborted)
+          for (const row of completed) {
+            const value = costs[row.id];
+            if (Number.isFinite(value?.amount))
+              row.estimatedCost =
+                (value.partial ? "部分 " : "") +
+                "约 ¥" +
+                value.amount.toFixed(2);
+          }
+      } catch {
+        /* Older hosts can still show history. */
+      }
+    }
     error.value = data.error ? "历史记录暂未保存，正在重试" : "";
   } catch {
     if (!c.signal.aborted) error.value = "暂时无法读取打印历史";
@@ -74,46 +135,55 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <li
-    v-for="r in displayed"
-    :key="r.id"
-    class="past task-card"
-    :class="{ photo }"
-  >
-    <button
-      type="button"
-      class="history-line"
-      aria-haspopup="dialog"
-      @click="selected = r.id"
-    >
-      <FileImage v-if="photo" class="file" /><ScanLine
-        v-else-if="r.calibration"
-        class="file"
-      /><FileBox v-else class="file" />
-      <b class="name"
-        ><span>{{ title(r) }}</span
-        ><small v-if="photo && r.format">{{
-          r.format.split("/").pop()?.toUpperCase()
-        }}</small></b
+  <template v-for="(r, i) in displayed" :key="r.id">
+    <li v-if="periods[i] && periods[i] !== periods[i - 1]" class="period">
+      <span>{{ periods[i] }}</span>
+    </li>
+    <li class="past task-card" :class="{ photo }">
+      <TimelineDot
+        v-if="!photo"
+        :stamp="r.ended ?? r.seen"
+        :label="r.ended ? '结束于' : '最近记录'"
+      />
+      <button
+        type="button"
+        class="history-line"
+        aria-haspopup="dialog"
+        @click="selected = r.id"
       >
-      <span class="outcome"
-        ><span class="result" :class="r.state">{{ outcome(r) }}</span>
-        <time :title="r.ended ? '结束上报' : '最近记录'">{{
-          date(r.ended ?? r.seen)
-        }}</time></span
-      >
-      <ChevronRight class="arrow" />
-    </button>
-    <HistoryTaskDialog
-      v-if="selected === r.id"
-      :r="r"
-      :photo="photo"
-      :device-name="deviceName"
-      :can-reprint="canReprint"
-      @reprint="reprint"
-      @close="selected = undefined"
-    />
-  </li>
+        <FileImage v-if="photo" class="file" /><ScanLine
+          v-else-if="r.calibration"
+          class="file"
+        /><FileBox v-else class="file" />
+        <b class="name"
+          ><span>{{ title(r) }}</span
+          ><small v-if="photo && r.format">{{
+            r.format.split("/").pop()?.toUpperCase()
+          }}</small></b
+        >
+        <span class="outcome"
+          ><span
+            v-if="r.estimatedCost"
+            title="按已关联料卷单价和切片用量估算"
+            >{{ r.estimatedCost }}</span
+          ><span class="result" :class="r.state">{{ outcome(r) }}</span>
+          <time v-if="photo" :title="r.ended ? '结束上报' : '最近记录'">{{
+            date(r.ended ?? r.seen)
+          }}</time></span
+        >
+        <ChevronRight class="arrow" />
+      </button>
+      <HistoryTaskDialog
+        v-if="selected === r.id"
+        :r="r"
+        :photo="photo"
+        :device-name="deviceName"
+        :can-reprint="canReprint"
+        @reprint="reprint"
+        @close="selected = undefined"
+      />
+    </li>
+  </template>
   <li v-if="error" class="empty error" role="alert">
     {{ error }} <button @click="load()">刷新</button>
   </li>

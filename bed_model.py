@@ -13,6 +13,8 @@ import statistics
 from base64 import b64decode, b64encode
 from hashlib import sha256
 
+import compute_policy
+
 from PIL import Image, ImageFilter, ImageStat
 
 LABELS = ("clear", "occupied")
@@ -381,6 +383,7 @@ def verify_result(packet, raw, camera):
 
 
 class Trainer:
+    policy = compute_policy.TRAIN
     id, name, capability, version = "bed-trainer", "清床模型训练", "bed-train", "1.0.0"
 
     @staticmethod
@@ -431,6 +434,7 @@ class Trainer:
 
 
 class Inspector:
+    policy = compute_policy.INFER
     id, name, capability, version = "bed-inspector", "清床辅助判断", "bed-infer", "1.0.0"
 
     def __init__(self, store):

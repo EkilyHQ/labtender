@@ -393,6 +393,7 @@ async function save() {
   </p>
   <NetworkMap
     v-if="hosts.length"
+    :manage="manage"
     :hosts="hosts"
     :tail="via"
     :ready="overlayLive"

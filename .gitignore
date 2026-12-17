@@ -31,5 +31,7 @@ node.json
 
 /plugins.json
 /compute-receipts.json
+/compute-profile.json
+/compute-limits.json
 /deploy/macos/.build/
 /deploy/macos/.swiftpm/

@@ -163,6 +163,9 @@ class Linked(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("sensitive path")
 
             with (
+                # Admission passed, then the temp disk filled before execution.
+                patch("compute.resources", return_value=dict(
+                    version=1, cores=4, cpu=10, memory=2048, free=2048)),
                 patch(
                     "host_plugins.shutil.disk_usage",
                     return_value=SimpleNamespace(free=0 if case == "space" else 2**30),

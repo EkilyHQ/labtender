@@ -14,6 +14,9 @@ from typing import Annotated, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+import extrusion_index
+import feed_tracker
+import file_folders
 import mesh
 import slice_stats
 from diagnostics import decode_history, is_calibration
@@ -37,12 +40,15 @@ class Color(BaseModel):
 
 
 class Material(Part):
+    filament: feed_tracker.Filament | None = None
+    nozzle: feed_tracker.Nozzle | None = None
     rgb: Annotated[str, Field(pattern=r"^[A-F0-9]{6}$")] | None = None
     kind: Annotated[str, Field(max_length=64)]
     meters: Amount | None = None
 
 
 class Breakdown(BaseModel):
+    extrusion: extrusion_index.Index | None = None
     materials: list[Material] = Field(default_factory=list, max_length=32)
     model: Amount | None = None
     support: Amount | None = None
@@ -54,6 +60,8 @@ class Breakdown(BaseModel):
 
 
 class Run(Part):
+    supply: feed_tracker.Track | None = None
+    inferred: int = Field(ge=0, le=256, default=0)
     rolls: list[tuple[Annotated[str, Field(max_length=64)], Annotated[str, Field(pattern=r"^[A-F0-9]{6}$")],
                       Annotated[str, Field(pattern=r"^(?:[a-f0-9]{24})?$")]]] = Field(default_factory=list, max_length=256)
     # Never send task names, file paths, serials or the rest of the slice.
@@ -93,18 +101,25 @@ def _total(number):
 
 
 def local(history, identities, printers=None):
-    """No ZIP reads here. Enqueue missing results for the existing idle worker."""
+    """Project metadata and derived results. Never parse an archive on a read."""
     with history.lock:
         db = history.connection()
-        rows = db.execute("""SELECT p.id,p.device,p.identity,p.task,p.first,p.ended,p.state,
+        rows = db.execute("""SELECT p.id,p.device,p.identity,p.task,p.first,p.ended,p.state,p.layers,
                          p.errors,p.slice,f.sha FROM prints p
                          LEFT JOIN print_files f ON f.print_id=p.id
                          WHERE p.open=0 AND p.format IS NULL AND p.ended IS NOT NULL
                          AND p.state IN ('FINISH','CANCELLED','CANCELED','FAILED')
                          ORDER BY p.id DESC""").fetchall()
+        tracks = feed_tracker.load(db)
+        hidden = file_folders.trashed_files(db)
+        inferred = dict(db.execute("SELECT print_id,count(*) FROM inferred_rolls GROUP BY print_id"))
         rolls = defaultdict(list)
         for idx, kind, rgb, tag in db.execute("SELECT print_id,kind,rgb,tag FROM run_rolls"):
             rolls[idx].append((kind, rgb, tag))
+        # v2 has accurate historical weights and timing but no physical nozzle
+        # or filament ID. Only reuse it for runs predating supply tracking.
+        prior = {(r[0], r[1]): r[2] for r in db.execute(
+            "SELECT sha,plate,data FROM plate_stats WHERE version=2")} if slice_stats.VERSION == 3 else {}
         cache = {(r[0], r[1]): r[2] for r in db.execute(
             "SELECT sha,plate,data FROM plate_stats WHERE version=?", (slice_stats.VERSION,))}
     runs = []
@@ -136,23 +151,36 @@ def local(history, identities, printers=None):
             pending = False
             if sha and type(plate) is int and 1 <= plate <= 9999:
                 key = _digest(f"{sha}/{plate}")
-                if (sha, plate) not in cache:
-                    missing[sha, plate] = None
-                    pending = True
+                stored = cache.get((sha, plate))
+                if stored is None and row["id"] not in tracks:
+                    stored = prior.get((sha, plate))
+                if stored is None:
+                    if sha not in hidden:
+                        missing[sha, plate] = None
+                        pending = True
                 else:
-                    stored = cache[sha, plate]
                     if stored != "null":
                         try:
                             data = Breakdown.model_validate_json(stored)
                         except ValueError:
                             incomplete = True
+            track = tracks.get(row["id"])
+            if track and data and len(track.observed) > 1:
+                try:
+                    with history.lock:
+                        feed_tracker.split_run(history.connection(), row["id"], track, sha, plate,
+                                               slice_stats.VERSION, data.materials, row["layers"], history.split_cache)
+                except (ValueError, TypeError, ArithmeticError, RecursionError):
+                    incomplete = True
             runs.append(Run(
                 physical=identities.get(row["device"]), connection=_digest(row["device"]),
                 job=_digest(row["identity"]) if row["identity"] else None,
                 title=_digest(row["task"].casefold().removesuffix(".gcode.3mf")),
                 first=row["first"], ended=row["ended"], state=state, plate=key,
                 grams=_total(info.get("grams")), seconds=_total(info.get("seconds")),
-                detail=data, pending=pending, rolls=rolls[row["id"]][:256] if len(rolls[row["id"]]) <= 256 else [],
+                detail=data, pending=pending, supply=track,
+                inferred=min(256, inferred.get(row["id"], 0)),
+                rolls=rolls[row["id"]] if row["id"] not in tracks and len(rolls[row["id"]]) <= 256 else [],
             ))
         except (ValueError, TypeError, AttributeError, OverflowError):
             incomplete = True
@@ -185,6 +213,8 @@ def warm_next(history):
             logging.getLogger("uvicorn.error").info("Plate statistics skipped: %s", type(exc).__name__)
             data = "null"
         with history.lock, history.connection() as db:
+            if db.execute("SELECT 1 FROM slice_files WHERE sha=?", (sha,)).fetchone():
+                data = extrusion_index.save(db, (sha, plate, slice_stats.VERSION), data)
             db.execute("""INSERT OR REPLACE INTO plate_stats(sha,plate,version,data)
                           SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM slice_files WHERE sha=?)""",
                        (sha, plate, slice_stats.VERSION, data, sha))
@@ -206,11 +236,16 @@ def _same(a, b):
 def _merge(a, b):
     state = "CANCELLED" if "CANCELLED" in (a.state, b.state) else (
         "FAILED" if "FAILED" in (a.state, b.state) else "FINISH")
+    # Prefer a result containing physical nozzle IDs when paired with an older collector.
+    detail = a.detail or b.detail
+    if b.detail and any(m.filament and m.nozzle for m in b.detail.materials):
+        detail = b.detail
     return a.model_copy(update=dict(
+        inferred=max(a.inferred, b.inferred),
         rolls=list(set(a.rolls + b.rolls)), first=min(a.first, b.first), ended=max(a.ended, b.ended), state=state,
         plate=a.plate or b.plate, job=a.job or b.job,
         grams=a.grams or b.grams, seconds=a.seconds or b.seconds,
-        detail=a.detail or b.detail, pending=not (a.detail or b.detail) and (a.pending or b.pending),
+        detail=detail, pending=not (a.detail or b.detail) and (a.pending or b.pending),
     ))
 
 
@@ -228,9 +263,15 @@ def distinct(sources):
             if (0 < other.first <= r.first < other.ended and r.ended > r.first and _same(other, r)):
                 prior[0] = _merge(other, r)
                 prior[1].add(origin)
+                prior[3].append(r.supply)
                 continue
-        last[machine] = [r, {origin}, machine]
+        last[machine] = [r, {origin}, machine, [r.supply]]
         grouped.append(last[machine])
+    for group in grouped:
+        observers = group.pop()
+        if len(observers) > 1:
+            # _merge returns a new projection. The source records stay unchanged.
+            group[0].supply = feed_tracker.union(observers)
     return grouped
 
 
@@ -258,18 +299,39 @@ def _metric(rows, field):
                 unknown=unknown if known else None)
 
 
+def balanced(materials, grams):
+    return bool(grams and materials and all(m.grams for m in materials) and
+                abs(sum(m.grams for m in materials)-grams) <= .01*len(materials)+.005)
+
+
+def _balanced(run):
+    return balanced(run.detail.materials if run.detail else [], run.grams)
+
+
+def _colors(run):
+    if not run.detail or not run.grams:
+        return [], False
+    if run.supply:
+        if not _balanced(run):
+            return [], False
+        parts = feed_tracker.portions(run.detail.materials, run.supply)
+        colors = [Color(rgb=p.feed.rgb, name=(p.feed.name or "")[:32] or None, grams=p.grams)
+                  for p in parts if p.feed.rgb and p.grams > 0]
+        return colors, abs(sum(c.grams for c in colors) - sum(m.grams for m in run.detail.materials)) < 1e-6
+    colors = run.detail.colors
+    if not colors or abs(sum(c.grams for c in colors) - run.grams) > 0.01 * len(colors) + 0.005:
+        return [], False
+    return colors, True
+
+
 def _palette(rows):
     # Some shades have different commercial names, even within one RGB value.
     weights = Counter()
     names = {}
     covered = 0
     for r in rows:
-        if not r.detail or not r.detail.colors or not r.grams:
-            continue
-        colors = r.detail.colors
-        if abs(sum(c.grams for c in colors) - r.grams) > 0.01 * len(colors) + 0.005:
-            continue
-        covered += 1
+        colors, complete = _colors(r)
+        covered += int(complete)
         for color in colors:
             weights[color.rgb] += color.grams
             if color.name:
@@ -314,7 +376,8 @@ def summarize(grouped, since):
     changes = [r.detail.changes for r in finished if r.detail and r.detail.changes is not None]
     return dict(
         finished=len(finished), cancelled=states["CANCELLED"], failed=states["FAILED"],
-        pending=sum(r.pending for r in finished), duplicates=duplicates, unverified=unverified,
+        pending=sum(r.pending for r in finished), unlinked=sum(r.plate is None for r in finished),
+        duplicates=duplicates, unverified=unverified,
         recorded=recorded, elapsed=elapsed or None, longest=longest or None,
         parallel=parallel if recorded else None, occupied=occupied or None,
         changes=sum(changes) if changes else None, changeCoverage=len(changes),
@@ -336,7 +399,7 @@ def combine(sources, month, week, prices=None, offset=480, now=None):
             for k, cutoff in (("all", 0), ("month", month), ("week", week))}
 
 
-async def report(history, identities, room, month, week, printers=None, prices=None, offset=480):
+async def sources_for(history, identities, room, printers=None):
     # Request local projections only. Older or unreachable nodes are not zeros.
     links = list(room.links.items()) if room else []
     peers = [(pk, link) for pk, link in links if room.connected(pk)]
@@ -346,7 +409,8 @@ async def report(history, identities, room, month, week, printers=None, prices=N
         async with limit:
             try:
                 async with asyncio.timeout(3):
-                    raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2, query="v=2")
+                    current = pk in getattr(getattr(room, "plugins", None), "center_peers", ())
+                    raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2, query="v=3" if current else "v=2")
                     return await asyncio.to_thread(Source.model_validate_json, raw)
             except (OSError, ValueError, TypeError, HTTPException, TimeoutError):
                 return None
@@ -362,10 +426,15 @@ async def report(history, identities, room, month, week, printers=None, prices=N
         peer = job.result()
         if peer and room.links.get(pk) is link and room.connected(pk):
             sources.append(peer)
+    return sources, dict(hosts=len(sources), offline=len(links) - len(peers),
+                         unavailable=len(peers) + 1 - len(sources),
+                         incomplete=own is None or any(s.incomplete for s in sources))
+
+
+async def report(history, identities, room, month, week, printers=None, prices=None, offset=480):
+    sources, status = await sources_for(history, identities, room, printers)
     periods = await asyncio.to_thread(combine, sources, month, week, prices, offset)
-    return dict(periods=periods, hosts=len(sources), offline=len(links) - len(peers),
-                unavailable=len(peers) + 1 - len(sources),
-                incomplete=own is None or any(s.incomplete for s in sources))
+    return dict(periods=periods, **status)
 
 def _union(intervals):
     merged = []
@@ -447,6 +516,12 @@ def insights(runs, fleet, since, now, prices, offset):
     repeats = Counter(r.plate for r in done if r.plate)
     palette, materials, components = [], Counter(), Counter()
     priced = Counter()
+    resolved_grams = tagged = legacy_priced = 0
+    uncertain_cost = lower_delta = upper_delta = 0
+    splits = ambiguous = 0
+    tracked = sum(bool(r.supply) for r in done)
+    partial = sum(bool(r.supply and r.supply.partial) for r in done)
+    tracked_grams = sum(r.grams or 0 for r in done if r.supply)
     lengths, multi = [], []
     split = 0
     for r in done:
@@ -457,16 +532,41 @@ def insights(runs, fleet, since, now, prices, offset):
             lengths.append(sum(m.meters for m in d.materials))
         if not r.grams:
             continue
-        if d.materials and all(m.grams for m in d.materials) and abs(sum(m.grams for m in d.materials)-r.grams) <= .01*len(d.materials)+.005:
-            for m in d.materials:
+        if _balanced(r):
+            if r.supply:
+                parts = feed_tracker.portions(d.materials, r.supply)
+                splits += int(bool(r.supply.split))
+                ambiguous += int(any(p.method == "unsplit" for p in parts))
+                for p in parts:
+                    source = p.feed
+                    if source.kind:
+                        materials[source.kind] += p.grams
+                    if source.kind and source.rgb:
+                        resolved_grams += p.grams
+                    if source.tag:
+                        tagged += p.grams
+                        if source.tag in prices:
+                            priced[source.tag] += p.grams
+                if any(p.high > p.low for p in parts):
+                    def rate(p):
+                        return prices.get(p.feed.tag, 0)/1000 if p.feed.tag else 0
+                    low, high = feed_tracker.weighted_range(parts, rate)
+                    subtotal = sum(p.grams * rate(p) for p in parts)
+                    lower_delta += max(0, subtotal-low)
+                    upper_delta += max(0, high-subtotal)
+                    uncertain_cost += int(high-low > 1e-9)
+            for m in ([] if r.supply else d.materials):
                 materials[m.kind] += m.grams
-                # Prices belong to a tagged physical spool, never a profile or slot.
+                # Preserve historical associations, including operator-approved
+                # inferences. Never apply these heuristics to a tracked run.
                 tags = {tag for kind, rgb, tag in r.rolls if (kind, rgb) == (m.kind, m.rgb)}
                 if len(tags) == 1 and (tag := next(iter(tags))) and tag in prices and sum(
                         (f.kind, f.rgb) == (m.kind, m.rgb) for f in d.materials) == 1:
                     priced[tag] += m.grams
-        if d.colors and abs(sum(c.grams for c in d.colors)-r.grams) <= .01*len(d.colors)+.005:
-            palette.append(len({c.rgb for c in d.colors}))
+                    legacy_priced += m.grams
+        colors, complete = _colors(r)
+        if complete:
+            palette.append(len({c.rgb for c in colors}))
             if palette[-1] > 1:
                 multi.append(r)
         parts = dict(model=d.model, support=d.support, flush=d.flush.grams, tower=d.tower.grams)
@@ -478,6 +578,7 @@ def insights(runs, fleet, since, now, prices, offset):
     for field in ("grams", "seconds"):
         m = _metric(multi, field)
         tax[field] = dict(count=m["covered"], value=m["flush"]+m["tower"] if m["covered"] else None)
+    cost = sum(prices[k]*g/1000 for k,g in priced.items()) if priced else None
     return dict(ranks=ranks, start=start, end=now, days=dict(sorted(daily.items())), streak=best,
                 simultaneous=together if len(fleet)>1 and all(spans.values()) else None,
                 peak=peak, parallel=parallel if peak else None, average=sum(durations)/len(durations) if durations else None,
@@ -485,5 +586,11 @@ def insights(runs, fleet, since, now, prices, offset):
                 repeat=max(repeats.values(), default=None), colors=max(palette, default=None),
                 multicolor=len(multi), tax=tax, components=dict(components), split=split,
                 materials=dict(materials.most_common()), meters=sum(lengths) if lengths else None,
+                supply=dict(tracked=tracked, legacy=len(done)-tracked, partial=partial,
+                            inferred=sum(r.inferred for r in done if not r.supply), legacyPriced=legacy_priced,
+                            tagged=tagged, resolved=resolved_grams, grams=tracked_grams,
+                            splits=splits, unsplit=ambiguous,
+                            costLow=max(0, cost-lower_delta) if uncertain_cost else None,
+                            costHigh=cost+upper_delta if uncertain_cost else None),
                 lengthCount=len(lengths), priced=sum(priced.values()),
-                cost=sum(prices[k]*g/1000 for k,g in priced.items()) if priced else None)
+                cost=cost)

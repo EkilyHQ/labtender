@@ -387,11 +387,22 @@ function pick(action: "activate" | "rollback" | "stop") {
                 <Play />{{ busy === "train" ? "读取样本中" : "开始训练" }}
               </button>
             </div>
-            <p v-else>
-              暂无可用训练主机。可在空闲电脑的「选项 → 网络拓扑 →
-              本机」启用清床模型训练。
-            </p>
-            <p v-if="workers.length">
+            <div v-else>
+              <p>
+                暂无可用训练主机。可在空闲电脑的「选项 → 网络拓扑 →
+                本机」启用清床模型训练。排队后将等待符合要求的工作站上线。
+              </p>
+              <button
+                class="primary"
+                :disabled="
+                  !!busy || running || device.clear < 3 || device.occupied < 3
+                "
+                @click="change('queue-train', { id: taskID(), target: null })"
+              >
+                <Play />排队等待
+              </button>
+            </div>
+            <p>
               仅使用本机采集并共享的标注照片。发送画面特征和标签，按打印任务分组验证。至少需
               6 组任务，训练集每类至少 3 张。
             </p>
@@ -465,6 +476,14 @@ function pick(action: "activate" | "rollback" | "stop") {
               </button>
             </template>
             <p v-if="job.message">{{ job.message }}</p>
+            <p v-if="job.phase === 'waiting' && job.reasons?.length">
+              已等 {{ Math.floor((job.waiting || 0) / 60) }} 分钟 ·
+              {{
+                job.reasons
+                  .map((r) => [r.name, r.reason].filter(Boolean).join(" · "))
+                  .join("，")
+              }}
+            </p>
           </div>
         </div>
       </div>

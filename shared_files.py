@@ -160,6 +160,7 @@ class Library:
         self.sources = {}
         self.names = {}
         self.projects = set()
+        self.attachments = set()
         self.readers = asyncio.Semaphore(3)
         self.indexing = asyncio.Lock()
         self.geometry = None
@@ -231,7 +232,7 @@ class Library:
                 self.geometry = await asyncio.to_thread(self.cache.mesh_index)
             requests = []
             for item in items:
-                if item.get("project"):
+                if item.get("project") or item.get("attachment"):
                     continue
                 sha = item["sha256"]
                 indexes = {n for u in item["uses"] for n in plates(u)}
@@ -257,6 +258,40 @@ class Library:
             elif local or all(str(p) in item["mesh"] for p in indexes):
                 item.pop("meshPending", None)
 
+    def verified_copies(self):
+        from replication import identity
+        store = self.room.replication.store
+        digests = set()
+        for link in self.room.links.values():
+            key = identity(link)
+            receipt = store.copies.get(key, {})
+            if receipt.get("recoverable") and not receipt.get("damaged"):
+                digests.update(item["sha256"] for item in store.library.get(key, ()))
+        return sorted(digests)
+
+    def backup_summary(self, files, inventories):
+        def site(info):
+            name = str((info or {}).get("locationName") or "").strip().casefold()
+            return name if name != "本地工作室" else ""
+        here = site(getattr(self.room, "identity", {}))
+        hosts, pending, seen = [], 0, set()
+        for pk, link in self.room.links.items():
+            node = link["node"]
+            if node in seen:
+                continue
+            seen.add(node)
+            details = getattr(self.room, "details", {}).get(pk)
+            there = site(details)
+            if here and here == there:
+                continue
+            inventory = inventories.get(pk)
+            if not here or not there or inventory is None or not self.room.connected(pk):
+                pending += 1
+                continue
+            hosts.append((details["locationName"] + " · " + (link.get("name") or node[:8]), inventory))
+        for sha, item in files.items():
+            item["backup"] = dict(hosts=[label for label, keys in hosts if sha in keys], pending=pending)
+
     async def catalog(self, pk, link):
         try:
             raw = await self.room.file_request(pk, INDEX, 12 * MIB)
@@ -274,9 +309,11 @@ class Library:
                                   mesh=geometry(item, {p for use in uses for p in plates(use)})))
             if data.get("studioPins") and self.room.links.get(pk) is link and self.room.connected(pk):
                 await asyncio.to_thread(file_folders.merge_pins, self.history, data["studioPins"])
-            return items, bool(data.get("error"))
+            keys = data.get("verifiedCopies")
+            valid = isinstance(keys, list) and all(isinstance(k, str) and mesh.KEY.fullmatch(k) for k in keys)
+            return items, bool(data.get("error")), set(keys) if valid else None
         except (HTTPException, *INVALID):
-            return [], True
+            return [], True, None
 
     async def merged(self, local):
         async with self.indexing:
@@ -286,10 +323,13 @@ class Library:
             files = {f["sha256"]: f for f in local}
             names = {sha: item["uses"][0]["filename"] for sha, item in files.items()}
             sources, partial = {}, False
-            for (pk, link), (items, failed) in zip(peers, results):
+            inventories = {}
+            for (pk, link), (items, failed, copies) in zip(peers, results):
                 if self.room.links.get(pk) is not link or not self.room.connected(pk):
                     continue
                 partial |= failed
+                if not failed:
+                    inventories[pk] = copies
                 for item in items:
                     sha = item["sha256"]
                     current = files.setdefault(sha, dict(sha256=sha, size=item["size"], uses=[]))
@@ -305,6 +345,7 @@ class Library:
                         src = Source(pk, link, item, u, *addresses(sha, u))
                         sources.setdefault(sha, []).append(src)
             self.sources, self.names = sources, names
+            self.attachments = {f["sha256"] for f in local if f.get("attachment")}
             self.projects = {item["sha256"] for item in local if item.get("project")}
             for sha, plate, part, meta in cached:
                 if (not number(meta.get("size"), jobs.LIMIT) or not isinstance(meta.get("slices"), dict)
@@ -331,6 +372,7 @@ class Library:
                     current["durable"] = current["cachedOriginal"] = True
                     present = {p for u in current["uses"] for p in plates(u)}
                     current["uses"].extend(dict(u) for u in saved["uses"] if u["plate"] not in present)
+            self.backup_summary(files, inventories)
             ordered = sorted(files.values(), key=lambda f: f["uses"][0].get("at") or 0, reverse=True)
             return ordered, stats, partial
 
@@ -432,7 +474,9 @@ class Library:
             if local:
                 raw, name = local
                 if part == "download":
-                    return reprint.download(raw, name)
+                    return reprint.download(raw, name, attachment=sha in self.attachments)
+                if sha in self.attachments:
+                    raise HTTPException(404)
                 if sha in self.projects and part == "cover" and raw.startswith(b"PK"):
                     def cover():
                         with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -505,8 +549,13 @@ class Library:
                     if used > 128 * MIB:
                         raise HTTPException(413, "单次下载上限 128 MiB，请分批下载")
                     name = re.sub(r'[^\w .()+-]', "_", row["name"])[:100].strip(". ") or key[:12]
-                    suffix = ".stl" if self.names.get(key, "").lower().endswith(".stl") else ".3mf"
-                    if not name.lower().endswith(suffix):
+                    if key in self.attachments:
+                        original_name = self.names[key]
+                        ext = original_name.rpartition(".")[2]
+                        suffix = "." + ext if "." in original_name and re.fullmatch(r"[A-Za-z0-9]{1,15}", ext) else ""
+                    else:
+                        suffix = ".stl" if self.names.get(key, "").lower().endswith(".stl") else ".3mf"
+                    if not name.lower().endswith(suffix.lower()):
                         name += suffix
                     if re.match(r"(?i)^(?:aux|prn|nul|con|com[0-9]|lpt[0-9])(?:[. ]|$)", name):
                         name = "_" + name
@@ -601,6 +650,8 @@ class Library:
                 raise HTTPException(400, "请选择文件和目标设备")
             node = data.pop("node", "")
             device, sha, plate = data["device"], data["sha256"], data["plate"]
+            if sha in self.attachments:
+                raise HTTPException(400, "普通文件不能用于打印")
             if own:
                 printer = self.service.check_device(device)
                 local = await self.local(sha, owned=True)

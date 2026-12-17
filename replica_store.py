@@ -1,6 +1,7 @@
 """Durable, content-addressed replica storage. Only complete snapshots are recoverable."""
 import errno
 import studio_data
+import supply_backup
 import hashlib
 import json
 import os
@@ -350,6 +351,8 @@ class Store:
         history = check_tables(json.loads(self.read(spec, doc["history"])), spec)
         check_templates(json.loads(self.read(spec, doc["templates"])))
         check_materials(json.loads(self.read(spec, doc["materials"])))
+        if "supply" in doc:
+            supply_backup.check(json.loads(self.read(spec, doc["supply"])), history)
         if "organization" in doc:
             studio_data.organization(json.loads(self.read(spec, doc["organization"])), history)
         if "dataset" in doc:

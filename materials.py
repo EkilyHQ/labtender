@@ -362,6 +362,7 @@ class Inventory:
 
 class PriceBook:
     """Merge each spool independently. A cleared price retains its revision."""
+    endpoint = "/manage/material-prices"
 
     def __init__(self, config, home, lock, persist):
         self.config, self.home = config, home
@@ -408,7 +409,7 @@ class PriceBook:
             return
         try:
             async with asyncio.timeout(3):
-                raw = await room.file_request(peer, "/manage/material-prices", 1024 * 1024)
+                raw = await room.file_request(peer, self.endpoint, 1024 * 1024)
             remote = json.loads(raw)
             if not isinstance(remote, dict) or len(remote) > 10000 or self.digest(remote) != version:
                 return

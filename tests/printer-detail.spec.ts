@@ -169,3 +169,31 @@ test("two touch points zoom the same live viewer without scrolling the page", as
   await expect(dialog.getByLabel("还原画面")).toHaveText("200%");
   expect(await page.evaluate(() => scrollY)).toBe(0);
 });
+
+test("task clock uses local calendar days across New Year", async ({
+  page,
+}) => {
+  const data = await (await page.request.get("/api/v1/overview")).json();
+  data.timestamp = await page.evaluate(
+    () => new Date(2026, 11, 31, 23, 30).getTime() / 1000,
+  );
+  const a = data.devices.find((d: any) => d.id === "a1");
+  Object.assign(a, {
+    state: "RUNNING",
+    minutes: 1500,
+    nextPause: { layer: 180, minutes: 60 },
+  });
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "EventSource", { value: class {} }),
+  );
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/job/sample/timeline", (r) =>
+    r.fulfill({ json: { filaments: [], start: data.timestamp - 86400 } }),
+  );
+  await page.goto("/#a1");
+  const line = page.locator(".task-line");
+  await expect(line.locator("b + .remaining")).toBeVisible();
+  await expect(line.locator(".task-time")).toContainText("昨天 23:30");
+  await expect(line.locator(".task-time")).toContainText("后天 00:30");
+  await expect(page.locator(".notice strong")).toContainText("明天 00:30");
+});

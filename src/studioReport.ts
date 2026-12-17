@@ -16,6 +16,7 @@ type PeriodStats = {
   cancelled: number;
   failed: number;
   pending: number;
+  unlinked?: number;
   duplicates: number;
   unverified: number;
   recorded: number;
@@ -99,6 +100,20 @@ export type Extra = {
   materials: Record<string, number>;
   meters: number | null;
   lengthCount: number;
+  supply?: {
+    tracked: number;
+    legacy: number;
+    partial: number;
+    inferred: number;
+    legacyPriced: number;
+    tagged: number;
+    resolved: number;
+    grams: number;
+    splits: number;
+    unsplit: number;
+    costLow: number | null;
+    costHigh: number | null;
+  };
   priced: number;
   cost: number | null;
 };

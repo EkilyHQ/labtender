@@ -32,7 +32,7 @@ def summary(value):
     for name in ("private", "recoverable", "damaged", "unavailable"):
         if name in value:
             result[name] = value[name] is True
-    for name in ("studioVersion", "datasetDigest"):
+    for name in ("studioVersion", "supplyVersion", "datasetDigest"):
         if name in value:
             require(is_digest(value[name]))
             result[name] = value[name]
