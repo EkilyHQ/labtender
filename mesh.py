@@ -1283,6 +1283,9 @@ class Mesh:
             return
         link, here, peer = self.links[pk], self.here, self.visible[pk]
         try:
+            # A signed overview gives the native peer a 90 s reverse-route hint.
+            # Refresh via a new signed GET even when deltas arrive continuously.
+            renew_at = time.monotonic() + 40 if self.tailscale_proxy else None
             headers = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
             if peer.overlay:
                 headers["accept"] = FEED if poll_client else COMPACT
@@ -1312,6 +1315,8 @@ class Mesh:
                         async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
                             if not await self.accept_status(pk, peer, here, link, frame, schedule):
                                 return
+                            if renew_at is not None and time.monotonic() >= renew_at:
+                                return True
                             deadline.reschedule(asyncio.get_running_loop().time() + (35 if self.congested(pk) else 24))
                         return
                     buf = bytearray()

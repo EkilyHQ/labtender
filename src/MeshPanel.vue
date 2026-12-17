@@ -11,7 +11,14 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 
-import { transportName, type Transport } from "./topology";
+import { transportName, type Transport, type Host } from "./topology";
+const props = defineProps<{ hosts?: Host[] }>();
+const indirect = computed(() => {
+  const hosts = props.hosts ?? [];
+  return hosts.filter(h => h.via).map(h => ({
+    ...h, parent: hosts.find(parent => parent.id === h.via)?.name,
+  }));
+});
 const emit = defineEmits<{ changed: [] }>();
 type Peer = {
   transport?: Transport;
@@ -241,7 +248,7 @@ onBeforeUnmount(() => {
     <p
       v-if="state?.ready && !state.mismatch && state.tailscaleProxy === 'Surge'"
     >
-      Surge 仅提供出站连接。优先局域网直连，离开后自动尝试已配对主机的 Tailscale 地址。
+      优先局域网直连。使用 Surge 时，开启对等节点访问可让已配对主机通过 Tailscale 回连。
     </p>
     <template v-if="state?.enabled">
       <p v-if="state.peers.some((p) => p.approved)">
@@ -323,6 +330,14 @@ onBeforeUnmount(() => {
           <Link2 />配对
         </button>
       </div>
+      <template v-if="state.enabled && indirect.length">
+        <p>间接连接的工作室主机</p>
+        <div v-for="h in indirect" :key="h.id" class="peer indirect">
+          <span class="symbol"><Monitor aria-hidden="true" /></span>
+          <div class="peer-name"><b>{{ h.name }}</b><span class="transport">经 {{ h.parent }}</span></div>
+          <span class="badge" :data-tone="ready && h.online ? 'ready' : 'muted'">{{ ready && h.online ? '在线' : '离线' }}</span>
+        </div>
+      </template>
       <p class="looking" v-if="ready && !state.peers.length">
         <Search />正在寻找其他主机，请在对方的「网络拓扑」中点开本机，也开启发现。
       </p>

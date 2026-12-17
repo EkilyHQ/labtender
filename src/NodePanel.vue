@@ -763,7 +763,7 @@ async function save() {
         管理本机共享<ChevronRight />
       </button>
       <div v-if="manage && current.local" class="controls">
-        <MeshPanel @changed="load" />
+        <MeshPanel :hosts="hosts" @changed="load" />
         <HostPlugins
           v-if="current.plugins"
           :plugins="current.plugins"

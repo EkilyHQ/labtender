@@ -111,6 +111,37 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         pi.links.pop(pk)
         self.assertIsNone(pi.overlay_target(pk))
 
+    async def test_surge_refreshes_even_when_stream_never_stalls(self):
+        self.enable()
+        await self.pair()
+        mac = self.left
+        pk, = mac.links
+        peer = mac.visible[pk]
+        mac.visible[pk] = replace(peer, direct=replace(peer.direct, source=None))
+        mac.surge_until = time.monotonic() + 90
+        stamps = []
+
+        def reply(request):
+            self.assertEqual(request.method, "GET")
+            stamps.append(request.headers["x-lab-stamp"])
+            return httpx.Response(200, headers={"content-type": mesh.FEED})
+
+        async def continuous(*args):
+            yield b"frame"
+            clock.monotonic.return_value += 42
+            yield b"frame"
+            self.fail("Unbounded stream kept an expired reverse route")
+
+        with (patch("mesh.time", wraps=time) as clock,
+              patch("mesh.status_frames", continuous),
+              patch.object(mac, "verified_reply", return_value=True),
+              patch.object(mac, "accept_status", return_value=True)):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+                for _ in range(2):
+                    clock.monotonic.return_value = time.monotonic()
+                    self.assertTrue(await mac.pull(pk, poll_client=client))
+        self.assertEqual(len(set(stamps)), 2)
+
     async def test_surge_outbound_tls(self):
         from test_mesh import sliced
         self.enable()
