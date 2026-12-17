@@ -1,6 +1,7 @@
 """IPP status and job monitoring with template-pinned identity."""
 
 import hashlib
+import windows_host
 import ipaddress
 import plistlib
 import os
@@ -129,7 +130,7 @@ def cups_jobs(host):
 
 
 def query_jobs(host):
-    if os.name == "nt":
+    if os.name == "nt" or windows_host.bundled_mac():
         import ipp_client
         groups = [ipp_client.jobs(host, key) for key in ("not-completed", "completed")]
     else:
@@ -193,7 +194,7 @@ class Photo:
         return result.stdout
 
     def read_status(self):
-        if os.name == "nt":
+        if os.name == "nt" or windows_host.bundled_mac():
             import ipp_client
             fields = ipp_client.status(self.host)
         else:

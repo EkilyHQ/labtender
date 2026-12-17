@@ -31,6 +31,19 @@ def installed_platform(current):
     root = release.ROOT
     if os.name == "nt" and root.name == "app" and (root / "updater.py").is_file():
         return "windows"
+    if (sys.platform == "darwin" and (root / "mac_node.py").is_file()
+            and root.parent.name == "Resources" and root.parents[1].name == "Contents"
+            and root.parents[2].suffix == ".app" and (root / "RELEASE.json").is_file()
+            and os.access(root.parents[3], os.W_OK)):
+        import platform
+        try:
+            manifest = json.loads((root / "RELEASE.json").read_bytes())
+            if (manifest["version"] != current or manifest.get("localTest") is not False
+                    or platform.machine() not in ("arm64", "x86_64")):
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return "macos-" + platform.machine()
     if (sys.platform == "linux" and root == Path.home() / ".local/share/labtender/releases" / current
             and (root / "RELEASE.json").is_file() and (root / "deploy/host.py").is_file()):
         return "linux"
@@ -57,7 +70,7 @@ def busy(state, mcp, healthy):
     if getattr(state, "replication", None) and state.replication.transferring:
         return "正在同步工作室副本"
     if getattr(state, "plugins", None) and state.plugins.pending:
-        return "正在接收、切片或等待取回模型"
+        return "正在接收、切片、计算或等待取回模型"
     jobs = state.reprints
     if jobs.busy or jobs.lock.locked() or state.bed_sampler.tasks:
         return "正在发送任务或保存设备数据"
@@ -128,9 +141,9 @@ class Updates:
                 if state.get("source", "github") not in release.DOWNLOAD_SOURCES:
                     raise ValueError()
                 self.data.update(state)
-            if platform == "linux":
+            if platform != "windows":
                 save(home / release.KEY, secrets.token_hex(32))
-            key = home / release.KEY if platform == "linux" else release.key_path()
+            key = home / release.KEY if platform != "windows" else release.key_path()
             self.secret = json.loads(key.read_bytes())
             if not release.SHA.fullmatch(self.secret):
                 raise ValueError()

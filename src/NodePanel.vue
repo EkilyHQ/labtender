@@ -54,7 +54,7 @@ const ready = computed(() =>
 function platform(n?: NodeInfo): Host["platform"] {
   const info = n?.hardware;
   if (/raspberry pi/i.test(info?.model || info?.os || "")) return "pi";
-  if (!n || (n.local && props.windows) || /windows/i.test(info?.os || ""))
+  if (!n || (n.local && props.windows) || /windows|macOS/i.test(info?.os || ""))
     return "pc";
   return "server";
 }

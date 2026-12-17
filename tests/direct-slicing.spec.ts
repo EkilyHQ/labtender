@@ -449,3 +449,64 @@ test("an unsliced 3MF can be explicitly saved with no worker and no queue writes
   ).toBeVisible();
   expect(posts).toEqual(["/manage/jobs/upload", "/manage/files/projects"]);
 });
+test("automatic routing shows progress and retries on one persistent task without printing", async ({
+  page,
+}) => {
+  const jobs = new Set<string>();
+  const starts: string[] = [];
+  let reads = 0;
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /reprint\/(start|queue|bed)/.test(req.url()))
+      starts.push(req.url());
+  });
+  await page.route("**/manage/compute/jobs/**", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const id = path.split("/")[4];
+    jobs.add(id);
+    if (path.endsWith("/cancel")) return route.fulfill({ json: { ok: true } });
+    if (path.endsWith("/download")) return route.fulfill({ body: output });
+    const info = { id, inputSha256: hash(stl.buffer), worker: workerName };
+    if (req.method() === "POST") {
+      expect(req.postDataBuffer()).toEqual(stl.buffer);
+      return route.fulfill({
+        json: { ...info, phase: "waiting", attempts: 0 },
+      });
+    }
+    if (!reads++)
+      return route.fulfill({
+        json: { ...info, phase: "reconnecting", progress: 30, attempts: 1 },
+      });
+    return route.fulfill({
+      json: { ...info, phase: "ready", result, attempts: 2 },
+    });
+  });
+  await page.route("**/manage/slicing", (r) =>
+    r.fulfill({
+      json: [
+        {
+          ...worker,
+          compute: { version: 1, cores: 10, cpu: 7, memory: 8192, free: 3072 },
+        },
+      ],
+    }),
+  );
+  await fixture(page);
+  await page.getByRole("button", { name: "新建任务" }).click();
+  await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
+  const pick = page.getByLabel("切片主机", { exact: true });
+  await expect(pick).toHaveValue("auto");
+  await pick.selectOption(node + "/bambu-studio");
+  await expect(pick).toHaveValue(node + "/bambu-studio");
+  await pick.selectOption("auto");
+  await page.getByRole("button", { name: "开始切片" }).click();
+  await expect(page.getByText("等待兼容主机空闲")).toBeVisible();
+  await expect(page.getByText("连接中断，正在查询原任务")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "切片阶段进度" }),
+  ).toHaveAttribute("value", "30");
+  await expect(page.getByRole("link", { name: "下载切片" })).toBeVisible();
+  await expect(page.getByText(/设计工作站 · 第 2 次/)).toBeVisible();
+  expect(jobs.size).toBe(1);
+  expect(starts).toEqual([]);
+});

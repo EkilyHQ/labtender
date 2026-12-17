@@ -1,4 +1,4 @@
-"""Opt-in studio bed photos. Legacy captures stay private. A sample or a label never grants print authority."""
+"""Opt-in studio bed photos. Legacy captures stay private unless explicitly migrated. A sample or a label never grants print authority."""
 
 import asyncio
 import base64
@@ -33,7 +33,7 @@ def epoch(device):
 
 def select_samples(db, *, shared=False, device=None, active=False):
     # No blob access. Rows from pre-studio installations have no companion
-    # row and can never be selected by a peer, even after re-enrolment.
+    # row until explicitly migrated. Re-enrolment alone does not share them.
     filters, params = [], []
     if shared:
         filters.append("i.shared=1")

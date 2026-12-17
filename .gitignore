@@ -6,7 +6,16 @@ artifacts/
 .env*
 *.pem
 *.cer
+*.certSigningRequest
+*.csr
+*.p12
+*.pfx
 *.key
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.notary.json
+*.notary-log.json
 config.json
 .DS_Store
 *.sqlite3*
@@ -21,3 +30,6 @@ node.json
 /mesh.json
 
 /plugins.json
+/compute-receipts.json
+/deploy/macos/.build/
+/deploy/macos/.swiftpm/

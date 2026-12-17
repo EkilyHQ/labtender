@@ -56,7 +56,7 @@ class Releases(unittest.TestCase):
 
     def test_each_platform_rechecks_exact_asset_and_hash_before_install(self):
         claim = dict(lease="a" * 64, target=TARGET, digest=DIGEST)
-        for platform in ("windows", "linux"):
+        for platform in ("windows", "linux", "macos-arm64", "macos-x86_64"):
             def install(path, target, lease):
                 self.assertEqual(path.read_bytes(), DATA)
                 self.assertEqual((target, lease), (TARGET, claim["lease"]))
@@ -74,7 +74,7 @@ class Releases(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
 
     def test_opt_in_mirrors_only_fetch_verified_public_packages(self):
-        for platform in ("windows", "linux"):
+        for platform in ("windows", "linux", "macos-arm64", "macos-x86_64"):
             url = client.asset_url(TARGET, platform)
             for source, prefix in (("ghfast", "https://ghfast.top/"),
                                    ("ghproxy", "https://gh-proxy.com/")):

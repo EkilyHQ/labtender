@@ -17,12 +17,14 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import bed_check
+import bed_ai
 import file_folders
 import storage_info
 import studio_dataset
 import shared_files
 import shared_devices
 import host_plugins
+import compute
 import nodes
 import mesh
 import reprint
@@ -246,7 +248,9 @@ def management(
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
-                "application/octet-stream" if req.url.path == "/manage/files/projects" or mesh.is_upload(re.sub(
+                "application/octet-stream" if req.url.path == "/manage/files/projects" or (
+                    req.url.path.startswith(compute.PREFIX + "/") and not req.url.path.endswith("/cancel")
+                    and req.query_params.get("format") != "mesh") or mesh.is_upload(re.sub(
                     r"^/manage/mesh/peer/[a-f0-9]{32}", "", req.url.path)) else "application/json"
             )
         ):
@@ -560,6 +564,9 @@ def management(
     admin.state.bed_sampler = bed_check.Sampler(photos, printers, lock)
     reprint.register(admin, printers, history, lock, demo, photos)
     if not demo and room is not None and history is not None and home is not None:
+        room.plugins.training_blocked = lambda: bed_ai.training_blocked(admin.state)
+        photos.ai = bed_ai.Service(room.plugins, photos, history)
+        photos.ai.install(admin)
         admin.state.dataset = studio_dataset.Dataset(room, photos)
         admin.state.dataset.install(admin)
         room.shared = shared_devices.SharedDevices(room, config, admin.state.reprints)

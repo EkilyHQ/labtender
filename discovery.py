@@ -1,6 +1,7 @@
 """LAN address hints for already configured devices. No subnet probing."""
 
 import ipaddress
+import windows_host
 import os
 import re
 import socket
@@ -130,8 +131,7 @@ def ipp_hosts(known):
     Fixed executable and format, no shell, URI, path or command from service data.
     The caller filters the resulting IPv4s and verifies printer-uuid over IPP.
     """
-    if os.name == "nt":
-        import windows_host
+    if os.name == "nt" or windows_host.bundled_mac():
         rows = windows_host.ipp_services(list(windows_host.networks()))
         hosts = {}
         for host, uid in rows:

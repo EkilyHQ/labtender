@@ -43,6 +43,8 @@ def asset_name(target, platform):
     version(target)
     if platform == "windows":
         return f"Labtender-{target}-windows-x64-setup.exe"
+    if platform in ("macos-arm64", "macos-x86_64"):
+        return f"Labtender-{target}-{platform}.zip"
     if platform == "linux":
         return f"labtender-{target}.tar.gz"
     raise ValueError("Unsupported platform")
@@ -88,7 +90,7 @@ def latest(current, platform):
     size = asset["size"]
     if (asset["browser_download_url"] != asset_url(target, platform)
             or asset["state"] != "uploaded" or type(size) is not int
-            or not 0 < size <= (256 if platform == "windows" else 64) * MIB
+            or not 0 < size <= (256 if platform != "linux" else 64) * MIB
             or not isinstance(digest, str) or not re.fullmatch("sha256:[a-f0-9]{64}", digest)):
         raise ValueError("Unverified release asset")
     notes = (release.get("body") or "").strip()[:8000]
@@ -167,6 +169,8 @@ def unpack(archive, folder, target):
 def key_path():
     if os.name == "nt":
         return ROOT.parent / "network" / KEY
+    if sys.platform == "darwin" and (ROOT / "mac_node.py").is_file():
+        return Path.home() / "Library/Application Support/Labtender" / KEY
     return Path.home() / ".config/labtender" / KEY
 
 

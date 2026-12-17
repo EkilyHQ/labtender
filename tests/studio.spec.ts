@@ -28,7 +28,12 @@ function row(n: number, label: PhotoEntry["label"] = "pending"): PhotoEntry {
 }
 async function board(
   page: Page,
-  options: { manager?: boolean; fail?: boolean; rows?: number } = {},
+  options: {
+    manager?: boolean;
+    fail?: boolean;
+    rows?: number;
+    models?: boolean;
+  } = {},
 ) {
   const data = await (await page.request.get("/api/v1/overview")).json();
   data.demo = false;
@@ -91,6 +96,12 @@ async function board(
   });
   await page.route("**/manage/**", (r) => {
     const path = new URL(r.request().url()).pathname;
+    if (path === "/manage/bed-ai")
+      return options.models
+        ? r.fallback()
+        : r.fulfill({
+            json: { enabled: false, cameras: [], jobs: [], workers: [] },
+          });
     if (!path.startsWith("/manage/dataset/"))
       throw new Error("unexpected request " + path);
     expect(r.request().method()).toBe("POST");
@@ -334,4 +345,184 @@ test("read-only dashboard does not list or retrieve any photos", async ({
   await expect(page.getByText("此连接无法访问工作室数据集")).toBeVisible();
   await expect(nav.getByText("数据集")).toHaveCount(0);
   expect(calls).toHaveLength(0);
+});
+
+function aiScenario() {
+  const version = "cafefeed".repeat(8);
+  const other = "beed1234".repeat(8);
+  const camera = "1".repeat(64);
+  const metrics = {
+    total: 40,
+    groups: 16,
+    validationGroups: 4,
+    occupiedGroups: 4,
+    train: 24,
+    trainOccupied: 12,
+    validation: 8,
+    occupied: 4,
+    falseClear: 0,
+    uncertain: 1,
+    correct: 7,
+    clearHits: 3,
+    linkedByTime: 4,
+    dark: 2,
+    flat: 1,
+    similar: 2,
+    conflicts: 0,
+    ungrouped: 1,
+    unlabeled: 2,
+  };
+  const status = {
+    cameras: [
+      {
+        device: "a1",
+        camera,
+        name: "A1 工作台",
+        clear: 18,
+        occupied: 20,
+        active: version,
+        previous: other,
+        versions: [
+          { version, created: 1797300000, metrics, clearAllowed: true },
+          {
+            version: other,
+            created: 1797210000,
+            metrics: { ...metrics, correct: 6, falseClear: 1 },
+            clearAllowed: false,
+          },
+        ],
+      },
+    ],
+    enabled: true,
+    workers: [
+      {
+        node: guest,
+        name: "设计工作站",
+        capability: "bed-train",
+        transport: "lan",
+        busy: false,
+      },
+      {
+        node: guest,
+        name: "设计工作站",
+        capability: "bed-infer",
+        transport: "lan",
+        busy: false,
+      },
+    ],
+    jobs: [] as Record<string, unknown>[],
+  };
+  return { status, version, other, camera };
+}
+
+test("training status, validation guard, delivering and explicitly rolling a camera back stay separate from manual labels", async ({
+  page,
+}) => {
+  const { status, version, other, camera } = aiScenario();
+  const operations: string[] = [];
+  await page.route("**/manage/bed-ai", async (r) => {
+    const req = r.request();
+    if (req.method() === "GET") return r.fulfill({ json: status });
+    const data = req.postDataJSON();
+    expect(data.camera).toBe(camera);
+    operations.push(data.action);
+    if (data.action === "train") {
+      expect(data.target).toBeNull();
+      expect(data.id).toMatch(/^[a-f0-9]{32}$/);
+      status.jobs = [
+        {
+          id: data.id,
+          action: "train",
+          phase: "training",
+          worker: "设计工作站",
+          camera,
+          progress: 56,
+        },
+      ];
+    } else if (data.action === "distribute") {
+      expect(data.version).toBe(other);
+      expect(data.target).toBe(guest);
+      status.jobs = [
+        {
+          id: data.id,
+          action: "distribute",
+          phase: "ready",
+          worker: "设计工作站",
+          camera,
+          progress: 100,
+        },
+      ];
+    } else if (data.action === "rollback") {
+      expect(data.expected).toBe(version);
+      expect(data.version).toBe(other);
+      Object.assign(status.cameras[0], { active: other, previous: version });
+    } else if (data.action === "predict") {
+      return r.fulfill({
+        json: {
+          prediction: {
+            version: other,
+            reason: "match",
+            label: "clear",
+            strength: 96,
+          },
+        },
+      });
+    } else throw Error(data.action);
+    return r.fulfill({ json: { ok: true } });
+  });
+  const { shots, viewer, calls } = await board(page, { models: true });
+  const panel = page.locator(".models");
+  await panel.getByRole("button", { name: /清床辅助判断/ }).click();
+  await expect(panel).toContainText("0 / 4");
+  await panel.getByRole("button", { name: "开始训练" }).click();
+  await expect(panel.getByRole("progressbar")).toHaveAttribute("value", "56");
+  await expect(panel.getByRole("button", { name: "开始训练" })).toBeDisabled();
+  status.jobs[0].phase = "ready";
+  await expect(panel).toContainText("训练完成");
+  await page.getByLabel("模型版本", { exact: true }).selectOption(other);
+  await expect(panel).toContainText("验证未通过");
+  await expect(panel).toContainText("1 / 4");
+  await panel.getByText("查看验证与样本明细").click();
+  await expect(panel).toContainText(/训练集有空板\s*12\s*张、有物品\s*12\s*张/);
+  await expect(panel).toContainText(/验证集有空板\s*4\s*张、有物品\s*4\s*张/);
+  await expect(panel).toContainText("至少 3 组任务有物品");
+  await panel.getByText("查看验证与样本明细").click();
+  await panel.getByRole("button", { name: "发送版本" }).click();
+  await expect(panel).toContainText("接收主机已保存");
+  expect(status.cameras[0].active).toBe(version);
+  await panel.getByRole("button", { name: /回滚到/ }).click();
+  await expect(panel).toContainText("已回滚到所选版本");
+  await shots.nth(2).click();
+  await expect(viewer).toContainText("与标注不同，请复核");
+  await page.keyboard.press("Escape");
+  await shots.last().click();
+  await expect(viewer).toBeVisible();
+  await expect(viewer.locator(".suggestion")).toHaveCount(0);
+  expect(operations).toEqual(["train", "distribute", "rollback", "predict"]);
+  expect(calls.some((c) => c.path === "edit")).toBeFalsy();
+});
+
+test("empty and error states still leave photos available on a narrow screen", async ({
+  page,
+}) => {
+  const { status } = aiScenario();
+  status.cameras[0].versions = [];
+  status.workers = [];
+  let fail = false;
+  await page.setViewportSize({ width: 380, height: 820 });
+  await page.route("**/manage/bed-ai", (r) =>
+    fail ? r.fulfill({ status: 500 }) : r.fulfill({ json: status }),
+  );
+  const { shots } = await board(page, { models: true });
+  const panel = page.locator(".models");
+  await panel.getByRole("button", { name: /清床辅助判断/ }).click();
+  await expect(panel).toContainText("暂无可用训练主机");
+  await expect(panel).toContainText("还没有模型");
+  expect(
+    await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBeTruthy();
+  fail = true;
+  await page.getByRole("button", { name: "刷新模型状态" }).click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(shots).toHaveCount(4);
 });

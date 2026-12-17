@@ -653,12 +653,17 @@ class Reprints:
             self.recheck(ticket, device, ticket.plan, None)
         if not mcp or self.saving(ticket):
             await self.photos.capture(p, check)
+        prediction = None
+        if (not mcp and check.image and getattr(self.photos, "ai", None) and self.saving(ticket)):
+            prediction = await self.photos.ai.assist(device, check.image)
         if self.ticket(token, mcp).check is not check:
             raise HTTPException(409, bed_check.EXPIRED)
         with p.lock:
             self.recheck(ticket, device, ticket.plan, None)
         saving = self.saving(ticket)
         result = check.describe(saving, mcp)
+        if prediction and saving:
+            result["prediction"] = prediction
         if not saving:
             check.image = None
         return result

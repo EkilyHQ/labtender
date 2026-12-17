@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { Boxes, Layers3, RefreshCw } from "lucide-vue-next";
+import {
+  Boxes,
+  Layers3,
+  RefreshCw,
+  BrainCircuit,
+  ScanEye,
+} from "lucide-vue-next";
 import type { HostPlugin, SharedHost } from "./topology";
 
 defineProps<{
@@ -8,6 +14,12 @@ defineProps<{
   capabilities?: SharedHost["capabilities"];
 }>();
 const emit = defineEmits<{ changed: [] }>();
+const icon = (kind: string) =>
+  kind === "bed-train"
+    ? BrainCircuit
+    : kind === "bed-infer"
+      ? ScanEye
+      : Layers3;
 const busy = ref(false);
 const issue = ref("");
 async function change(id: string, action: string) {
@@ -44,16 +56,20 @@ async function change(id: string, action: string) {
       这台主机没有启用共享插件。
     </p>
     <div v-for="c in capabilities" :key="c.id" class="row capability">
-      <Layers3 />{{ c.name }} · 切片
+      <component :is="icon(c.capability)" />{{ c.name
+      }}{{ c.capability === "slice" ? " · 切片" : "" }}
       <span class="push badge" :data-tone="c.busy ? 'printing' : 'ready'">{{
-        c.busy ? "切片中" : "可用"
+        c.busy ? "忙碌" : "可用"
       }}</span>
     </div>
     <article v-for="plugin in plugins" :key="plugin.id">
       <div class="row plug">
-        <span class="mark"><Layers3 /></span>
+        <span class="mark"><component :is="icon(plugin.capability)" /></span>
         <div>
-          <b>{{ plugin.name }} 切片</b>
+          <b
+            >{{ plugin.name
+            }}{{ plugin.capability === "slice" ? " 切片" : "" }}</b
+          >
           <div class="state">
             v{{ plugin.version }} ·
             {{
@@ -66,7 +82,7 @@ async function change(id: string, action: string) {
                     : !plugin.available
                       ? "未找到切片软件"
                       : plugin.busy
-                        ? "切片中"
+                        ? "忙碌"
                         : "可供工作室使用"
             }}
           </div>
@@ -80,7 +96,13 @@ async function change(id: string, action: string) {
           {{ plugin.enabled ? "停用" : plugin.installed ? "启用" : "启用插件" }}
         </button>
       </div>
-      <p v-if="plugin.enabled && !plugin.available">
+      <p v-if="plugin.capability === 'bed-train'">
+        空闲时为工作室训练模型，接收缩小的画面特征和标注。可在数据集页发起训练。
+      </p>
+      <p v-else-if="plugin.capability === 'bed-infer'">
+        接收工作室模型，在本机离线判断。请到数据集选择版本，开印仍需本人确认。
+      </p>
+      <p v-else-if="plugin.enabled && !plugin.available">
         请在这台电脑上安装 Bambu Studio 和官方预设，再点「重新检测」。
       </p>
       <p v-else>
@@ -89,13 +111,17 @@ async function change(id: string, action: string) {
       </p>
       <div v-if="plugin.installed" class="row actions">
         <button
-          v-if="plugin.enabled"
+          v-if="plugin.enabled && plugin.capability === 'slice'"
           :disabled="busy || plugin.busy"
           @click="change(plugin.id, 'refresh')"
         >
           <RefreshCw />重新检测
         </button>
-        <button v-else :disabled="busy" @click="change(plugin.id, 'remove')">
+        <button
+          v-else-if="!plugin.enabled"
+          :disabled="busy"
+          @click="change(plugin.id, 'remove')"
+        >
           移除插件配置
         </button>
       </div>

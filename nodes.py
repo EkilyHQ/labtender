@@ -55,6 +55,15 @@ def hardware(demo):
         system = platform.freedesktop_os_release()["PRETTY_NAME"]
     except (OSError, KeyError):
         system = platform.system() or None
+    if system == "Darwin":
+        system = "macOS " + platform.mac_ver()[0]
+        import subprocess
+        try:
+            model = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.model"], text=True, timeout=2,
+            ).strip()[:80] or None
+        except (OSError, subprocess.SubprocessError):
+            pass
     if os.name == "nt":
         release, build, _, _ = platform.win32_ver()
         system = ("Windows " + release).strip() + (f" ({build})" if build else "")

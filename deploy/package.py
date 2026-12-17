@@ -12,17 +12,17 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 # Keep a positive list. A running checkout may contain private data and test media.
 MODULES = """
-admin app bed_check branding camera cnc device_adapters device_templates diagnostics
+admin app bed_check bed_ai bed_model branding camera cnc device_adapters device_templates diagnostics
 discovery lan_discovery template_catalog template_sources file_cache shared_files file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info slice_stats studio_report stream telemetry release_update software_update
-host_plugins bambu_slicer model_mesh shared_devices lan_mesh peer_details replica_data replica_recover replica_store replication
+host_plugins compute bambu_slicer model_mesh shared_devices lan_mesh peer_details replica_data replica_recover replica_store replication
 """.split()
 MCP = "__init__ api gateway jobs schemas service uploads".split()
 TEMPLATES = "bambu-a1 bambu-x2d makera-cnc princiao-smart-2-pro".split()
 FILES = [
     "LICENSE", "THIRD_PARTY_NOTICES.txt", "requirements.txt", "deploy/labtender.service", "deploy/host.py",
-    "deploy/verify.py", "deploy/README.md", "deploy/RECOVERY.md", "deploy/HOST-PLUGINS.md", "dist/index.html", "dist/manage.html",
+    "deploy/verify.py", "deploy/migrate_photos.py", "deploy/README.md", "deploy/macos/README.md", "deploy/RECOVERY.md", "deploy/HOST-PLUGINS.md", "dist/index.html", "dist/manage.html",
     "dist/mark.svg", "dist/sample-cover.svg", "dist/sample-top.svg",
     "dist/assets/labtender-mcp.zip", "templates/registry/official.json",
     *(name + ".py" for name in MODULES),

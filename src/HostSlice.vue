@@ -27,6 +27,12 @@ type Worker = {
   engine: string;
   provider: string;
   busy: boolean;
+  compute?: {
+    version: number;
+    cores: number;
+    cpu: number;
+    memory: number;
+  } | null;
   reslice?: boolean;
   transport: Transport | "local";
   presets: { model: string; diameter: string; quality: string }[];
@@ -43,6 +49,10 @@ type Result = {
 type Phase =
   | "input"
   | "uploading"
+  | "waiting"
+  | "sending"
+  | "retrying"
+  | "reconnecting"
   | "checking"
   | "slicing"
   | "verifying"
@@ -99,6 +109,29 @@ const workers = computed(() =>
     w.presets.some((p) => p.model === model.value),
   ),
 );
+const automatic = computed<Worker | undefined>(() => {
+  const rows = workers.value.filter((w) => w.compute?.version === 1);
+  const first = rows[0];
+  if (!first) return;
+  const profiles = rows
+    .filter((w) => w.provider === first.provider)
+    .flatMap((w) => w.presets);
+  return {
+    ...first,
+    name: "自动选择",
+    node: "auto",
+    busy: false,
+    presets: profiles.filter(
+      (p, index) =>
+        profiles.findIndex(
+          (s) => s.model === p.model && s.diameter === p.diameter,
+        ) === index,
+    ),
+  };
+});
+const runningOn = ref(""),
+  attempts = ref(0),
+  progress = ref(0);
 const selected = ref(""),
   file = computed(() => props.input),
   output = ref<File>();
@@ -123,12 +156,14 @@ watch(choice, () => {
 });
 watch(workers, (rows) => {
   if (!selected.value || !worker.value) {
-    const next = rows.find((w) => !w.busy) ?? rows[0];
+    const next = automatic.value ?? rows.find((w) => !w.busy) ?? rows[0];
     selected.value = next ? key(next) : "";
   }
 });
 const worker = computed(() =>
-  workers.value.find((w) => key(w) === selected.value),
+  selected.value === "auto"
+    ? automatic.value
+    : workers.value.find((w) => key(w) === selected.value),
 );
 const profiles = computed(
   () => worker.value?.presets.filter((p) => p.model === model.value) ?? [],
@@ -154,6 +189,10 @@ const enabled = computed(
 const note = {
   input: "",
   uploading: "正在发送模型",
+  waiting: "等待兼容主机空闲",
+  sending: "正在发送到切片主机",
+  retrying: "主机未能完成，正在重试",
+  reconnecting: "连接中断，正在查询原任务",
   checking: "正在检查模型和配置",
   slicing: "Bambu Studio 正在切片",
   verifying: "正在校验切片",
@@ -161,7 +200,8 @@ const note = {
   interrupted: "连接中断",
   ready: "切片完成",
 };
-const key = (w: Worker) => w.node + "/" + w.provider;
+const key = (w: Worker) =>
+  w.node === "auto" ? "auto" : w.node + "/" + w.provider;
 const via = (w: Worker) =>
   w.transport === "local" ? "本机" : transportName(w.transport);
 const remote = ref("");
@@ -221,6 +261,8 @@ function reset() {
   if (previewPhase.value) emit("preview");
   previewPhase.value = undefined;
   info.value = undefined;
+  runningOn.value = "";
+  attempts.value = progress.value = 0;
   phase.value = "input";
   error.value = "";
 }
@@ -300,11 +342,18 @@ async function start(resume = false) {
     return;
   const c = (controller = new AbortController());
   error.value = "";
-  if (!resume)
-    remote.value =
-      (target.transport === "local" ? "" : "/manage/mesh/peer/" + target.node) +
-      "/manage/slicing/jobs/" +
-      newId();
+  const auto = target.node === "auto";
+  if (!resume) {
+    runningOn.value = "";
+    attempts.value = progress.value = 0;
+    remote.value = auto
+      ? "/manage/compute/jobs/" + newId()
+      : (target.transport === "local"
+          ? ""
+          : "/manage/mesh/peer/" + target.node) +
+        "/manage/slicing/jobs/" +
+        newId();
+  }
   const path = remote.value;
   const params = new URLSearchParams({
     provider: target.provider,
@@ -319,13 +368,14 @@ async function start(resume = false) {
     else params.set("color", color.value.slice(1).toUpperCase());
   }
   let post = !resume;
-  const ends = Date.now() + 630000;
+  const ends = Date.now() + (auto ? 1240000 : 630000);
   try {
     phase.value = post ? "uploading" : "checking";
     const inputHash = "sha256" in source ? source.sha256 : await digest(source);
-    const submit = props.library
-      ? "/manage/files/reslice/" + path.split("/").pop()
-      : path;
+    const submit =
+      props.library && !auto
+        ? "/manage/files/reslice/" + path.split("/").pop()
+        : path;
     while (!c.signal.aborted && Date.now() < ends) {
       const res = await fetch(post ? submit + "?" + params.toString() : path, {
         method: post ? "POST" : "GET",
@@ -339,7 +389,11 @@ async function start(resume = false) {
                 "X-Labtender": "manage",
               },
               body: props.library
-                ? JSON.stringify({ sha256: inputHash, node: target.node })
+                ? JSON.stringify(
+                    auto
+                      ? { sha256: inputHash }
+                      : { sha256: inputHash, node: target.node },
+                  )
                 : file.value,
             }
           : {}),
@@ -364,6 +418,11 @@ async function start(resume = false) {
         data.inputSha256 !== inputHash
       )
         throw new IntegrityError();
+      if (auto) {
+        runningOn.value = data.worker || "";
+        attempts.value = data.attempts || 0;
+        progress.value = data.progress || 0;
+      }
       if (data.phase === "ready") {
         const result: Result = data.result;
         if (
@@ -409,12 +468,17 @@ async function start(resume = false) {
         return;
       }
       post = false;
-      phase.value =
-        data.phase === "checking"
-          ? "checking"
-          : data.phase === "verifying"
-            ? "verifying"
-            : "slicing";
+      phase.value = [
+        "waiting",
+        "sending",
+        "retrying",
+        "reconnecting",
+        "checking",
+        "verifying",
+        "retrieving",
+      ].includes(data.phase)
+        ? data.phase
+        : "slicing";
       await new Promise((r) => setTimeout(r, 900));
     }
     if (!c.signal.aborted) throw Error();
@@ -491,13 +555,26 @@ onBeforeUnmount(() => {
         <div class="host-pick">
           <Monitor />
           <select v-model="selected" aria-label="切片主机">
+            <option v-if="automatic" value="auto">
+              自动选择 · 按空闲资源分配
+            </option>
             <option v-for="w in workers" :key="key(w)" :value="key(w)">
-              {{ w.name }} · {{ via(w) }}{{ w.busy ? " · 忙碌" : "" }}
+              {{ w.name }} · {{ via(w)
+              }}{{
+                w.busy
+                  ? " · 忙碌"
+                  : w.compute
+                    ? " · CPU " + w.compute.cpu + "%"
+                    : ""
+              }}
             </option>
           </select>
           <ChevronDown />
         </div>
-        <p v-if="worker?.busy" class="hint">
+        <p v-if="selected === 'auto'" class="hint">
+          按机型、喷嘴和主机负载匹配。模型仅发送给已配对或本机启用的切片插件。
+        </p>
+        <p v-else-if="worker?.busy" class="hint">
           这台主机正在切片，请换一台或稍后重新查找。
         </p>
         <template v-if="library || (file && isStl)">
@@ -565,7 +642,16 @@ onBeforeUnmount(() => {
         v-else-if="phase === 'interrupted'"
       /><LoaderCircle v-else class="spin" />
       <b>{{ note[phase] }}</b>
-      <span>{{ library?.name || file?.name }} · {{ worker?.name }}</span>
+      <span
+        >{{ library?.name || file?.name }} · {{ runningOn || worker?.name
+        }}{{ attempts > 1 ? " · 第 " + attempts + " 次" : "" }}</span
+      >
+      <progress
+        v-if="selected === 'auto' && busy"
+        aria-label="切片阶段进度"
+        max="100"
+        :value="progress || undefined"
+      ></progress>
       <span v-if="library"
         >{{ model }} · {{ diameter }} mm ·
         {{ bed === "textured" ? "纹理 PEI" : "光面 PEI" }}</span
@@ -641,6 +727,11 @@ onBeforeUnmount(() => {
   margin-bottom: -6px;
 }
 .lookup,
+.processing progress {
+  accent-color: var(--accent);
+  width: min(100%, 280px);
+  height: 8px;
+}
 .processing a,
 .actions button {
   display: inline-flex;

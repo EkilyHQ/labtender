@@ -1,5 +1,6 @@
 """One confirmed, pre-rendered photo per IPP request. Never replay a lost reply."""
 import os
+import windows_host
 import plistlib
 import re
 import struct
@@ -68,7 +69,7 @@ def check_jpeg(data, size):
 def ipp(host, media, path=None):
     if media not in PAPER:
         raise ValueError
-    if os.name == "nt":
+    if os.name == "nt" or windows_host.bundled_mac():
         import ipp_client
         return ipp_client.photo(host, media, path)
     args = ["/usr/bin/ipptool", "-T", "12", "-X", "-L"]
@@ -120,7 +121,7 @@ def start(doc):
     preflight(doc.printer, doc.media, doc.identity)
     submitted = False
     try:
-        if os.name == "nt":
+        if os.name == "nt" or windows_host.bundled_mac():
             submitted = True
             groups = ipp(doc.identity[0], doc.media, doc.data)
         else:

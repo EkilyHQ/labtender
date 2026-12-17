@@ -1,7 +1,9 @@
-"""Windows collector bootstrap. Local administration and on-link device connections."""
+"""Desktop collector bootstrap. Local administration and on-link device connections."""
 import ipaddress
 import json
 import socket
+import sys
+from pathlib import Path
 
 import psutil
 from fastapi import HTTPException
@@ -9,10 +11,15 @@ from fastapi import HTTPException
 PRIVATE = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
+def bundled_mac():
+    return sys.platform == "darwin" and Path(__file__).with_name("mac_node.py").is_file()
+
+
 def networks():
     live = psutil.net_if_stats()
     for name, addresses in psutil.net_if_addrs().items():
-        if name not in live or not live[name].isup or "tailscale" in name.casefold():
+        if (name not in live or not live[name].isup or "tailscale" in name.casefold()
+                or sys.platform == "darwin" and name.startswith(("utun", "awdl", "llw", "p2p"))):
             continue
         for a in addresses:
             if a.family != socket.AF_INET or not a.netmask:
@@ -50,7 +57,7 @@ def load(home, persist):
                    local_only=True, lan_management=True)
         persist(path, cfg)
     if not cfg.get("local_only"):
-        raise ValueError("Expected a local Windows installation")
+        raise ValueError("Expected a local desktop installation")
     return cfg
 
 

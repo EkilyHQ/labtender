@@ -14,6 +14,8 @@ import {
 } from "lucide-vue-next";
 
 import BedImage from "./BedImage.vue";
+import BedPrediction from "./BedPrediction.vue";
+import type { Prediction } from "./bedAI";
 
 type Inspection = {
   check: string;
@@ -21,6 +23,7 @@ type Inspection = {
   image?: string;
   capturedAt: number | null;
   saving: boolean;
+  prediction?: Prediction;
   sampleSaved?: boolean;
   sampleWarning?: string;
 };
@@ -173,6 +176,10 @@ onBeforeUnmount(() => {
             <RefreshCw />重新拍摄
           </button>
         </div>
+        <BedPrediction
+          v-if="showImage && current.prediction"
+          :prediction="current.prediction"
+        />
         <div class="labels" role="group" aria-label="画面中的打印板状态">
           <button
             :aria-pressed="checked"

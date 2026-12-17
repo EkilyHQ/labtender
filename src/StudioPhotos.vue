@@ -44,6 +44,10 @@ import {
   type Source,
 } from "./dataset";
 import StudioImage from "./StudioImage.vue";
+import BedModels from "./BedModels.vue";
+import BedPrediction from "./BedPrediction.vue";
+const cameras = shallowRef<Record<string, string>>({});
+const revision = ref(0);
 const props = defineProps<{
   mode: "studio" | "files" | "trash";
   initial?: string;
@@ -199,6 +203,7 @@ function shortcuts(event: KeyboardEvent) {
 async function read() {
   const body = await (await post("list", {}, controller.signal)).json();
   sources.value = body.sources;
+  revision.value++;
   days.value = body.retentionDays ?? 30;
   if (!devices.value.has(device.value) && device.value) device.value = "";
   if (current.value && !opened.value) close();
@@ -458,9 +463,14 @@ defineExpose({ refresh });
         <span v-if="source.lastSync">{{ date(source.lastSync) }}</span>
       </div>
       <p>
-        开启「保存清床照片」后，新照片自动共享和备份。升级前的照片只在原主机上显示，旧采集开关需重新开启。恢复点由兼容主机校验，照片标注不代替本人开印确认。
+        开启「保存清床照片」后，新照片自动共享和备份。经授权迁移的旧照片会保留标注并共享，其余旧照片仍只在本机显示。恢复点由兼容主机校验，照片标注不代替本人开印确认。
       </p>
     </details>
+    <BedModels
+      v-if="studio && local"
+      :revision="revision"
+      @models="cameras = $event"
+    />
     <div v-if="!studio" class="crumb">
       <button v-if="device" aria-label="返回照片目录" @click="device = ''">
         <ChevronLeft />
@@ -740,6 +750,12 @@ defineExpose({ refresh });
                 .join(" · ")
             }}
           </p>
+          <BedPrediction
+            v-if="studio && opened.host.local && cameras[opened.device]"
+            :key="opened.key"
+            :photo="opened"
+            :camera="cameras[opened.device]"
+          />
           <div v-if="studio && opened.host.writable" class="choices">
             <button
               v-for="(a, i) in actions"

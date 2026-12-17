@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+import compute
 import host_plugins
 import lan_mesh
 from shared_devices import START_LOCK
@@ -68,11 +69,11 @@ STAGED_PREVIEW = re.compile(r"/manage/files/staged/[a-f0-9]{64}/[1-9][0-9]{0,3}(
 
 
 def is_upload(path):
-    return path == UPLOAD or bool(host_plugins.JOB.fullmatch(path))
+    return path == UPLOAD or bool(host_plugins.JOB.fullmatch(path) or compute.WORK_ID.fullmatch(path))
 
 
 def permitted(method, path):
-    if host_plugins.permitted(method, path):
+    if host_plugins.permitted(method, path) or compute.permitted(method, path):
         return True
     if method == "GET":
         return bool(path == REPORT or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
@@ -98,6 +99,11 @@ def tail_status():
     if os.name == "nt":
         return cached_status(Path(__file__).resolve().parents[1] / "network" / "status.json")
     exe = "tailscale"
+    import sys
+    if sys.platform == "darwin":
+        exe = next((p for p in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                                "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale")
+                    if Path(p).is_file()), exe)
     try:
         raw = subprocess.check_output(
             [str(exe), "status", "--json"], timeout=4, stderr=subprocess.DEVNULL,
@@ -693,7 +699,7 @@ class Mesh:
         method = "GET" if body is None else "POST"
         if (not self.connected(pk) or not permitted(method, path)
                 or (body is not None and not 0 < len(body) <= (LIMIT if is_upload(path) else
-                    {LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384}.get(path, 0)))):
+                    {LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
         link, peer, here = self.links[pk], self.visible[pk], self.here
 
@@ -880,7 +886,8 @@ class Mesh:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def forward(self, node, path, req):
-        if path in (START_LOCK, DATASET, REPORT) or replica_path(path) or not permitted(req.method, path) or not NODE.fullmatch(node):
+        if (path in (START_LOCK, DATASET, REPORT) or replica_path(path) or path.startswith(compute.WORK)
+                or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
         if not pk or not self.connected(pk):

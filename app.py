@@ -44,13 +44,15 @@ from device_templates import (
 from photo import MODEL
 from cnc import CNC_MODEL
 
-home = (Path(os.environ["LABTENDER_DATA"]) if os.name == "nt" and "LABTENDER_DATA" in os.environ
+mac_app = windows_host.bundled_mac()
+home = (Path.home() / "Library/Application Support/Labtender" if mac_app else
+        Path(os.environ["LABTENDER_DATA"]) if os.name == "nt" and "LABTENDER_DATA" in os.environ
         else Path.home() / ".config/labtender")
 demo = os.getenv("LABTENDER_DEMO") == "1"
 demo_since = time.time()
 history = print_history.History(":memory:" if demo else home / "print-history.sqlite3")
 inventory = Inventory(None if demo else home / "materials.json")
-config = {} if demo else (windows_host.load(home, persist) if os.name == "nt"
+config = {} if demo else (windows_host.load(home, persist) if os.name == "nt" or mac_app
                           else json.loads((home / "config.json").read_bytes()))
 
 
@@ -624,7 +626,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.25.0",
+    version="0.26.0",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
