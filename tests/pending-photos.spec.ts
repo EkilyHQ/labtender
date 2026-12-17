@@ -42,7 +42,7 @@ test("overview opens exact pending photo, paginates, and refreshes after labelin
   await expect(
     dialog.getByRole("button", { name: "待标注 5" }),
   ).toHaveAttribute("aria-pressed", "true");
-  await dialog.getByRole("button", { name: "有残留" }).click();
+  await dialog.getByRole("button", { name: "危险" }).click();
   await expect(dialog).toContainText("标注已保存");
   expect(edited).toBe(items[4].id);
   await page.keyboard.press("Escape");

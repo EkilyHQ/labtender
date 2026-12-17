@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-vue-next";
 
+import { photoLabels as labels } from "./dataset";
 import { bedRequest } from "./bedRequest";
 import BedImage from "./BedImage.vue";
 
@@ -21,7 +22,6 @@ const props = defineProps<{
   initialId?: string;
 }>();
 const emit = defineEmits<{ close: [] }>();
-const labels = { clear: "已清空", occupied: "有残留", uncertain: "看不清" };
 const origins = {
   upload: "新建任务",
   history: "历史重打",

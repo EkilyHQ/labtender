@@ -191,6 +191,28 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         self.subject.idle_since = time.monotonic() - 31
         return self.subject.worker(dict(action="claim"))
 
+    async def test_device_bridge_defers_update_during_transfer_and_confirmation(self):
+        s = self.subject
+        called = []
+
+        async def next_hop(scope, receive, send):
+            called.append(scope["path"])
+            self.assertEqual(s.transfers, 1)
+            self.assertTrue(s.block())
+
+        operation = "/manage/reprint/prepare"
+        route = mesh.studio.Route(("a" * 32, "b" * 32, "c" * 32), "1" * 64)
+        for path in (mesh.PREFIX + route.encode(operation), "/manage/mesh/peer/" + "c" * 32 + operation):
+            scope = dict(type="http", method="POST", path=path)
+            s.settle_until = 0
+            self.assertFalse(s.block())
+            before = time.monotonic()
+            await s.dispatch(scope, None, None, next_hop)
+            self.assertEqual(s.transfers, 0)
+            self.assertGreaterEqual(s.settle_until, before + 180)
+            self.assertTrue(s.block())
+        self.assertEqual(len(called), 2)
+
     async def test_installed_after_device_routes_like_serve(self):
         from admin import management
         admin = management({"lan": "192.0.2.0/24", "devices": []}, [], self.root, 8081)

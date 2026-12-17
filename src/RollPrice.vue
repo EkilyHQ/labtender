@@ -1,0 +1,134 @@
+<script setup lang="ts">
+import { ref, onMounted, onBeforeUnmount } from "vue";
+const props = defineProps<{ id: string }>();
+const price = ref<number | string>(""),
+  busy = ref(false),
+  saving = ref(false),
+  ready = ref(false),
+  message = ref("");
+let revision = "",
+  dirty = false,
+  timer = 0;
+async function request(save = false) {
+  if (busy.value) return;
+  saving.value = save;
+  busy.value = true;
+  try {
+    const r = await fetch(
+      "/manage/material-prices" +
+        (save ? "" : "?spool=" + encodeURIComponent(props.id)),
+      save
+        ? {
+            method: "POST",
+            headers: {
+              "X-Labtender": "manage",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              id: props.id,
+              amount: price.value === "" ? null : Number(price.value),
+              revision,
+            }),
+          }
+        : { cache: "no-store" },
+    );
+    if (r.status === 409) {
+      message.value = "价格已变动或无法保存，请重新打开核对";
+      ready.value = false;
+      return;
+    }
+    if (!r.ok) throw Error();
+    const result = await r.json();
+    if (typeof result.revision !== "string") throw Error();
+    if (!save && dirty) {
+      if (result.revision !== revision) {
+        message.value = "其他成员已改价，请重新打开核对";
+        ready.value = false;
+      }
+      return;
+    }
+    if (!ready.value || save || revision !== result.revision) {
+      message.value = save
+        ? result.amount === null
+          ? "已清除"
+          : "已保存"
+        : ready.value
+          ? "已同步最新价格"
+          : "";
+      revision = result.revision;
+      price.value = result.amount ?? "";
+      dirty = false;
+      ready.value = true;
+    }
+  } catch {
+    message.value = save ? "未确认保存，请重新打开核对" : "暂时无法刷新价格";
+  } finally {
+    saving.value = false;
+    busy.value = false;
+  }
+}
+onMounted(() => {
+  request();
+  timer = window.setInterval(() => {
+    if (!document.hidden) request();
+  }, 8000);
+});
+onBeforeUnmount(() => clearInterval(timer));
+</script>
+<template>
+  <form @submit.prevent="request(true)">
+    <label
+      >本卷单价（元 / kg）<input
+        v-model.number="price"
+        type="number"
+        min="0"
+        max="100000"
+        step="0.01"
+        :disabled="!ready || saving"
+        placeholder="未计价"
+        @input="
+          dirty = true;
+          message = '';
+        "
+    /></label>
+    <button :disabled="!ready || busy">保存</button>
+    <small>同一卷在工作室内同步单价，留空保存可清除。{{ message }}</small>
+  </form>
+</template>
+<style scoped>
+form {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: end;
+  padding: 14px 0;
+}
+label,
+small {
+  color: var(--sub);
+  font-size: 12px;
+}
+label {
+  flex: 1;
+  min-width: 125px;
+}
+small {
+  width: 100%;
+}
+input {
+  display: block;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  width: 100%;
+  background: var(--card);
+  color: var(--ink);
+}
+button {
+  background: #2456cc;
+  color: white;
+  border-radius: 8px;
+  padding: 9px 16px;
+}
+</style>

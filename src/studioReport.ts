@@ -11,6 +11,7 @@ export type Metric = Record<keyof typeof parts | "total", number | null> & {
   known: number;
 };
 type PeriodStats = {
+  extra?: Extra;
   finished: number;
   cancelled: number;
   failed: number;
@@ -64,3 +65,40 @@ export function duration(seconds: number | null) {
   if (m < 60) return m + " 分" + (s % 60 ? " " + (s % 60) + " 秒" : "");
   return Math.floor(m / 60) + " 小时" + (m % 60 ? " " + (m % 60) + " 分" : "");
 }
+type Tax = { count: number; value: number | null };
+export type Extra = {
+  ranks: {
+    name: string;
+    site: string;
+    finished: number;
+    count: number;
+    seconds: number | null;
+    grams: number | null;
+    weighed: number;
+    timed: number;
+    night: number | null;
+    longest: number | null;
+  }[];
+  start: number;
+  end: number;
+  days: Record<string, number>;
+  streak: number;
+  simultaneous: number | null;
+  parallel: number | null;
+  average: number | null;
+  timed: number;
+  matched: number;
+  actual: number;
+  expected: number;
+  repeat: number | null;
+  colors: number | null;
+  multicolor: number;
+  tax: { grams: Tax; seconds: Tax };
+  components: Record<"model" | "support" | "tower" | "flush" | "other", number>;
+  split: number;
+  materials: Record<string, number>;
+  meters: number | null;
+  lengthCount: number;
+  priced: number;
+  cost: number | null;
+};

@@ -29,6 +29,7 @@ import {
 const props = defineProps<{
   hosts: Host[];
   tail: boolean;
+  tailAccess?: "Surge" | "native";
   ready: boolean;
   stale: boolean;
 }>();
@@ -49,7 +50,14 @@ const scale = computed(() => {
   if (graph.value.compact || !height.value) return 1;
   return Math.max(
     0.6,
-    Math.floor((100 * height.value) / graph.value.height) / 100,
+    Math.floor(
+      100 *
+        Math.min(
+          height.value / graph.value.height,
+          width.value / graph.value.width,
+          1,
+        ),
+    ) / 100,
   );
 });
 const total = computed(() =>
@@ -78,12 +86,12 @@ const graph = computed(() =>
   layout(props.hosts, width.value, height.value, props.tail, props.ready),
 );
 const scene = computed(() => ({
-  width: width.value + "px",
+  width: graph.value.width + "px",
   height: graph.value.height + "px",
   transform: "scale(" + scale.value + ")",
 }));
 const frame = computed(() => ({
-  width: width.value * scale.value + "px",
+  width: graph.value.width * scale.value + "px",
   height: graph.value.height * scale.value + "px",
 }));
 function title(v: Vertex) {
@@ -104,7 +112,8 @@ function caption(v: Vertex) {
   return v.host.state;
 }
 function activate(v: Vertex) {
-  if (v.type === "relay") emit("sharing");
+  if (v.type === "relay" && !v.host.local) emit("host", v.host.id);
+  else if (v.type === "relay") emit("sharing");
   else if (v.device) emit("device", v.host.id, v.device);
   else emit("host", v.host.id);
 }
@@ -112,6 +121,14 @@ const focusGroup = computed(() => {
   const v = graph.value.vertices.find((x) => x.id === hovered.value);
   if (!v) return;
   const group = new Set([v.id]);
+  if (v.host.path) {
+    for (const id of v.host.path) group.add(id);
+    for (const w of graph.value.wires) {
+      if (w.vpn && w.from === "tailscale" && group.has(w.to)) group.add(w.from);
+      if (!v.device && w.from === v.id) group.add(w.to);
+    }
+    return group;
+  }
   for (const w of graph.value.wires) {
     if (w.from === v.id || w.to === v.id) {
       group.add(w.from);
@@ -223,6 +240,21 @@ watch(
       <div class="scope">
         <b>{{ hosts.length }}</b> 台主机 <span /> <b>{{ total }}</b> 台设备
       </div>
+      <button
+        v-if="tailAccess && !stale"
+        type="button"
+        class="tail-status"
+        :title="
+          tailAccess === 'Surge'
+            ? '本机已通过 Surge 接入 Tailscale，连线显示实际通信路径'
+            : '本机已连接 Tailscale，连线显示实际通信路径'
+        "
+        @click="emit('sharing')"
+      >
+        <NetworkIcon relay />{{
+          tailAccess === "Surge" ? "Tailscale · Surge" : "Tailscale 已连接"
+        }}
+      </button>
       <label class="filter">
         <Search aria-hidden="true" />
         <input
@@ -250,6 +282,8 @@ watch(
           <span class="name"
             ><b>{{ h.name }}</b
             ><small v-if="h.local">本机</small
+            ><small v-if="h.tailHint" class="tail-label" :title="h.tailHint"
+              ><NetworkIcon relay /></small
             ><small v-if="h.slicer">切片</small
             ><span>{{ h.location }}</span></span
           >
@@ -295,7 +329,9 @@ watch(
       :class="{
         compact: graph.compact,
         movable:
-          !graph.compact && (scale > 1 || graph.height * scale > height + 1),
+          !graph.compact &&
+          (graph.width * scale > width + 1 ||
+            graph.height * scale > height + 1),
         vacant: !total && hosts.length === 1,
       }"
       @pointerdown="start"
@@ -307,7 +343,7 @@ watch(
         <div class="scene" :style="scene">
           <svg
             class="wires"
-            :viewBox="'0 0 ' + width + ' ' + graph.height"
+            :viewBox="'0 0 ' + graph.width + ' ' + graph.height"
             aria-hidden="true"
           >
             <path
@@ -317,8 +353,13 @@ watch(
                 vpn: wire.vpn,
                 direct: wire.direct,
                 down: wire.down || stale,
-                hot: wire.from === hovered || wire.to === hovered,
-                faded: hovered && wire.from !== hovered && wire.to !== hovered,
+                hot:
+                  focusGroup &&
+                  focusGroup.has(wire.from) &&
+                  focusGroup.has(wire.to),
+                faded:
+                  focusGroup &&
+                  !(focusGroup.has(wire.from) && focusGroup.has(wire.to)),
               }"
               :d="wire.path"
             />
@@ -366,7 +407,10 @@ watch(
                       ? '本机 · ' + v.host.location
                       : v.host.location) +
                   ' · ' +
-                  caption(v)
+                  caption(v) +
+                  (v.type === 'host' && v.host.tailHint
+                    ? ' · ' + v.host.tailHint
+                    : '')
             "
             @click="activate(v)"
             @mouseenter="hovered = v.id"
@@ -380,6 +424,13 @@ watch(
                 :platform="v.host.platform"
                 :relay="v.type === 'relay'"
               />
+              <span
+                v-if="v.type === 'host' && v.host.tailHint && !stale"
+                class="also-tail"
+                :title="v.host.tailHint"
+              >
+                <NetworkIcon relay />
+              </span>
             </span>
             <span class="caption">
               <span class="point-title"
@@ -390,8 +441,8 @@ watch(
                 ></span
               >
               <span class="meta"
-                ><i />{{ caption(v)
-                }}<span v-if="v.type === 'leaf' && v.device?.host && v.side">{{
+                ><i /><span class="caption-text">{{ caption(v) }}</span
+                ><span v-if="v.type === 'leaf' && v.device?.host && v.side">{{
                   v.device.host
                 }}</span
                 ><span v-if="v.type === 'host' && v.host.local">{{
@@ -519,6 +570,25 @@ watch(
   margin: 0 5px;
   border-radius: 50%;
   background: var(--field-line);
+}
+.tail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--queue-ink);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  padding: 5px 9px;
+  border-radius: 14px;
+}
+.tail-status :deep(svg) {
+  width: 16px;
+  height: 16px;
+}
+.tail-status:hover {
+  background: color-mix(in srgb, currentColor 15%, transparent);
 }
 .filter {
   position: relative;
@@ -665,6 +735,26 @@ watch(
     0 0 0 6px color-mix(in srgb, var(--accent) 8%, transparent),
     0 5px 12px #16396818;
 }
+.also-tail {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: clamp(19px, calc(var(--diameter) * 0.31), 26px);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  background: var(--card);
+  color: var(--queue-ink);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--vpn-link) 48%, var(--line)),
+    0 2px 4px #17275018;
+}
+.tail-label :deep(svg) {
+  width: 15px;
+  height: 15px;
+  color: var(--queue-ink);
+}
 .map-relay .unit {
   color: var(--queue-ink);
   box-shadow:
@@ -729,7 +819,7 @@ small {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.meta span:before {
+.meta span:not(.caption-text):before {
   content: "·";
   margin-right: 5px;
 }
@@ -870,7 +960,8 @@ small {
     padding: 10px 14px;
   }
   .legend {
-    gap: 13px;
+    gap: 8px 13px;
+    flex-wrap: wrap;
   }
   .legend span:before {
     width: 17px;
@@ -886,6 +977,14 @@ small {
   }
   .filter {
     width: 100%;
+  }
+  .tail-status {
+    order: 1;
+    padding-inline: 7px;
+    font-size: 11px;
+  }
+  .tail-status + .filter {
+    flex: 1 1 calc(100% - 139px);
   }
   .filter input {
     font-size: 16px;

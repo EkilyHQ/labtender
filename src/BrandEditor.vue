@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, onUnmounted } from "vue";
 import { ImagePlus, RotateCcw } from "lucide-vue-next";
 type Brand = { name: string; logo: string | null; revision: string };
 const saved = ref<Brand>(),
@@ -24,7 +24,12 @@ watch(
   { flush: "sync" },
 );
 const emit = defineEmits<{ name: [value: string] }>();
+const props = defineProps<{ embedded?: boolean }>();
 function apply(brand: Brand) {
+  if (!props.embedded) {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (icon) icon.href = brand.logo || "/mark.svg";
+  }
   emit("name", brand.name);
   saved.value = brand;
   name.value = brand.name;
@@ -35,11 +40,21 @@ async function load() {
   try {
     const r = await fetch("/manage/branding");
     if (!r.ok) throw Error();
-    apply(await r.json());
+    const brand = await r.json();
+    if (!dirty.value && !busy.value && brand.revision !== saved.value?.revision) apply(brand);
   } catch {
     error.value = "无法读取看板外观";
   }
 }
+function sync(event: Event) {
+  if (!dirty.value && !busy.value) apply((event as CustomEvent<Brand>).detail);
+}
+window.addEventListener("brand-sync", sync);
+const timer = props.embedded ? undefined : window.setInterval(load, 15000);
+onUnmounted(() => {
+  clearInterval(timer);
+  window.removeEventListener("brand-sync", sync);
+});
 load();
 function reset() {
   name.value = "Labtender";
@@ -120,7 +135,7 @@ async function save() {
         <RotateCcw />恢复默认
       </button>
     </div>
-    <p>名称和 Logo 将同步显示在所有设备的看板左上角。</p>
+    <p>名称和 Logo 会自动同步到工作室内已配对的主机。离线主机重连后更新，主机名和地点保持不变。</p>
     <form @submit.prevent="save">
       <div class="preview">
         <img :src="logo || '/mark.svg'" alt="Logo 预览" /><b>{{

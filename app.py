@@ -626,7 +626,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.26.0",
+    version="0.29.1",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -666,6 +666,30 @@ async def access(request: Request):
     return {"manage": can_manage(request)}
 
 
+@app.get("/mcp/route")
+def mcp_route(request: Request, nonce: str = "", node: str = "", tag: str = ""):
+    # Only loopback may issue a proof. The configured host only verifies it.
+    if demo or not can_manage(request) or not mesh.NODE.fullmatch(nonce):
+        raise HTTPException(403)
+    here = identity["nodeId"]
+    if not node:
+        return {"node": here}
+    if not mesh.NODE.fullmatch(node) or node == here:
+        raise HTTPException(400)
+    link = next((v for k, v in room.links.items() if v["node"] == node and room.connected(k)), None)
+    if not link:
+        raise HTTPException(403)
+    sender, receiver = (node, here) if tag else (here, node)
+    expected = mesh.proof(room.key, link["key"], sender, receiver, "MCP-ENTRY", "", "", "", nonce, "")
+    if tag:
+        if not mesh.KEY.fullmatch(tag) or not mesh.hmac.compare_digest(tag, expected):
+            raise HTTPException(403)
+        return {"verified": node}
+    if request.client.host != "127.0.0.1":
+        raise HTTPException(403)
+    return {"node": here, "tag": expected}
+
+
 @app.get("/healthz")
 def health():
     return {"status": "ok", "version": app.version, "online": sum(d["online"] for d in sample["devices"])}
@@ -686,19 +710,28 @@ def dashboard_sample(request):
                 data["host"] = peer_details.profile(
                     directory()[0], app.state.updates.status(), room.replication.own,
                     room.replication.receipt(request.scope[mesh.CALLER]))
+        data.update(room.advertisement(request.scope))
         return data
-    # Only the local, management-capable dashboard may aggregate direct links.
-    # A peer or MCP client cannot observe or route through another peer.
+    # Only the local, management-capable dashboard gets the joint view.
+    # Mesh callers receive a bounded directory only on authenticated polls.
+    if request.scope.get("labtender.mcp") and can_manage(request) and not demo:
+        # Owner-qualified IDs stay stable when the client changes its entry point.
+        owned = [d | dict(id="@" + identity["nodeId"] + ":" + d["id"],
+                          meshHost=identity["name"])
+                 for d in shared_devices.shared_rows(sample["devices"], room.shared.identities() if room.shared else {})]
+        rows = shared_devices.aggregate(owned, room.devices(),
+                                        {d["id"]: d.get("physical") for d in owned}, identity["name"])
+        return sample | dict(devices=rows, sharedNodes=room.shared_nodes(),
+                             entryNode=identity["nodeId"])
     if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
             and can_manage(request)):
-        return sample | dict(
+        return sample | dict(hostName=identity.get("name"),
             devices=shared_devices.aggregate(sample["devices"], room.devices(),
                                               room.shared.identities() if room.shared else {},
                                               identity.get("name", "本机")),
-            sharedNodes=[dict(nodeId=v["node"], name=v["name"])
-                         for pk, v in room.links.items() if room.connected(pk)],
+            sharedNodes=room.shared_nodes(),
         )
-    return sample
+    return sample | dict(hostName=identity.get("name")) if can_manage(request) else sample
 
 
 @app.get("/api/v1/overview")
@@ -909,7 +942,7 @@ async def files(request: Request):
     admin = getattr(app.state, "management", None)
     uploads = getattr(admin.state, "job_uploads", None) if admin else None
     peer = mesh.TUNNEL in request.scope and request.scope[mesh.TUNNEL]()
-    manager = not peer and not request.scope.get("labtender.mcp") and can_manage(request)
+    manager = not peer and can_manage(request)
     staged = uploads.staged_files() if uploads and (manager or peer) else ()
     extra = {}
     try:
@@ -932,19 +965,31 @@ def report_identities():
             if (key := shared_devices.fingerprint(d))}
 
 
+def report_printers():
+    physical = report_identities()
+    return {studio_report._digest(d["id"]): studio_report.Printer(
+        name=d["name"][:128], site=(identity.get("locationName") or "地点未知")[:128],
+        physical=physical.get(d["id"])) for d in sample.get("devices", []) if d.get("kind") == "3d"}
+
+
 @app.get(mesh.REPORT)
 async def report_source(request: Request):
     if mesh.CALLER not in request.scope or not request.scope.get(mesh.TUNNEL, lambda: False)():
         raise HTTPException(403)
-    return await asyncio.to_thread(studio_report.local, history, report_identities())
+    source = await asyncio.to_thread(studio_report.local, history, report_identities(), report_printers())
+    if request.query_params.get("v") == "2":
+        return source
+    return source.model_dump(exclude={"printers": True, "rows": {"__all__": {
+        "rolls": True, "detail": {"model", "support", "materials"}}}})
 
 
 @app.get("/api/v1/studio-report")
-async def report_summary(request: Request, month: int = Query(ge=0, le=10**11),
+async def report_summary(request: Request, offset: int = Query(480, ge=-840, le=840), month: int = Query(ge=0, le=10**11),
                          week: int = Query(ge=0, le=10**11)):
     shared = (mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
               and can_manage(request))
-    return await studio_report.report(history, report_identities(), room if shared else None, month, week)
+    return await studio_report.report(history, report_identities(), room if shared else None, month, week,
+                                      report_printers(), config.get("materialPrices", {}) if shared else {}, offset)
 
 
 @app.get("/api/v1/print-timeline")
@@ -1024,7 +1069,7 @@ def directory(private=False):
             hardware,
             app.version,
             local,
-            tail_state,
+            room.tailscale_proxy or tail_state,
             demo=demo,
             private=private,
             online=healthy(),
@@ -1074,5 +1119,6 @@ async def private_page():
     raise HTTPException(404)
 
 
+app.state.mcp_identity = identity
 mcp = Gateway(app, can_manage, demo)
 app.mount("/", StaticFiles(directory="dist", html=True, check_dir=False), name="ui")

@@ -162,3 +162,10 @@ G1 E5 F60
             analyze(content, "0" * 64, 1)
         with patch("slice_stats._MAX_PATH", 4), self.assertRaises(ValueError):
             analyze(content, sha, 1)
+
+class TaggedParts(unittest.TestCase):
+    def test_model_support_and_flush_are_separate(self):
+        r=estimate(io.BytesIO(START+b"G1 X1 E12\n; FEATURE: Support interface\nG1 X2 E4\n"+FLUSH))
+        self.assertAlmostEqual(r['model'],12*math.pi/1000)
+        self.assertAlmostEqual(r['support'],4*math.pi/1000)
+        self.assertAlmostEqual(r['flush']['grams'],11*math.pi/1000)

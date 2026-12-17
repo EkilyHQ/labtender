@@ -1,4 +1,5 @@
 """Two independent collectors, fake Tailscale IPs, no live printer or network access."""
+import asyncio
 import dataclasses
 import json
 import tempfile
@@ -10,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 
 import mesh
 import windows_host
@@ -48,8 +49,9 @@ class Host:
         @self.dashboard.get(mesh.OVERVIEW)
         async def overview(request: Request):
             assert mesh.TUNNEL in request.scope
-            return {"devices": [dict(id="test", name="A1", online=True, errors=[], panels=[],
+            return {"devices": [] if getattr(self, 'empty', False) else [dict(id="test", name="A1", online=True, errors=[], panels=[],
                                      printQueue=self.db.print_queues(["test"]).get("test"), **self.local, **self.extra)],
+                    **({} if getattr(self, 'legacy', False) else self.room.advertisement(request.scope)),
                     **({"capabilities": self.room.plugins.capabilities()} if self.room.plugins.drivers else {})}
 
         @self.dashboard.get("/api/v1/devices/test/live")
@@ -100,6 +102,63 @@ class MeshTests(unittest.IsolatedAsyncioTestCase):
         self.right.change(choice(entry))
         self.assertTrue(await self.left.pull(B.id))
         self.assertTrue(await self.right.pull(A.id))
+
+    async def test_camera_stream_replay_and_disconnect(self):
+        await self.pair()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def dashboard(request, call_next):
+            return await call_next(request)
+
+        @app.get("/api/v1/devices/{device}/live")
+        async def live(device: str):
+            async def stream():
+                try:
+                    await asyncio.sleep(0.03)
+                    for frame in frames:
+                        yield frame
+                        await asyncio.sleep(0.01)
+                    await asyncio.Event().wait()
+                finally:
+                    released.set()
+            return StreamingResponse(stream(), media_type=mime)
+
+        for device, mime, frames in (
+            ("a1", "multipart/x-mixed-replace; boundary=frame", [b"--frame\r\n1", b"--frame\r\n2"]),
+            ("x2d", "video/mp4", [b"ftyp", b"moof", b"mdat"]),
+        ):
+            path = "/api/v1/devices/" + device + "/live"
+            headers = self.left.sign(B.id, "GET", path)
+            scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                     "method": "GET", "path": mesh.PREFIX + path, "query_string": b"",
+                     "server": (B.ip, 8080), "client": (A.ip, 51000), "headers": httpx.Headers(dict(headers, host=f"{B.ip}:8080")).raw}
+            events = asyncio.Queue()
+            events.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+            released = asyncio.Event()
+            received = []
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    self.assertEqual(message["status"], 200)
+                    self.assertIn(b"x-lab-reply", dict(message["headers"]))
+                elif message.get("body"):
+                    received.append(message["body"])
+                    if received == frames:
+                        events.put_nowait({"type": "http.disconnect"})
+
+            async with asyncio.timeout(3):
+                await self.right.incoming(scope, events.get, send, app, self.b.admin)
+                self.assertEqual(received, frames)
+                await released.wait()
+
+        async with self.b.raw() as client:
+            res = await client.request("GET", mesh.PREFIX + mesh.OVERVIEW, content=b"x",
+                                       headers=self.left.sign(B.id, "GET", mesh.OVERVIEW))
+            self.assertEqual(res.status_code, 413)
+            res = await client.get(mesh.PREFIX + mesh.OVERVIEW,
+                                   headers=self.left.sign(B.id, "GET", mesh.OVERVIEW))
+            self.assertEqual(res.status_code, 200)
 
     async def test_admin_topology_only_projects_direct_local_links_without_probing(self):
         await self.left.probe(B)

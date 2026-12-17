@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { ScanLine } from "lucide-vue-next";
 import {
+  pauseEta,
   type Device,
   deviceTone,
   deviceMessages,
@@ -52,6 +53,7 @@ const facts = computed<[string, string][]>(() => {
     <p class="error" v-for="message in deviceMessages(device)" :key="message">
       {{ message }}
     </p>
+    <div v-if="pauseEta(device)" class="pause-eta">{{ pauseEta(device) }}</div>
     <JobPreview
       v-if="device.jobId && !device.calibration"
       :base="jobUrl(device)"

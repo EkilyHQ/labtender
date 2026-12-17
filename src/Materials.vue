@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RollPrice from "./RollPrice.vue";
 import FoldGroup from "./FoldGroup.vue";
 import { colorName, type FilamentColor } from "./filamentColors";
 import {
@@ -18,7 +19,7 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 import { sharedCatalog, type SharedNode } from "./mesh";
-const props = defineProps<{ offline: boolean; nodes: SharedNode[] }>();
+const props = defineProps<{ manage?:boolean; offline: boolean; nodes: SharedNode[] }>();
 type Supply = FilamentColor & {
   id: string;
   kind?: "ribbon";
@@ -372,6 +373,10 @@ function amount(r: Supply) {
               }}{{ detail.colorSource === "rgb" ? " · 色值匹配" : "" }}
             </dd>
           </div>
+          <div v-if="detail.identified">
+            <dt>耗材 ID</dt>
+            <dd>{{ detail.id.split(":").pop() }}</dd>
+          </div>
           <div v-if="detail.profile">
             <dt>材料编号</dt>
             <dd>{{ detail.profile }}</dd>
@@ -426,6 +431,8 @@ function amount(r: Supply) {
           <dd>{{ time(detail.firstSeen) }}</dd>
         </div>
       </dl>
+      <RollPrice v-if="manage && detail.identified && detail.kind !== 'ribbon'" :id="detail.id.split(':').pop()!" :key="detail.id" />
+      <p v-else-if="!detail.identified && detail.kind !== 'ribbon'">没有独立卷 ID，无法按卷计价。</p>
       <p v-if="detail.kind === 'ribbon'">色带按设备记录，不推算相纸张数。</p>
       <p v-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
       <p v-if="offline || error" role="alert">

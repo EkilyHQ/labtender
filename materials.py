@@ -1,5 +1,8 @@
 """Persistent last observations. Raw RFID identifiers never leave the collector."""
 
+import asyncio
+import uuid
+from fastapi import HTTPException
 import hashlib
 import json
 import logging
@@ -147,6 +150,24 @@ class Reports:
     def __init__(self):
         self.pending = {}
         self.slots = {}
+        self.current = {}
+
+    def active_rolls(self, items):
+        seen = set()
+        for item in items:
+            if not item.get("active") or item.get("status") != "loaded":
+                continue
+            label = item["label"]
+            row = self.current.get(label)
+            kind = str(item.get("type") or "").upper()
+            rgb = tray_color({}, item)["color"]
+            if rgb and kind:
+                tag = ""
+                if (row and row["identified"] and row["id"] == self.slots.get(label)
+                        and row["color"] == rgb and row["type"].upper() == kind):
+                    tag = row["id"]
+                seen.add((kind[:64], rgb, tag))
+        return seen
 
     def update(self, device, patch, data, items, stamp, model=None):
         ams = patch.get("ams") or {}
@@ -178,6 +199,7 @@ class Reports:
             row = record(device, t, item, stamp)
             if row:
                 self.slots[label] = row["id"]
+                self.current[label] = row
                 self.pending[row["id"]] = combine(self.pending.get(row["id"], {}), row)
             else:
                 self.slots.pop(label, None)
@@ -336,3 +358,73 @@ class Inventory:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+
+class PriceBook:
+    """Merge each spool independently. A cleared price retains its revision."""
+
+    def __init__(self, config, home, lock, persist):
+        self.config, self.home = config, home
+        self.lock, self.persist = lock, persist
+        self.rows = dict(config.get("rollPriceLedger", {}))
+        for key, price in config.get("materialPrices", {}).items():
+            if re.fullmatch("[0-9a-f]{24}", key) and self.valid(price):
+                # Legacy prices rank below any explicit edit, including a clear.
+                self.rows.setdefault(key, [0, hashlib.sha256(str(price).encode()).hexdigest()[:32], price])
+        self.version = self.digest(self.rows)
+
+    @staticmethod
+    def valid(value):
+        return type(value) in (int, float) and 0 <= value <= 100000
+
+    @staticmethod
+    def digest(rows):
+        return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def price(self, key):
+        _, revision, amount = self.rows.get(key, [0, "", None])
+        return dict(revision=revision, amount=amount)
+
+    def save(self, rows):
+        if len(rows) > 10000:
+            raise HTTPException(409, "价格记录已达上限")
+        data = dict(rollPriceLedger=rows,
+                    materialPrices={k: r[2] for k,r in rows.items() if r[2] is not None})
+        if self.home:
+            self.persist(self.home / "config.json", self.config | data)
+        self.config.update(data)
+        self.rows = rows
+        self.version = self.digest(rows)
+
+    def edit(self, key, amount, revision):
+        clock, current, _ = self.rows.get(key, [0, "", None])
+        if current != revision:
+            raise HTTPException(409, "这卷的价格已更新，请重新核对")
+        self.save(self.rows | {key: [max(clock + 1, time.time_ns() // 1000), uuid.uuid4().hex, amount]})
+
+    async def receive(self, room, peer, version):
+        if (not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version)
+                or version == self.version or self.lock.locked()):
+            return
+        try:
+            async with asyncio.timeout(3):
+                raw = await room.file_request(peer, "/manage/material-prices", 1024 * 1024)
+            remote = json.loads(raw)
+            if not isinstance(remote, dict) or len(remote) > 10000 or self.digest(remote) != version:
+                return
+            rows = self.rows.copy()
+            for key, item in remote.items():
+                if (not re.fullmatch("[0-9a-f]{24}", key) or not isinstance(item, list) or len(item) != 3
+                        or type(item[0]) is not int or not 0 <= item[0] < 2**53
+                        or not isinstance(item[1], str) or not re.fullmatch("[0-9a-f]{32}", item[1])
+                        or (item[2] is not None and not self.valid(item[2]))):
+                    return
+                if key not in rows or item[:2] > rows[key][:2]:
+                    rows[key] = item
+            # file_request rechecks pairing on return. Never wait behind a local edit.
+            if rows != self.rows and not self.lock.locked():
+                async with self.lock:
+                    self.save(rows)
+        except (HTTPException, OSError, TypeError, ValueError, RecursionError):
+            # A price sync failure must not interrupt device telemetry.
+            return

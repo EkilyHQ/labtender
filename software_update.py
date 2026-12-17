@@ -342,7 +342,7 @@ class Updates:
                 self.settle_until = max(self.settle_until, time.monotonic() + 180)
             elif path.endswith(("/reprint/start", "/jobs/photo/start")):
                 self.settle_until = max(self.settle_until, time.monotonic() + 120)
-            elif path.endswith("/reprint/prepare") and path.startswith("/manage/mesh/peer/"):
+            elif path.endswith("/reprint/prepare") and path.startswith(("/manage/mesh/peer/", mesh.PREFIX + "/")):
                 self.settle_until = max(self.settle_until, time.monotonic() + 180)
 
     def install(self, admin):

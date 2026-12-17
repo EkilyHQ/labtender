@@ -483,6 +483,8 @@ class Scheduler:
         @admin.post(PREFIX + "/{ident}")
         async def schedule(ident: str, req: Request):
             options = plugins.options_for(req)
+            if mesh.TUNNEL in req.scope and options["format"] != "mesh":
+                raise HTTPException(403)
             if options["format"] == "mesh":
                 body = await mesh.settings_body(req, limit=512)
                 sha = body.get("sha256")
@@ -493,7 +495,13 @@ class Scheduler:
                     or not mesh.KEY.fullmatch(sha)
                 ):
                     raise HTTPException(400, "请重新选择文件")
-                raw = (await self.room.files.asset(sha, int(options["plate"]), "download")).body
+                if mesh.TUNNEL in req.scope:
+                    source = await self.room.files.local(sha, owned=True)
+                    if not source:
+                        raise HTTPException(404)
+                    raw = source[0]
+                else:
+                    raw = (await self.room.files.asset(sha, int(options["plate"]), "download")).body
                 if sha256(raw).hexdigest() != sha:
                     raise HTTPException(409, "原件校验失败")
             else:

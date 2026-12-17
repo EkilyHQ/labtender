@@ -6,6 +6,7 @@ import PrintHistory from "./PrintHistory.vue";
 import ReprintDialog from "./ReprintDialog.vue";
 import CurrentTaskDialog from "./CurrentTaskDialog.vue";
 import {
+  pauseEta,
   type Device,
   type PrintQueue,
   active,
@@ -95,6 +96,9 @@ watch(
           <div class="task-time">
             <span>剩余 {{ duration(device.minutes) }}</span>
             <b v-if="eta">预计 {{ eta }} 完成</b>
+          </div>
+          <div v-if="pauseEta(device)" class="pause-eta">
+            {{ pauseEta(device) }}
           </div>
         </button>
         <KeepAlive :key="device.jobId ?? title">

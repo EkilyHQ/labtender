@@ -553,7 +553,12 @@ class Library:
 
         @admin.get("/manage/files/library/{sha}/{plate}")
         @admin.get("/manage/files/library/{sha}/{plate}/{part}")
-        async def library_asset(sha: str, plate: int, part: str = "info"):
+        async def library_asset(sha: str, plate: int, req: Request, part: str = "info"):
+            if mesh.TUNNEL in req.scope:
+                source = await self.local(sha, owned=True)
+                if not source or part != "download":
+                    raise HTTPException(404)
+                return reprint.download(*source)
             return await self.asset(sha, plate, part)
 
         @admin.get("/manage/files/staged/{sha}/{plate}")
@@ -605,10 +610,13 @@ class Library:
                     return await self.service.stage_slice(printer, local[0], quote(local[1], safe=""), plate=plate)
             if node:
                 pk = next((k for k, v in self.room.links.items() if v["node"] == node), None)
-                if not pk or not self.room.connected(pk):
+                if pk and self.room.connected(pk):
+                    link = self.room.links[pk]
+                elif not pk and (member := self.room.studio.indirect().get(node)) and member.online:
+                    pk, link = member.route, None
+                else:
                     raise HTTPException(503, "目标节点离线")
-                link = self.room.links[pk]
-                if any(src.link is link for src in self.sources.get(sha, [])):
+                if link and any(src.link is link for src in self.sources.get(sha, [])):
                     try:
                         raw = await self.room.file_request(pk, mesh.LOCAL_STAGE, 8192,
                                                            body=json.dumps(data).encode())
@@ -624,7 +632,8 @@ class Library:
             if not node:
                 async with self.service.readers:
                     return await self.service.stage_slice(printer, doc.body, filename, plate=plate)
-            if self.room.links.get(pk) is not link:
+            if ((link and self.room.links.get(pk) is not link)
+                    or (not link and not self.room.studio.gateway(pk))):
                 raise HTTPException(409, "目标节点已变化，请重新选择")
             raw = await self.room.file_request(pk, mesh.UPLOAD, 8192, body=doc.body, filename=filename,
                                                query="device=" + quote(device))

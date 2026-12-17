@@ -59,9 +59,11 @@ import {
 import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
 import "./style.css";
 import "./sidebar.css";
+import {observeAlerts} from "./browserAlerts";
 import type { SharedNode } from "./mesh";
 type Snapshot = {
   sharedNodes?: SharedNode[];
+  hostName?: string;
   brandingRevision: string;
   system: {
     cpu: number;
@@ -108,7 +110,10 @@ async function syncBrand(revision: string) {
     const r = await fetch("/api/v1/branding");
     if (!r.ok) return;
     const b = await r.json();
-    if (brand.value.revision === old) brand.value = b;
+    if (brand.value.revision === old) {
+      brand.value = b;
+      window.dispatchEvent(new CustomEvent("brand-sync", { detail: b }));
+    }
   } catch {
     /* Retry with the next snapshot. */
   } finally {
@@ -140,6 +145,7 @@ function update(v: Snapshot) {
       )
         device.printQueue = prior;
     }
+    observeAlerts(v.devices);
     data.value = v;
     syncBrand(v.brandingRevision);
     received = Date.now();
@@ -312,6 +318,8 @@ watchEffect(() => {
         : library.value
           ? "耗材库"
           : (current.value?.name ?? overviewTitle.value);
+  const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (icon) icon.href = brand.value.logo || "/mark.svg";
   document.title = brand.value.revision
     ? brand.value.name + " · " + page
     : page;
@@ -412,7 +420,13 @@ function hint(p: Device) {
           width="32"
           height="32"
           alt=""
-        /><span :title="brand.name">{{ brand.name }}</span>
+        />
+        <div class="brand-label">
+          <span :title="brand.name">{{ brand.name }}</span>
+          <div v-if="data?.hostName" class="brand-host" :title="data.hostName">
+            {{ data.hostName }}
+          </div>
+        </div>
         <small v-if="data?.demo && !mobile && current?.kind !== '3d'"
           >模拟数据</small
         >
@@ -527,8 +541,8 @@ function hint(p: Device) {
               >
                 <b class="entry-name"
                   ><span :title="p.name">
-                    {{ p.nativeName ?? p.name }}
-                    <span v-if="p.meshHost" class="entry-host">{{
+                    <span class="entry-device">{{ p.nativeName ?? p.name }}</span>
+                    <span v-if="p.meshHost" class="entry-host" :title="p.meshHost">{{
                       p.meshHost
                     }}</span>
                   </span>
@@ -620,6 +634,7 @@ function hint(p: Device) {
       <div class="content" :key="selected" :class="{ overview: !selected }">
         <Materials
           v-if="library"
+          :manage="manage === true"
           :key="catalogKey"
           :nodes="shared"
           :offline="failure"

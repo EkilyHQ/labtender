@@ -17,6 +17,7 @@ import PhotoArt from "./PhotoArt.vue";
 import PrinterArt from "./PrinterArt.vue";
 import {
   active,
+  pauseEta,
   type Device,
   cameraWarning,
   deviceMessages,
@@ -45,7 +46,8 @@ const category = computed(() => {
 });
 const subtitle = computed(() => {
   const p = props.device;
-  if (p.meshOnline === false) return p.updated ? "上次上报 " + time(p.updated) : "暂时无法获取状态";
+  if (p.meshOnline === false)
+    return p.updated ? "上次上报 " + time(p.updated) : "暂时无法获取状态";
   if (p.kind === "cnc") return p.online ? "正在接收广播" : "未收到近期广播";
   if (!p.online) return "上次上报 " + time(p.updated);
   if (p.kind === "generic")
@@ -166,13 +168,18 @@ const subtitle = computed(() => {
       <div class="track">
         <div :style="{ width: (device.progress ?? 0) + '%' }" />
       </div>
+      <div v-if="pauseEta(device)" class="pause-eta">
+        {{ pauseEta(device) }}
+      </div>
     </div>
     <div
       v-else-if="!device.online || device.state === 'IDLE'"
       class="placeholder"
     >
       <template v-if="!device.online"
-        ><Unplug aria-hidden="true" />{{ device.meshOnline === false ? "等待主机重新连接" : "等待重新连接" }}</template
+        ><Unplug aria-hidden="true" />{{
+          device.meshOnline === false ? "等待主机重新连接" : "等待重新连接"
+        }}</template
       >
       <template v-else><Timer aria-hidden="true" />等待下一次打印</template>
     </div>
@@ -241,14 +248,18 @@ const subtitle = computed(() => {
   color: var(--sub);
   font-size: 12px;
 }
-.host svg { flex-shrink: 0; }
+.host svg {
+  flex-shrink: 0;
+}
 .host span {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 @container (max-width: 390px) {
-  .identity .row:has(.host) .kind { display: none; }
+  .identity .row:has(.host) .kind {
+    display: none;
+  }
 }
 .kind {
   color: var(--sub);

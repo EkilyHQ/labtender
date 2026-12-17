@@ -127,6 +127,9 @@ export function transportName(value?: Transport) {
   return value === null ? "未连接" : "Tailscale";
 }
 export type SharedHost = {
+  via?: string;
+  path?: string[];
+  slicer?: boolean;
   transport?: Transport;
   capabilities?: {
     id: string;
@@ -149,12 +152,16 @@ export type Sharing = {
   lan?: boolean;
   lanEnabled?: boolean;
   tailscale?: boolean;
+  tailscaleProxy?: "Surge" | null;
   enabled: boolean;
   ready: boolean;
   mismatch: boolean;
   peers: SharedHost[];
 };
 export type Host = {
+  tailHint?: string;
+  via?: string;
+  path?: string[];
   transport?: Transport;
   slicer?: boolean;
   id: string;
@@ -203,7 +210,7 @@ export type Wire = {
   direct: boolean;
 };
 
-// A direct peer is a child of this host. Only actual overlay routes use the relay.
+// The map shows the selected device path. Network availability is separate.
 export function layout(
   hosts: Host[],
   width: number,
@@ -214,6 +221,22 @@ export function layout(
   const vertices: Vertex[] = [];
   const wires: Wire[] = [];
   const compact = width < 710;
+  // A studio connected through one common hub has the same shape when
+  // viewed from a leaf. Move the hub, never the local badge or ownership.
+  const bridges = hosts.filter((h) => h.via);
+  const viewer = hosts[0];
+  const hub = hosts.find((h) => h.id === bridges[0]?.via);
+  const star =
+    hub &&
+    !hub.via &&
+    hosts.every((h) => h === viewer || h === hub || h.via === hub.id);
+  if (star && !compact) {
+    hosts = [
+      hub,
+      { ...viewer, transport: hub.transport },
+      ...hosts.filter((h) => h !== hub && h !== viewer),
+    ];
+  }
   const local = hosts[0];
   const nearby = hosts
     .slice(1)
@@ -267,6 +290,81 @@ export function layout(
     width: compact ? width - x - 12 : 118,
     type: "relay",
   });
+  // Keep the actual parent at each hop. A segment's colour describes that
+  // pair's transport, even when the viewer itself has no Tailscale interface.
+  if (bridges.length && (compact || !star)) {
+    const children = new Map<string, Host[]>();
+    for (const h of hosts.slice(1)) {
+      const owner = h.via || local.id;
+      if (!children.has(owner)) children.set(owner, []);
+      children.get(owner)!.push(h);
+    }
+    const spans = new Map<string, number>();
+    let maxDepth = 1;
+    function measure(h: Host, depth: number): number {
+      maxDepth = Math.max(maxDepth, depth + (h.devices.length ? 1 : 0));
+      let size = h.devices.length * 117;
+      for (const child of children.get(h.id) ?? [])
+        size += measure(child, depth + 1);
+      size = Math.max(size, 160);
+      spans.set(h.id, size);
+      return size;
+    }
+    const heightNeeded = Math.max(height, measure(local, 0) + 24);
+    if (compact) {
+      let cy = 43;
+      const indent = Math.max(9, Math.min(28, (width - 192) / maxDepth));
+      const visit = (h: Host, x: number, parent?: Vertex) => {
+        const root = vertex(h, x, cy, width - x + 12);
+        vertices.push(root);
+        if (parent)
+          connect(parent, root, !h.online, h.transport === "tailscale");
+        for (const d of h.devices) {
+          cy += 71;
+          const leaf = vertex(h, x + 28, cy, width - x - 18, d, "right");
+          vertices.push(leaf);
+          connect(root, leaf, !h.online || !d.online || d.enabled === false);
+        }
+        cy += 85;
+        // Keep labels legible even in the longest supported chain.
+        for (const child of children.get(h.id) ?? [])
+          visit(child, x + indent, root);
+      };
+      visit(local, 34);
+      return { vertices, wires, height: cy - 39, compact, width };
+    }
+    const canvas = Math.max(width, (maxDepth + 1) * 186);
+    const step = canvas / (maxDepth + 1);
+    function placeTree(h: Host, depth: number, top: number, parent?: Vertex) {
+      const span = spans.get(h.id)!;
+      const x = (depth + 0.5) * step;
+      const root = vertex(h, x, top + span / 2 - 22, Math.min(196, step - 14));
+      vertices.push(root);
+      if (parent) connect(parent, root, !h.online, h.transport === "tailscale");
+      const links = children.get(h.id) ?? [];
+      let cursor = links.length
+        ? top
+        : top + (span - 117 * h.devices.length) / 2;
+      for (const d of h.devices) {
+        const leaf = vertex(
+          h,
+          x + step,
+          cursor + 36.5,
+          Math.min(200, step - 10),
+          d,
+        );
+        vertices.push(leaf);
+        connect(root, leaf, !h.online || !d.online || d.enabled === false);
+        cursor += 117;
+      }
+      for (const child of links) {
+        placeTree(child, depth + 1, cursor, root);
+        cursor += spans.get(child.id)!;
+      }
+    }
+    placeTree(local, 0, (heightNeeded - spans.get(local.id)!) / 2);
+    return { vertices, wires, height: heightNeeded, compact, width: canvas };
+  }
   if (compact) {
     let cy = 43;
     function branch(h: Host, x: number, parent?: Vertex) {
@@ -303,7 +401,7 @@ export function layout(
       }
       for (const h of hosts) branch(h, via ? 68 : 38, via);
     }
-    return { vertices, wires, height: cy - 44, compact };
+    return { vertices, wires, height: cy - 44, compact, width };
   }
   // Leave a clear lane for each group, even for asymmetric studios.
   const step = paired ? 112 : 99;
@@ -322,7 +420,7 @@ export function layout(
       : null;
   if (via) vertices.push(via);
   function place(h: Host, center: number): Vertex {
-    const edge = h.local ? 1 : -1;
+    const edge = h === local ? 1 : -1;
     const x = paired
       ? width * (0.5 + edge * 0.178)
       : width *
@@ -347,7 +445,7 @@ export function layout(
       ? Math.min(width * 0.209, 197)
       : Math.min(width * 0.32, 292);
     const xLeaf = paired
-      ? h.local
+      ? h === local
         ? width - limit / 2 - 10
         : limit / 2 + 10
       : width * 0.675;
@@ -367,5 +465,5 @@ export function layout(
     place(h, top + span(h) / 2);
     top += span(h);
   }
-  return { vertices, wires, height: contentHeight, compact };
+  return { vertices, wires, height: contentHeight, compact, width };
 }

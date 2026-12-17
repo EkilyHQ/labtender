@@ -540,7 +540,15 @@ onUnmounted(() => clearInterval(timer));
           @edit="editDevice"
           @inspect="emit('inspect', $event)"
         />
-        <div v-if="!mapped.length && profiles.length" class="empty-hint">
+        <div
+          v-if="
+            !mapped.length &&
+            profiles.length &&
+            !live?.some((d) => d.meshNode) &&
+            !network?.hasSharedDevices
+          "
+          class="empty-hint"
+        >
           <h3>{{ windows ? "连接你的设备" : "还没有添加设备" }}</h3>
           <p>
             通过「添加设备」选择局域网内的设备或手动配置。也可以点开本机，配对其他主机。
@@ -979,7 +987,7 @@ onUnmounted(() => clearInterval(timer));
         aria-labelledby="tab-1"
       >
         <ThemePicker />
-        <BrandEditor @name="updateName" />
+        <BrandEditor :embedded="embedded" @name="updateName" />
       </div>
       <div
         v-show="tab === 2"

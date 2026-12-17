@@ -1,6 +1,7 @@
 """Call the dashboard's existing routes in process, preserving the real LAN peer."""
 
 import asyncio
+import copy
 import json
 import re
 from urllib.parse import quote
@@ -25,7 +26,7 @@ class TransferRejected(Rejected):
 
 
 def device_path(device: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", device):
+    if not re.fullmatch(r"(?:@[0-9a-f]{32}:)?[A-Za-z0-9_-]{1,64}", device):
         raise JobError("请选择 list_devices 返回的设备 ID")
     return "/api/v1/devices/" + device
 
@@ -35,6 +36,8 @@ MAX_REPLY = 8 * 1024**2
 
 class Dashboard:
     def __init__(self, public, management, request):
+        self.owner = getattr(public.state, "mcp_identity", {}).get("nodeId") if hasattr(public, "state") else None
+        self.prefix = ""
         host = request.headers["host"]
         self.url = "http://" + host
         destination = request.scope["server"]
@@ -50,7 +53,16 @@ class Dashboard:
 
         self.transport = httpx.ASGITransport(app=route, client=tuple(request.client))
 
+    def bound(self, node):
+        child = copy.copy(self)
+        if node != self.owner:
+            child.prefix = "/manage/mesh/peer/" + node + "/agent-v1"
+        return child
+
     async def exchange(self, method, path, **kwargs):
+        if self.prefix and path != "/api/v1/access":
+            path = self.prefix + path
+            kwargs["headers"] = {"Origin": self.url, "X-Labtender": "manage", **kwargs.get("headers", {})}
         async with httpx.AsyncClient(
             base_url=self.url, transport=self.transport, trust_env=False, follow_redirects=False
         ) as client:

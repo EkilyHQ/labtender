@@ -58,7 +58,8 @@ test("read-only viewers don't get a light switch", async ({ page }) => {
   );
   await page.goto("/#a1");
   await expect(page.locator(".camera-toolbar")).toBeVisible();
-  await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(page.getByRole("switch", {name: /机内灯|提示音/})).toHaveCount(0);
+  await expect(page.getByRole("switch", {name: "浏览器提醒"})).toBeVisible();
 });
 
 test("prompt sound is separate from light, follows confirmed telemetry and hides without support", async ({

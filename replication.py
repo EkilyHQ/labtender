@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request
 from starlette.responses import Response
 
 import mesh
+from studio_mesh import display_name
 from bed_check import Photos
 import studio_data
 from replica_data import (CHUNK, MAX_DOCUMENT, MAX_INDEX, MIB, Snapshot, encode, require, sha, stats, validate)
@@ -92,7 +93,7 @@ class Replication:
                     self.own.get("studioVersion") if detail["sync"].get("dataset") else self.own.get("version")):
                 receipt["phase"] = "pending"
             receipt["dataset"] = bool(detail and detail["sync"].get("dataset"))
-            targets.append(dict(receipt, name=link["name"], node=link["node"]))
+            targets.append(dict(receipt, name=display_name(link["name"], detail), node=link["node"]))
         return dict(self.own, copies=targets, used=self.used, limit=self.store.limit)
 
     def invalidate(self):

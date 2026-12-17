@@ -126,6 +126,21 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.left.pull(self.pk))
         await self.receiver.sync(self.pk)
 
+    async def test_sync_targets_follow_current_names_by_node(self):
+        for key, name in (("one", "小娜"), ("two", "Mac")):
+            self.left.links[key] = dict(name="节点 01", node=key)
+            self.left.details[key] = dict(name=name, receipt={}, sync={})
+
+        def names():
+            return {c["node"]: c["name"] for c in self.receiver.local()["copies"]}
+
+        self.assertEqual(names()["one"], "小娜")
+        self.assertEqual(names()["two"], "Mac")
+        self.left.details["two"]["name"] = "工作站"
+        self.assertEqual(names()["two"], "工作站")
+        self.left.details["two"] = None
+        self.assertEqual(names()["two"], "节点 01")
+
     async def test_signed_isolated_metadata_and_on_disk_recovery_no_handoff(self):
         await self.receiver.tick()
         report = self.receiver.receipt(self.pk)

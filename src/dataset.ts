@@ -57,11 +57,14 @@ export type Source = {
   }[];
 };
 export type DatasetRow = PhotoEntry & { key: string; host: Source };
+export const photoLabels = {
+  clear: "安全",
+  occupied: "危险",
+  uncertain: "看不清",
+} as const;
 export const labels: Record<BedLabel, string> = {
   pending: "待标注",
-  clear: "已清空",
-  occupied: "有残留",
-  uncertain: "看不清",
+  ...photoLabels,
 };
 export const phases: Record<Backup, string> = {
   verified: "已验证恢复点",

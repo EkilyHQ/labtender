@@ -74,7 +74,7 @@ class Events:
                 return
         data["gcode_state"] = "CANCELLED"
 
-    def put(self, info, row, data, stamp):
+    def put(self, info, row, data, stamp, rolls=None):
         state = row["state"]
         if state == "IDLE" and number_code(data.get("print_error")) == CANCEL:
             # A device can go straight to idle after cancellation.
@@ -97,6 +97,8 @@ class Events:
             layers=row["layers"],
             errors=row["errors"][:8],
         )
+        if state == "RUNNING" and rolls:
+            item["rolls"] = rolls
         prior = self.terminal
         same = prior and all(
             prior[key] == item[key] for key in ("device", "task", "identity")
@@ -126,6 +128,8 @@ class Events:
                 item["corrects"] = self.queue[-1]["corrects"]
             if state == "PAUSE":
                 item["pause"] = merge_pause(self.queue[-1]["pause"], item["pause"])
+            if "rolls" in self.queue[-1]:
+                item["rolls"] = item.get("rolls", set()) | self.queue[-1]["rolls"]
             self.queue[-1] = item
         else:
             self.queue.append(item)
@@ -169,6 +173,11 @@ class History:
                 plates TEXT NOT NULL, stamp REAL NOT NULL);
              CREATE TRIGGER IF NOT EXISTS remove_model_project AFTER DELETE ON slice_files
                 BEGIN DELETE FROM model_projects WHERE sha=OLD.sha; END;
+             CREATE TABLE IF NOT EXISTS run_rolls (
+                print_id INTEGER NOT NULL, kind TEXT NOT NULL, rgb TEXT NOT NULL, tag TEXT NOT NULL,
+                PRIMARY KEY(print_id,kind,rgb,tag));
+             CREATE TRIGGER IF NOT EXISTS remove_run_rolls AFTER DELETE ON prints
+                BEGIN DELETE FROM run_rolls WHERE print_id=OLD.id; END;
              CREATE TABLE IF NOT EXISTS plate_stats (
                 sha TEXT NOT NULL, plate INTEGER NOT NULL, version INTEGER NOT NULL,
                 data TEXT NOT NULL, PRIMARY KEY (sha,plate));
@@ -257,6 +266,10 @@ class History:
                 with self.connection() as db:
                     for event in self.pending:
                         self.apply(db, event)
+                        if event.get("rolls") and event.get("task"):
+                            db.executemany("""INSERT OR IGNORE INTO run_rolls
+                                SELECT id,?,?,? FROM prints WHERE device=? AND task=? AND open=1 AND format IS NULL""",
+                                [(*v, event["device"], event["task"]) for v in event["rolls"]])
                         if "photoJobs" not in event:
                             # The send may precede the first archived layer by minutes.
                             # Keep it through pauses, restarts and lost replies.

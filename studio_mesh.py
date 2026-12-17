@@ -1,0 +1,355 @@
+"""Device-only paths learned from mutually authenticated Labtender neighbours.
+
+A path is a sequence of installation IDs, never an address or a URL. Keep
+these short-lived advertisements separate from pairings, keys and backups.
+"""
+
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass
+
+import peer_details
+
+QUERY = "studio=1"
+MAX_HOPS = 8
+MAX_HOSTS = 64
+MAX_BYTES = 1024 * 1024
+NODE = re.compile(r"[a-f0-9]{32}")
+SEAL = re.compile(r"[a-f0-9]{64}")
+DEVICE = re.compile(r"[a-zA-Z0-9_-]{1,96}")
+PREFIX = "/studio/v1/"
+INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
+
+
+def seal(link):
+    # The public pairing key itself stays on the directly paired machines.
+    return hashlib.sha256(bytes.fromhex(link["key"])).hexdigest()
+
+
+@dataclass(frozen=True)
+class Route:
+    nodes: tuple[str, ...]  # including the origin and destination
+    seal: str
+
+    def encode(self, operation):
+        return PREFIX + ".".join(self.nodes) + "/" + self.seal + operation
+
+    def suffix(self, here):
+        return Route(self.nodes[self.nodes.index(here) :], self.seal)
+
+
+def parse(path):
+    if not path.startswith(PREFIX):
+        return None
+    chain, _, rest = path[len(PREFIX) :].partition("/")
+    digest, sep, operation = rest.partition("/")
+    nodes = tuple(chain.split("."))
+    if (
+        not sep
+        or not SEAL.fullmatch(digest)
+        or not 3 <= len(nodes) <= MAX_HOPS + 1
+        or len(nodes) != len(set(nodes))
+        or not all(NODE.fullmatch(n) for n in nodes)
+    ):
+        return None
+    return Route(nodes, digest), "/" + operation
+
+
+def encoded_size(value):
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+
+
+def check(cond):
+    if not cond:
+        raise ValueError("Invalid device route")
+
+
+def display_name(fallback, detail):
+    # Call only with the validated, node-bound result of peer_details.project.
+    # Older gateways advertised the label saved at pairing even after a rename.
+    name = detail["name"] if detail else ""
+    return name if name.strip() and len(name) <= 128 else fallback
+
+
+def label(value):
+    check(isinstance(value, str) and 0 < len(value) <= 128 and value.isprintable())
+    return value
+
+
+# The values below come from the public device model. Never spread a remote
+# dictionary wholesale into another studio member's dashboard.
+FIELDS = frozenset(
+    """
+id nodeId name kind physical online connection updated state progress minutes layer layers
+task calibration pauseReason statusCode model templateId templateName categoryId categoryLabel
+interval openFrame remainingSupported manualExternal camera cameraStream jobId canReprint
+queueError accepting queue jobsError ribbon media resolution message
+""".split()
+)
+NESTED = frozenset(
+    """
+errors panels photoJobs materials metrics printQueue readings temperatures revision items
+id record task seconds plate review state format label value unit precision status color
+type remaining active cachedRemaining nozzle colorName materialName speed mode percent
+phase filePreparation changeStep wifiDbm fanLevels part hotend aux chamber nozzles index
+material diameter heatingEnabled feeding rfid amsEnvironment temperature humidity lights
+chamber_light work_light promptSound printerRecording timelapse resolution firmwareUpdate
+healthAlerts tool0 tool1 bed
+""".split()
+)
+COLLECTIONS = (
+    "errors",
+    "panels",
+    "photoJobs",
+    "materials",
+    "metrics",
+    "printQueue",
+    "readings",
+    "temperatures",
+)
+
+
+def clean(value, depth=0):
+    check(depth <= 6)
+    if isinstance(value, dict):
+        return {k: clean(v, depth + 1) for k, v in value.items() if k in NESTED}
+    if isinstance(value, list):
+        return [clean(v, depth + 1) for v in value]
+    check(
+        value is None
+        or isinstance(value, str)
+        and len(value) <= 8192
+        or isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+    return value
+
+
+def project(rows, node):
+    check(isinstance(rows, list) and len(rows) <= 256)
+    seen, result = set(), []
+    for row in rows:
+        check(row["nodeId"] == node and DEVICE.fullmatch(row["id"]) and row["id"] not in seen)
+        seen.add(row["id"])
+        label(row["name"])
+        for field in ("panels", "errors"):
+            check(isinstance(row[field], list) and all(isinstance(s, str) for s in row[field]))
+        device = {k: clean(v) for k, v in row.items() if k in FIELDS and not isinstance(v, (list, dict))}
+        if "physical" in device:
+            check(SEAL.fullmatch(device["physical"]))
+        for field in COLLECTIONS:
+            if field in row:
+                device[field] = clean(row[field])
+        result.append(device)
+    return result
+
+
+@dataclass
+class Member:
+    route: Route
+    name: str
+    transport: str | None
+    online: bool
+    rows: list
+    detail: dict | None
+    slicer: bool
+
+    @property
+    def node(self):
+        return self.route.nodes[-1]
+
+    def export(self):
+        # A backup receipt is relative to a specific pair. It must never
+        # suggest that a third machine holds a verified copy.
+        detail = self.detail
+        if detail:
+            detail = dict(detail, receipt={}, sync={})
+        return dict(
+            path=list(self.route.nodes[1:]),
+            seal=self.route.seal,
+            name=self.name,
+            online=self.online,
+            transport=self.transport,
+            devices=project(self.rows, self.node),
+            detail=detail or None,
+            slicer=self.slicer,
+        )
+
+
+def read_member(value, here, neighbour):
+    chain = value["path"]
+    check(isinstance(chain, list) and 1 <= len(chain) < MAX_HOPS)
+    nodes = (here, neighbour, *chain)
+    check(all(NODE.fullmatch(n) for n in nodes) and len(nodes) == len(set(nodes)))
+    check(SEAL.fullmatch(value["seal"]) and type(value["online"]) is bool)
+    check(value["transport"] in ("lan", "tailscale", None))
+    check(not value["online"] or value["transport"])
+    rows = project(value["devices"], nodes[-1])
+    detail = None
+    if value.get("detail"):
+        try:
+            detail = peer_details.project(dict(value["detail"], receipt={}, sync={}), nodes[-1])
+        except INVALID:
+            pass
+    return Member(
+        Route(nodes, value["seal"]),
+        display_name(label(value["name"]), detail),
+        value["transport"],
+        value["online"],
+        rows,
+        detail,
+        value.get("slicer") is True,
+    )
+
+
+class Directory:
+    def __init__(self, room):
+        self.room = room
+        self.learned = {}
+        self.revoked = set()
+
+    @property
+    def here(self):
+        return self.room.identity["nodeId"]
+
+    def receive(self, pk, value):
+        # Replace, don't merge. A removed path must disappear on the next
+        # successful poll, even after a malformed announcement. Presence of
+        # the extension forbids falling back to an unwrapped legacy command.
+        self.learned[pk] = {}
+        if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+            return
+        rows = value.get("hosts")
+        if not isinstance(rows, list) or len(rows) > MAX_HOSTS:
+            return
+        try:
+            if encoded_size(value) > MAX_BYTES:
+                return
+        except INVALID:
+            return
+        link = self.room.links[pk]
+        mapped = {}
+        for row in rows:
+            try:
+                item = read_member(row, self.here, link["node"])
+                if item.node in mapped:
+                    return
+                mapped[item.node] = item
+            except INVALID:
+                continue
+        self.learned[pk] = mapped
+
+    def blocked(self):
+        return self.revoked.union(self.room.state.get("removed", ()))
+
+    def direct(self):
+        room = self.room
+        for pk, link in room.links.items():
+            if pk not in room.snapshots or link["node"] in self.revoked:
+                continue
+            visible = room.visible.get(pk)
+            online = room.connected(pk)
+            if not online and visible and not room.trusted(pk):
+                continue
+            transport = ("lan" if visible.direct else "tailscale") if visible else None
+            yield Member(
+                Route((self.here, link["node"]), seal(link)),
+                display_name(link["name"], room.details.get(pk)),
+                transport,
+                online,
+                room.snapshots[pk],
+                room.details.get(pk),
+                any(c.get("capability") == "slice" for c in room.capabilities.get(pk, [])),
+            )
+
+    def indirect(self):
+        room = self.room
+        if not room.available:
+            return {}
+        # A local pairing (including a pending, offline or changed one) is
+        # authoritative. Never route around a local trust decision.
+        blocked = self.blocked()
+        known = {link["node"] for link in room.links.values()}
+        candidates, identities = [], {}
+        for pk, members in self.learned.items():
+            if not room.connected(pk):
+                continue
+            for node, item in members.items():
+                path = item.route.nodes
+                if node in known or blocked.intersection(path) or known.intersection(path[2:]):
+                    continue
+                identities.setdefault(node, set()).add(item.route.seal)
+                candidates.append(item)
+        # Pick a deterministic shortest live path with a valid prefix. Always
+        # require the intermediate hosts in the same authenticated directory.
+        result = {}
+        for item in sorted(candidates, key=lambda x: (len(x.route.nodes), not x.online, x.route.nodes)):
+            node, path = item.node, item.route.nodes
+            if len(identities[node]) != 1:
+                continue
+            if len(path) > 3:
+                parent = result.get(path[-2])
+                if not parent or not parent.online or parent.route.nodes != path[:-1]:
+                    continue
+            if node not in result or not result[node].online and item.online:
+                result[node] = item
+            if len(result) >= MAX_HOSTS:
+                break
+        return result
+
+    def advertise(self, pk):
+        room = self.room
+        hosts = []
+        size = encoded_size(dict(version=1, hosts=hosts))
+        if not room.connected(pk):
+            return dict(version=1, hosts=hosts)
+        target = room.links[pk]["node"]
+        for member in (*self.direct(), *self.indirect().values()):
+            # Split horizon, including indirect ancestors. Never feed an
+            # advertisement back along the path we learned it from.
+            if target in member.route.nodes or len(member.route.nodes) > MAX_HOPS:
+                continue
+            try:
+                row = member.export()
+                length = encoded_size(row) + bool(hosts)
+            except INVALID:
+                continue
+            if size + length > MAX_BYTES:
+                continue
+            hosts.append(row)
+            size += length
+            if len(hosts) >= MAX_HOSTS:
+                break
+        return dict(version=1, hosts=hosts)
+
+    def accepts(self, route, caller):
+        path = route.nodes
+        if self.here not in path[1:] or self.blocked().intersection(path):
+            return False
+        index = path.index(self.here)
+        if not self.room.connected(caller) or self.room.links[caller]["node"] != path[index - 1]:
+            return False
+        if index > 1:
+            # Advertisements are bidirectional. A caller cannot invent an
+            # origin outside its own currently authenticated branch.
+            source = self.learned.get(caller, {}).get(path[0])
+            if not source or not source.online or source.route.nodes != tuple(reversed(path[: index + 1])):
+                return False
+        return True
+
+    def gateway(self, route):
+        """Resolve an exact suffix. No on-demand address, alternate host or write retry."""
+        room = self.room
+        path = route.nodes
+        if self.here not in path[:-1] or self.blocked().intersection(path):
+            return None
+        suffix = route.suffix(self.here)
+        pk = next((k for k, v in room.links.items() if v["node"] == suffix.nodes[1]), None)
+        if not pk or not room.connected(pk):
+            return None
+        if len(suffix.nodes) == 2:
+            return pk if seal(room.links[pk]) == route.seal else None
+        item = self.indirect().get(path[-1])
+        return pk if item and item.online and item.route == suffix else None

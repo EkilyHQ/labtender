@@ -11,6 +11,8 @@ import {
 } from "lucide-vue-next";
 import DeviceBadge from "./DeviceBadge.vue";
 import NewJobButton from "./NewJobButton.vue";
+import { BellRing } from "lucide-vue-next";
+import { enabled, blocked, toggle } from "./browserAlerts";
 import PrinterSwitch from "./PrinterSwitch.vue";
 import PrinterSpeed from "./PrinterSpeed.vue";
 import Camera from "./Camera.vue";
@@ -140,12 +142,9 @@ const temperatureRows = computed(() => {
             :demo="demo"
             :resolution="device.readings?.resolution"
           />
-          <div
-            v-if="manage && (light || sound != null || speedMode)"
-            class="printer-controls"
-          >
+          <div v-if="device.kind === '3d'" class="printer-controls">
             <PrinterSwitch
-              v-if="light"
+              v-if="manage && light"
               control="light"
               :id="device.id"
               :name="device.name"
@@ -154,7 +153,7 @@ const temperatureRows = computed(() => {
               :demo="demo"
             />
             <PrinterSwitch
-              v-if="sound != null"
+              v-if="manage && sound != null"
               control="sound"
               :id="device.id"
               :name="device.name"
@@ -163,13 +162,30 @@ const temperatureRows = computed(() => {
               :demo="demo"
             />
             <PrinterSpeed
-              v-if="speedMode && device.jobId"
+              v-if="manage && speedMode && device.jobId"
               :key="device.id + ':' + device.jobId"
               :id="device.id"
               :job-id="device.jobId"
               :mode="speedMode"
               :demo="demo"
             />
+            <button
+              class="browser-alert"
+              role="switch"
+              aria-label="浏览器提醒"
+              :aria-checked="enabled.has(device.id)"
+              @click="toggle(device.id)"
+            >
+              <BellRing :size="18" />
+              <span
+                >浏览器提醒<small>{{
+                  enabled.has(device.id) && blocked
+                    ? "请允许此页面播放声音"
+                    : "暂停或打印完成时响铃"
+                }}</small></span
+              >
+              <i aria-hidden="true"></i>
+            </button>
           </div>
           <section
             v-if="device.panels.includes('temperature')"
@@ -360,6 +376,50 @@ const temperatureRows = computed(() => {
 .device-alert {
   margin: 0 0 var(--gap);
   overflow-wrap: anywhere;
+}
+.browser-alert {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  grid-column: 1/-1;
+  padding: 10px 15px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  text-align: left;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+.browser-alert small {
+  display: block;
+  color: var(--sub);
+  background: none;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 400;
+}
+.browser-alert i {
+  margin-left: auto;
+  width: 38px;
+  height: 22px;
+  background: #8794ab;
+  border-radius: 12px;
+  padding: 3px;
+}
+.browser-alert i:before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  background: white;
+  border-radius: 50%;
+}
+.browser-alert[aria-checked="true"] i {
+  background: var(--accent);
+}
+.browser-alert[aria-checked="true"] i:before {
+  transform: translateX(16px);
 }
 .printer-controls {
   container-type: inline-size;

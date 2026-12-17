@@ -30,6 +30,7 @@ type Directory = {
   lanEnabled?: boolean;
   lanError?: boolean;
   tailscale?: boolean;
+  tailscaleProxy?: "Surge" | null;
   enabled: boolean;
   ready: boolean;
   backend?: string;
@@ -51,6 +52,8 @@ const ready = computed(
   () => state.value?.ready && !state.value.mismatch && !failed.value,
 );
 const tip = computed(() => {
+  if (state.value?.tailscaleProxy === "Surge")
+    return "Surge 的 Tailscale 代理已连接。请通过局域网与一台工作室主机配对，或启动独立的 Tailscale 客户端。";
   switch (state.value?.backend) {
     case "NeedsLogin":
       return "请打开 Tailscale，使用受邀账号登录同一个网络。登录后这里会自动更新。";
@@ -211,7 +214,7 @@ onBeforeUnmount(() => {
         开启发现
       </button>
       <a
-        v-else-if="state && !state.backend"
+        v-else-if="state && !state.backend && !state.tailscaleProxy"
         class="push"
         href="https://tailscale.com/download"
         target="_blank"
@@ -230,7 +233,16 @@ onBeforeUnmount(() => {
       同一局域网的两台主机开启发现后，核对配对码并分别确认。跨网络连接可使用
       Tailscale。
     </p>
+    <p
+      v-if="state?.ready && !state.mismatch && state.tailscaleProxy === 'Surge'"
+    >
+      本机已通过 Surge 接入
+      Tailscale。代理只提供出站连接，其他主机可通过已配对的局域网主机访问本机设备。
+    </p>
     <template v-if="state?.enabled">
+      <p v-if="state.peers.some((p) => p.approved)">
+        工作室成员可经已配对的主机查看现场画面、管理队列和操作设备。每次开印仍需本人核对打印板和耗材。
+      </p>
       <div
         v-if="state.lanEnabled !== undefined && !state.mismatch"
         class="lan-preference"
@@ -244,7 +256,9 @@ onBeforeUnmount(() => {
           <p v-else>
             {{
               state.lanEnabled
-                ? "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
+                ? state.tailscaleProxy
+                  ? "使用同网段加密连接。关闭后会断开局域网主机。"
+                  : "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
                 : "开启后在本地网络发现主机，仍需双方确认配对。"
             }}
           </p>
@@ -341,6 +355,9 @@ onBeforeUnmount(() => {
         <p>
           配对后，双方有看板管理权限的人都能查看现场画面、任务、耗材和文件（含暂存的
           3MF），上传文件、管理队列、控制设备并发起打印。每次开印仍需本人核对打印板和耗材。
+        </p>
+        <p>
+          工作室内经双方连接的其他主机也能查看现场画面、管理队列和操作设备。请只与信任的工作室配对。
         </p>
         <p>
           双方自动保留

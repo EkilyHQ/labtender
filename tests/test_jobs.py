@@ -172,3 +172,15 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await self.job.load(self.p, self.key)
             fetch.assert_called_once()
+
+class NextPauseTests(unittest.TestCase):
+    def test_remaining_time(self):
+        from jobs import next_pause
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("Metadata/plate_1.gcode", b"; CHANGE_LAYER")
+            z.writestr("Metadata/slice_info.config", '<config><plate><pause_list><pause layer="28" time="3"/><pause layer="8" time="x"/></pause_list></plate></config>')
+        info=Archive(buf, "test.3mf", 1).info
+        self.assertEqual(next_pause(info,dict(layer=8,minutes=20)),dict(layer=28,minutes=17))
+        self.assertIsNone(next_pause(info,dict(layer=2,minutes=20))["minutes"])
+        self.assertIsNone(next_pause(info,dict(layer=28,minutes=3)))

@@ -82,7 +82,7 @@ class HistoryTest(unittest.TestCase):
             self.assertEqual(result["seconds"]["total"], 220)
             self.assertEqual(result["finished"], 3)
             self.assertEqual(result["duplicates"], 0)
-            with patch.object(slice_stats, "VERSION", 2):
+            with patch.object(slice_stats, "VERSION", slice_stats.VERSION + 1):
                 self.assertEqual(totals(self.local())["pending"], 3)
 
     def test_time_only_for_cancelled_failed_no_live_photo_unknown_or_calibration(self):
@@ -301,3 +301,52 @@ class SharedReports(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(data["incomplete"])
             self.assertEqual((data["hosts"], data["unavailable"]), (0, 1))
             self.assertIsNone(data["periods"]["all"]["elapsed"])
+
+class InsightsTest(unittest.TestCase):
+    def test_priced_rolls_history_conflicts_and_intervals(self):
+        a,b = "1"*24, "2"*24
+        prices = {a:100,b:200}
+        def run(start, end, tag, device="a"):
+            return sr.Run(first=start, ended=end, title="d"*64, plate="e"*64,
+                connection=device*64, physical=device*64, state="FINISH", grams=10, seconds=80,
+                rolls=[("PLA","00B1B7",tag)],
+                detail=sr.Breakdown(flush=sr.Part(grams=1,seconds=5),tower=sr.Part(grams=1,seconds=2),
+                    support=2,model=6, materials=[sr.Material(kind="PLA",rgb="00B1B7",grams=8,meters=3),
+                    sr.Material(kind="TPU",rgb="FF0000",grams=2,meters=1)],
+                    colors=[sr.Color(rgb="00B1B7",grams=8),sr.Color(rgb="FF0000",grams=2)]))
+        rows=[run(86350,86450,a),run(86450,86550,b),run(86400,86500,"","b")]
+        def calc(rows):
+            return sr.combine([sr.Source(rows=rows,incomplete=False)],86400,1,prices,0,86600)
+        x=calc(rows)["all"]["extra"]
+        self.assertAlmostEqual(x["cost"],2.4)
+        self.assertEqual((x["priced"],x["meters"],x["repeat"],x["colors"]),(16,12,3,2))
+        self.assertEqual(x["materials"],{"PLA":24,"TPU":6})
+        self.assertEqual(x["components"]["model"],18)
+        self.assertEqual(x["tax"]["seconds"]["value"],21)
+        self.assertEqual((x["average"],x["actual"],x["expected"]),(100,300,240))
+        self.assertEqual((x["simultaneous"],x["parallel"],x["streak"]),(100,100,2))
+        self.assertEqual((x["ranks"][0]["night"],x["ranks"][0]["longest"]),(150,200))
+        self.assertEqual(sum(calc(rows)["month"]["extra"]["days"].values()),250)
+        rows[0].rolls.append(("PLA","00B1B7",b))
+        self.assertIsNone(calc(rows[:1])["all"]["extra"]["cost"])
+        rows[1].rolls=[]
+        self.assertIsNone(calc(rows)["all"]["extra"]["cost"])
+
+    def test_telemetry_roll_scoped_to_run(self):
+        from materials import Reports
+        from print_history import Events
+        report=Reports()
+        item=dict(type="PLA",active=True,status="loaded",color="112233FF",label="AMS 1",remaining=50)
+        patch={"ams":{"ams":[{"tray":[{"tray_uuid":"12345678"}]}]}}
+        report.update("a",patch,patch,[item],100)
+        rolls=report.active_rolls([item])
+        self.assertTrue(next(iter(rolls))[2])
+        events=Events()
+        data=dict(state="RUNNING",task="sample",progress=1,layer=2,layers=10,errors=[])
+        events.put({"id":"a"},data,{},100,rolls)
+        events.put({"id":"a"},data,{},101)
+        events.put({"id":"a"},data|dict(state="FINISH"),{},120)
+        db=History(":memory:")
+        self.addCleanup(lambda:db.connection().close())
+        db.record(events.drain())
+        self.assertEqual(set(sr.local(db,{}).rows[0].rolls),rolls)

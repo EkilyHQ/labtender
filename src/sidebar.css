@@ -54,6 +54,19 @@ aside {
   object-fit: contain;
   flex: none;
 }
+.brand-label {
+  display: grid;
+  min-width: 0;
+  line-height: 1.25;
+  gap: 2px;
+}
+.brand-host {
+  color: #bed5ff;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.brand-host,
 .brand span {
   white-space: nowrap;
   overflow: hidden;
@@ -226,9 +239,19 @@ aside {
   text-wrap: balance;
 }
 .entry-name > span:first-child {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
   min-width: 0;
 }
+.entry-device {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .entry-host {
+  flex: none;
+  max-width: 42%;
   display: block;
   font-size: 12px;
   color: var(--secondary);
@@ -380,4 +403,11 @@ aside {
   .nav-footer {
     margin-top: auto;
   }
+}
+
+.pause-eta {
+  margin-top: 6px;
+  color: var(--accent);
+  font-weight: 550;
+  font-size: 13px;
 }

@@ -4,7 +4,8 @@ import re
 
 from .api import JobError
 
-DEVICE = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"}
+DEVICE = {"type": "string", "pattern": r"^(?:@[0-9a-f]{32}:)?[A-Za-z0-9_-]{1,64}$"}
+NODE_ID = {"type":"string","pattern":"^[0-9a-f]{32}$"}
 PLAN = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{24}$"}
 RECORD = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 SLOTS = {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": 0, "maximum": 255}}
@@ -36,6 +37,16 @@ def tool(description, properties=None, required=(), *, effect="read"):
 
 
 TOOLS = {
+    "list_files": tool("工作室文件，按 SHA-256 选择原件。", {
+        "node": NODE_ID, "offset": {"type":"integer","minimum":0,"maximum":1000000},
+        "limit": {"type":"integer","minimum":1,"maximum":50}}),
+    "get_compute": tool("查看入口主机或指定 node 的计算能力与任务进度。", {"node": NODE_ID}),
+    "slice_file": tool("明确要求后使用工作室文件切片，不开印。id 为本次任务生成的 32 位十六进制唯一编号。", {
+        "node": NODE_ID, "id": NODE_ID,
+        "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+        "plate":{"type":"integer","minimum":1,"maximum":9999},
+        **{k: {"type":"string","maxLength":100} for k in ("model","provider","bed","diameter","material")}
+    }, ("id","sha256","plate","model","provider","bed","diameter","material"),effect="queue"),
     "list_devices": tool("查询设备及 ID、在线和排队状态、当前权限。不打开相机。"),
     "get_device_status": tool(
         "查询设备状态、采样时间、告警、温度、供料及模板读数。", {"device": DEVICE}, ("device",)
@@ -61,11 +72,14 @@ TOOLS = {
         "仅按用户明确要求获取一张 3D 打印机现场图。画面可能含私人信息。", {"device": DEVICE}, ("device",)
     ),
     "prepare_job": tool(
-        "上传预检，不开印。已上传文件 upload_id、历史 record、队首 entry 三选一。"
+        "上传预检，不开印。已上传文件 upload_id、历史 record、队首 entry、工作室 sha256、切片结果 compute_id 五选一。"
         "已切片的多盘 3MF 指定 plate，照片可选 contain 留白或 cover 裁切。展示预览和逐项供料，tool 从 0 计。"
         "无原色时让用户选择同材质槽位。plan_id 仅本次连接短期有效。",
         {
             "device": DEVICE,
+            "sha256": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+            "source_node": NODE_ID,
+            "compute_id": {"type":"string","pattern":"^[0-9a-f]{32}$"},
             "upload_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{32}$"},
             "record": RECORD,
             "entry": RECORD,

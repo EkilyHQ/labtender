@@ -42,7 +42,7 @@ def aggregate(local, others, identities, name):
     for entries in groups.values():
         if len(entries) <= 1:
             continue
-        entries.sort(key=lambda d: (bool(d.get("meshNode")), not d.get("online"), d["id"]))
+        entries.sort(key=lambda d: (bool(d.get("meshNode")), not d.get("online"), bool(d.get("meshVia")), d["id"]))
         connections = []
         for d in entries:
             q = d.get("printQueue")
@@ -83,11 +83,16 @@ class SharedDevices:
         }
 
     def duplicates(self, key):
-        return {
+        peers = {
             pk
             for pk, rows in self.room.snapshots.items()
             if self.room.connected(pk) and any(d.get("physical") == key for d in rows)
         }
+        studio = getattr(self.room, "studio", None)
+        if studio:
+            peers.update(m.route for m in studio.indirect().values()
+                         if m.online and any(d.get("physical") == key for d in m.rows))
+        return peers
 
     def held(self, key):
         self.holds = {k: v for k, v in self.holds.items() if v[2] > time.monotonic()}

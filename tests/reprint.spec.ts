@@ -736,7 +736,7 @@ test("bed capture is explicit, retakes invalidate old clearance and labels canno
   expect(count).toBe(0);
   await dialog.getByRole("button", { name: "核对打印板" }).click();
   const start = dialog.getByRole("button", { name: "开始打印" });
-  const clear = dialog.getByRole("button", { name: "已清空" });
+  const clear = dialog.getByRole("button", { name: "安全" });
   await expect(start).toBeDisabled();
   await expect(dialog.getByAltText("本次核对的打印板画面")).toBeVisible();
   await dialog.getByRole("button", { name: "放大打印板照片" }).click();
@@ -751,7 +751,7 @@ test("bed capture is explicit, retakes invalidate old clearance and labels canno
   await dialog.getByRole("button", { name: "重新拍摄" }).click();
   await expect(clear).toHaveAttribute("aria-pressed", "false");
   await expect(start).toBeDisabled();
-  await dialog.getByRole("button", { name: "有残留" }).click();
+  await dialog.getByRole("button", { name: "危险" }).click();
   await expect(dialog).toContainText("请清理后重新拍摄");
   expect(
     await dialog
@@ -821,7 +821,7 @@ test("bed review expires, rechecks on network errors and never starts on dismiss
   await expect(dialog.getByRole("button", { name: "开始打印" })).toBeDisabled();
   await dialog.getByRole("button", { name: "重新拍摄" }).click();
   await expect(dialog).toContainText("仅供本次核对");
-  await dialog.getByRole("button", { name: "已清空" }).click();
+  await dialog.getByRole("button", { name: "安全" }).click();
   await expect(dialog).toContainText("核对已过期");
   await expect(dialog.getByRole("button", { name: "开始打印" })).toBeDisabled();
   await page.keyboard.press("Escape");
@@ -949,9 +949,9 @@ test("bed photo consent follows the saved printer, capture and review respect th
     dialog.getByRole("button", { name: "拍照并加入工作室数据集" }),
   ).toHaveCount(0);
   await expect(dialog).toContainText("待标注 1");
-  await dialog.getByRole("button", { name: "有残留" }).click();
+  await dialog.getByRole("button", { name: "危险" }).click();
   await expect(dialog).toContainText("待标注 0");
-  await expect(dialog.getByRole("button", { name: "有残留" })).toHaveAttribute(
+  await expect(dialog.getByRole("button", { name: "危险" })).toHaveAttribute(
     "aria-pressed",
     "true",
   );

@@ -188,12 +188,12 @@ test("one collection, paired source edits, corrections and quick labels never sk
   await page.getByLabel("筛选地点").selectOption("南宁");
   await expect(shots).toHaveCount(1);
   await shots.first().click();
-  await expect(viewer.getByText("已清空", { exact: false })).toBeEnabled();
+  await expect(viewer.getByText("安全", { exact: false })).toBeEnabled();
   control.conflict = true;
   await page.keyboard.press("1");
   await expect(viewer.getByRole("alert")).toContainText("其他成员更新");
   expect(sources[1].items[0].label).toBe("uncertain");
-  await viewer.getByRole("button", { name: /有残留/ }).click();
+  await viewer.getByRole("button", { name: /危险/ }).click();
   await expect(viewer).toContainText(/标注历史.*2 条/);
   await viewer.getByText(/标注历史/).click();
   await expect(viewer.locator("details .copy")).toHaveCount(2);
@@ -204,7 +204,7 @@ test("one collection, paired source edits, corrections and quick labels never sk
   await expect(shots).toHaveCount(2);
   await shots.first().click();
   await expect(viewer).toContainText("历史任务 #1");
-  await expect(viewer.getByRole("button", { name: /已清空/ })).toBeEnabled();
+  await expect(viewer.getByRole("button", { name: /安全/ })).toBeEnabled();
   await page.keyboard.press("1");
   await expect(viewer).toContainText("历史任务 #2");
   await expect(viewer.getByRole("button", { name: /看不清/ })).toBeEnabled();
@@ -246,7 +246,7 @@ test("trash, selection warnings, restore, and exclude are consistent between fil
   await shots.last().click();
   await expect(viewer.getByText("在数据集中打开")).toHaveCount(0);
   await viewer.getByText("加入数据集").click();
-  await expect(shots.last()).toContainText("有残留");
+  await expect(shots.last()).toContainText("危险");
   await page.getByText("选择本页").click();
   await page.getByRole("button", { name: "移入回收站", exact: true }).click();
   await expect(page.locator(".dirs button")).toHaveCount(1);

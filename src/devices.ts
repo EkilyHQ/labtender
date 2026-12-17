@@ -49,6 +49,7 @@ export type Device = {
   readings?: Readings;
   camera?: boolean | null;
   jobId?: string;
+  nextPause?: { layer: number; minutes: number | null };
   canReprint?: boolean;
   kind?: string;
   templateId: string;
@@ -171,6 +172,19 @@ export const duration = (m: number | null) =>
   m == null
     ? "—"
     : (m >= 60 ? Math.floor(m / 60) + " 小时 " : "") + (m % 60) + " 分钟";
+export function pauseEta(d: Device) {
+  const p = d.nextPause;
+  if (!p || !d.online || !["RUNNING", "PREPARE"].includes(d.state)) return "";
+  const layer = "第 " + p.layer + " 层";
+  return p.minutes == null
+    ? "下次暂停 · " + layer
+    : "距暂停 " +
+        (p.minutes < 1
+          ? "不足 1 分钟"
+          : "约 " + duration(Math.round(p.minutes))) +
+        " · " +
+        layer;
+}
 export const trayText: Record<string, string> = {
   empty: "空槽",
   unknown: "未识别",

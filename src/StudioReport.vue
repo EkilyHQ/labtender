@@ -17,6 +17,7 @@ import {
   RotateCw,
   X,
 } from "lucide-vue-next";
+import ReportInsights from "./ReportInsights.vue";
 import type { Device } from "./devices";
 import {
   boundaries,
@@ -97,10 +98,16 @@ async function refresh() {
   if (document.hidden) return;
   const { signal } = (controller = new AbortController());
   try {
-    const response = await fetch("/api/v1/studio-report?" + range.value, {
-      cache: "no-store",
-      signal,
-    });
+    const response = await fetch(
+      "/api/v1/studio-report?" +
+        range.value +
+        "&offset=" +
+        -new Date().getTimezoneOffset(),
+      {
+        cache: "no-store",
+        signal,
+      },
+    );
     if (!response.ok) throw Error();
     const data: StudioReport = await response.json();
     if (signal.aborted) return;
@@ -229,7 +236,10 @@ onBeforeUnmount(() => {
           <span
             ><Clock3 />累计机时<b>{{ duration(stats.elapsed) }}</b></span
           >
-          <span v-if="stats.parallel"
+          <span v-if="stats.extra && stats.extra.streak > 1"
+            ><Layers />连续开工<b>{{ stats.extra.streak }} 天</b></span
+          >
+          <span v-else-if="stats.parallel"
             ><Layers />多机并行<b>{{ duration(stats.parallel) }}</b></span
           >
           <span v-else-if="stats.longest"
@@ -358,7 +368,7 @@ onBeforeUnmount(() => {
             </p>
             <div v-if="stats.palette.count" class="palette">
               <h3>
-                用色排行
+                用色排行 · 工作室代表色 {{ stats.palette.top[0]?.name }}
                 <span
                   >切片颜色 · {{ stats.palette.known }} /
                   {{ stats.finished }} 盘</span
@@ -382,6 +392,16 @@ onBeforeUnmount(() => {
               </p>
             </details>
           </template>
+          <ReportInsights
+            v-if="stats.extra && total"
+            :key="period"
+            :x="stats.extra"
+            :total="stats.grams.total"
+            :finished="stats.finished"
+            :partial="
+              !!(report.offline || report.unavailable || report.incomplete)
+            "
+          />
           <div class="source">
             {{ report.hosts }} 台主机提供记录<span v-if="stats.duplicates">
               · 合并 {{ stats.duplicates }} 条重复上报</span

@@ -1,4 +1,4 @@
-"""Small, dependency-free Streamable HTTP client for the configured Pi only."""
+"""Small, dependency-free Streamable HTTP client for authorized Labtender hosts."""
 
 import asyncio
 import http.client
@@ -85,6 +85,41 @@ def messages(response):
         elif line.startswith(b"data:"):
             data.append(line[5:].lstrip(b" "))
     raise JobError("MCP 响应过大，请缩小查询范围")
+
+
+def route_probe(url, **params):
+    from urllib.parse import urlencode
+    target = urlsplit(url)
+    conn = http.client.HTTPConnection(target.hostname, target.port, timeout=1.5)
+    try:
+        conn.request("GET", "/mcp/route?" + urlencode(params))
+        with conn.getresponse() as response:
+            if response.status != 200:
+                return {}
+            value = json.loads(response.read(1025))
+            return value if isinstance(value, dict) else {}
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return {}
+    finally:
+        conn.close()
+
+
+LOCAL = "http://127.0.0.1:8080"
+
+
+def prefer_local(url):
+    if urlsplit(url).hostname in ("localhost", "127.0.0.1"):
+        return False
+    nonce = secrets.token_hex(16)
+    node = route_probe(url, nonce=nonce).get("node")
+    if not isinstance(node, str) or not re.fullmatch("[a-f0-9]{32}", node):
+        return False
+    proof = route_probe(LOCAL, nonce=nonce, node=node)
+    local, tag = proof.get("node"), proof.get("tag")
+    if (not isinstance(local, str) or node == local or not re.fullmatch("[a-f0-9]{32}", local)
+            or not isinstance(tag, str) or not re.fullmatch("[a-f0-9]{64}", tag)):
+        return False
+    return route_probe(url, nonce=nonce, node=local, tag=tag).get("verified") == local
 
 
 class Endpoint:

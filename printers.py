@@ -517,7 +517,6 @@ class Printer:
                 self.updated = stamp
                 if "gcode_state" in patch:
                     self.state_updated = stamp
-                self.events.put(self.info, normalized, merged, self.updated)
                 self.reports.update(
                     self.info["id"],
                     patch,
@@ -526,6 +525,8 @@ class Printer:
                     self.updated,
                     model=profile,
                 )
+                self.events.put(self.info, normalized, merged, self.updated,
+                                self.reports.active_rolls(normalized["materials"]))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { photoLabels } from "./dataset";
 import { route } from "./mesh";
 
 import { onBeforeUnmount, onMounted, ref } from "vue";
@@ -186,19 +187,19 @@ onBeforeUnmount(() => {
             :disabled="busy || !showImage"
             @click="checked = !checked"
           >
-            <Check />已清空
+            <Check />{{ photoLabels.clear }}
           </button>
           <button :disabled="busy || !showImage" @click="request('occupied')">
-            <AlertCircle />有残留
+            <AlertCircle />{{ photoLabels.occupied }}
           </button>
           <button :disabled="busy" @click="request('uncertain')">
-            <CircleHelp />看不清
+            <CircleHelp />{{ photoLabels.uncertain }}
           </button>
         </div>
         <p class="hint">
           {{
             current.saving
-              ? "照片会加入工作室数据集。「已清空」在开印确认时保存，其他标注立即保存。"
+              ? "照片会加入工作室数据集。「安全」在开印确认时保存，其他标注立即保存。"
               : "画面仅供本次核对，不保存照片。"
           }}
         </p>

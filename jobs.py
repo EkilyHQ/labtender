@@ -462,6 +462,9 @@ def metadata(z, plate):
         if str(plate) != fields.get("index", str(plate) if len(plates) == 1 else ""):
             continue
         return dict(
+            pauseTimes={int(n): int(t) for p in element.findall("pause_list/pause")
+                        if re.fullmatch(r"[1-9][0-9]{0,6}", n := p.get("layer", ""))
+                        and re.fullmatch(r"[0-9]{1,6}", t := p.get("time", ""))},
             pauseLayers=sorted({
                 int(layer) for pause in element.findall("pause_list/pause")
                 if re.fullmatch(r"[0-9]{1,7}", layer := pause.get("layer", "")) and int(layer) > 0
@@ -568,6 +571,20 @@ class Archive:
         return out.getvalue()
 
 
+def next_pause(info, row):
+    # Studio stores minutes remaining at each planned pause (M73 R).
+    layer = row.get("layer")
+    if layer is None:
+        return
+    for n in info.get("pauseLayers", []):
+        if n <= layer or (row.get("layers") and n > row["layers"]):
+            continue
+        remaining = row.get("minutes")
+        at = info.get("pauseTimes", {}).get(n)
+        minutes = remaining - at if remaining is not None and at is not None and remaining >= at else None
+        return dict(layer=n, minutes=minutes)
+
+
 class CurrentJob:
     """One in-memory job per printer. A stale worker never replaces a newer job."""
 
@@ -634,6 +651,10 @@ class CurrentJob:
                 self.submitted = None
         if self.token:
             row["jobId"] = self.token
+            if self.archive and row["state"] in ("PREPARE", "RUNNING"):
+                pause = next_pause(self.archive.info, row)
+                if pause:
+                    row["nextPause"] = pause
 
     def preserve(self, printer, history):
         self.history = history

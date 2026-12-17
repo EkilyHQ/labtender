@@ -31,7 +31,8 @@ import reprint
 import template_catalog
 import windows_host
 from lan_discovery import Nearby
-from branding import DEFAULT, changed
+from materials import PriceBook
+from branding import DEFAULT, changed, Sync
 from device_adapters import DRIVERS, adapter, bind
 from device_templates import (
     CUSTOM_ID,
@@ -180,6 +181,10 @@ def management(
         room.plugins = admin.state.plugins = host_plugins.Plugins(home, room, persist, demo=demo)
         room.plugins.install(admin)
     lock = asyncio.Lock()
+    book = PriceBook(config, None if demo else home, lock, persist)
+    if room is not None and not demo:
+        room.prices = book
+        room.branding = Sync(config, home, lock, persist)
     version = edit_version = uuid.uuid4().hex
     templates = prepare(config)
     retired = set(template_catalog.retained(config))
@@ -232,7 +237,7 @@ def management(
     @admin.middleware("http")
     async def authorized(req: Request, call_next):
         if mesh.TUNNEL in req.scope:
-            if not req.scope[mesh.TUNNEL]() or not mesh.permitted(req.method, req.url.path):
+            if not req.scope[mesh.TUNNEL]() or not (mesh.agent_operation if req.scope.get("labtender.mcp") else mesh.permitted)(req.method, req.url.path):
                 return Response(status_code=403)
             return await call_next(req)
         host = req.headers.get("host")
@@ -325,6 +330,36 @@ def management(
                 ) from None
             except OSError:
                 raise HTTPException(503, "保存失败，原名称已保留") from None
+
+    @admin.get("/manage/material-prices")
+    async def prices(req: Request, spool: str = ""):
+        if mesh.CALLER in req.scope:
+            return book.rows
+        if spool:
+            return book.price(spool)
+        return config.get("materialPrices", {})
+
+    @admin.post("/manage/material-prices")
+    async def edit_price(req: Request):
+        body = bytearray()
+        async for chunk in req.stream():
+            if len(body) + len(chunk) > 1024:
+                raise HTTPException(413)
+            body.extend(chunk)
+        try:
+            data = json.loads(body)
+            spool, amount = data["id"], data["amount"]
+            if not isinstance(spool, str) or not re.fullmatch(r"[a-f0-9]{24}", spool) or (amount is not None and
+                    (type(amount) not in (float, int) or not 0 <= amount <= 100000)):
+                raise ValueError
+        except (ValueError, KeyError, AttributeError, TypeError):
+            raise HTTPException(422) from None
+        async with lock:
+            try:
+                book.edit(spool, amount, data.get("revision", ""))
+            except OSError:
+                raise HTTPException(503, "单价未保存") from None
+            return book.price(spool)
 
     @admin.get("/manage/branding")
     def branding():

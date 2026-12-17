@@ -13,7 +13,7 @@ import zipfile
 from jobs import LIMIT
 from slice_info import read_slices
 
-VERSION = 1
+VERSION = 2
 _MAX_PATH = 128 * 1024**2
 _TOOL = re.compile(rb"(?:T|M621\s+S)([0-9]{1,2})A?(?=\s|;|$)")
 _FIELD = re.compile(rb"\b([XYIJEF])([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|$)")
@@ -97,6 +97,8 @@ def estimate(stream):
     changes = 0
     marker = None
     flush, tower = _Usage(), _Usage()
+    model, support = _Usage(), _Usage()
+    feature = None
     virtual = _Motion()
     motion = _Motion()
     layers = features = bambu = tagged = tower_tag = False
@@ -135,9 +137,15 @@ def estimate(stream):
                 features |= section != b"custom"
                 tower_feature = section in (b"prime tower", b"wipe tower")
                 tower_tag |= tower_feature
+                feature = (support if section.startswith(b"support") else
+                           model if section in (b"outer wall", b"inner wall", b"sparse infill",
+                               b"internal solid infill", b"top surface", b"bottom surface",
+                               b"bridge", b"internal bridge", b"overhang wall", b"gap infill",
+                               b"ironing", b"solid infill") else None)
                 continue
             if comment == b"CHANGE_LAYER":
                 tower_feature = False
+                feature = None
             if comment == b"WIPE_TOWER_START":
                 if in_tower:
                     raise ValueError
@@ -174,7 +182,7 @@ def estimate(stream):
             continue
         if line not in (b"G90", b"G91") and not line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 ", b"G92 ")):
             continue
-        if (not (marker or in_tower or tower_feature or motion.relative or not motion.relative_e)
+        if (not (marker or in_tower or tower_feature or feature or motion.relative or not motion.relative_e)
                 and line.startswith((b"G0 ", b"G1 ", b"G2 ", b"G3 "))):
             for axis in (b"X", b"Y", b"F"):
                 if axis in line:
@@ -223,6 +231,8 @@ def estimate(stream):
             tower_motion = True
             usage = tower
             distance = _length(line.split(None, 1)[0], start, motion.xy, fields)
+        elif spatial and feature and e is not None and e > 0:
+            usage, distance = feature, None
         else:
             continue
         if not e:
@@ -235,7 +245,9 @@ def estimate(stream):
     if not layers or marker or in_tower:
         raise ValueError
     known = bambu and features and (tool is not None or len(density) == len(diameter) == 1)
-    return dict(flush=flush.result(tagged or (known and not changes)),
+    return dict(model=model.grams if model.grams and known else None,
+                support=support.grams if model.grams and known else None,
+                flush=flush.result(tagged or (known and not changes)),
                 tower=tower.result(tower_motion or (known and not tower_tag)),
                 changes=changes if known and tool is not None else None)
 
@@ -251,6 +263,10 @@ def analyze(content, sha, plate):
             result = estimate(stream)
     # Only keep the selected plate's used colours, not the configured spool list.
     plate_info = read_slices(content, [plate]).get(plate, {})
+    result["materials"] = [
+        dict(rgb=f.get("color"), kind=(f.get("type") or "未知").strip().upper(), grams=f.get("grams"), meters=f.get("meters"))
+        for f in plate_info.get("filaments", [])
+    ]
     result["colors"] = [
         dict(rgb=f["color"], name=f.get("colorName"), grams=f["grams"])
         for f in plate_info.get("filaments", []) if f.get("color") and f.get("grams", 0) > 0

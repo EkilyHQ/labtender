@@ -90,19 +90,37 @@ const hosts = computed<Host[]>(() => {
       peer.detail?.nodeId === peer.node
         ? peer.detail
         : undefined;
+    const parent = peer.via && result.find((h) => h.id === peer.via);
+    // Hosts are ordered by increasing distance. Never draw an unknown
+    // parent as a direct connection to this computer.
+    if (peer.via && !parent) continue;
     result.push({
+      via: peer.via,
+      path: peer.path,
       id: peer.node,
       name: peer.name,
       local: false,
       platform: platform(detail),
+      tailHint:
+        connected && peer.transport === "lan"
+          ? detail?.tailscale === "Surge"
+            ? "Tailscale · Surge"
+            : detail?.tailscale === "Running"
+              ? "Tailscale 已连接"
+              : undefined
+          : undefined,
       online: connected,
       location: detail?.locationName || "共享主机",
       transport: peer.transport,
       slicer:
-        connected && peer.capabilities?.some((p) => p.capability === "slice"),
+        connected &&
+        (peer.slicer ||
+          peer.capabilities?.some((p) => p.capability === "slice")),
       state:
         connected && peer.transport
-          ? transportName(peer.transport)
+          ? parent
+            ? "经 " + parent.name
+            : transportName(peer.transport)
           : peerStatus(peer, !!direct.value?.mismatch, ready.value),
       devices:
         peer.changed || direct.value?.mismatch
@@ -123,7 +141,24 @@ const via = computed(() => {
     );
   return direct.value?.tailscale ?? local.value.tailscale === "Running";
 });
+const tailAccess = computed(() => {
+  const s = direct.value;
+  if (s?.tailscaleProxy === "Surge") return "Surge";
+  if (s?.tailscale ?? local.value?.tailscale === "Running") return "native";
+});
+const overlayLive = computed(
+  () =>
+    !!direct.value?.peers.some(
+      (p) => p.transport === "tailscale" && p.connected,
+    ) ||
+    (direct.value?.tailscale ?? ready.value),
+);
 const host = computed(() => hosts.value.find((h) => h.id === selected.value));
+const routeHosts = computed(() =>
+  (host.value?.path ?? []).flatMap((id) =>
+    hosts.value.filter((h) => h.id === id),
+  ),
+);
 const deviceId = ref("");
 const leaf = computed(() =>
   host.value?.devices.find((d) => d.id === deviceId.value),
@@ -274,7 +309,13 @@ function choose(id: string) {
 function openLocal() {
   if (local.value) choose(local.value.nodeId);
 }
-defineExpose({ openLocal, localName: computed(() => local.value?.name) });
+defineExpose({
+  openLocal,
+  localName: computed(() => local.value?.name),
+  hasSharedDevices: computed(() =>
+    hosts.value.some((h) => !h.local && h.devices.length > 0),
+  ),
+});
 function deviceActivity(owner: Host, d: MappedDevice) {
   // Use the dashboard's existing telemetry. Never match two hosts by printer name.
   if (owner.online && d.enabled !== false && d.online) {
@@ -354,7 +395,8 @@ async function save() {
     v-if="hosts.length"
     :hosts="hosts"
     :tail="via"
-    :ready="direct?.tailscale ?? ready"
+    :ready="overlayLive"
+    :tail-access="tailAccess"
     :stale="failed"
     @host="choose"
     @device="openDevice"
@@ -394,10 +436,32 @@ async function save() {
     <div v-if="failed" role="alert" class="stale-note">
       主机连接中断，以下为上次读取结果。<button @click="load">重试</button>
     </div>
+    <div v-if="routeHosts.length" class="route" aria-label="连接路径">
+      <span>{{ host?.online && !failed ? "连接路径" : "上次路径" }}</span>
+      <template v-for="(step, i) in routeHosts" :key="step.id">
+        <span
+          class="leg"
+          v-if="i"
+          :class="{ vpn: step.transport === 'tailscale' }"
+        >
+          {{
+            step.transport === "lan"
+              ? "局域网"
+              : step.transport === "tailscale"
+                ? "Tailscale"
+                : "未连接"
+          }}
+          <ChevronRight aria-hidden="true" />
+        </span>
+        <button type="button" :title="step.name" @click="choose(step.id)">
+          {{ step.name }}
+        </button>
+      </template>
+    </div>
     <div v-if="host && deviceId" class="details">
       <template v-if="leaf">
         <div class="heading">
-          <NetworkIcon :device="leaf" class="hardware" />
+          <span class="hardware"><NetworkIcon :device="leaf" /></span>
           <div class="identity">
             <h2>{{ leaf.name }}</h2>
             <div class="sub">
@@ -438,7 +502,7 @@ async function save() {
         <button v-if="editable && !draft" class="edit" @click="edit">
           <Pencil />编辑名称
         </button>
-        <span class="sub" v-else-if="!current.local">仅查看</span>
+        <span class="sub" v-else-if="!current.local">主机信息仅查看</span>
       </div>
       <form
         v-if="draft && draft.nodeId === current.nodeId && editable"
@@ -503,7 +567,7 @@ async function save() {
         </div>
       </div>
       <ReplicaStatus
-        v-if="current.sync || remote?.copy"
+        v-if="!remote?.via && (current.sync || remote?.copy)"
         :local="current.local"
         :name="remote?.name || current.name"
         :data="current.sync"
@@ -535,7 +599,7 @@ async function save() {
           <h3><Network />{{ current.local ? "网络连接" : "连接与更新" }}</h3>
           <dl>
             <template v-if="remote">
-              <dt>当前连接</dt>
+              <dt>{{ remote.via ? "最后一段" : "当前连接" }}</dt>
               <dd>
                 {{ host?.online ? transportName(remote.transport) : "未连接" }}
               </dd>
@@ -545,11 +609,13 @@ async function save() {
               {{
                 current.tailscale === "Running"
                   ? "已连接"
-                  : current.tailscale === "Stopped"
-                    ? "已停止"
-                    : current.tailscale === "NeedsLogin"
-                      ? "需要登录"
-                      : current.tailscale || "未获取"
+                  : current.tailscale === "Surge"
+                    ? "已连接 · Surge 代理"
+                    : current.tailscale === "Stopped"
+                      ? "已停止"
+                      : current.tailscale === "NeedsLogin"
+                        ? "需要登录"
+                        : current.tailscale || "未获取"
               }}
             </dd>
             <template v-if="!current.local && current.software">
@@ -594,8 +660,10 @@ async function save() {
               </template>
               <dt>局域网地址</dt>
               <dd>{{ current.network.lan.join("、") || "未获取" }}</dd>
-              <dt>虚拟网地址</dt>
-              <dd>{{ current.network.tailscale.join("、") || "未获取" }}</dd>
+              <template v-if="current.tailscale !== 'Surge'">
+                <dt>虚拟网地址</dt>
+                <dd>{{ current.network.tailscale.join("、") || "未获取" }}</dd>
+              </template>
             </template>
           </dl>
         </div>
@@ -645,12 +713,12 @@ async function save() {
     </div>
     <div class="details" v-else-if="host && remote">
       <div class="heading">
-        <NetworkIcon class="hardware" :platform="host.platform" />
+        <span class="hardware"><NetworkIcon :platform="host.platform" /></span>
         <div class="identity">
           <h2>{{ host.name }}</h2>
           <div class="sub">{{ host.state }}</div>
         </div>
-        <span class="sub">仅查看</span>
+        <span class="sub">主机信息仅查看</span>
       </div>
       <HostPlugins
         v-if="remote.capabilities && host.online"
@@ -700,6 +768,49 @@ async function save() {
   </OptionSheet>
 </template>
 <style scoped>
+.route {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  color: var(--sub);
+  font-size: 13px;
+  padding: 14px 26px;
+  border-bottom: 1px solid var(--hairline);
+}
+.route .leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 12px;
+  color: var(--ready-ink, #008979);
+}
+.route .leg.vpn {
+  color: var(--queue-ink);
+}
+.route .leg svg {
+  color: inherit;
+}
+.route > span:first-child {
+  margin-right: 6px;
+}
+.route svg {
+  width: 14px;
+  height: 14px;
+}
+.route button {
+  color: var(--accent);
+  font-weight: 560;
+  padding: 3px 2px;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.route button:hover {
+  text-decoration: underline;
+}
+.route button:last-child {
+  color: var(--ink);
+}
 .details {
   overflow-wrap: anywhere;
 }
@@ -733,8 +844,15 @@ svg {
   color: var(--accent);
 }
 .hardware {
+  display: grid;
+  place-items: center;
   width: 56px;
+  flex: none;
   height: 52px;
+}
+.hardware :deep(svg) {
+  width: 100%;
+  height: 100%;
 }
 .peer-device {
   padding: 12px 0;
@@ -1016,6 +1134,12 @@ dd {
   }
 }
 @media (max-width: 740px) {
+  .route {
+    padding: 10px 16px;
+  }
+  .route > span:first-child {
+    width: 100%;
+  }
   .details {
     padding: 16px;
   }
