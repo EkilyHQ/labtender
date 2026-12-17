@@ -254,11 +254,12 @@ async def check():
         assert status["supported"] == bool(expected)
         assert status["current"] == manifest["version"]
         r=await browser.get('/manage/plugins')
-        assert {x['capability'] for x in r.json()}=={'slice','bed-train','bed-infer'}
+        assert {x['capability'] for x in r.json()}=={'slice','bed-train','bed-infer','filament-analysis'}
+        assert [x['capability'] for x in r.json() if x.get('localOnly')]==['filament-analysis']
         assert not any(x['enabled'] for x in r.json())
         assert (await browser.post('/manage/plugins',json={'id':'bed-trainer','action':'enable'})).status_code==200
         resources=(await browser.get('/manage/compute')).json()['workers']
-        assert len(resources)==1 and resources[0]['capability']=='bed-train'
+        assert sorted(x['capability'] for x in resources)==['bed-train','filament-analysis'], [x['capability'] for x in resources]
         assert (await browser.get('/manage/bed-ai')).json()['cameras']==[]
         assert (await browser.post('/manage/plugins',json={'id':'bed-inspector','action':'enable'})).status_code==200
         assert (await browser.get('/manage/bed-ai')).json()['enabled']
