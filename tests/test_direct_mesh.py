@@ -86,6 +86,31 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         self.left.change(choice(self.left.status()["peers"][0], "remove"))
         self.assertNotIn(pk, self.left.links)
 
+    async def test_forwarded_surge_requires_signed_paired_request(self):
+        self.enable()
+        await self.pair()
+        mac, pi = self.left, self.right
+        mac.surge_until = time.monotonic() + 90
+        mac.surge_ip = "100.83.240.93"
+        mac.direct.local = lambda _: None
+        pk, = pi.links
+        url = f"https://127.0.0.1:{lan_mesh.PORT}{mesh.PREFIX}{mesh.OVERVIEW}"
+        headers = pi.sign(pk, "GET", mesh.OVERVIEW)
+        headers["host"] = f"{mac.surge_ip}:{lan_mesh.PORT}"
+        async with httpx.AsyncClient(transport=self.client(self.a)) as client:
+            for bad in ({"host": "localhost"}, {"x-lab-tag": "0"*64}, {"x-lab-key": "1"*64}):
+                self.assertEqual((await client.get(url, headers=headers | bad)).status_code, 403)
+            self.assertEqual((await client.get(url, headers=headers)).status_code, 200)
+            self.assertEqual((await client.get(url, headers=headers)).status_code, 403)
+            mac.surge_until = 0
+            self.assertEqual((await client.get(url, headers=headers | pi.sign(pk, "GET", mesh.OVERVIEW))).status_code, 403)
+        pi.tail = B
+        pi.tail_peers = {A.id: A}
+        pi.reverse_hints[pk] = (pi.links[pk], time.monotonic()+90, A.ip)
+        self.assertEqual(pi.overlay_target(pk), A.ip)
+        pi.links.pop(pk)
+        self.assertIsNone(pi.overlay_target(pk))
+
     async def test_surge_outbound_tls(self):
         from test_mesh import sliced
         self.enable()

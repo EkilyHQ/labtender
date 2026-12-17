@@ -190,7 +190,8 @@ def surge_ready():
         for name in sorted(names, key=lambda n: n != "Tailscale")[:4]:
             result = query("proxy-runtime-status", name)
             if result.get("type") == "Tailscale" and result.get("tailscale", {}).get("state") == "ready":
-                return True
+                ip = result["tailscale"].get("selfIPv4")
+                return ip if isinstance(ip, str) and ipaddress.IPv4Address(ip) in NET else True
     except (OSError, AttributeError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
         pass
     return False
@@ -370,6 +371,8 @@ class Mesh:
         self.branding = None
         self.studio = studio.Directory(self)
         self.surge_until = 0
+        self.surge_ip = None
+        self.reverse_hints = {}
 
     @property
     def tailscale_proxy(self):
@@ -377,7 +380,21 @@ class Mesh:
             return "Surge"
 
     async def refresh_proxy(self):
-        self.surge_until = time.monotonic() + 90 if await asyncio.to_thread(surge_ready) else 0
+        result = await asyncio.to_thread(surge_ready)
+        self.surge_ip = result if isinstance(result, str) else None
+        self.surge_until = time.monotonic() + 90 if result else 0
+
+    def overlay_target(self, pk):
+        link = self.links.get(pk)
+        if not link:
+            return None
+        if self.tailscale_proxy:
+            return link.get("overlay")
+        hint = self.reverse_hints.get(pk)
+        if (self.tail and hint and hint[0] is link and hint[1] > time.monotonic()
+                and any(m.ip == hint[2] for m in self.tail_peers.values())):
+            return hint[2]
+        return None
 
     @property
     def links(self):
@@ -410,8 +427,8 @@ class Mesh:
         # Bootstrap only the certificate. probe_direct binds its hash to the
         # existing pairing and a fresh challenge before any application data.
         link = self.links.get(pk)
-        ip = link and link.get("overlay")
-        if (not ip or not self.tailscale_proxy or not self.lan_enabled or not self.direct.alive
+        ip = self.overlay_target(pk)
+        if (not ip or not self.lan_enabled or not self.direct.alive
                 or pk in self.visible or self.backoff.get(ip, 0) > time.monotonic()):
             return
         try:
@@ -455,7 +472,7 @@ class Mesh:
         now = time.monotonic()
         for pk, (machine, until) in list(self.routes.items()):
             if (until <= now or not self.lan_enabled or not self.direct.alive
-                    or (not self.tailscale_proxy or self.links.get(pk, {}).get("overlay") != machine.ip
+                    or (self.overlay_target(pk) != machine.ip
                         if machine.direct.source is None else self.direct.local(machine.ip) != machine.direct.source)):
                 del self.routes[pk]
             elif pk not in visible or visible[pk].owner == machine.owner:
@@ -505,7 +522,7 @@ class Mesh:
         if (not self.lan_enabled or not self.available or not service.alive
                 or req.scope.get(lan_mesh.TLS_MARKER) != service.pin or not service.pin
                 or not NODE.fullmatch(nonce) or not NODE.fullmatch(sender) or not KEY.fullmatch(key)
-                or "origin" in req.headers or req.headers.get("host") != "%s:%d" % tuple(req.scope["server"])):
+                or "origin" in req.headers or req.headers.get("host") != "%s:%d" % ((self.surge_ip, lan_mesh.PORT) if service.forwarded(req.scope) else tuple(req.scope["server"]))):
             return Response(status_code=403)
         name = self.identity.get("name") or self.here.name
         accepts = any(v["node"] == sender and v["key"] == key for v in self.links.values())
@@ -555,8 +572,8 @@ class Mesh:
                 if not hmac.compare_digest(expected, data["tag"]):
                     return
                 link = self.links.get(pk)
-                if route.source is None and (not self.tailscale_proxy or not accepts or not link
-                        or link.get("overlay") != route.ip or pk in self.visible):
+                if route.source is None and (not accepts or not link
+                        or self.overlay_target(pk) != route.ip or pk in self.visible):
                     return
                 if link:
                     if (link["node"], link["key"], link["owner"]) != (other, route.key, owner):
@@ -611,6 +628,8 @@ class Mesh:
 
     def incoming_peer(self, req):
         dest, port = req.scope["server"]
+        if lan_mesh.TLS_MARKER in req.scope and self.direct and self.direct.forwarded(req.scope):
+            dest = self.surge_ip
         if (not self.available or req.headers.get("host") != f"{dest}:{port}" or "origin" in req.headers):
             return None
         pk = req.headers.get("x-lab-from")
@@ -986,6 +1005,11 @@ class Mesh:
         inner = dict(scope, path=operation, raw_path=operation.encode(), headers=headers)
         if lan_mesh.TLS_MARKER in scope and self.direct and self.direct.overlay_client(scope):
             inner[OVERLAY] = True
+            # Only a verified overview on the native tailnet supplies a hint.
+            # Require a fresh pinned TLS challenge before dialing application traffic.
+            if (self.tail and path == OVERVIEW and req.method == "GET"
+                    and any(m.ip == req.client.host for m in self.tail_peers.values())):
+                self.reverse_hints[peer.id] = (link, time.monotonic() + 90, req.client.host)
         inner[TUNNEL] = valid
         inner[CALLER] = peer.id
         unread = True
@@ -1249,7 +1273,7 @@ class Mesh:
         failures = 0
         async with self.client(peer, httpx.Timeout(36, connect=peer.connect_timeout)) as client:
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
-                   and self.trusted(pk) and self.tailscale_proxy):
+                   and self.trusted(pk) and self.overlay_target(pk) == peer.ip):
                 ok = await self.pull(pk, poll_client=client, schedule=schedule)
                 failures = 0 if ok or self.connected(pk) else min(5, failures + 1)
                 await asyncio.sleep(2 if ok else 0.5 * 2**failures)
@@ -1388,7 +1412,7 @@ class Mesh:
                     schedule("surge", self.refresh_proxy)
                 if self.available:
                     for pk in self.links:
-                        if self.tailscale_proxy and pk not in self.visible:
+                        if pk not in self.visible and self.overlay_target(pk):
                             schedule(("overlay", pk), self.probe_overlay, pk)
                         schedule(("pull", pk), self.monitor, pk, schedule)
                     now = time.monotonic()

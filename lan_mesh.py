@@ -13,6 +13,7 @@ import ipaddress
 import json
 import socket
 import ssl
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -222,7 +223,14 @@ class Direct:
             return await self.dispatch(dict(scope, **{TLS_MARKER: self.pin}), receive, send)
         await Response(status_code=403)(scope, receive, send)
 
+    def forwarded(self, scope):
+        return bool(self.room.tailscale_proxy and self.room.surge_ip
+                    and scope["server"][0] == scope["client"][0] == "127.0.0.1"
+                    and scope["server"][1] == PORT)
+
     def overlay_client(self, scope):
+        if self.forwarded(scope):
+            return True
         from mesh import NET
         try:
             return bool(self.overlay and self.room.tail and self.room.tail.ip == self.overlay
@@ -248,7 +256,10 @@ class Direct:
         )
         config.load()
         state = uvicorn.Server(config).server_state
-        for network, ip in self.nics + ([(None, self.overlay)] if self.overlay else []):
+        extra = [(None, self.overlay)] if self.overlay else []
+        if sys.platform == "darwin" and not any(ip == "127.0.0.1" for _, ip in self.nics):
+            extra.append((None, "127.0.0.1"))
+        for network, ip in self.nics + extra:
             try:
                 server = await loop.create_server(
                     lambda: config.http_protocol_class(config=config, server_state=state, app_state={}),
