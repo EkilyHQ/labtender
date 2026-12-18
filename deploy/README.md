@@ -45,7 +45,7 @@ python3 deploy/host.py install --interface eth0 --lan 192.168.1.0/24
 python3 deploy/host.py status
 ```
 
-启用 Avahi 且主机已使用对应名称时，可以在 install 后追加 `--host lab.local`。它只将域名加入允许列表。访问 `http://主机IPv4:8080/` 或对应的 .local 地址。主机从 PyPI 安装依赖。离线可在相同系统和 Python 环境用 `python3 -m pip download --only-binary=:all: -r requirements.txt -d wheels`，将目录安全复制到主机，然后在 install 或 upgrade 时追加 `--wheelhouse /path/to/wheels`。
+启用 Avahi 且主机已使用对应名称时，可以在 install 后追加 `--host lab.local`。它只将域名加入允许列表。访问 `http://主机IPv4:8080/` 或对应的 .local 地址。安装与升级会先校验 ~/.cache/labtender/wheels 和既有 deploy-*/verified、deploy-*/wheels 目录中的依赖，按当前 Python、平台和 linux.lock 中的 SHA-256 复用匹配的包。只从所选源下载缺包，安装成功后保存到本机缓存。指定 --wheelhouse 时全程离线，缺包会中止。离线可在相同系统和 Python 环境用 `python3 -m pip download --only-binary=:all: --require-hashes -r deploy/linux.lock -r requirements.txt -d wheels`，将目录安全复制到主机，然后在 install 或 upgrade 时追加 `--wheelhouse /path/to/wheels`。
 
 新装不附带任何设备，局域网管理默认关闭。可信网段访问者能看到任务与现场画面，HTTP 不加密，禁止公网转发。工作站可执行 `ssh -N -L 127.0.0.1:8081:127.0.0.1:8081 pi`（替换 SSH 别名），浏览器访问 http://127.0.0.1:8081 管理。Bambu 设备需要将自己的 Bambu Studio 资源 `cert/printer.cer` 以 0600 权限放入主机的 `~/.config/labtender/`，在管理页填写访问码。可在已安装版本目录执行 `venv/bin/python hms_catalog.py 039 20P` 下载对应系列的中文 HMS 码表，或用 `--source` 从本机官方资源导入。变更后在合适时机重启服务。未导入时仍显示原始告警码。
 

@@ -491,6 +491,8 @@ class Mesh:
                 del self.routes[pk]
             elif pk not in visible or visible[pk].owner == machine.owner:
                 visible[pk] = machine
+        if self.paused:
+            visible.clear()
         changed = self.here != here or self.visible != visible
         if self.here != here:
             self.found.clear()
@@ -520,12 +522,16 @@ class Mesh:
             self.wake.set()
 
     @property
+    def paused(self):
+        return bool(self.key and self.state.get("paused"))
+
+    @property
     def overlay_only(self):
-        return bool(self.direct and self.key and self.state.get("overlayOnly"))
+        return bool(self.direct and self.key and not self.paused and self.state.get("overlayOnly"))
 
     @property
     def lan_enabled(self):
-        return bool(self.direct and self.key and self.state.get("lan") and not self.overlay_only)
+        return bool(self.direct and self.key and not self.paused and self.state.get("lan") and not self.overlay_only)
 
     @property
     def tls_enabled(self):
@@ -655,7 +661,7 @@ class Mesh:
         link = self.links.get(pk)
         peer = self.visible.get(pk)
         hit = self.found.get(pk)
-        return bool(self.available and link and peer and peer.owner == link["owner"]
+        return bool(self.available and not self.paused and link and peer and peer.owner == link["owner"]
                     and (not hit or (hit["key"] == link["key"] and hit["node"] == link["node"])))
 
     def congested(self, pk):
@@ -669,7 +675,7 @@ class Mesh:
         dest, port = req.scope["server"]
         if lan_mesh.TLS_MARKER in req.scope and self.direct and self.direct.forwarded(req.scope):
             dest = self.surge_ip
-        if (not self.available or req.headers.get("host") != f"{dest}:{port}" or "origin" in req.headers):
+        if (self.paused or not self.available or req.headers.get("host") != f"{dest}:{port}" or "origin" in req.headers):
             return None
         pk = req.headers.get("x-lab-from")
         address = req.headers.get("x-lab-to")
@@ -772,7 +778,7 @@ class Mesh:
                 return
 
     def status(self, search=True):
-        if search and self.available:
+        if search and self.available and not self.paused:
             if self.search_until < time.monotonic():
                 self.next_search = 0
                 self.wake.set()
@@ -803,7 +809,7 @@ class Mesh:
                     workspaceInvalid=self.workspace.invalid,
                     mismatch=bool(self.workspace.invalid or self.key and self.here and not self.available),
                     lan=bool(self.direct and self.direct.nics), lanEnabled=self.lan_enabled,
-                    overlayOnly=self.overlay_only, canOverlayOnly=self.can_overlay_only,
+                    paused=self.paused, overlayOnly=self.overlay_only, canOverlayOnly=self.can_overlay_only,
                     lanError=bool(self.direct and self.direct.failure), tailscale=bool(self.tail),
                     tailscaleProxy=self.tailscale_proxy,
                     backend=self.backend, key=public(self.key) if self.key else "",
@@ -901,12 +907,16 @@ class Mesh:
                        host=identify(self.here, self.identity["nodeId"]))
             if overlay:
                 new["overlayOnly"] = True
+        elif data == {"action": "pause"} and self.key:
+            key, new = self.key, self.state | {"paused": True}
         elif data == {"action": "overlayOnly"} and self.available:
             key, new = self.key, self.state | {"lan": False, "overlayOnly": True}
+            new.pop("paused", None)
         elif (data.get("action") == "lan" and set(data) == {"action", "enabled"}
               and type(data["enabled"]) is bool and self.key and self.direct):
             key, new = self.key, self.state | {"lan": data["enabled"]}
             new.pop("overlayOnly", None)
+            new.pop("paused", None)
         elif data.get("action") == "overlay" and self.tailscale_proxy and self.available:
             pk = data.get("id")
             link = self.links.get(pk) if isinstance(pk, str) else None
@@ -952,16 +962,22 @@ class Mesh:
             self.persist(self.path, new)
         except OSError:
             raise HTTPException(503, "未能保存节点设置") from None
-        previous_policy = self.overlay_only
+        previous_policy = (self.overlay_only, self.paused)
         self.key, self.state = key, new
         if self.plugins:
             self.plugins.prune()
             self.plugins.center_peers.intersection_update(self.links)
             self.plugins.scheduler.notify()
-        if previous_policy != self.overlay_only:
+        if previous_policy != (self.overlay_only, self.paused):
             # Drop broadcasts, outstanding local paths and listener pins
             # before reporting success. Reopen only on allowed interfaces.
-            self.direct.stop()
+            if self.direct:
+                self.direct.stop()
+            if self.paused:
+                self.found.clear()
+                self.reachable.clear()
+                self.studio.learned.clear()
+                self.reverse_hints.clear()
             self.shortcuts.clear()
             self.clear_direct()
         elif not self.tls_enabled:
@@ -1048,7 +1064,7 @@ class Mesh:
         # No dashboard handler, arbitrary URL, file, pairing or device action
         # can be reached through the proof exchange.
         key = req.headers.get("x-lab-key", "")
-        if (not self.workspace.log or not self.available or req.method != "POST"
+        if (self.paused or not self.workspace.log or not self.available or req.method != "POST"
                 or not KEY.fullmatch(key) or "origin" in req.headers or req.scope["query_string"]
                 or req.headers.get("content-type") != "application/octet-stream"
                 or len(self.workspace.inflight) >= 3 or key in self.workspace.inflight):
@@ -1650,7 +1666,7 @@ class Mesh:
                 if sys.platform == "darwin" and not self.tail and time.monotonic() >= next_proxy:
                     next_proxy = time.monotonic() + 45
                     schedule("surge", self.refresh_proxy)
-                if self.available:
+                if self.available and not self.paused:
                     self.discover_shortcuts(schedule)
                     for pk in self.links:
                         if pk not in self.visible and self.overlay_target(pk):
@@ -1843,7 +1859,7 @@ class Mesh:
                 raise HTTPException(403, "模拟模式不连接其他节点")
             data = await settings_body(req)
             if req.client.host != "127.0.0.1" and (
-                    data.get("action") in ("enableOverlay", "overlayOnly") or self.overlay_only
+                    data.get("action") in ("enableOverlay", "overlayOnly", "pause") or self.overlay_only or self.paused
                     or self.workspace.log and data.get("action") == "disable"):
                 raise HTTPException(403, "请在本机管理工作室身份和连接范围")
             return managed_status(req, self.change(data))

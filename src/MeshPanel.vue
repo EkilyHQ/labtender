@@ -39,6 +39,7 @@ type Directory = {
   workspace?: InstanceType<typeof WorkspaceMembers>["$props"]["scope"];
   lan?: boolean;
   lanEnabled?: boolean;
+  paused?: boolean;
   overlayOnly?: boolean;
   canOverlayOnly?: boolean;
   lanError?: boolean;
@@ -134,7 +135,7 @@ function address(peer: Peer) {
 let timer: number;
 let active: AbortController | undefined;
 async function update(
-  action?: "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "lan" | Choice["action"],
+  action?: "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "pause" | "lan" | Choice["action"],
   peer?: Peer,
   ip?: string,
 ) {
@@ -160,7 +161,7 @@ async function update(
             body: JSON.stringify({
               action, ip,
               ...(action === "lan"
-                ? { enabled: !state.value?.lanEnabled }
+                ? { enabled: true }
                 : {}),
               ...(peer ? { id: peer.id, node: peer.node, key: peer.key } : {}),
             }),
@@ -218,12 +219,12 @@ onBeforeUnmount(() => {
       <span
         v-if="state || failed"
         class="badge"
-        :data-tone="ready ? 'ready' : 'neutral'"
+        :data-tone="ready && !state?.paused ? 'ready' : 'neutral'"
       >
         <i />{{
           failed
             ? "连接中断"
-            : ready
+            : state?.paused ? "已暂停" : ready
               ? state?.overlayOnly
                 ? (state.tailscale || state.tailscaleProxy ? "仅用 Tailscale" : "等待 Tailscale")
                 : state?.lan && (state?.lanEnabled || !state?.enabled)
@@ -241,16 +242,9 @@ onBeforeUnmount(() => {
       <button v-if="failed" class="push" @click="update()">
         <RefreshCw />重试
       </button>
+      <span v-else-if="state?.enabled && state.tailscaleProxy === 'Surge' && !state.paused" class="push proxy-note">已检测到 Surge</span>
       <button
-        v-else-if="state?.enabled"
-        class="push subtle"
-        :disabled="pending || state.workspaceInvalid || !!((state.workspace?.group || state.overlayOnly) && state.workspace?.readOnly)"
-        @click="ask({ action: 'disable' })"
-      >
-        关闭共享
-      </button>
-      <button
-        v-else-if="ready"
+        v-else-if="ready && !state?.enabled"
         class="primary push"
         :disabled="pending"
         @click="update('enable')"
@@ -258,7 +252,7 @@ onBeforeUnmount(() => {
         开启发现
       </button>
       <a
-        v-else-if="state && !state.backend && !state.tailscaleProxy"
+        v-else-if="state && !state.enabled && !state.backend && !state.tailscaleProxy"
         class="push"
         href="https://tailscale.com/download"
         target="_blank"
@@ -285,55 +279,25 @@ onBeforeUnmount(() => {
       class="overlay-option" :disabled="pending" @click="update('enableOverlay')">
       <ShieldCheck/>仅用 Tailscale 开启
     </button>
-    <p
-      v-if="state?.ready && !state.mismatch && !state.overlayOnly && state.tailscaleProxy === 'Surge'"
-    >
-      优先局域网直连。使用 Surge 时，开启对等节点访问可让{{ state.workspace ? "工作室成员" : "已配对主机" }}通过 Tailscale 回连。
-    </p>
     <template v-if="state?.enabled && !state.workspaceInvalid">
       <p v-if="!state.workspace && state.peers.some((p) => p.approved)">
         工作室成员可经已配对的主机查看现场画面、管理队列和操作设备。每次开印仍需本人核对打印板和耗材。
       </p>
-      <div
-        v-if="state.lanEnabled !== undefined && !state.mismatch"
-        class="lan-preference"
-      >
-        <div>
-          <b>局域网直连</b>
-          <p v-if="state.overlayOnly && state.lanError" role="alert">
-            无法监听 Tailscale 工作室端口，请检查 TCP 18742。局域网直连仍关闭。
-          </p>
-          <p v-else-if="state.overlayOnly">
-            已停止局域网的工作室广播和直连。回到可信网络后可重新开启。看板访问范围保持不变。
-          </p>
-          <p v-else-if="state.lanError" role="alert">
-            本机直连端口不可用，请检查 TCP 和 UDP 18742。
-          </p>
-          <p v-else-if="!state.lan">未检测到可用的局域网，连接后自动重试。</p>
-          <p v-else>
-            {{
-              state.lanEnabled
-                ? state.tailscaleProxy
-                  ? "关闭后会同时停用局域网直连和 Surge 连接。"
-                  : "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
-                : "开启后在本地网络发现主机，发现主机不会自动授予访问权限。"
-            }}
-          </p>
-        </div>
-        <button
-          role="switch"
-          aria-label="局域网直连"
-          :aria-checked="state.lanEnabled"
-          :disabled="pending || !!(state.overlayOnly && state.workspace?.readOnly)"
-          @click="update('lan')"
-        >
-          <i />
+      <fieldset v-if="state.lanEnabled !== undefined && !state.mismatch"
+        class="modes" :disabled="pending || failed || !!state.workspace?.readOnly">
+        <legend>工作室连接</legend>
+        <button v-for="mode in ([
+          { action: 'lan', label: '自动选择（推荐）', hint: '优先局域网，不可用时尝试 Tailscale。', selected: state.lanEnabled },
+          { action: 'overlayOnly', label: '仅 Tailscale', hint: state.canOverlayOnly || state.overlayOnly ? '适合校园网、酒店等公共网络。' : '请先连接 Tailscale。', selected: state.overlayOnly },
+          { action: 'pause', label: '暂停连接', hint: '暂时断开，保留工作室成员身份。', selected: state.paused },
+        ] as const)" :key="mode.action" type="button" :aria-pressed="!!mode.selected"
+          :disabled="(mode.action === 'overlayOnly' && !state.canOverlayOnly) || (mode.action === 'pause' && state.paused === undefined)"
+          @click="!mode.selected && update(mode.action)">
+          <span>{{ mode.label }}<span class="mode-note">{{ mode.hint }}</span></span>
         </button>
-      </div>
-      <button v-if="ready && state.canOverlayOnly && !state.overlayOnly" class="overlay-option"
-        :disabled="pending" @click="update('overlayOnly')">
-        <ShieldCheck/>仅用 Tailscale，停用局域网直连
-      </button>
+        <p v-if="state.overlayOnly">已停止局域网的工作室广播和直连。看板访问范围保持不变。</p>
+        <p v-if="state.lanError && !state.paused" role="alert">工作室监听失败，请检查 TCP 18742。</p>
+      </fieldset>
       <WorkspaceMembers ref="memberPanel" v-if="state.workspace" :scope="state.workspace"
         :disabled="pending || !ready || !!state.workspace.readOnly" :can-address="editable"
         @refresh="refreshWorkspace" @address="setAddress"/>
@@ -403,6 +367,11 @@ onBeforeUnmount(() => {
         {{ state.workspace?.group ? "对方身份已变化。核实后，请先移出旧身份，再邀请新主机。" : "对方身份已经变化。请先核实，再解除原配对并重新连接。" }}
       </p>
     </template>
+    <button v-if="state?.enabled" class="leave"
+      :disabled="pending || failed || state.workspaceInvalid || !!state.workspace?.readOnly"
+      @click="ask({ action: 'disable' })">
+      {{ state.workspace?.group ? "退出工作室" : "关闭共享" }}
+    </button>
     <p v-if="message && !choice" class="error" role="alert">{{ message }}</p>
     <dialog
       v-if="choice"
@@ -420,7 +389,7 @@ onBeforeUnmount(() => {
             ? "确认配对"
             : choice.action === "remove"
               ? "解除配对"
-              : "关闭共享"
+              : state?.workspace?.group ? "退出工作室" : "关闭共享"
         }}
       </h3>
       <template v-if="choice.action === 'pair'">
@@ -449,7 +418,7 @@ onBeforeUnmount(() => {
             : "关闭发现并清除本机的成员身份与已有连接"
         }}。停止同步，保留双方的打印任务、队列、缓存和已有恢复副本。
       </p>
-      <p v-if="choice.action==='disable' && state?.workspace?.group">关闭后，本机需要重新获邀才能加入。请在其他成员上移出本机的旧身份。</p>
+      <p v-if="choice.action==='disable' && state?.workspace?.group">退出后，本机需要重新获邀才能加入。请在其他成员上移出本机的旧身份。</p>
       <p v-if="!sameKey || failed" class="error" role="alert">
         连接状态已变化，请返回列表核对。
       </p>
@@ -467,7 +436,7 @@ onBeforeUnmount(() => {
               ? "确认配对"
               : choice.action === "remove"
                 ? "确认解除"
-                : "确认关闭"
+                : state?.workspace?.group ? "确认退出" : "确认关闭"
           }}
         </button>
       </div>
@@ -486,47 +455,40 @@ onBeforeUnmount(() => {
   color: var(--accent);
   padding-inline: 0;
 }
-.lan-preference {
+.modes {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 16px 0;
+}
+.modes legend { font-size: 14px; font-weight: 600; padding: 0; margin-bottom: 6px; }
+.modes button {
+  border-radius: 10px;
+  color: var(--ink);
   display: flex;
-  gap: 14px;
   align-items: center;
-  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+  height: auto;
+  padding: 10px;
+  text-align: left;
+  justify-content: flex-start;
+  white-space: normal;
   font-size: 14px;
-  padding: 12px 0;
-  border-top: 1px solid var(--hairline);
-  margin-top: 10px;
 }
-.lan-preference p {
-  margin: 3px 0 0;
-}
-.lan-preference button {
-  display: grid;
-  place-items: center;
-  position: relative;
-  min-width: 40px;
-  min-height: 40px;
-}
-.lan-preference button::before {
+.modes button::before {
   content: "";
-  width: 40px;
-  height: 24px;
-  background: var(--sub);
-  border-radius: 16px;
-}
-.lan-preference button[aria-checked="true"]::before {
-  background: var(--accent);
-}
-.lan-preference i {
-  position: absolute;
-  left: 3px;
-  background: white;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
+  flex: none;
   border-radius: 50%;
+  box-sizing: border-box;
+  border: 1px solid currentColor;
 }
-.lan-preference button[aria-checked="true"] i {
-  left: 19px;
-}
+.modes button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent); }
+.modes button[aria-pressed="true"]::before { border-width: 5px; }
+.mode-note, .proxy-note { display: block; font-weight: 400; font-size: 12px; color: var(--sub); line-height: 1.6; }
+.leave { color: var(--danger); margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); width: 100%; justify-content: center; }
 .transport {
   font-size: 12px;
   color: var(--sub);

@@ -172,6 +172,26 @@ def measurement_block(state):
     return ""
 
 
+def analysis_blocked(state):
+    from software_update import device_block
+
+    if control_busy(state):
+        return True
+    inactive = ("UNKNOWN", "OFFLINE", "FINISH", "IDLE", "STOPPED", "CANCELLED", "FAILED")
+    for printer in state.reprints.printers:
+        row = printer.snapshot()
+        # Only lightweight analysis may skip an explicitly disconnected 3D printer.
+        if (row.get("kind") == "3d" and row.get("online") is False
+                and row.get("connection", "offline") == "offline" and row.get("state") in inactive
+                # A disconnected snapshot masks the last reported running/paused state.
+                and getattr(printer, "data", {}).get("gcode_state", "UNKNOWN") in inactive
+                and not any(row.get(k) for k in ("queue", "sending", "transferring"))):
+            continue
+        if device_block([row]):
+            return True
+    return False
+
+
 def training_blocked(state):
     from software_update import device_block
 

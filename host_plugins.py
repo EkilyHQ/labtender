@@ -234,6 +234,7 @@ class Plugins:
         self.scheduler = compute.Scheduler(self)
         self.models = bed_ai.Models(home if self.path else None)
         self.measurement_block = lambda: "等待设备状态" if self.training_blocked() else ""
+        self.analysis_blocked = lambda: self.training_blocked()
         self.training_blocked = self.archive_busy = self.control_busy = lambda: False
         self.analysis = self.matcher = None
         self.center_peers = set()
@@ -288,7 +289,8 @@ class Plugins:
             return "主机正在传输文件"
         if capability in ("bed-train", "filament-analysis"):
             try:
-                if self.training_blocked():
+                blocked = self.analysis_blocked if capability == "filament-analysis" else self.training_blocked
+                if blocked():
                     return "主机正在处理设备任务"
             except (AttributeError, TypeError, ValueError, OSError):
                 # Missing printer telemetry must fail closed for background work,
@@ -301,6 +303,16 @@ class Plugins:
         if stats:
             return stats | {"class": compute_profile.machine_class(),
                             "limits": self.limits.copy(), "profile": self.scheduler.profile.scores}
+
+    def worker_resources(self, capability, stats):
+        # Filament analysis reads an in-memory archive and persists results on
+        # the data volume. Slicing still needs real scratch space in /tmp.
+        if capability != "filament-analysis" or not stats or not self.path:
+            return stats
+        try:
+            return stats | {"free": min(shutil.disk_usage(self.path.parent).free >> 20, 2**30)}
+        except OSError:
+            return None
 
     def idle(self, *, archive=False):
         m = self.resources()
@@ -397,7 +409,8 @@ class Plugins:
             blocked = self.blocked(d.capability)
             result.append(dict(id=k, name=d.name, capability=d.capability,
                                presets=getattr(d, "presets", []), busy=self.busy or bool(blocked),
-                               blocked=blocked, compute=stats, reslice=getattr(d, "reslice", False),
+                               blocked=blocked, compute=self.worker_resources(d.capability, stats),
+                               reslice=getattr(d, "reslice", False),
                                analysisVersion=str(slice_stats.VERSION) if d.capability == "filament-analysis" else None))
         return result
 
@@ -619,7 +632,8 @@ class Plugins:
             if self.blocked(driver.capability):
                 raise HTTPException(409, "主机当前无法接收计算任务")
             # Manually naming the worker cannot bypass its admission policy.
-            row = dict(capability=driver.capability, compute=self.resources(), busy=False, transport="local")
+            row = dict(capability=driver.capability, compute=self.worker_resources(
+                driver.capability, self.resources()), busy=False, transport="local")
             if reason := compute_policy.hard(row, driver.policy):
                 raise HTTPException(409, reason)
             if scheduled:

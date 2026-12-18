@@ -65,12 +65,14 @@ async function open(
   const current = { scope: start };
   const invalid = "workspaceInvalid" in start;
   const requests: Record<string, string>[] = [];
+  let paused = false;
   let overlayOnly = false;
   const network: Record<string, unknown>[] = [];
   await page.route("**/manage/mesh", (r) => {
     if (r.request().method() === "POST") {
       const request = r.request().postDataJSON();
       network.push(request);
+      paused = request.action === "pause";
       overlayOnly =
         request.action === "overlayOnly" || request.action === "enableOverlay";
       enabled = true;
@@ -81,7 +83,8 @@ async function open(
         ready: true,
         enabled,
         lan: true,
-        lanEnabled: enabled && !overlayOnly,
+        paused,
+        lanEnabled: enabled && !overlayOnly && !paused,
         canOverlayOnly: !("readOnly" in current.scope),
         overlayOnly,
         name: "Mac",
@@ -96,7 +99,7 @@ async function open(
                 ? {
                     members: current.scope.members.map((m) => ({
                       ...m,
-                      online: !(overlayOnly && m.node === pc),
+                      online: !paused && !(overlayOnly && m.node === pc),
                       via: m.node === notebook ? pi : undefined,
                       transport: overlayOnly ? "tailscale" : "lan",
                     })),
@@ -157,7 +160,7 @@ async function open(
     await expect(panel.getByRole("alert")).toContainText("成员记录校验失败");
   } else if (enabled) {
     await expect(
-      panel.getByText("局域网直连", { exact: true }).first(),
+      panel.getByText(previous ? "局域网直连" : "工作室连接", { exact: true }).first(),
     ).toBeVisible();
   } else {
     await expect(panel.getByRole("button", { name: "开启发现" })).toBeVisible();
@@ -300,7 +303,7 @@ test("read-only LAN management, revoked identity and no grants from stale UI", a
   await expect(
     panel.getByRole("button", { name: "管理 ThinkPad" }),
   ).toHaveCount(0);
-  await expect(panel.getByRole("button", { name: "关闭共享" })).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "退出工作室" })).toBeDisabled();
   current.scope = { local, group, version, revoked: true, members: [first] };
   await expect(panel.getByText(/本机已被移出/)).toBeVisible({ timeout: 8000 });
   await expect(panel.getByRole("button", { name: "邀请主机" })).toHaveCount(0);
@@ -337,17 +340,29 @@ test("start in Tailscale-only mode on an untrusted LAN", async ({ page }) => {
   );
   await panel.getByRole("button", { name: "仅用 Tailscale 开启" }).click();
   await expect(
-    panel.getByRole("switch", { name: "局域网直连" }),
-  ).toHaveAttribute("aria-checked", "false");
+    panel.getByRole("button", { name: /自动选择/ }),
+  ).toHaveAttribute("aria-pressed", "false");
   await expect(panel).toContainText("已停止局域网的工作室广播和直连");
   expect(network).toEqual([{ action: "enableOverlay" }]);
   await expect(panel.getByRole("button", { name: "加入工作室" })).toBeVisible();
+});
+test("pause preserves membership and exit requires confirmation", async ({page}) => {
+  const {panel, network} = await open(page, fixture);
+  await panel.getByRole("button", {name: /暂停连接/}).click();
+  await expect(panel.getByText("已暂停", {exact:true})).toBeVisible();
+  await expect(panel).toContainText("ThinkPad");
+  if (capture) await panel.screenshot({path:dir+"paused.png"});
+  await panel.getByRole("button", {name: /自动选择/}).click();
+  await expect(panel.getByRole("button", {name: /自动选择/})).toHaveAttribute("aria-pressed","true");
+  await panel.getByRole("button", {name: "退出工作室"}).click();
+  await panel.getByRole("button", {name: "取消"}).click();
+  expect(network).toEqual([{action:"pause"},{action:"lan",enabled:true}]);
 });
 test("an existing member can restrict connections and then opt back into LAN", async ({
   page,
 }) => {
   const { panel, network } = await open(page, fixture);
-  await panel.getByRole("button", { name: /仅用 Tailscale，停用/ }).click();
+  await panel.getByRole("button", { name: /^仅 Tailscale/ }).click();
   await expect(panel).toContainText("看板访问范围保持不变");
   await expect(
     panel.locator(".person").filter({ hasText: "小娜" }),
@@ -357,10 +372,10 @@ test("an existing member can restrict connections and then opt back into LAN", a
   ).toContainText("自动直连 · Tailscale");
   await expect(panel.locator(".person")).not.toContainText(["局域网直连"]);
   if (capture) await panel.screenshot({ path: dir + "campus.png" });
-  await panel.getByRole("switch", { name: "局域网直连" }).click();
+  await panel.getByRole("button", { name: /自动选择/ }).click();
   await expect(
-    panel.getByRole("switch", { name: "局域网直连" }),
-  ).toHaveAttribute("aria-checked", "true");
+    panel.getByRole("button", { name: /自动选择/ }),
+  ).toHaveAttribute("aria-pressed", "true");
   expect(network).toEqual([
     { action: "overlayOnly" },
     { action: "lan", enabled: true },

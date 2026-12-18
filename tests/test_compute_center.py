@@ -149,7 +149,7 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pb.capabilities())
         self.assertTrue(self.pb.catalog()[-1]["localOnly"])
         await self.enable()
-        self.pa.training_blocked = lambda: True  # collector printing, separate from control traffic
+        self.pa.analysis_blocked = lambda: True  # collector printing, separate from control traffic
         with patch.object(slice_stats, "analyze", wraps=slice_stats.analyze) as parse:
             await self.service.tick()
             self.assertEqual(self.service.pending, 1)
@@ -266,7 +266,7 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
     async def test_waiting_origin_takes_new_result_without_open_worker(self):
         record(self.db, 1, 20)
         record(self.b.db, 2, 24)
-        self.pa.training_blocked = lambda: True
+        self.pa.analysis_blocked = lambda: True
         await self.service.tick()
         task = self.service.task
         await self.pb.analysis.tick()
@@ -286,7 +286,7 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
 
     async def test_waiting_is_lazy_and_retains_tier_across_restart(self):
         record(self.db, 10, 50)
-        self.pa.training_blocked = lambda: True
+        self.pa.analysis_blocked = lambda: True
         with patch.object(self.service.ledger, "load", wraps=self.service.ledger.load) as read:
             await self.service.tick()
             t = self.service.task
@@ -301,7 +301,7 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
             self.db.db.execute("UPDATE analysis_queue SET queued=queued-901")
             self.db.db.commit()
             service = analysis.Coordinator(self.pa, self.db)
-            self.pa.training_blocked = lambda: False
+            self.pa.analysis_blocked = lambda: False
             await service.tick()
             self.assertGreaterEqual(service.task.age(), 900)
             await asyncio.wait_for(service.task.runner, 3)
@@ -344,6 +344,33 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_analysis_reserves_data_disk_instead_of_tmpfs(self):
+        await self.enable()
+        with patch.object(self.pb, "resources", return_value=METRICS | {"free": 72}), \
+                patch("host_plugins.shutil.disk_usage") as disk:
+            disk.return_value.free = 4800 << 20
+            self.assertEqual(self.pb.capabilities()[0]["compute"]["free"], 4800)
+            self.assertEqual(self.pb.worker_resources("slice", self.pb.resources())["free"], 72)
+            disk.return_value.free = 599 << 20
+            self.assertEqual(self.pb.capabilities()[0]["compute"]["free"], 599)
+            disk.side_effect = OSError()
+            self.assertIsNone(self.pb.capabilities()[0]["compute"])
+
+    async def test_analysis_skips_only_inactive_offline_3d(self):
+        row = dict(kind="3d", state="UNKNOWN", online=False)
+        self.b.printer.snapshot = lambda: row.copy()
+        self.assertTrue(self.pb.blocked("bed-train"))
+        self.assertFalse(self.pb.blocked("filament-analysis"))
+        for change in (dict(state="RUNNING"), dict(state="PAUSE"), dict(online=True),
+                       dict(kind="photo"), dict(state=None), dict(transferring=True), dict(connection="stale")):
+            self.b.printer.snapshot = lambda: row | change
+            self.assertTrue(self.pb.blocked("filament-analysis"), change)
+        self.b.printer.snapshot = lambda: row.copy()
+        with patch.object(self.b.printer, "data", {"gcode_state": "RUNNING"}, create=True):
+            self.assertTrue(self.pb.blocked("filament-analysis"))
+        with patch.object(self.pb, "control_busy", return_value=True):
+            self.assertTrue(self.pb.blocked("filament-analysis"))
+
     async def test_remote_measurement(self):
         target = {"node": self.b.local["nodeId"]}
         url = "/manage/compute/measure"
@@ -384,7 +411,8 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
         await self.enable()
         receipt = plate().options()
         ident = compute.WORK + "/" + "a"*32
-        with self.assertRaises(HTTPException) as err:
+        with patch("host_plugins.shutil.disk_usage") as disk, self.assertRaises(HTTPException) as err:
+            disk.return_value.free = 9999 << 20
             await self.left.file_request(paired.B.id, ident, 8192, body=archive(), query=urlencode(receipt))
         self.assertEqual(err.exception.status_code, 409)
         self.assertFalse(self.pb.items)
@@ -457,7 +485,7 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
         await self.enable()
         record(self.db, 10, 50)
         self.pa.limits = dict(rules.LIMITS, offload=False)
-        self.pa.training_blocked = lambda: True
+        self.pa.analysis_blocked = lambda: True
         with patch.object(self.service.ledger, "load", wraps=self.service.ledger.load) as read:
             await self.service.tick()
             item = self.service.task

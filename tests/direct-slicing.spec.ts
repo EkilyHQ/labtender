@@ -158,6 +158,7 @@ test("topology works without Tailscale and plugin settings stay on the local nod
     ready: true,
     lan: true,
     lanEnabled: true,
+    paused: false,
     tailscale: false,
     mismatch: false,
     peers: [
@@ -180,6 +181,7 @@ test("topology works without Tailscale and plugin settings stay on the local nod
   await page.route("**/manage/mesh", (r) => {
     if (r.request().method() === "POST") {
       changes.push(r.request().postDataJSON());
+      sharing.paused = true;
       sharing.lanEnabled = false;
     }
     return r.fulfill({ json: sharing });
@@ -214,13 +216,13 @@ test("topology works without Tailscale and plugin settings stay on the local nod
   const local = page.getByRole("region", { name: "主机插件" });
   await local.getByRole("button", { name: "启用插件" }).click();
   await expect(local).toContainText("可供工作室使用");
-  await page.getByRole("switch", { name: "局域网直连" }).click();
+  await page.getByRole("button", { name: /暂停连接/ }).click();
   await expect(
-    page.getByRole("switch", { name: "局域网直连" }),
-  ).toHaveAttribute("aria-checked", "false");
+    page.getByRole("button", { name: /暂停连接/ }),
+  ).toHaveAttribute("aria-pressed", "true");
   expect(changes).toEqual([
     { id: provider.id, action: "enable" },
-    { action: "lan", enabled: false },
+    { action: "pause" },
   ]);
 });
 test("a dropped response resumes by id, verifies the result and stages it on the local printer only", async ({

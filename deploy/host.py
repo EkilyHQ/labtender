@@ -100,42 +100,118 @@ def atomic(path, content):
     os.replace(out.name, path)
 
 
+def compatible_wheels(python, names, env):
+    # Ask the destination interpreter's pip about ABI/platform support, not the build host.
+    script = """
+import json, sys
+from pip._vendor.packaging.tags import sys_tags
+from pip._vendor.packaging.utils import parse_wheel_filename
+tags = set(sys_tags())
+result = []
+for name in json.load(sys.stdin):
+    try:
+        if tags.intersection(parse_wheel_filename(name)[3]):
+            result.append(name)
+    except ValueError:
+        pass
+print(json.dumps(result))
+"""
+    return set(json.loads(subprocess.check_output(
+        [python, "-I", "-c", script], input=json.dumps(names), text=True, env=env, timeout=90)))
+
+
+def collect_wheels(python, folders, pending, staging, env):
+    candidates = {}
+    for folder in folders:
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for wheel in folder.glob("*.whl"):
+            fields = wheel.name.split("-")
+            if len(fields) not in (5, 6) or wheel.is_symlink() or not wheel.is_file():
+                continue
+            key = (fields[0].lower(), fields[1])
+            if key in pending:
+                candidates.setdefault(wheel.name, []).append((wheel, key))
+    if not candidates:
+        return
+    for name in sorted(compatible_wheels(python, list(candidates), env)):
+        for wheel, key in candidates[name]:
+            if key not in pending:
+                break
+            try:
+                data = wheel.read_bytes()
+            except OSError:
+                continue
+            if "--hash=sha256:" + hashlib.sha256(data).hexdigest() in pending[key].split()[1:]:
+                atomic(staging / name, data)
+                del pending[key]
+                break
+
+
 def install_dependencies(python, target, wheelhouse):
-    # Both manual upgrades and scheduled workers use this host's saved preference.
-    # Never inherit extra indexes, credentials or pip.conf from the service user.
     env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")}
     env["PIP_CONFIG_FILE"] = os.devnull
     base = [python, "-I", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir"]
     lock = target / "deploy/linux.lock"
-    requirements = ["--require-hashes", "--only-binary=:all:", "-r", lock,
-                    "-r", target / "requirements.txt"]
-    def install(directory):
-        subprocess.run(base + ["install", "--no-index", "--find-links", directory,
-                               *requirements], env=env, check=True)
+    pending = {}
+    for line in lock.read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = re.fullmatch(r"([\w.]+)==([^ ]+)(?: --hash=sha256:[a-f0-9]{64})+", line)
+        if not match:
+            raise ValueError("Invalid Linux wheel lock")
+        pending[(match[1].lower(), match[2])] = line
+    root = HOME / ".cache/labtender"
+    cache = root / "wheels"
+    folders = [cache, *sorted(root.glob("deploy-*/verified"), reverse=True),
+               *sorted(root.glob("deploy-*/wheels"), reverse=True)]
     if wheelhouse:
-        install(wheelhouse.resolve(strict=True))
-        return
+        folders.insert(0, wheelhouse.resolve(strict=True))
     try:
         source = json.loads((DATA / "software-update.json").read_bytes()).get("source")
     except (OSError, ValueError, AttributeError):
         source = "github"
-    official = "https://pypi.org/simple"
-    indexes = [official]
+    indexes = ["https://pypi.org/simple"]
     if source in ("auto", "ghfast", "ghproxy"):
         indexes.insert(0, "https://pypi.tuna.tsinghua.edu.cn/simple")
-    for index in indexes:
-        with tempfile.TemporaryDirectory(dir=target) as folder:
-            try:
-                subprocess.run(base + ["download", "--dest", folder, "--index-url", index,
-                                       "--retries", "1", "--timeout", "12", *requirements],
-                               env=env, check=True, timeout=600)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                if index == official:
-                    raise
-                print("Dependency mirror unavailable or invalid, retrying PyPI")
-                continue
-            install(folder)
-            return
+    flags = ["--require-hashes", "--only-binary=:all:"]
+    with tempfile.TemporaryDirectory(dir=target) as work:
+        staging = Path(work)
+        count = len(pending)
+        collect_wheels(python, folders, pending, staging, env)
+        print(f"Verified local wheels: {count-len(pending)}/{count}", flush=True)
+        if pending and wheelhouse:
+            raise ValueError("Missing verified offline wheels: " + ", ".join(k[0] for k in pending))
+        for index in indexes:
+            if not pending:
+                break
+            with tempfile.TemporaryDirectory(dir=target) as folder:
+                required = staging / "missing.txt"
+                required.write_text("\n".join(pending.values()) + "\n")
+                try:
+                    subprocess.run(base + ["download", "--dest", folder, "--index-url", index,
+                                           "--retries", "1", "--timeout", "12", "--no-deps",
+                                           *flags, "-r", required], env=env, check=True, timeout=600)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if index == indexes[-1]:
+                        raise
+                    print("Dependency mirror unavailable or invalid, retrying PyPI")
+                collect_wheels(python, [Path(folder)], pending, staging, env)
+        if pending:
+            raise ValueError("Missing verified wheels: " + ", ".join(k[0] for k in pending))
+        subprocess.run(base + ["install", "--no-index", "--find-links", staging,
+                               *flags, "-r", lock, "-r", target / "requirements.txt"], env=env, check=True)
+        try:
+            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if cache.is_symlink():
+                raise OSError("Unsafe wheel cache")
+            for wheel in staging.glob("*.whl"):
+                dest = cache / wheel.name
+                data = wheel.read_bytes()
+                if dest.is_symlink() or not dest.is_file() or dest.read_bytes() != data:
+                    atomic(dest, data)
+        except OSError as exc:
+            print("Wheel cache update skipped:", exc, file=sys.stderr)
 
 
 def prepare(release, wheelhouse):

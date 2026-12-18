@@ -259,6 +259,37 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         self.left.change(choice(self.left.status()["peers"][0], "remove"))
         self.assertFalse(await self.right.pull(next(iter(self.right.links))))
 
+    async def test_pause_keeps_identity_but_blocks_native_tail_and_lan(self):
+        self.enable(tail=True)
+        self.a.connect(self.b)
+        self.b.connect(self.a)
+        for room, peer in [(self.left, B), (self.right, A)]:
+            await room.probe(peer)
+            room.change(choice(room.status()["peers"][0]))
+        room = self.left
+        self.assertTrue(await room.pull(B.id))
+        identity = room.status()["key"]
+        self.assertTrue(room.change(dict(action="pause"))["paused"])
+        self.a.connect(self.b)
+        recovered = mesh.Mesh(room.path, room.identity, room.persist)
+        recovered.update(A, {B.id: B})
+        self.assertTrue(recovered.paused)
+        self.assertFalse(recovered.visible)
+        self.assertIn(B.id, recovered.links)
+        self.assertFalse(room.trusted(B.id))
+        self.assertFalse(room.tls_enabled)
+        self.assertFalse(room.visible)
+        self.assertFalse(await self.right.pull(A.id))
+        self.assertIn(B.id, room.links)
+        room.change(dict(action="overlayOnly"))
+        self.assertTrue(room.overlay_only)
+        self.assertFalse(room.lan_enabled)
+        room.change(dict(action="pause"))
+        room.change(dict(action="lan", enabled=True))
+        self.assertEqual(room.status()["key"], identity)
+        self.assertTrue(room.lan_enabled)
+        self.assertTrue(await room.pull(B.id))
+
     async def test_paired_tail_prefers_direct_then_falls_back(self):
         self.enable(tail=True)
         self.a.connect(self.b)

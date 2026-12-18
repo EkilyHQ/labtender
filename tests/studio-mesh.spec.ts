@@ -38,7 +38,8 @@ test("a Mac sees two hosts through its paired Pi, including a host with no print
   await map.locator(".tail-status").click();
   if (process.env.PHASE) await panel.screenshot({path:"artifacts/local-qa/surge/"+process.env.PHASE+".png"});
   await expect(panel).toContainText("已检测到 Surge 代理");
-  await expect(panel).toContainText("已配对主机通过 Tailscale 回连");
+  await expect(panel.locator(".proxy-note")).toHaveText("已检测到 Surge");
+  await expect(panel).not.toContainText("开启对等节点访问");
   await expect(panel.locator(".indirect")).toHaveCount(2);
   await expect(panel.locator(".indirect").filter({hasText:"ThinkPad"})).toContainText("经 树莓派 3");
   await expect(panel.locator(".indirect button")).toHaveCount(0);

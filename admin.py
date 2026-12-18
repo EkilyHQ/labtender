@@ -616,6 +616,7 @@ def management(
     reprint.register(admin, printers, history, lock, demo, photos)
     if not demo and room is not None and history is not None and home is not None:
         room.plugins.measurement_block = lambda: bed_ai.measurement_block(admin.state)
+        room.plugins.analysis_blocked = lambda: bed_ai.analysis_blocked(admin.state)
         room.plugins.training_blocked = lambda: bed_ai.training_blocked(admin.state)
         room.plugins.control_busy = lambda: bed_ai.control_busy(admin.state)
         room.plugins.archive_busy = lambda: bed_ai.control_busy(admin.state, include_staged=False)
