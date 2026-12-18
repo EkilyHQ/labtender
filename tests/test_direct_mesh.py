@@ -357,6 +357,114 @@ class Routes(unittest.IsolatedAsyncioTestCase):
             finally:
                 await target.close()
 
+    async def test_campus_mode_keeps_only_overlay_tls_and_no_udp_discovery(self):
+        from test_membership import create, enroll
+        import studio_members
+
+        self.enable()
+        a, b = self.left, self.right
+        a.surge_until = time.monotonic() + 60
+        campus = b.direct
+        campus.nics = [(ipaddress.ip_network("192.0.2.0/24"), "192.0.2.7")]
+        campus.overlay = "127.0.0.1"
+        b.update(replace(B, ip=campus.overlay), {})
+        create(a)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        network = ipaddress.ip_network("127.0.0.0/8")
+        with (patch("lan_mesh.PORT", port), patch("mesh.NET", network),
+              patch.object(studio_members, "OVERLAY", network)):
+            enroll(a, b)
+            b.change({"action": "overlayOnly"})
+            self.assertFalse(b.lan_enabled)
+            self.assertTrue(b.tls_enabled)
+            self.assertFalse(campus.alive)
+            await campus.open()
+            try:
+                self.assertEqual(len(campus.listeners), 1)
+                self.assertEqual(campus.listeners[0].sockets[0].getsockname(), ("127.0.0.1", port))
+                self.assertEqual(campus.sockets, [])
+                campus.receive(a.direct.beacon(), "127.0.0.1")
+                self.assertFalse(campus.probing)
+                async with httpx.AsyncClient(transport=self.client(self.b)) as client:
+                    response = await client.get(f"https://192.0.2.7:{port}/mesh/v1/hello")
+                    self.assertEqual(response.status_code, 403)
+                pk, = a.links
+                await a.probe_overlay(pk)
+                self.assertTrue(await a.pull(pk))
+                self.assertEqual(a.topology()["peers"][0]["transport"], "tailscale")
+                clone = mesh.Mesh(b.path, b.identity, b.persist)
+                clone.direct = Loopback(clone, {}, self.b.inbound)
+                clone.direct.nics = campus.nics
+                clone.update(None, {})
+                self.assertTrue(clone.overlay_only)
+                self.assertFalse(clone.lan_enabled)
+                self.assertFalse(clone.visible)
+                b.change({"action": "lan", "enabled": True})
+                self.assertFalse(campus.alive)
+                self.assertFalse(campus.listeners)
+                self.assertTrue(b.lan_enabled)
+                self.assertFalse(b.overlay_only)
+            finally:
+                await campus.close()
+
+    async def test_private_enrollment_never_opens_the_lan(self):
+        self.enable(tail=True)
+        a = self.left
+        a.change({"action": "disable"})
+        a.change({"action": "enableOverlay"})
+        self.assertFalse(a.lan_enabled)
+        self.assertTrue(a.overlay_only)
+        self.assertFalse(a.direct.alive)
+        self.assertTrue(a.status()["workspace"]["code"])
+        with patch("mesh.httpx.AsyncHTTPTransport") as outbound:
+            await a.probe_direct(self.route(self.right))
+            outbound.assert_not_called()
+        a.change({"action": "disable"})
+        a.update(None, {})
+        with self.assertRaises(HTTPException):
+            a.change({"action": "enableOverlay"})
+        self.assertFalse(a.key)
+
+    async def test_workspace_join_over_loopback_tls_then_remove(self):
+        from test_membership import create, edit, remove
+
+        self.enable()
+        a, b = self.left, self.right
+        create(b)
+        a.status()
+        b.status()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with patch("lan_mesh.PORT", port):
+            await b.direct.open()
+            try:
+                # Simulate discovery at the other end, then deliver and
+                # consume the invitation over an actual pinned TLS socket.
+                with patch("mesh.httpx.AsyncHTTPTransport", return_value=self.client(self.a)):
+                    await b.probe_direct(self.route(a))
+                card, = b.status()["workspace"]["candidates"]
+                self.assertFalse(a.links or b.links)
+                edit(b, "invite", code=card["code"], fingerprint=card["fingerprint"])
+                await a.probe_direct(self.route(b))
+                offer, = a.status()["workspace"]["invitations"]
+                self.assertFalse(a.links)
+                edit(a, "join", id=offer["id"], group=offer["group"], version=offer["version"])
+                with patch("mesh.httpx.AsyncHTTPTransport", return_value=self.client(self.a)):
+                    await b.probe_direct(self.route(a))
+                pk, = a.links
+                self.assertTrue(await a.pull(pk))
+                self.assertEqual(a.topology()["peers"][0]["transport"], "lan")
+                self.assertTrue(a.topology()["peers"][0]["automatic"])
+                remove(b, a)
+                self.assertFalse(await a.pull(pk))
+                self.assertTrue(a.workspace.status()["revoked"])
+                self.assertFalse(a.links or b.links)
+            finally:
+                await b.direct.close()
+
     async def test_beacon_needs_live_pairing_window_or_existing_link(self):
         self.enable()
         target = self.left.direct

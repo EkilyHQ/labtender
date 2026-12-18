@@ -30,6 +30,7 @@ import host_plugins
 import lan_mesh
 import view_cache
 import studio_mesh as studio
+import studio_members
 from shared_devices import START_LOCK
 import peer_details
 from new_jobs import read_upload
@@ -42,6 +43,7 @@ NET = ipaddress.IPv4Network("100.64.0.0/10")
 PORT = 8080
 PREFIX = "/mesh/v1"
 OVERVIEW = "/api/v1/overview"
+INTRODUCE = "/membership/proof"
 REPORT = "/api/v1/studio-report/source"
 TEMPLATES = "/manage/shared-templates"
 TUNNEL = "labtender.mesh"
@@ -371,6 +373,7 @@ class Mesh:
         self.prices = self.weights = None
         self.branding = None
         self.studio = studio.Directory(self)
+        self.workspace = studio_members.Membership(self)
         self.surge_until = 0
         self.surge_ip = None
         self.reverse_hints = {}
@@ -393,12 +396,17 @@ class Mesh:
         link = self.links.get(pk)
         if not link:
             return None
+        hint = self.reverse_hints.get(pk)
+        if hint and hint[0] is link and hint[1] > time.monotonic():
+            if self.tailscale_proxy or (self.tail and any(m.ip == hint[2] for m in self.tail_peers.values())):
+                return hint[2]
         if self.tailscale_proxy:
             return link.get("overlay")
-        hint = self.reverse_hints.get(pk)
-        if (self.tail and hint and hint[0] is link and hint[1] > time.monotonic()
-                and any(m.ip == hint[2] for m in self.tail_peers.values())):
-            return hint[2]
+        # A certified Surge member can be reached before its first reverse
+        # poll, including after a restart with the original sponsor offline.
+        if (self.tail and link.get("group") and link.get("overlay")
+                and any(m.ip == link["overlay"] for m in self.tail_peers.values())):
+            return link["overlay"]
         return None
 
     @property
@@ -407,7 +415,7 @@ class Mesh:
 
     @property
     def available(self):
-        return bool(self.key and self.here and time.monotonic() - self.last < MAX_AGE
+        return bool(self.key and self.here and not self.workspace.invalid and time.monotonic() - self.last < MAX_AGE
                     and self.state["host"] == identify(self.here, self.identity["nodeId"]))
 
     def update(self, here, visible, backend=None):
@@ -433,7 +441,7 @@ class Mesh:
         # existing pairing and a fresh challenge before any application data.
         link = self.links.get(pk)
         ip = self.overlay_target(pk)
-        if (not ip or not self.lan_enabled or not self.direct.alive
+        if (not ip or not self.tls_enabled or not self.direct.alive
                 or pk in self.visible or self.backoff.get(ip, 0) > time.monotonic()):
             return
         try:
@@ -476,9 +484,10 @@ class Mesh:
             visible[alias.id] = alias
         now = time.monotonic()
         for pk, (machine, until) in list(self.routes.items()):
-            if (until <= now or not self.lan_enabled or not self.direct.alive
+            if (until <= now or not self.tls_enabled or not self.direct.alive
                     or (self.overlay_target(pk) != machine.ip
-                        if machine.direct.source is None else self.direct.local(machine.ip) != machine.direct.source)):
+                        if machine.direct.source is None else
+                        not self.lan_enabled or self.direct.local(machine.ip) != machine.direct.source)):
                 del self.routes[pk]
             elif pk not in visible or visible[pk].owner == machine.owner:
                 visible[pk] = machine
@@ -511,8 +520,20 @@ class Mesh:
             self.wake.set()
 
     @property
+    def overlay_only(self):
+        return bool(self.direct and self.key and self.state.get("overlayOnly"))
+
+    @property
     def lan_enabled(self):
-        return bool(self.direct and self.key and self.state.get("lan"))
+        return bool(self.direct and self.key and self.state.get("lan") and not self.overlay_only)
+
+    @property
+    def tls_enabled(self):
+        return self.lan_enabled or self.overlay_only
+
+    @property
+    def can_overlay_only(self):
+        return bool(self.direct and (self.tail or self.tailscale_proxy))
 
     def clear_direct(self):
         self.routes.clear()
@@ -524,7 +545,8 @@ class Mesh:
         sender = req.headers.get("x-lab-node", "")
         key = req.headers.get("x-lab-key", "")
         nonce = req.headers.get("x-lab-nonce", "")
-        if (not self.lan_enabled or not self.available or not service.alive
+        if (not self.tls_enabled or not self.available or not service.alive
+                or (self.overlay_only and not service.overlay_client(req.scope))
                 or req.scope.get(lan_mesh.TLS_MARKER) != service.pin or not service.pin
                 or not NODE.fullmatch(nonce) or not NODE.fullmatch(sender) or not KEY.fullmatch(key)
                 or "origin" in req.headers or req.headers.get("host") != "%s:%d" % ((self.surge_ip, lan_mesh.PORT) if service.forwarded(req.scope) else tuple(req.scope["server"]))):
@@ -532,34 +554,44 @@ class Mesh:
         name = self.identity.get("name") or self.here.name
         accepts = any(v["node"] == sender and v["key"] == key for v in self.links.values())
         if service.overlay_client(req.scope) and not accepts:
-            return Response(status_code=403)
+            return self.denied(req)
         try:
             tag = proof(self.key, key, self.state["host"], [sender, key],
                         "DIRECT", name, str(accepts), "", nonce, service.pin)
         except ValueError:
             return Response(status_code=403)
-        return JSONResponse(dict(host=self.state["host"], name=name, accepts=accepts, tag=tag),
+        return JSONResponse(dict(host=self.state["host"], name=name, accepts=accepts, tag=tag,
+                                 **self.workspace.hello(req.headers)),
                             headers={"Cache-Control": "no-store"})
 
     async def probe_direct(self, route):
         """Never use a route from a beacon until the peer proves the TLS pin."""
         async with self.pending:
-            if not self.available or not self.lan_enabled or not self.direct.alive:
+            if (not self.available or not self.tls_enabled or not self.direct.alive
+                    or (self.overlay_only and route.source is not None)):
                 return
             if self.backoff.get(route.ip, 0) > time.monotonic():
                 return
             key, node, nonce = self.key, self.identity["nodeId"], secrets.token_hex(16)
             try:
-                headers = {"x-lab-key": public(key), "x-lab-node": node, "x-lab-nonce": nonce}
+                headers = {"x-lab-key": public(key), "x-lab-node": node, "x-lab-nonce": nonce,
+                           "x-lab-members": "2" if self.workspace.log else "1"}
                 transport = httpx.AsyncHTTPTransport(local_address=route.source, verify=route.context,
                                                      trust_env=False, retries=0)
                 async with asyncio.timeout(15 if route.source is None else 3), httpx.AsyncClient(transport=transport, trust_env=False, timeout=15) as client:
                     async with client.stream("GET", route.url("/hello"), headers=headers) as res:
+                        if res.status_code == 403:
+                            await self.workspace.receive_notice(route.key, res)
+                            if route.source is None and any(
+                                    link.get("group") and link["key"] == route.key and
+                                    self.overlay_target(pk) == route.ip for pk, link in self.links.items()):
+                                await self.introduce(client, route.url(INTRODUCE), route.key)
+                            return
                         if res.status_code != 200 or res.headers.get("content-encoding"):
                             return
                         buf = bytearray()
                         async for chunk in res.aiter_bytes():
-                            if len(buf) + len(chunk) > 1024:
+                            if len(buf) + len(chunk) > studio_members.MAX_PACKET:
                                 return
                             buf.extend(chunk)
                 data = json.loads(buf)
@@ -569,7 +601,8 @@ class Mesh:
                         or not isinstance(name, str) or not name.isprintable() or not 1 <= len(name) <= 64
                         or not isinstance(accepts, bool) or not KEY.fullmatch(data["tag"])
                         or (owner == "local" and pk != "lan_" + other)
-                        or key is not self.key or not self.lan_enabled or not self.direct.alive
+                        or key is not self.key or not self.tls_enabled or not self.direct.alive
+                        or (self.overlay_only and route.source is not None)
                         or not self.available or pk == self.here.id or other != route.node):
                     return
                 expected = proof(key, route.key, data["host"], [node, public(key)],
@@ -593,6 +626,7 @@ class Mesh:
                 self.routes[pk] = (machine, time.monotonic() + (60 if machine.overlay else lan_mesh.TTL))
                 self.refresh_routes()
                 if self.visible.get(pk) == machine:
+                    self.workspace.observe(data, pk, owner, other, route.key)
                     self.found[pk] = dict(machine=machine, key=route.key, node=other,
                                           accepts=accepts, at=time.monotonic())
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, RecursionError):
@@ -643,7 +677,7 @@ class Mesh:
             peer = self.visible.get(pk)
             if self.direct and self.direct.overlay_client(req.scope):
                 link = self.links.get(pk)
-                if (link and self.lan_enabled and self.direct.alive and port == lan_mesh.PORT
+                if (link and self.tls_enabled and self.direct.alive and port == lan_mesh.PORT
                         and self.direct.pin == req.scope[lan_mesh.TLS_MARKER] and address == self.here.id
                         and req.headers.get("x-lab-key") == link["key"]):
                     # An outbound-only laptop has no dialable reverse route.
@@ -671,6 +705,7 @@ class Mesh:
         if not peer:
             return Response(status_code=403)
         return JSONResponse(dict(protocol=1, local=self.here.owner == "local", node=self.identity["nodeId"], key=public(self.key),
+                                 **self.workspace.hello(req.headers),
                                  accepts=self.trusted(peer.id) and
                                  self.links[peer.id]["key"] == req.headers.get("x-lab-key")),
                             headers={"Cache-Control": "no-store"})
@@ -702,12 +737,12 @@ class Mesh:
             try:
                 async with asyncio.timeout(3), self.client(peer, 2) as client:
                     url = self.url(peer, "/hello")
-                    async with client.stream("GET", url, headers=self.headers(peer)) as res:
+                    async with client.stream("GET", url, headers=self.headers(peer) | {"x-lab-members": "2" if self.workspace.log else "1"}) as res:
                         if res.status_code != 200 or res.headers.get("content-encoding"):
                             return
                         buf = bytearray()
                         async for chunk in res.aiter_bytes():
-                            if len(buf) + len(chunk) > 1024:
+                            if len(buf) + len(chunk) > studio_members.MAX_PACKET:
                                 return
                             buf.extend(chunk)
                 data = json.loads(buf)
@@ -730,6 +765,7 @@ class Mesh:
                 link = self.links.get(peer.id)
                 if link and (data["key"] != link["key"] or data["node"] != link["node"]):
                     self.forget(peer.id)
+                self.workspace.observe(data, peer.id, peer.owner, data["node"], data["key"])
                 self.found[peer.id] = dict(machine=peer, key=data["key"], node=data["node"],
                                            accepts=data["accepts"] is True, at=time.monotonic())
             except (httpx.HTTPError, TimeoutError, TypeError, ValueError, KeyError, OSError, RecursionError):
@@ -758,18 +794,21 @@ class Mesh:
             ))
             rows.append(dict(id=pk, name=peer.name if peer else known["name"],
                              node=info["node"], key=info["key"],
+                             member=bool(known and known.get("group")),
                              approved=bool(known), requesting=bool(hit and hit["accepts"]),
                              transport=("lan" if visible.direct and visible.direct.source else "tailscale") if visible else None,
                              changed=changed, online=bool(not changed and (hit or self.connected(pk))),
                              connected=not changed and self.connected(pk)))
         return dict(enabled=bool(self.key), ready=bool(self.here and time.monotonic()-self.last < MAX_AGE),
-                    mismatch=bool(self.key and self.here and not self.available),
+                    workspaceInvalid=self.workspace.invalid,
+                    mismatch=bool(self.workspace.invalid or self.key and self.here and not self.available),
                     lan=bool(self.direct and self.direct.nics), lanEnabled=self.lan_enabled,
+                    overlayOnly=self.overlay_only, canOverlayOnly=self.can_overlay_only,
                     lanError=bool(self.direct and self.direct.failure), tailscale=bool(self.tail),
                     tailscaleProxy=self.tailscale_proxy,
                     backend=self.backend, key=public(self.key) if self.key else "",
-                    name=(self.identity.get("name") if self.lan_enabled else None) or (self.here.name if self.here else ""),
-                    peers=rows)
+                    name=(self.identity.get("name") if self.tls_enabled else None) or (self.here.name if self.here else ""),
+                    peers=rows, **({"workspace": self.workspace.status()} if search and self.available else {}))
 
     def topology(self):
         """Project paired hosts and their authenticated paths. Viewing the map never starts discovery."""
@@ -799,12 +838,15 @@ class Mesh:
                         seen.add(value)
             peers.append(summary)
 
+        relayed = self.members()
         for peer in state["peers"]:
-            if not peer["approved"]:
+            if not peer["approved"] or peer["node"] in relayed:
                 continue
             summary = {k: peer[k] for k in (
                 "node", "name", "connected", "changed", "online", "requesting", "transport"
             )}
+            if peer["member"] and summary["connected"]:
+                summary["automatic"] = True
             if not peer["changed"] and not state["mismatch"]:
                 if q := self.quality.get(peer["id"]):
                     summary["syncAge"] = max(0, int(time.time()-q["stamp"]))
@@ -826,7 +868,7 @@ class Mesh:
                 if rows is not None:
                     summary["syncAge"] = int(time.time()-stamp)
             add(summary, rows)
-        for member in self.members().values():
+        for member in relayed.values():
             path = member.route.nodes
             summary = dict(node=member.node, name=member.name, transport=member.transport,
                            via=path[-2], path=list(path), slicer=member.slicer,
@@ -844,17 +886,27 @@ class Mesh:
                     tailscaleProxy=state["tailscaleProxy"], mismatch=state["mismatch"], peers=peers)
 
     def change(self, data):
+        if self.workspace.invalid:
+            raise HTTPException(409, "工作室成员记录校验失败，请恢复本机备份后重启")
         if not isinstance(data, dict):
             raise HTTPException(400)
-        if data == {"action": "enable"}:
+        overlay = data in ({"action": "enableOverlay"}, {"action": "overlayOnly"})
+        if overlay and not self.can_overlay_only:
+            raise HTTPException(409, "请先连接 Tailscale 或 Surge")
+        if data in ({"action": "enable"}, {"action": "enableOverlay"}):
             if self.key or not self.here or time.monotonic()-self.last >= MAX_AGE:
                 raise HTTPException(409, "请连接局域网或 Tailscale 后刷新")
             key = X25519PrivateKey.generate()
-            new = dict(secret=key.private_bytes_raw().hex(), links={}, lan=True,
+            new = dict(secret=key.private_bytes_raw().hex(), links={}, lan=not overlay,
                        host=identify(self.here, self.identity["nodeId"]))
+            if overlay:
+                new["overlayOnly"] = True
+        elif data == {"action": "overlayOnly"} and self.available:
+            key, new = self.key, self.state | {"lan": False, "overlayOnly": True}
         elif (data.get("action") == "lan" and set(data) == {"action", "enabled"}
               and type(data["enabled"]) is bool and self.key and self.direct):
             key, new = self.key, self.state | {"lan": data["enabled"]}
+            new.pop("overlayOnly", None)
         elif data.get("action") == "overlay" and self.tailscale_proxy and self.available:
             pk = data.get("id")
             link = self.links.get(pk) if isinstance(pk, str) else None
@@ -872,6 +924,8 @@ class Mesh:
         elif (set(data) == {"action", "id", "key", "node"} and self.key
               and isinstance(data["id"], str) and data["action"] in ("pair", "remove")):
             pk, key = data["id"], self.key
+            if self.workspace.log and (data["action"] == "pair" or self.links.get(pk, {}).get("group")):
+                raise HTTPException(409, "请通过工作室成员列表邀请或移出主机")
             links = self.links.copy()
             info = links.get(pk) if data["action"] == "remove" else self.found.get(pk)
             if not info or info["key"] != data["key"] or info["node"] != data["node"]:
@@ -898,14 +952,24 @@ class Mesh:
             self.persist(self.path, new)
         except OSError:
             raise HTTPException(503, "未能保存节点设置") from None
+        previous_policy = self.overlay_only
         self.key, self.state = key, new
         if self.plugins:
             self.plugins.prune()
             self.plugins.center_peers.intersection_update(self.links)
             self.plugins.scheduler.notify()
-        if not self.lan_enabled:
+        if previous_policy != self.overlay_only:
+            # Drop broadcasts, outstanding local paths and listener pins
+            # before reporting success. Reopen only on allowed interfaces.
+            self.direct.stop()
+            self.shortcuts.clear()
+            self.clear_direct()
+        elif not self.tls_enabled:
             self.clear_direct()
         if not key:
+            self.workspace = studio_members.Membership(self)
+            self.shortcuts.clear()
+            self.contacts.clear()
             self.studio.learned.clear()
             self.studio.revoked.clear()
             self.capabilities.clear()
@@ -927,7 +991,7 @@ class Mesh:
         stamp = f"{int(time.time())}.{secrets.token_hex(16)}"
         digest = hashlib.sha256(body).hexdigest()
         tag = proof(self.key, link["key"], self.state["host"], identify(peer, link["node"]),
-                    method, path, query, filename, stamp, digest)
+                    method + link.get("group", ""), path, query, filename, stamp, digest)
         headers = self.headers(peer) | {"x-lab-stamp": stamp, "x-lab-tag": tag, "x-lab-digest": digest}
         if filename:
             headers["x-labtender-filename"] = filename
@@ -959,7 +1023,7 @@ class Mesh:
                 or not KEY.fullmatch(digest) or not KEY.fullmatch(tag)):
             return False
         expected = proof(self.key, link["key"], identify(peer, link["node"]), self.state["host"],
-                         req.method, path, req.scope["query_string"].decode("latin1"),
+                         req.method + link.get("group", ""), path, req.scope["query_string"].decode("latin1"),
                          req.headers.get("x-labtender-filename", ""), stamp, digest)
         if not hmac.compare_digest(tag, expected):
             return False
@@ -970,9 +1034,67 @@ class Mesh:
         self.seen[tag] = now + 181
         return True
 
+    async def introduce(self, client, url, key):
+        # This message carries only a recipient-encrypted signed ledger.
+        # The response never authorizes a call. Wait for a fresh signed poll.
+        packet = self.workspace.introduction(key)
+        if packet:
+            async with client.stream("POST", url, content=packet,
+                                     headers={"x-lab-key": public(self.key),
+                                              "content-type": "application/octet-stream"}):
+                pass
+
+    async def introduction(self, req):
+        # No dashboard handler, arbitrary URL, file, pairing or device action
+        # can be reached through the proof exchange.
+        key = req.headers.get("x-lab-key", "")
+        if (not self.workspace.log or not self.available or req.method != "POST"
+                or not KEY.fullmatch(key) or "origin" in req.headers or req.scope["query_string"]
+                or req.headers.get("content-type") != "application/octet-stream"
+                or len(self.workspace.inflight) >= 3 or key in self.workspace.inflight):
+            return Response(status_code=403)
+        dest, port = req.scope["server"]
+        if lan_mesh.TLS_MARKER in req.scope:
+            if (not self.tls_enabled or not self.direct.alive or port != lan_mesh.PORT
+                    or (self.overlay_only and not self.direct.overlay_client(req.scope))
+                    or req.scope[lan_mesh.TLS_MARKER] != self.direct.pin):
+                return Response(status_code=403)
+            if self.direct.forwarded(req.scope):
+                dest = self.surge_ip
+        elif (not self.tail or port != PORT or dest != self.tail.ip
+              or not any(v.ip == req.client.host for v in self.tail_peers.values())):
+            return Response(status_code=403)
+        if req.headers.get("host") != f"{dest}:{port}":
+            return Response(status_code=403)
+        group = self.workspace
+        group.inflight.add(key)
+        try:
+            buf = bytearray()
+            async with asyncio.timeout(8):
+                async for chunk in req.stream():
+                    if len(buf) + len(chunk) > studio_members.MAX_PACKET:
+                        return Response(status_code=413)
+                    buf.extend(chunk)
+            if group is self.workspace and group.learn(bytes(buf), key):
+                return Response(status_code=204)
+        except TimeoutError:
+            pass
+        finally:
+            group.inflight.discard(key)
+        return Response(status_code=403)
+
+    def denied(self, req):
+        if (req.method == "GET" and "origin" not in req.headers and
+                (notice := self.workspace.notice(req.headers.get("x-lab-key")))):
+            return Response(notice, status_code=403, media_type=studio_members.NOTICE,
+                            headers={"Cache-Control": "no-store"})
+        return Response(status_code=403)
+
     async def incoming(self, scope, receive, send, dashboard, admin):
         req = Request(scope, receive)
         path = scope["path"][len(PREFIX):]
+        if path == INTRODUCE:
+            return await (await self.introduction(req))(scope, receive, send)
         if req.method == "GET" and path == "/hello":
             return await self.hello(req)(scope, receive, send)
         sender = req.headers.get("x-lab-from", "")
@@ -985,7 +1107,8 @@ class Mesh:
             return await channel.incoming(dict(scope, **{"labtender.shortcut": True}), receive, send, dashboard, admin)
         peer = self.incoming_peer(req)
         if not self.verify(peer, req, path):
-            return await Response(status_code=403)(scope, receive, send)
+            response = self.denied(req) if path == OVERVIEW else Response(status_code=403)
+            return await response(scope, receive, send)
         link = self.links[peer.id]
         envelope = studio.parse(path)
         route, operation = envelope or (None, path)
@@ -1177,11 +1300,12 @@ class Mesh:
         if (CALLER in scope and scope.get("query_string") == studio.QUERY.encode()
                 and scope.get(TUNNEL, lambda: False)()):
             result = {"studio": self.studio.advertise(scope[CALLER])}
-            if self.lan_enabled and self.direct.alive and self.direct.der:
+            result.update(self.workspace.advertisement(scope[CALLER]))
+            if self.tls_enabled and self.direct.alive and self.direct.der:
                 result["contact"] = dict(key=public(self.key),
                     cert=base64.b64encode(self.direct.der).decode("ascii"),
                     ip=self.tail.ip if self.tail else self.surge_ip if self.tailscale_proxy else "")
-            if self.tail and self.lan_enabled:
+            if self.tail and self.tls_enabled:
                 result["overlayIP"] = self.tail.ip
             if self.plugins:
                 result["computeCenter"] = 1
@@ -1200,6 +1324,17 @@ class Mesh:
     async def sync_metadata(self, pk, link, payload):
         if self.links.get(pk) is not link or not self.connected(pk):
             return
+        # A laptop behind an outbound-only route may be the sole holder
+        # of a new revocation. Do not require the other host to dial back.
+        if (link.get("group") and self.workspace.log
+                and payload.get("membershipVersion") != self.workspace.log.version
+                and self.workspace.next_introduction.get(link["key"], 0) <= time.monotonic()):
+            peer = self.visible[pk]
+            with contextlib.suppress(httpx.HTTPError, OSError, TimeoutError):
+                async with asyncio.timeout(8), self.client(peer, 6) as client:
+                    await self.introduce(client, self.url(peer, INTRODUCE), link["key"])
+            if self.links.get(pk) is not link or not self.connected(pk):
+                return
         if self.files and payload.get("directorySync") == 1:
             await self.files.pull_folders(pk)
         if self.branding:
@@ -1260,8 +1395,18 @@ class Mesh:
                 self.routes[pk] = (peer, time.monotonic() + 60)
             self.snapshots[pk] = rows
             self.details[pk] = details
+            self.workspace.receive(pk, link, payload)
+            if self.links.get(pk) is not link:
+                return
             self.contacts[pk] = studio.contact(payload.get("contact"), studio.seal(link))
-            self.remember_overlay(pk, payload.get("overlayIP"))
+            if self.contacts[pk] and payload.get("candidate"):
+                try:
+                    card = studio_members.check_card(payload["candidate"])
+                    if card["key"] == link["key"] and card["node"] == link["node"]:
+                        self.contacts[pk]["candidate"] = card
+                except studio_members.INVALID:
+                    pass
+            self.remember_overlay(pk, peer.ip if peer.overlay and link.get("group") else payload.get("overlayIP"))
             self.studio.revoked.discard(link["node"])
             self.views.observe(pk, rows, self.quality.get(pk, {}).get("stamp", time.time()))
             if "studio" in payload:
@@ -1326,6 +1471,9 @@ class Mesh:
                             self.reachable.pop(pk, None)
                             self.studio.learned.pop(pk, None)
                             if res.status_code == 403:
+                                await self.workspace.receive_notice(link["key"], res)
+                                if self.links.get(pk) is not link:
+                                    return
                                 if link["node"] not in self.studio.revoked:
                                     self.views.forget(pk)
                                 self.studio.revoked.add(link["node"])
@@ -1335,6 +1483,8 @@ class Mesh:
                                 self.details.pop(pk, None)
                                 if pk in self.found:
                                     self.found[pk]["accepts"] = False
+                                if link.get("group"):
+                                    await self.introduce(client, self.url(peer, INTRODUCE), link["key"])
                         return
                     if poll_client and peer.overlay and res.headers.get("content-type") == FEED:
                         async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
@@ -1369,18 +1519,22 @@ class Mesh:
             return
 
     def device_sources(self):
+        relayed = self.members()
         for pk, link in self.links.items():
+            if link["node"] in relayed:
+                continue
             name = studio.display_name(link["name"], self.details.get(pk))
             yield link["node"], name, self.connected(pk), self.snapshots.get(pk, []), None
-        for member in self.members().values():
+        for member in relayed.values():
             yield member.node, member.name, member.online, member.rows, (None if self.fast(member.route) else member.route.nodes[-2])
 
     def shared_nodes(self):
         return [dict(nodeId=node, name=name) for node, name, online, _, _ in self.device_sources() if online]
 
     def snapshot_nodes(self):
+        relayed = self.members()
         return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.details.get(pk)))
-                for pk, link in self.links.items() if not self.connected(pk) and self.can_snapshot(pk)
+                for pk, link in self.links.items() if link["node"] not in relayed and not self.connected(pk) and self.can_snapshot(pk)
                 and (pk in self.snapshots or self.views.devices(pk)[1] is not None)]
 
     def devices(self, dashboard=False):
@@ -1434,14 +1588,26 @@ class Mesh:
 
     def discover_shortcuts(self, schedule):
         now = time.monotonic()
-        members = self.studio.indirect() if self.lan_enabled and self.direct.alive else {}
+        members = self.studio.indirect() if self.tls_enabled and self.direct.alive else {}
         for node, channel in list(self.shortcuts.items()):
             if not channel.authorized():
                 self.shortcuts.pop(node)
                 self.next_attempt.pop(node, None)
         self.next_attempt = {n:t for n,t in self.next_attempt.items() if n in members or n in self.shortcuts}
+        registered = {link["node"]: pk for pk, link in self.links.items()}
         for node, member in members.items():
             if not member.online or not member.contact:
+                continue
+            if node in registered:
+                # Use a signed, relayed address to attempt the normal pinned
+                # challenge. Save it only after a new authenticated response.
+                pk = registered[node]
+                link = self.links[pk]
+                if (link.get("group") and pk not in self.visible
+                        and (not link.get("overlay") or self.backoff.get(link["overlay"], 0) > now)):
+                    ip = self.workspace.route_hint(pk, member.contact)
+                    if ip and ip != self.surge_ip:
+                        self.reverse_hints[pk] = (link, now + 90, ip)
                 continue
             if node in self.shortcuts:
                 self.shortcuts[node].member = member
@@ -1532,6 +1698,11 @@ class Mesh:
                 or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
+        if (pk and self.links[pk].get("group") and not self.connected(pk)
+                and device_operation(req.method, path)):
+            relay = self.studio.indirect().get(node)
+            if relay and relay.online:
+                return await self.send_device(relay.route, path, req)
         if pk:
             cached = await self.views.proxy(pk, path, req)
             if cached is not None:
@@ -1651,15 +1822,35 @@ class Mesh:
         return StreamingResponse(stream(), status_code=res.status_code, headers=safe)
 
     def install(self, admin):
+        def managed_status(req, data):
+            if req.client.host != "127.0.0.1":
+                data["canOverlayOnly"] = False
+                if group := data.get("workspace"):
+                    data["workspace"] = {k: group[k] for k in (
+                        "local", "members", "group", "revoked") if k in group} | {"readOnly": True}
+            return data
+
         @admin.get("/manage/mesh")
-        async def directory():
-            return self.status()
+        async def directory(req: Request):
+            return managed_status(req, self.status())
 
         @admin.post("/manage/mesh")
         async def edit(req: Request):
             if not self.path:
                 raise HTTPException(403, "模拟模式不连接其他节点")
-            return self.change(await settings_body(req))
+            data = await settings_body(req)
+            if req.client.host != "127.0.0.1" and (
+                    data.get("action") in ("enableOverlay", "overlayOnly") or self.overlay_only
+                    or self.workspace.log and data.get("action") == "disable"):
+                raise HTTPException(403, "请在本机管理工作室身份和连接范围")
+            return managed_status(req, self.change(data))
+
+        @admin.post("/manage/workspace")
+        async def membership(req: Request):
+            if (not self.path or req.client.host != "127.0.0.1"
+                    or TUNNEL in req.scope or req.scope.get("labtender.mcp")):
+                raise HTTPException(403)
+            return self.workspace.change(await settings_body(req, limit=studio_members.MAX_PACKET))
 
         @admin.api_route("/manage/mesh/peer/{node}/{path:path}", methods=["GET", "POST"])
         async def route(node: str, path: str, req: Request):
@@ -1715,7 +1906,7 @@ class Shortcut(Mesh):
 
     def authorized(self):
         r, m = self.parent, self.member
-        if (not r.available or not r.lan_enabled or not r.direct.alive or r.key is not self.key
+        if (not r.available or not r.tls_enabled or not r.direct.alive or r.key is not self.key
                 or r.direct.pin != self.here.owner or r.shortcuts.get(m.node) is not self
                 or r.links.get(self.gateway_key) is not self.gateway_link
                 or r.studio.blocked().intersection(m.route.nodes)
@@ -1733,7 +1924,7 @@ class Shortcut(Mesh):
     def options(self):
         r, m = self.parent, self.member
         for ip, hint in list(r.direct.hints.items()):
-            if (hint.node == m.node and hint.key == m.contact["key"] and hint.pin == self.remote.owner
+            if (r.lan_enabled and hint.node == m.node and hint.key == m.contact["key"] and hint.pin == self.remote.owner
                     and r.direct.local(ip) == hint.source and hint.source):
                 yield hint
                 break

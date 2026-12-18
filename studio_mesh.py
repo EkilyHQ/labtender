@@ -187,7 +187,16 @@ def contact(value, digest):
             and SEAL.fullmatch(value["key"]) and seal(value) == digest
             and isinstance(value.get("cert"), str) and 256 <= len(value["cert"]) <= 2048
             and isinstance(value.get("ip"), str) and len(value["ip"]) <= 15):
-        return {k: value[k] for k in ("key", "cert", "ip")}
+        result = {k: value[k] for k in ("key", "cert", "ip")}
+        if value.get("candidate"):
+            from studio_members import check_card, INVALID as INVALID_CARD
+            try:
+                card = check_card(value["candidate"])
+                if card["key"] == value["key"]:
+                    result["candidate"] = card
+            except INVALID_CARD:
+                pass
+        return result
 
 
 def read_member(value, here, neighbour):
@@ -282,17 +291,26 @@ class Directory:
         room = self.room
         if not room.available:
             return {}
-        # A local pairing (including a pending, offline or changed one) is
-        # authoritative. Never route around a local trust decision.
+        # Only a certified member may fall back around its unavailable
+        # direct path. Require the same installation key and a member-only
+        # chain. A local refusal, identity mismatch or old pairing still wins.
         blocked = self.blocked()
-        known = {link["node"] for link in room.links.values()}
+        known = {link["node"]: pk for pk, link in room.links.items()}
         candidates, identities = [], {}
         for pk, members in self.learned.items():
             if not room.connected(pk):
                 continue
             for node, item in members.items():
                 path = item.route.nodes
-                if node in known or blocked.intersection(path) or known.intersection(path[2:]):
+                if blocked.intersection(path) or not self.same_scope(pk, path):
+                    continue
+                if node in known:
+                    direct = known[node]
+                    link = room.links[direct]
+                    if (not link.get("group") or not item.online or room.connected(direct)
+                            or not room.can_snapshot(direct) or seal(link) != item.route.seal):
+                        continue
+                elif known.keys() & set(path[2:]):
                     continue
                 identities.setdefault(node, set()).add(item.route.seal)
                 candidates.append(item)
@@ -313,6 +331,15 @@ class Directory:
                 break
         return result
 
+    def same_scope(self, pk, path):
+        # Old explicit links keep their previous access to this host, but
+        # are not a bridge into a workspace they never joined.
+        if not self.room.state.get("membership"):
+            return True
+        group = self.room.links[pk].get("group")
+        known = {v["node"]: v.get("group") for v in self.room.links.values()}
+        return all(n == self.here or known.get(n) == group for n in path)
+
     def advertise(self, pk):
         room = self.room
         hosts = []
@@ -320,10 +347,14 @@ class Directory:
         if not room.connected(pk):
             return dict(version=1, hosts=hosts)
         target = room.links[pk]["node"]
-        for member in (*self.direct(), *self.indirect().values()):
+        relayed = self.indirect()
+        for member in (*self.direct(), *relayed.values()):
             # Split horizon, including indirect ancestors. Never feed an
             # advertisement back along the path we learned it from.
-            if target in member.route.nodes or len(member.route.nodes) > MAX_HOPS:
+            if (target in member.route.nodes or len(member.route.nodes) > MAX_HOPS
+                    or not self.same_scope(pk, member.route.nodes)):
+                continue
+            if len(member.route.nodes) == 2 and member.node in relayed:
                 continue
             try:
                 row = member.export()
@@ -344,6 +375,8 @@ class Directory:
             return False
         index = path.index(self.here)
         if not self.room.connected(caller) or self.room.links[caller]["node"] != path[index - 1]:
+            return False
+        if not self.same_scope(caller, path):
             return False
         if index > 1:
             # Advertisements are bidirectional. A caller cannot invent an

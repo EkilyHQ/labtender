@@ -163,7 +163,8 @@ class Direct:
         room = self.room
         local = self.local(ip)
         now = time.monotonic()
-        if not local or not self.alive or not room.available or now < self.last_seen.get(ip, 0) + 1:
+        if (not local or not self.alive or not room.available or not room.lan_enabled
+                or now < self.last_seen.get(ip, 0) + 1):
             return
         if len(self.last_seen) >= MAX_CANDIDATES and ip not in self.last_seen:
             return
@@ -223,7 +224,8 @@ class Direct:
             and scope["scheme"] == "https"
             and scope["path"].startswith("/mesh/v1/")
             and port == PORT
-            and (self.local(scope["client"][0]) == dest or self.overlay_client(scope))
+            and self.room.tls_enabled
+            and (self.room.lan_enabled and self.local(scope["client"][0]) == dest or self.overlay_client(scope))
         ):
             return await self.dispatch(dict(scope, **{TLS_MARKER: self.pin}), receive, send)
         await Response(status_code=403)(scope, receive, send)
@@ -261,10 +263,14 @@ class Direct:
         )
         config.load()
         state = uvicorn.Server(config).server_state
+        # In overlay-only mode never bind the campus interface or a UDP
+        # discovery socket. The macOS loopback listener is for Surge.
+        local = self.nics if self.room.lan_enabled else []
         extra = [(None, self.overlay)] if self.overlay else []
-        if sys.platform == "darwin" and not any(ip == "127.0.0.1" for _, ip in self.nics):
+        if (sys.platform == "darwin" and (local or self.room.tailscale_proxy)
+                and not any(ip == "127.0.0.1" for _, ip in local + extra)):
             extra.append((None, "127.0.0.1"))
-        for network, ip in self.nics + extra:
+        for network, ip in local + extra:
             try:
                 server = await loop.create_server(
                     lambda: config.http_protocol_class(config=config, server_state=state, app_state={}),
@@ -289,15 +295,19 @@ class Direct:
                 self.sockets.append((tx, network))
             except OSError:
                 continue
-        if not self.listeners or not self.sockets:
-            raise OSError("LAN port unavailable")
-        rx, _ = await loop.create_datagram_endpoint(lambda: Discovery(self), local_addr=("0.0.0.0", PORT))
-        self.listeners.append(rx)
+        if not self.listeners or (local and not self.sockets):
+            raise OSError("Mesh port unavailable")
+        if local:
+            rx, _ = await loop.create_datagram_endpoint(lambda: Discovery(self), local_addr=("0.0.0.0", PORT))
+            self.listeners.append(rx)
+        if not self.room.tls_enabled or bool(local) != self.room.lan_enabled:
+            self.stop()
+            return
         self.alive = True
         self.failure = False
         self.round = time.monotonic()
 
-    async def close(self):
+    def stop(self):
         self.alive = False
         self.pin = ""
         for item in self.listeners:
@@ -306,12 +316,15 @@ class Direct:
             tx.close()
         self.sockets.clear()
         self.listeners.clear()
-        tasks = list(self.probing.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
         self.last_seen.clear()
         self.hints.clear()
+        for task in self.probing.values():
+            task.cancel()
+
+    async def close(self):
+        tasks = list(self.probing.values())
+        self.stop()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self.room.clear_direct()
 
     async def run(self):
@@ -322,19 +335,21 @@ class Direct:
                     if (
                         nics != self.nics
                         or self.overlay != (self.room.tail.ip if self.room.tail else None)
-                        or not self.room.lan_enabled
+                        or not self.room.tls_enabled
                         or time.monotonic() - self.round > 180 * 86400
                     ):
                         if self.listeners:
                             await self.close()
                         self.nics = nics
                         self.overlay = self.room.tail.ip if self.room.tail else None
-                        if not nics or not self.room.lan_enabled:
+                        if not nics or not self.room.tls_enabled:
                             self.failure = False
                     self.room.refresh_routes()
-                    if self.nics and self.room.available and self.room.lan_enabled:
+                    usable = self.overlay or self.room.tailscale_proxy if self.room.overlay_only else self.nics
+                    if usable and self.room.available and self.room.tls_enabled:
                         if not self.alive:
                             await self.open()
+                    if self.alive and self.room.available and self.room.lan_enabled:
                         data = self.beacon()
                         for tx, net in self.sockets:
                             with contextlib.suppress(OSError):

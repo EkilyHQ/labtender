@@ -11,6 +11,7 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 
+import WorkspaceMembers from "./WorkspaceMembers.vue";
 import { transportName, type Transport, type Host } from "./topology";
 const props = defineProps<{ hosts?: Host[] }>();
 const indirect = computed(() => {
@@ -21,6 +22,7 @@ const indirect = computed(() => {
 });
 const emit = defineEmits<{ changed: [] }>();
 type Peer = {
+  member?: boolean;
   transport?: Transport;
   id: string;
   name: string;
@@ -33,8 +35,12 @@ type Peer = {
   changed: boolean;
 };
 type Directory = {
+  workspaceInvalid?: boolean;
+  workspace?: InstanceType<typeof WorkspaceMembers>["$props"]["scope"];
   lan?: boolean;
   lanEnabled?: boolean;
+  overlayOnly?: boolean;
+  canOverlayOnly?: boolean;
   lanError?: boolean;
   tailscale?: boolean;
   tailscaleProxy?: "Surge" | null;
@@ -50,6 +56,28 @@ type Choice =
   | { action: "pair" | "remove"; peer: Peer }
   | { action: "disable"; peer?: never };
 const state = ref<Directory>();
+const memberPanel = ref<InstanceType<typeof WorkspaceMembers>>();
+function canInvite(node: string) {
+  const workspace = state.value?.workspace;
+  return !workspace?.revoked && !workspace?.readOnly &&
+    workspace?.candidates?.some((item) => item.node === node);
+}
+const other = computed(() => state.value?.peers.filter(p =>
+  !p.member && (!state.value?.workspace || p.approved)) ?? []);
+const elsewhere = computed(() => indirect.value.filter(h =>
+  !state.value?.workspace?.members?.some(m => m.node === h.id)));
+const editable = computed(() => state.value?.tailscaleProxy && (state.value.lanEnabled || state.value.overlayOnly) ?
+  state.value.peers.filter(p => p.member && !p.changed && !p.connected).map(p => p.node) : []);
+function setAddress(node:string) {
+  const peer=state.value?.peers.find(p=>p.node===node);
+  if(peer) address(peer);
+}
+function refreshWorkspace() {
+  active?.abort();
+  active=undefined;
+  void update();
+  emit("changed");
+}
 const failed = ref(false);
 const message = ref("");
 const pending = ref(false);
@@ -60,7 +88,7 @@ const ready = computed(
 );
 const tip = computed(() => {
   if (state.value?.tailscaleProxy === "Surge")
-    return "已检测到 Surge。首次配对请在同一局域网操作。";
+    return "已检测到 Surge。可通过工作室邀请跨网络加入。";
   switch (state.value?.backend) {
     case "NeedsLogin":
       return "请打开 Tailscale，使用受邀账号登录同一个网络。登录后这里会自动更新。";
@@ -106,7 +134,7 @@ function address(peer: Peer) {
 let timer: number;
 let active: AbortController | undefined;
 async function update(
-  action?: "overlay" | "enable" | "lan" | Choice["action"],
+  action?: "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "lan" | Choice["action"],
   peer?: Peer,
   ip?: string,
 ) {
@@ -196,12 +224,16 @@ onBeforeUnmount(() => {
           failed
             ? "连接中断"
             : ready
-              ? state?.lan && (state?.lanEnabled || !state?.enabled)
+              ? state?.overlayOnly
+                ? (state.tailscale || state.tailscaleProxy ? "仅用 Tailscale" : "等待 Tailscale")
+                : state?.lan && (state?.lanEnabled || !state?.enabled)
                 ? "局域网可用"
                 : state?.tailscale === false
                   ? "等待连接"
                   : "Tailscale 已连接"
-              : state?.mismatch
+              : state?.workspaceInvalid
+                ? "共享已暂停"
+                : state?.mismatch
                 ? "身份有变"
                 : "网络未连接"
         }}
@@ -212,7 +244,7 @@ onBeforeUnmount(() => {
       <button
         v-else-if="state?.enabled"
         class="push subtle"
-        :disabled="pending"
+        :disabled="pending || state.workspaceInvalid || !!((state.workspace?.group || state.overlayOnly) && state.workspace?.readOnly)"
         @click="ask({ action: 'disable' })"
       >
         关闭共享
@@ -236,22 +268,30 @@ onBeforeUnmount(() => {
     </div>
     <p v-if="failed" role="alert">暂时无法读取组网状态，正在重试。</p>
     <p v-else-if="!state">正在检查主机网络…</p>
+    <p v-else-if="state.workspaceInvalid" class="error" role="alert">
+      工作室成员记录校验失败。已暂停主机间连接并保留原文件，请恢复本机备份后重启。
+    </p>
     <p v-else-if="state.mismatch" class="error">
       本机的 Tailscale
       身份已变更，连接已停用。请恢复原账号，或关闭共享后重新配对。
     </p>
     <p v-else-if="!state.ready">{{ tip }}</p>
     <p v-else-if="!state.enabled">
-      同一局域网的两台主机开启发现后，核对配对码并分别确认。跨网络连接可使用
-      Tailscale。
+      开启发现后，可创建工作室或接受邀请。
+      <template v-if="state.canOverlayOnly">校园网等公共网络建议仅用 Tailscale，不在局域网广播。</template>
+      <template v-else>请仅在可信局域网开启发现。</template>
     </p>
+    <button v-if="ready && state?.canOverlayOnly && !state.enabled"
+      class="overlay-option" :disabled="pending" @click="update('enableOverlay')">
+      <ShieldCheck/>仅用 Tailscale 开启
+    </button>
     <p
-      v-if="state?.ready && !state.mismatch && state.tailscaleProxy === 'Surge'"
+      v-if="state?.ready && !state.mismatch && !state.overlayOnly && state.tailscaleProxy === 'Surge'"
     >
-      优先局域网直连。使用 Surge 时，开启对等节点访问可让已配对主机通过 Tailscale 回连。
+      优先局域网直连。使用 Surge 时，开启对等节点访问可让{{ state.workspace ? "工作室成员" : "已配对主机" }}通过 Tailscale 回连。
     </p>
-    <template v-if="state?.enabled">
-      <p v-if="state.peers.some((p) => p.approved)">
+    <template v-if="state?.enabled && !state.workspaceInvalid">
+      <p v-if="!state.workspace && state.peers.some((p) => p.approved)">
         工作室成员可经已配对的主机查看现场画面、管理队列和操作设备。每次开印仍需本人核对打印板和耗材。
       </p>
       <div
@@ -260,7 +300,13 @@ onBeforeUnmount(() => {
       >
         <div>
           <b>局域网直连</b>
-          <p v-if="state.lanError" role="alert">
+          <p v-if="state.overlayOnly && state.lanError" role="alert">
+            无法监听 Tailscale 工作室端口，请检查 TCP 18742。局域网直连仍关闭。
+          </p>
+          <p v-else-if="state.overlayOnly">
+            已停止局域网的工作室广播和直连。回到可信网络后可重新开启。看板访问范围保持不变。
+          </p>
+          <p v-else-if="state.lanError" role="alert">
             本机直连端口不可用，请检查 TCP 和 UDP 18742。
           </p>
           <p v-else-if="!state.lan">未检测到可用的局域网，连接后自动重试。</p>
@@ -270,7 +316,7 @@ onBeforeUnmount(() => {
                 ? state.tailscaleProxy
                   ? "关闭后会同时停用局域网直连和 Surge 连接。"
                   : "优先使用同网段加密连接，直连不可用时尝试 Tailscale。"
-                : "开启后在本地网络发现主机，仍需双方确认配对。"
+                : "开启后在本地网络发现主机，发现主机不会自动授予访问权限。"
             }}
           </p>
         </div>
@@ -278,17 +324,25 @@ onBeforeUnmount(() => {
           role="switch"
           aria-label="局域网直连"
           :aria-checked="state.lanEnabled"
-          :disabled="pending"
+          :disabled="pending || !!(state.overlayOnly && state.workspace?.readOnly)"
           @click="update('lan')"
         >
           <i />
         </button>
       </div>
-      <div v-if="ready" class="local">
+      <button v-if="ready && state.canOverlayOnly && !state.overlayOnly" class="overlay-option"
+        :disabled="pending" @click="update('overlayOnly')">
+        <ShieldCheck/>仅用 Tailscale，停用局域网直连
+      </button>
+      <WorkspaceMembers ref="memberPanel" v-if="state.workspace" :scope="state.workspace"
+        :disabled="pending || !ready || !!state.workspace.readOnly" :can-address="editable"
+        @refresh="refreshWorkspace" @address="setAddress"/>
+      <p v-if="state.workspace && other.length" class="looking">已有连接 · 尚未加入工作室</p>
+      <div v-if="ready && !state.workspace" class="local">
         <span>本机</span><b>{{ state.name }}</b
         ><span>配对码</span><code>{{ fingerprint(state.key) }}</code>
       </div>
-      <div v-for="p in state.peers" :key="p.id" class="peer">
+      <div v-for="p in other" :key="p.id" class="peer">
         <span class="symbol"><Monitor aria-hidden="true" /></span>
         <div class="peer-name">
           <b
@@ -298,7 +352,9 @@ onBeforeUnmount(() => {
             }}</span></b
           >
           <code>{{ fingerprint(p.key) }}</code>
-          <button class="subtle" v-if="state.tailscaleProxy && state.lanEnabled && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
+          <button v-if="!p.changed && canInvite(p.node)" class="subtle" :disabled="pending || !ready"
+            @click="memberPanel?.inviteNode(p.node)">邀请加入</button>
+          <button class="subtle" v-if="state.tailscaleProxy && (state.lanEnabled || state.overlayOnly) && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
         </div>
         <span
           class="badge"
@@ -330,19 +386,21 @@ onBeforeUnmount(() => {
           <Link2 />配对
         </button>
       </div>
-      <template v-if="state.enabled && indirect.length">
-        <p>其他工作室主机</p>
-        <div v-for="h in indirect" :key="h.id" class="peer indirect">
+      <template v-if="state.enabled && elsewhere.length">
+        <p>{{ state.workspace ? "其他已发现主机" : "其他工作室主机" }}</p>
+        <div v-for="h in elsewhere" :key="h.id" class="peer indirect">
           <span class="symbol"><Monitor aria-hidden="true" /></span>
           <div class="peer-name"><b>{{ h.name }}</b><span class="transport">{{ h.automatic ? "自动直连 · " + transportName(h.transport!) : "经 " + h.parent }}</span></div>
           <span class="badge" :data-tone="ready && h.online ? 'ready' : 'muted'">{{ ready && h.online ? '在线' : '离线' }}</span>
+          <button v-if="h.online && canInvite(h.id)" class="subtle" :disabled="pending || !ready"
+            @click="memberPanel?.inviteNode(h.id)">邀请加入</button>
         </div>
       </template>
-      <p class="looking" v-if="ready && !state.peers.length">
+      <p class="looking" v-if="ready && !state.workspace && !state.peers.length">
         <Search />正在寻找其他主机，请在对方的「网络拓扑」中点开本机，也开启发现。
       </p>
       <p v-if="state.peers.some((p) => p.changed)" class="error">
-        对方身份已经变化。请先核实，再解除原配对并重新连接。
+        {{ state.workspace?.group ? "对方身份已变化。核实后，请先移出旧身份，再邀请新主机。" : "对方身份已经变化。请先核实，再解除原配对并重新连接。" }}
       </p>
     </template>
     <p v-if="message && !choice" class="error" role="alert">{{ message }}</p>
@@ -388,9 +446,10 @@ onBeforeUnmount(() => {
         {{
           choice.peer
             ? "停止与 " + choice.peer.name + " 共享设备"
-            : "关闭发现并解除本机的所有配对"
+            : "关闭发现并清除本机的成员身份与已有连接"
         }}。停止同步，保留双方的打印任务、队列、缓存和已有恢复副本。
       </p>
+      <p v-if="choice.action==='disable' && state?.workspace?.group">关闭后，本机需要重新获邀才能加入。请在其他成员上移出本机的旧身份。</p>
       <p v-if="!sameKey || failed" class="error" role="alert">
         连接状态已变化，请返回列表核对。
       </p>
@@ -421,6 +480,11 @@ onBeforeUnmount(() => {
   padding: 12px 16px;
   box-shadow: none;
   border-radius: 12px;
+}
+.overlay-option {
+  font-size: 13px;
+  color: var(--accent);
+  padding-inline: 0;
 }
 .lan-preference {
   display: flex;
@@ -621,7 +685,7 @@ dialog p {
   .symbol {
     display: none;
   }
-  .peer button {
+  .peer > button {
     grid-column: 2;
     grid-row: 1 / 3;
     justify-self: end;

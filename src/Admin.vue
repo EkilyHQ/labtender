@@ -551,7 +551,7 @@ onUnmounted(() => clearInterval(timer));
         >
           <h3>{{ windows ? "连接你的设备" : "还没有添加设备" }}</h3>
           <p>
-            通过「添加设备」选择局域网内的设备或手动配置。也可以点开本机，配对其他主机。
+            通过「添加设备」选择局域网内的设备或手动配置。也可以点开本机，创建或加入工作室。
           </p>
           <button :disabled="!network?.localName" @click="network?.openLocal()">
             连接实验室<ChevronRight />

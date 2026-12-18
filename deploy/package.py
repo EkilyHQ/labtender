@@ -16,7 +16,7 @@ admin app bed_check bed_ai bed_model branding camera cnc device_adapters device_
 discovery lan_discovery template_catalog template_sources file_cache view_cache shared_files studio_folders file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info slice_stats studio_report stream telemetry release_update software_update
-host_plugins compute compute_policy compute_profile compute_center filament_analysis history_match feed_tracker extrusion_index supply_records supply_backup bambu_slicer model_mesh shared_devices lan_mesh studio_mesh peer_details replica_data replica_recover replica_store replication
+host_plugins compute compute_policy compute_profile compute_center filament_analysis history_match feed_tracker extrusion_index supply_records supply_backup bambu_slicer model_mesh shared_devices lan_mesh studio_mesh studio_members peer_details replica_data replica_recover replica_store replication
 """.split()
 MCP = "__init__ api gateway jobs schemas service uploads".split()
 TEMPLATES = "bambu-a1 bambu-x2d makera-cnc princiao-smart-2-pro".split()
