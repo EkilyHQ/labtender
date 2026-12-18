@@ -1509,7 +1509,10 @@ class Mesh:
                 # A transient read failure never refreshes the last verified time
                 # or counts as a successful preflight for a write.
                 return
-            if peer.direct and self.visible.get(pk) == peer:
+            # Only a host owns a route table. A Shortcut has a pinned
+            # identity and tries its own alternatives in refresh(). Rebuilding
+            # its routes here would erase that identity and stop discovery.
+            if self.direct is not None and peer.direct and self.visible.get(pk) == peer:
                 self.backoff[peer.ip] = time.monotonic() + 10
                 self.routes.pop(pk, None)
                 self.refresh_routes()
@@ -1907,7 +1910,7 @@ class Shortcut(Mesh):
     def authorized(self):
         r, m = self.parent, self.member
         if (not r.available or not r.tls_enabled or not r.direct.alive or r.key is not self.key
-                or r.direct.pin != self.here.owner or r.shortcuts.get(m.node) is not self
+                or not self.here or r.direct.pin != self.here.owner or r.shortcuts.get(m.node) is not self
                 or r.links.get(self.gateway_key) is not self.gateway_link
                 or r.studio.blocked().intersection(m.route.nodes)
                 or any(v["node"] == m.node for v in r.links.values())):
@@ -1941,7 +1944,7 @@ class Shortcut(Mesh):
     def incoming_peer(self, req):
         r = self.parent
         dest, port = req.scope["server"]
-        if (req.scope.get(lan_mesh.TLS_MARKER) != self.here.owner or port != lan_mesh.PORT
+        if (not self.here or req.scope.get(lan_mesh.TLS_MARKER) != self.here.owner or port != lan_mesh.PORT
                 or "origin" in req.headers or req.headers.get("x-lab-to") != self.here.id
                 or req.headers.get("x-lab-from") != self.pk):
             return None

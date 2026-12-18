@@ -117,6 +117,43 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             channel.until = 0
             self.assertFalse(channel.authorized())
 
+    async def test_shortcut_outage_does_not_drop_the_host_or_stop_discovery(self):
+        channel = await self.shortcuts()
+        mac, node = self.mac.room, self.desk.local["nodeId"]
+        original, identity = channel.transport, channel.here
+        channel.reachable.clear()  # No previous fresh reply to mask a cold poll failure.
+
+        def unreachable(request):
+            raise httpx.ConnectError("unreachable")
+
+        channel.transport = httpx.MockTransport(unreachable)
+        await channel.refresh()
+        mac.discover_shortcuts(lambda *_: None)
+        self.assertIs(channel.here, identity)
+        self.assertFalse(channel.connected(channel.pk))
+        self.assertTrue(mac.connected("b"))
+        self.assertTrue(await mac.pull("b"))
+        self.assertEqual(mac.members()[node].route.nodes[1], self.pi.local["nodeId"])
+        async with self.mac.browser() as ui:
+            self.assertEqual((await ui.get(self.desk.base + LIVE)).content, b"test-camera")
+        channel.transport = original
+        await channel.refresh()
+        self.assertTrue(channel.connected(channel.pk))
+        self.assertIs(mac.fast(mac.members()[node].route), channel)
+        self.remove("ab")
+        self.assertFalse(channel.authorized())
+
+    async def test_shortcut_without_identity_is_discarded_before_next_poll(self):
+        channel = await self.shortcuts()
+        mac = self.mac.room
+        channel.here = None
+        self.assertFalse(channel.authorized())
+        self.assertFalse(channel.connected(channel.pk))
+        self.assertIsNone(channel.incoming_peer(SimpleNamespace(scope={"server": ("127.0.0.1", 18742)})))
+        mac.discover_shortcuts(lambda *_: None)
+        self.assertIsNot(mac.shortcuts.get(channel.member.node), channel)
+        self.assertTrue(await mac.pull("b"))
+
     async def test_fast_removal(self):
         channel = await self.shortcuts()
         self.remove("ab")
