@@ -1018,3 +1018,29 @@ for (const width of [390, 1280])
       await modal.evaluate((el) => el.scrollWidth <= el.clientWidth),
     ).toBeTruthy();
   });
+
+test("archived task splits on desktop and stacks on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const action = await viewArchive(page);
+  const dialog = page.getByRole("dialog");
+  const layout = () =>
+    dialog.evaluate((el) => {
+      const preview = el.querySelector(".stage")!.getBoundingClientRect();
+      const info = el.querySelector(".details")!.getBoundingClientRect();
+      const body = el.querySelector(".body")!;
+      return [
+        preview.right <= info.left,
+        preview.top >= info.bottom,
+        body.scrollWidth <= body.clientWidth,
+      ];
+    });
+  expect(await layout()).toEqual([true, false, true]);
+  await dialog.getByLabel("全屏预览").click();
+  await expect(action).toBeHidden();
+  await dialog.getByLabel("退出模型全屏").click();
+  await expect(action).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await layout()).toEqual([false, true, true]);
+});

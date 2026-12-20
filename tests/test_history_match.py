@@ -54,17 +54,19 @@ class MatchTests(unittest.IsolatedAsyncioTestCase):
 
     def test_exact_calibration_names_and_no_erasure(self):
         for i, name in enumerate(["auto_filament_cali.gcode", "/cache/AUTO_FILAMENT_CALI.GCODE",
-                                  "auto_cali_for_user_param.gcode", "auto_cali_for_user.gcode"]):
+                                  "auto_cali_for_user_param.gcode", "auto_cali_for_user.gcode",
+                                  "calibrate_motion_precision.gcode", "/sys/CALIBRATE_MOTION_PRECISION.GCODE"]):
             self.assertTrue(diagnostics.is_calibration(name))
             observe(self.db, name, 100+i*90)
         for i, name in enumerate(["auto_filament_cali.gcode.3mf", "auto_filament_cali-v2.gcode",
-                                  "my_auto_filament_cali.gcode", "auto_filament_cali.gcode.bak"]):
+                                  "my_auto_filament_cali.gcode", "auto_filament_cali.gcode.bak",
+                                  "calibrate_motion_precision.gcode.3mf"]):
             self.assertFalse(diagnostics.is_calibration(name))
-            observe(self.db, name, 500+i*90)
-        self.assertEqual(len(self.matcher.pending()), 4)
+            observe(self.db, name, 700+i*90)
+        self.assertEqual(len(self.matcher.pending()), 5)
         result = studio_report.combine([studio_report.local(self.db, {})], 0, 0)["all"]
-        self.assertEqual((result["finished"], result["unlinked"]), (4, 4))
-        self.assertEqual(self.db.db.execute("SELECT COUNT(*) FROM prints").fetchone()[0], 9)
+        self.assertEqual((result["finished"], result["unlinked"]), (5, 5))
+        self.assertEqual(self.db.db.execute("SELECT COUNT(*) FROM prints").fetchone()[0], 12)
 
     def test_published_nonce_survives_restart_once_without_using_filename_alone(self):
         task = "Fixture-R0123456789ab-" + self.sha[:8]

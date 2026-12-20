@@ -34,6 +34,7 @@ onBeforeUnmount(() => modal.value?.close());
   <dialog
     ref="modal"
     class="task-dialog"
+    :class="{ split: !!$slots.preview }"
     :aria-label="kind + '详情 · ' + title"
     :data-tone="tone"
     @cancel.prevent="dismiss"
@@ -62,13 +63,16 @@ onBeforeUnmount(() => modal.value?.close());
         </button>
       </div>
       <div class="body">
-        <dl class="facts">
-          <div v-for="[label, value] of facts" :key="label">
-            <dt>{{ label }}</dt>
-            <dd>{{ value }}</dd>
-          </div>
-        </dl>
-        <slot />
+        <div class="details">
+          <dl class="facts">
+            <div v-for="[label, value] of facts" :key="label">
+              <dt>{{ label }}</dt>
+              <dd>{{ value }}</dd>
+            </div>
+          </dl>
+          <slot />
+        </div>
+        <slot name="preview" />
       </div>
     </div>
   </dialog>
@@ -239,6 +243,46 @@ dd {
 @container (max-width: 334px) {
   .symbol {
     display: none;
+  }
+}
+
+.split:has(.job.large) .details {
+  display: none;
+}
+@media (min-width: 960px) {
+  .split:not(:has(.job.large)) {
+    width: min(1240px, 94vw);
+  }
+  .split:not(:has(.job.large)) .body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(320px, 31vw, 390px);
+    align-items: start;
+    gap: var(--inset);
+    padding-block: 0;
+  }
+  .split .details {
+    grid-area: 1 / 2;
+    padding: 8px 0 24px var(--inset);
+    border-left: 1px solid var(--hairline);
+    align-self: stretch;
+    container-type: inline-size;
+    min-width: 0;
+  }
+  .split .facts {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .split .facts > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .split dt {
+    margin: 0;
+    flex: none;
+  }
+  .split dd {
+    text-align: right;
   }
 }
 .task-dialog:has(.job.large) {

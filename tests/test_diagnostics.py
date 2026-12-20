@@ -234,6 +234,21 @@ class DiagnosticsTests(TestCase):
 
 
 class CalibrationTests(TestCase):
+    def test_x2d_motion_precision_live_and_archived(self):
+        from diagnostics import decode_history
+
+        task = 'calibrate_motion_precision.gcode'
+        for name in [task, '/sys/' + task.upper(), 'my_' + task, task + '.3mf', task + '.bak']:
+            with self.subTest(name=name):
+                expected = name in (task, '/sys/' + task.upper())
+                live = normalize(dict(gcode_file=name, gcode_state='RUNNING'), 'X2D')
+                self.assertEqual(live['calibration'], expected)
+                old = dict(id=116, task=name, state='FINISH', errors=[])
+                decode_history(old)
+                self.assertEqual(bool(old.get('calibration')), expected)
+                self.assertEqual((old['id'], old['task'], old['state']), (116, name, 'FINISH'))
+
+
     def test_calibration_alerts_and_prior_history(self):
         from diagnostics import decode_history
         from jobs import CurrentJob

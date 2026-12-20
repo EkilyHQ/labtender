@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
 defineExpose({ refresh });
 </script>
 <template>
-  <section class="photos">
+  <section class="photos" :class="{ trash }">
     <div v-if="studio" class="row title">
       <h2>清床照片</h2>
       <button class="push" :disabled="!!phase" @click="emit('folders')">
@@ -1301,6 +1301,23 @@ article:focus-within {
   text-align: center;
   color: var(--sub);
   padding: 42px 12px;
+}
+.photos.trash {
+  margin-top: 16px;
+}
+.photos.trash .crumb {
+  margin-block: 0 6px;
+}
+.photos.trash .hint {
+  margin: 0;
+}
+.photos.trash .placeholder {
+  padding-block: 24px 12px;
+}
+.photos.trash .placeholder svg {
+  color: var(--accent);
+  width: 30px;
+  height: 30px;
 }
 .placeholder svg {
   width: 32px;

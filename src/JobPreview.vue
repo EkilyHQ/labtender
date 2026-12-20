@@ -393,7 +393,6 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="job" ref="box" :class="{ large, archived }">
-    <slot v-if="archived && !large" name="archive" :filename="info?.filename" />
     <div class="visual">
       <div class="tools">
         <FileDownload
@@ -949,6 +948,14 @@ canvas:active {
   border-radius: 12px;
   overflow: hidden;
   max-height: min(42dvh, 340px);
+}
+@media (min-width: 960px) {
+  .job.archived:not(.large) {
+    padding-block: 8px 20px;
+  }
+  .job.archived:not(.large) .stage {
+    max-height: max(260px, 100dvh - 340px);
+  }
 }
 .job:not(.large) .meta {
   padding: 0.75rem 0 0;

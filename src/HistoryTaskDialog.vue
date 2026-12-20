@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from "vue";
 import {
   Archive,
   FileImage,
@@ -11,6 +12,7 @@ import SupplyRecord from "./SupplyRecord.vue";
 import JobPreview from "./JobPreview.vue";
 import { cameraWarning, pauseLabel } from "./devices";
 import { archiveUrl, date, title, outcome, type Entry } from "./taskDetails";
+const filename = ref<string>();
 const props = defineProps<{
   r: Entry;
   deviceName: string;
@@ -91,31 +93,35 @@ function facts(r: Entry) {
       :device="r.device"
     />
     <div v-if="r.archived" class="archive">
-      <JobPreview archived :base="archiveUrl(r.id, r.device)" :layer="r.layer">
-        <template #archive="{ filename }">
-          <div class="archive-bar">
-            <span class="archive-name" title="切片已归档">
-              <Archive aria-label="切片已归档" />
-              <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
-            </span>
-            <a
-              :href="archiveUrl(r.id, r.device) + '/download'"
-              :download="r.slice?.filename || filename"
-            >
-              <Download />下载原文件
-            </a>
-            <button
-              v-if="canReprint && !photo && !r.open"
-              class="reprint"
-              aria-haspopup="dialog"
-              @click="$emit('reprint', r.id)"
-            >
-              <Printer />重新打印
-            </button>
-          </div>
-        </template>
-      </JobPreview>
+      <div class="archive-bar">
+        <span class="archive-name" title="切片已归档">
+          <Archive aria-label="切片已归档" />
+          <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
+        </span>
+        <a
+          :href="archiveUrl(r.id, r.device) + '/download'"
+          :download="r.slice?.filename || filename"
+        >
+          <Download />下载原文件
+        </a>
+        <button
+          v-if="canReprint && !photo && !r.open"
+          class="reprint"
+          aria-haspopup="dialog"
+          @click="$emit('reprint', r.id)"
+        >
+          <Printer />重新打印
+        </button>
+      </div>
     </div>
+    <template v-if="r.archived" #preview>
+      <JobPreview
+        archived
+        :base="archiveUrl(r.id, r.device)"
+        :layer="r.layer"
+        @loaded="filename = $event.filename"
+      />
+    </template>
   </TaskDialog>
 </template>
 <style scoped>
@@ -222,6 +228,26 @@ function facts(r: Entry) {
   }
   .archive-bar a {
     margin-left: auto;
+  }
+}
+@media (min-width: 960px) {
+  .last-pause {
+    border-top: 1px solid var(--hairline);
+    padding-top: 16px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    text-align: right;
+  }
+  .last-pause b:last-child {
+    grid-column: 2;
+  }
+  .archive-bar {
+    flex-wrap: wrap;
+    gap: 12px;
+    padding-top: 16px;
+  }
+  .archive-name {
+    flex-basis: 100%;
   }
 }
 </style>

@@ -188,7 +188,8 @@ def diagnose(data, prefix=""):
 def is_calibration(task):
     # Exact built-in filenames only. A similarly named sliced model is still a print.
     return isinstance(task, str) and bool(re.fullmatch(
-        r"(?:auto_cali_for_user(?:_param)?|auto_filament_cali)\.gcode", task.rsplit("/", 1)[-1], re.I
+        r"(?:auto_cali_for_user(?:_param)?|auto_filament_cali|calibrate_motion_precision)\.gcode",
+        task.rsplit("/", 1)[-1], re.I
     ))
 
 

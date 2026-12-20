@@ -679,7 +679,7 @@ function displayName(use: FileUse) {
       <RefreshCw :class="{ spin: busy }" />
     </button>
   </div>
-  <div class="library" :class="{ rows: !grid }">
+  <div class="library" :class="{ rows: !grid, trash }">
     <FileTabs
       v-if="manage"
       :pane="pane"
@@ -1847,6 +1847,9 @@ select {
   gap: 7px;
   text-align: center;
 }
+.library.trash .empty {
+  min-height: 130px;
+}
 .empty svg {
   width: 30px;
   height: 30px;
@@ -2370,6 +2373,7 @@ select {
     gap: 4px;
     padding: 8px 4px;
   }
+  .aside-note,
   .crumbs {
     width: 100%;
   }
