@@ -637,7 +637,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.8",
+    version="0.31.9",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,

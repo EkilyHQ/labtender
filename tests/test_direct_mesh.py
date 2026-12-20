@@ -170,6 +170,32 @@ class Routes(unittest.IsolatedAsyncioTestCase):
                 left.change(dict(hint, ip="10.1.2.3"))
             left.change(dict(hint, ip=target.overlay))
             self.assertFalse(left.connected(pk))
+            # Leave the trusted LAN with no native tail or detectable proxy.
+            # Exercise Direct.run itself, including a listener-free startup.
+            await left.direct.close()
+            left.surge_until = 0
+            left.direct.nics = []
+            left.update(None, {})
+            self.assertTrue(left.available)
+            self.assertEqual(left.here.ip, "")
+            with patch("lan_mesh.interfaces", return_value=[]):
+                task = asyncio.create_task(left.direct.run())
+                try:
+                    async with asyncio.timeout(3):
+                        while not left.direct.alive:
+                            await asyncio.sleep(.01)
+                    self.assertFalse(left.direct.listeners)
+                    self.assertFalse(left.direct.sockets)
+                    await left.probe_overlay(pk)
+                    self.assertTrue(await left.pull(pk))
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.assertFalse(left.direct.alive)
+            left.direct.nics = right.direct.nics
+            left.refresh_routes()
+            left.direct.alive = True
+            left.surge_until = time.monotonic() + 90
             real = right.key
             right.key = mesh.X25519PrivateKey.generate()
             await left.probe_overlay(pk)

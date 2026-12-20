@@ -497,12 +497,14 @@ class Mesh:
         here = self.tail
         node = self.identity.get("nodeId")
         nics = self.direct.nics if self.direct else []
-        if node and (here or nics):
+        # A paired host can dial via the OS without a trusted LAN or native
+        # Tailscale address. Keep its identity, never advertise a guessed IP.
+        if node and (here or nics or (self.tls_enabled and self.outbound_overlay)):
             prior = self.state.get("host") or (identify(here, node) if here else ["lan_" + node, "local", node])
             # A changed Tailscale account must still fail closed, while loss of
             # Tailscale alone must not disable a paired local network.
             if not here or prior[:2] == ["lan_" + node, "local"]:
-                here = Machine(prior[0], prior[1], here.ip if here else nics[0][1],
+                here = Machine(prior[0], prior[1], here.ip if here else (nics[0][1] if nics else ""),
                                self.identity.get("name", "Labtender"))
         visible = dict(self.tail_peers)
         for pk, (machine, alias) in self.aliases.items():
