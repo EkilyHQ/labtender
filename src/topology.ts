@@ -172,7 +172,7 @@ export type Host = {
   name: string;
   local: boolean;
   online: boolean;
-  platform: "pi" | "pc" | "server";
+  platform: string;
   location: string;
   address?: string;
   hostname?: string;

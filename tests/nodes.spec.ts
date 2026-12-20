@@ -67,3 +67,32 @@ test("SSH administration serves local details", async ({ page }) => {
   await page.locator(".map-host").click();
   await expect(page.getByText("编辑名称")).toBeVisible();
 });
+
+test("host artwork choices persist locally and return to hardware detection", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.goto("/#settings");
+  const host = page.locator(".map-host").first();
+  const icon = host.locator("[data-host-icon]");
+  await expect(icon).toHaveAttribute("data-host-icon", "pi:linux");
+  const picker = page.locator(".icon-settings");
+  await host.click();
+  await picker.locator("summary").click();
+  await picker.getByLabel("设备外形").selectOption("desktop");
+  await picker.getByLabel("操作系统").selectOption("win");
+  await expect(picker.locator("svg")).toHaveAttribute(
+    "data-host-icon",
+    "desktop:win",
+  );
+  expect(
+    await picker.evaluate((e) => e.scrollWidth <= e.clientWidth),
+  ).toBeTruthy();
+  await page.reload();
+  await expect(icon).toHaveAttribute("data-host-icon", "desktop:win");
+  await host.click();
+  await picker.locator("summary").click();
+  await picker.getByLabel("设备外形").selectOption("");
+  await picker.getByLabel("操作系统").selectOption("");
+  await expect(icon).toHaveAttribute("data-host-icon", "pi:linux");
+});

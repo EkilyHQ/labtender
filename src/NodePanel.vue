@@ -11,7 +11,6 @@ import {
   Network,
   ExternalLink,
   Pencil,
-  Server,
   MonitorCog,
   Box,
 } from "lucide-vue-next";
@@ -52,12 +51,74 @@ const ready = computed(() =>
     ? direct.value.ready && !direct.value.mismatch
     : local.value?.tailscale === "Running",
 );
-function platform(n?: NodeInfo): Host["platform"] {
-  const info = n?.hardware;
-  if (/raspberry pi/i.test(info?.model || info?.os || "")) return "pi";
-  if (!n || (n.local && props.windows) || /windows|macOS/i.test(info?.os || ""))
-    return "pc";
-  return "server";
+const systems = { mac: "macOS", win: "Windows", linux: "Linux" };
+const shapes = {
+  laptop: "笔记本",
+  desktop: "台式机",
+  pi: "树莓派",
+  server: "服务器",
+};
+function iconTitle(value: string) {
+  const [shape, system] = value.split(":");
+  return [
+    shapes[shape as keyof typeof shapes] || "外形待选",
+    systems[system as keyof typeof systems] || "系统待选",
+  ].join(" · ");
+}
+const iconRevision = ref(0);
+function preference(id: string, field: string) {
+  void iconRevision.value;
+  try {
+    return localStorage.getItem("labtender:icon:" + id + ":" + field) || "";
+  } catch {
+    return "";
+  }
+}
+const iconError = ref(false);
+function selectIcon(id: string, field: string, event: Event) {
+  const key = "labtender:icon:" + id + ":" + field;
+  const value = (event.target as HTMLSelectElement).value;
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+    iconError.value = false;
+  } catch {
+    iconError.value = true;
+  }
+  iconRevision.value++;
+}
+function platform(id: string, n?: NodeInfo) {
+  const model = n?.hardware?.model || "";
+  const os = n?.hardware?.os || "";
+  const pi = /raspberry pi/i.test(model);
+  const system =
+    preference(id, "system") ||
+    (/macos|darwin/i.test(os)
+      ? "mac"
+      : /windows/i.test(os) || (n?.local && props.windows)
+        ? "win"
+        : pi ||
+            /linux|ubuntu|debian|fedora|raspberry pi os|centos|suse|alpine|red hat/i.test(
+              os,
+            )
+          ? "linux"
+          : "unknown");
+  const shape =
+    preference(id, "shape") ||
+    (pi
+      ? "pi"
+      : /macbook|^Mac17,9$|thinkpad|laptop|notebook|latitude|elitebook|ideapad/i.test(
+            model,
+          )
+        ? "laptop"
+        : /imac|macmini|macpro|macstudio|desktop|optiplex|thinkcentre/i.test(
+              model,
+            )
+          ? "desktop"
+          : /server|poweredge|proliant/i.test(model)
+            ? "server"
+            : "unknown");
+  return shape + ":" + system;
 }
 const hosts = computed<Host[]>(() => {
   const ordered = [...rows.value].sort(
@@ -71,7 +132,7 @@ const hosts = computed<Host[]>(() => {
       (p) => p.capability === "slice" && p.enabled && p.available,
     ),
     online: n.online,
-    platform: platform(n),
+    platform: platform(n.nodeId, n),
     location: n.locationName,
     address: n.network?.lan[0],
     hostname: n.network?.hostname,
@@ -102,7 +163,7 @@ const hosts = computed<Host[]>(() => {
       id: peer.node,
       name: peer.name,
       local: false,
-      platform: platform(detail),
+      platform: platform(peer.node, detail),
       tailHint:
         connected && peer.transport === "lan"
           ? detail?.tailscale === "Surge"
@@ -120,10 +181,12 @@ const hosts = computed<Host[]>(() => {
           peer.capabilities?.some((p) => p.capability === "slice")),
       state:
         connected && peer.transport
-          ? peer.automatic ? "自动直连 · " + transportName(peer.transport) : parent
-            ? "经 " + parent.name
-            : transportName(peer.transport) +
-              (peer.syncAge == null ? "" : " · " + peer.syncAge + " 秒前")
+          ? peer.automatic
+            ? "自动直连 · " + transportName(peer.transport)
+            : parent
+              ? "经 " + parent.name
+              : transportName(peer.transport) +
+                (peer.syncAge == null ? "" : " · " + peer.syncAge + " 秒前")
           : peer.syncAge != null && peer.syncAge < 180
             ? "正在重连"
             : peerStatus(peer, !!direct.value?.mismatch, ready.value),
@@ -539,9 +602,39 @@ async function save() {
       </template>
       <p v-else>该主机已不再提供此设备。</p>
     </div>
-    <div class="details nodes" v-else-if="current" :key="current.nodeId">
+    <details v-if="host && !deviceId" class="icon-settings" :key="host.id">
+      <summary>主机图标 · {{ iconTitle(host.platform) }}</summary>
+      <div>
+        <NetworkIcon :platform="host.platform" />
+        <label
+          v-for="(options, field) in { shape: shapes, system: systems }"
+          :key="field"
+        >
+          {{ field === "shape" ? "设备外形" : "操作系统" }}
+          <select
+            :value="preference(host.id, field)"
+            @change="selectIcon(host.id, field, $event)"
+          >
+            <option value="">自动识别</option>
+            <option v-for="(label, key) in options" :key="key" :value="key">
+              {{ label }}
+            </option>
+          </select>
+        </label>
+      </div>
+      <small>{{
+        iconError
+          ? "无法保存，请检查浏览器存储权限"
+          : "仅在此浏览器生效，选择自动识别可重置。"
+      }}</small>
+    </details>
+    <div
+      class="details nodes"
+      v-if="!deviceId && current"
+      :key="current.nodeId"
+    >
       <div class="heading">
-        <div class="glyph"><Server /></div>
+        <span class="hardware"><NetworkIcon :platform="host?.platform" /></span>
         <div class="identity">
           <div class="row">
             <h2>{{ remote?.name || current.name }}</h2>
@@ -774,7 +867,7 @@ async function save() {
         <SoftwareUpdate />
       </div>
     </div>
-    <div class="details" v-else-if="host && remote">
+    <div class="details" v-else-if="!deviceId && host && remote">
       <div class="heading">
         <span class="hardware"><NetworkIcon :platform="host.platform" /></span>
         <div class="identity">
@@ -905,6 +998,48 @@ dt,
 svg {
   flex: none;
   color: var(--accent);
+}
+.icon-settings {
+  padding: 14px 18px;
+  border: 1px solid #dce4f1;
+  border-radius: 16px;
+  background: white;
+  margin: 12px 0;
+  font-size: 14px;
+}
+.icon-settings summary {
+  cursor: pointer;
+  color: #2457cd;
+  font-weight: 600;
+}
+.icon-settings div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 14px 0;
+}
+.icon-settings div > svg {
+  width: 56px;
+  height: 48px;
+}
+.icon-settings label {
+  flex: 1;
+  min-width: 100px;
+}
+.icon-settings select {
+  width: 100%;
+  display: block;
+  padding: 7px;
+  margin-top: 5px;
+  border: 1px solid #ced9eb;
+  border-radius: 9px;
+  color: inherit;
+  background: white;
+  font: inherit;
+}
+.icon-settings small {
+  color: #576a85;
 }
 .hardware {
   display: grid;
