@@ -219,6 +219,7 @@ async function checkOverview() {
       clearViews();
     }
     if (!res.ok) throw Error();
+    if (manage.value === false) void permissions();
     const next: Snapshot = await res.json();
     if (!Array.isArray(next.devices) || !Number.isFinite(next.timestamp))
       throw Error();
@@ -800,7 +801,7 @@ function hint(p: Device) {
           <template v-else
             ><div class="row title">
               <h1>选项</h1>
-              <span class="muted">仅查看</span>
+              <span class="muted">管理连接不可用</span>
             </div>
             <ThemePicker />
             <NodePanel

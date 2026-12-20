@@ -231,8 +231,9 @@ class Routes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await left.pull(pk))
             left.surge_until = 0
             left.refresh_routes()
-            self.assertFalse(left.connected(pk))
-            left.surge_until = time.monotonic()+90
+            self.assertTrue(left.connected(pk))
+            left.clear_direct()
+            self.assertFalse(left.tailscale_proxy)
             await left.probe_overlay(pk)
             self.assertTrue(await left.pull(pk))
             await left.probe_direct(self.route(right))

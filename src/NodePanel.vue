@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { readModel, syncText } from "./viewCache";
 import ReplicaStatus from "./ReplicaStatus.vue";
+import RemoteHost from "./RemoteHost.vue";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
@@ -652,7 +653,9 @@ async function save() {
         <button v-if="editable && !draft" class="edit" @click="edit">
           <Pencil />编辑名称
         </button>
-        <span class="sub" v-else-if="!current.local">主机信息仅查看</span>
+        <span class="sub" v-else-if="!current.local && !remote?.managedMember"
+          >主机信息仅查看</span
+        >
       </div>
       <form
         v-if="draft && draft.nodeId === current.nodeId && editable"
@@ -803,7 +806,7 @@ async function save() {
                     :href="current.network.dashboardUrl"
                     target="_blank"
                     rel="noopener noreferrer"
-                    title="收藏此局域网网址，节点换 IP 后仍可访问"
+                    title="通过 Tailscale 打开完整看板"
                   >
                     {{
                       current.network.dashboardUrl.replace(
@@ -851,8 +854,17 @@ async function save() {
         </div>
       </div>
       <HostPlugins
-        v-if="remote?.capabilities && host?.online"
+        v-if="remote?.capabilities && host?.online && (remote.capabilities.length || !manage || !remote.managedMember || identityChanged)"
         :capabilities="remote.capabilities"
+      />
+      <RemoteHost
+        v-if="
+          manage && remote?.managedMember && !identityChanged && host?.online
+        "
+        :key="host.id"
+        :node="host.id"
+        :name="host.name"
+        @changed="load"
       />
       <button v-if="remote && manage" class="edit manage" @click="openLocal">
         管理本机共享<ChevronRight />
@@ -874,10 +886,10 @@ async function save() {
           <h2>{{ host.name }}</h2>
           <div class="sub">{{ host.state }}</div>
         </div>
-        <span class="sub">主机信息仅查看</span>
+        <span v-if="!remote.managedMember" class="sub">主机信息仅查看</span>
       </div>
       <HostPlugins
-        v-if="remote.capabilities && host.online"
+        v-if="remote.capabilities && host.online && (remote.capabilities.length || !manage || !remote.managedMember || identityChanged)"
         :capabilities="remote.capabilities"
       />
       <p v-if="identityChanged" class="offline-note">
@@ -917,6 +929,15 @@ async function save() {
       <p v-if="!identityChanged && remote.devices?.length === 0" class="note">
         {{ host.online ? "暂无共享设备" : "上次收到的设备清单为空" }}
       </p>
+      <RemoteHost
+        v-if="
+          manage && remote?.managedMember && !identityChanged && host?.online
+        "
+        :key="host.id"
+        :node="host.id"
+        :name="host.name"
+        @changed="load"
+      />
       <button v-if="manage" class="edit manage" @click="openLocal">
         管理本机共享<ChevronRight />
       </button>

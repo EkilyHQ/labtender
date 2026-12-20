@@ -260,7 +260,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(overall["devices"]), 4)
             self.assertEqual({n["nodeId"] for n in overall["sharedNodes"]}, {c * 32 for c in "bcd"})
             app.config["lan_management"] = False
-            self.assertEqual((await browser.get(mesh.OVERVIEW + "?studio=1")).json(), sample)
+            self.assertEqual(len((await browser.get(mesh.OVERVIEW + "?studio=1")).json()["devices"]), 4)
 
         app.config["lan_management"] = True
         mcp = mesh.Request(

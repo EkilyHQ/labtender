@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("setup uses the trusted local name and generates only opted-in options", async ({
+test("setup ignores remote dashboard URLs and generates only opted-in options", async ({
   page,
 }) => {
   await page.route("**/manage/nodes", (r) =>
@@ -24,7 +24,7 @@ test("setup uses the trusted local name and generates only opted-in options", as
   await expect(panel.getByRole("link", { name: "下载安装包" })).toHaveCount(0);
   await expect(panel.locator("code")).toHaveText([
     "EkilyHQ/labtender",
-    "http://test-lab.local:8080",
+    "http://127.0.0.1:18184",
   ]);
   await expect(panel.getByRole("radiogroup", { name: "工具权限" })).toHaveCount(
     0,
@@ -51,12 +51,12 @@ test("setup uses the trusted local name and generates only opted-in options", as
   await panel.getByRole("radio", { name: "Codex CLI" }).check();
   await expect(panel.getByRole("link", { name: "下载安装包" })).toHaveCount(0);
   await expect(panel.locator("code").first()).toHaveText(
-    "codex mcp add labtender --url http://test-lab.local:8080/mcp",
+    "codex mcp add labtender --url http://127.0.0.1:18184/mcp",
   );
   await expect(panel).not.toContainText("pip install");
   await panel.getByRole("radio", { name: "Claude Code" }).check();
   await expect(panel.locator("code").first()).toHaveText(
-    "claude mcp add --scope user --transport http labtender http://test-lab.local:8080/mcp",
+    "claude mcp add --scope user --transport http labtender http://127.0.0.1:18184/mcp",
   );
   await panel.getByRole("radio", { name: "Codex CLI" }).check();
   await panel.getByRole("radio", { name: "可排队" }).check();
@@ -74,7 +74,7 @@ test("setup uses the trusted local name and generates only opted-in options", as
   await expect(command).toContainText("codex mcp add labtender --");
   await expect(command).not.toContainText("--save-for-plugin");
   await expect(command).toContainText(
-    "--url http://test-lab.local:8080 --mode queue",
+    "--url http://127.0.0.1:18184 --mode queue",
   );
   await expect(command).toContainText('--root "$HOME/Labtender"');
   await panel.getByRole("radio", { name: "Claude Code" }).check();
@@ -87,7 +87,7 @@ test("setup uses the trusted local name and generates only opted-in options", as
   await expect(command).toContainText("--mode print");
   await expect(panel).toContainText("每次开印");
   await panel.getByRole("radio", { name: "Codex 插件" }).check();
-  await expect(command).toHaveText("http://test-lab.local:8080");
+  await expect(command).toHaveText("http://127.0.0.1:18184");
   await expect(panel).not.toContainText("--root");
   // Without a secure context the browser may also deny execCommand.
   await page.evaluate(() => {
@@ -197,10 +197,6 @@ test("connection instructions handle waiting and unavailable name resolution", a
   await page.goto("/#settings");
   await page.getByRole("tab", { name: "智能体" }).click();
   const panel = page.getByRole("tabpanel", { name: "智能体" });
-  await expect(panel.getByRole("status")).toContainText("正在读取看板网址");
-  await expect(panel.getByRole("button", { name: "复制看板地址" })).toHaveCount(
-    0,
-  );
   release();
   await expect(panel.locator("code").nth(1)).toHaveText(
     "http://127.0.0.1:18184",

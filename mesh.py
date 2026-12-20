@@ -100,7 +100,19 @@ def agent_operation(method, path):
     }
 
 
+HOST_ROUTE = re.compile(r"/manage/host/([a-f0-9]{32})/([a-z-]+)")
+HOST_READ = {"plugins", "control", "software", "devices"}
+HOST_WRITE = {"plugins", "network", "software", "node", "save", "test", "enable", "disable", "remove", "confirm-address"}
+
+
+def host_operation(method, path):
+    match = HOST_ROUTE.fullmatch(path)
+    return bool(match and match[2] in {"GET": HOST_READ, "POST": HOST_WRITE}.get(method, ()))
+
+
 def device_operation(method, path):
+    if host_operation(method, path):
+        return True
     if path.startswith(AGENT):
         return agent_operation(method, path[len(AGENT):])
     """Only device views, actions and duplicate-printer leases can cross a bridge."""
@@ -115,6 +127,8 @@ def is_upload(path):
 
 
 def permitted(method, path):
+    if host_operation(method, path):
+        return True
     if path.startswith(AGENT):
         return agent_operation(method, path[len(AGENT):])
     # Only direct paired administrators can review or attach an archive.
@@ -353,6 +367,12 @@ class Mesh:
         self.plugins = None
         self.capabilities = {}
         self.state = json.loads(path.read_bytes()) if path and path.exists() else {}
+        self.trial_until = 0
+        self.trial_timer = None
+        # An unfinished trial never survives process restart.
+        if "networkTrial" in self.state:
+            self.state = self.original_network()
+            self.persist(self.path, self.state)
         self.key = X25519PrivateKey.from_private_bytes(bytes.fromhex(self.state["secret"])) if self.state else None
         self.here, self.visible, self.backend = None, {}, None
         self.last = self.search_until = 0
@@ -392,22 +412,28 @@ class Mesh:
         self.surge_ip = result if isinstance(result, str) else None
         self.surge_until = time.monotonic() + 90 if result else 0
 
+    def overlay_candidate(self, ip):
+        # The OS chooses the outbound route. A hint grants no access:
+        # TLS pinning and a fresh challenge still bind the installation.
+        try:
+            return (isinstance(ip,str) and ipaddress.IPv4Address(ip) in NET
+                    and ip != self.surge_ip and (not self.tail or ip != self.tail.ip))
+        except ValueError:
+            return False
+
     def overlay_target(self, pk):
         link = self.links.get(pk)
         if not link:
             return None
         hint = self.reverse_hints.get(pk)
-        if hint and hint[0] is link and hint[1] > time.monotonic():
-            if self.tailscale_proxy or (self.tail and any(m.ip == hint[2] for m in self.tail_peers.values())):
-                return hint[2]
-        if self.tailscale_proxy:
-            return link.get("overlay")
-        # A certified Surge member can be reached before its first reverse
-        # poll, including after a restart with the original sponsor offline.
-        if (self.tail and link.get("group") and link.get("overlay")
-                and any(m.ip == link["overlay"] for m in self.tail_peers.values())):
-            return link["overlay"]
-        return None
+        if hint and hint[0] is link and hint[1] > time.monotonic() and self.overlay_candidate(hint[2]):
+            return hint[2]
+        ip = link.get("overlay")
+        return ip if self.overlay_candidate(ip) else None
+
+    @property
+    def outbound_overlay(self):
+        return any(self.overlay_target(pk) for pk in self.links)
 
     @property
     def links(self):
@@ -539,7 +565,7 @@ class Mesh:
 
     @property
     def can_overlay_only(self):
-        return bool(self.direct and (self.tail or self.tailscale_proxy))
+        return bool(self.direct and (self.tail or self.outbound_overlay or self.surge_ip))
 
     def clear_direct(self):
         self.routes.clear()
@@ -842,6 +868,8 @@ class Mesh:
                         elif value in seen:
                             item["duplicate"] = True
                         seen.add(value)
+            if any(link.get("group") and link["node"] == summary["node"] for link in self.links.values()):
+                summary["managedMember"] = True
             peers.append(summary)
 
         relayed = self.members()
@@ -891,7 +919,68 @@ class Mesh:
                     lan=state["lan"], lanEnabled=state["lanEnabled"], tailscale=state["tailscale"],
                     tailscaleProxy=state["tailscaleProxy"], mismatch=state["mismatch"], peers=peers)
 
-    def change(self, data):
+    def original_network(self):
+        restored = self.state.copy()
+        trial = restored.pop("networkTrial")
+        for field in ("lan", "overlayOnly", "paused"):
+            restored.pop(field, None)
+        return restored | trial["before"]
+
+    def finish_trial(self, keep=False):
+        if "networkTrial" not in self.state:
+            return
+        new = self.state.copy() if keep else self.original_network()
+        new.pop("networkTrial", None)
+        try:
+            self.persist(self.path, new)
+        except OSError:
+            if keep:
+                raise HTTPException(503, "未能保存，仍将自动恢复") from None
+            self.trial_timer = asyncio.get_running_loop().call_later(1, self.finish_trial)
+            return
+        if self.trial_timer:
+            self.trial_timer.cancel()
+        self.trial_until = 0
+        self.activate(self.key, new, "restore")
+
+    def network_status(self, req):
+        trial = self.state.get("networkTrial")
+        remaining = self.trial_until - time.monotonic()
+        info = dict(lanEnabled=self.lan_enabled, overlayOnly=self.overlay_only,
+                    canOverlayOnly=self.can_overlay_only, paused=self.paused)
+        if trial:
+            info["seconds"] = max(0, int(remaining + .999))
+            # Only a separate read under the new policy discloses the receipt.
+            fresh = "clientPort" not in trial or trial["clientPort"] != req.client.port
+            if (fresh and req.method == "GET" and remaining > 0
+                    and req.scope.get("labtender.operator") == trial["owner"]):
+                info["receipt"] = trial["receipt"]
+        return info
+
+    def network_edit(self, data, req):
+        if not isinstance(data, dict):
+            raise HTTPException(400)
+        owner = req.scope.get("labtender.operator")
+        trial = self.state.get("networkTrial")
+        if data.get("action") == "keep":
+            if (not trial or time.monotonic() >= self.trial_until or trial["owner"] != owner
+                    or data.get("receipt") != trial["receipt"]):
+                raise HTTPException(409, "设置已过期，请重新核对连接")
+            self.finish_trial(True)
+        else:
+            if data not in ({"action":"lan","enabled":True}, {"action":"overlayOnly"}, {"action":"pause"}):
+                raise HTTPException(400)
+            before = {k:self.state[k] for k in ("lan", "paused", "overlayOnly") if k in self.state}
+            token = dict(before=before, receipt=secrets.token_hex(24), owner=owner)
+            if req.scope.get("labtender.remote"):
+                token["clientPort"] = req.client.port
+                req.scope["labtender.reconnect"] = True
+            self.change(data, trial=token)
+        return self.network_status(req)
+
+    def change(self, data, *, trial=None):
+        if "networkTrial" in self.state:
+            raise HTTPException(409, "请先确认网络设置或等待自动恢复")
         if self.workspace.invalid:
             raise HTTPException(409, "工作室成员记录校验失败，请恢复本机备份后重启")
         if not isinstance(data, dict):
@@ -917,7 +1006,7 @@ class Mesh:
             key, new = self.key, self.state | {"lan": data["enabled"]}
             new.pop("overlayOnly", None)
             new.pop("paused", None)
-        elif data.get("action") == "overlay" and self.tailscale_proxy and self.available:
+        elif data.get("action") == "overlay" and self.available:
             pk = data.get("id")
             link = self.links.get(pk) if isinstance(pk, str) else None
             if not link or link["node"] != data.get("node") or link["key"] != data.get("key"):
@@ -958,10 +1047,19 @@ class Mesh:
             new = self.state | dict(links=links, removed=sorted(removed))
         else:
             raise HTTPException(400, "无效的节点操作")
+        if trial:
+            new["networkTrial"] = trial
         try:
             self.persist(self.path, new)
         except OSError:
             raise HTTPException(503, "未能保存节点设置") from None
+        if trial:
+            self.trial_until = time.monotonic() + 60
+            self.trial_timer = asyncio.get_running_loop().call_later(60, self.finish_trial)
+        self.activate(key, new, data["action"], data.get("id"))
+        return self.status()
+
+    def activate(self, key, new, action, pk=None):
         previous_policy = (self.overlay_only, self.paused)
         self.key, self.state = key, new
         if self.plugins:
@@ -995,12 +1093,11 @@ class Mesh:
             self.views.forget()
             self.details.clear()
             self.reachable.clear()
-        elif data["action"] == "remove":
+        elif action == "remove":
             self.forget(pk)
         self.refresh_routes()
         self.next_search = 0
         self.wake.set()
-        return self.status()
 
     def sign(self, pk, method, path, query="", filename="", body=b""):
         peer, link = self.visible[pk], self.links[pk]
@@ -1129,6 +1226,12 @@ class Mesh:
         envelope = studio.parse(path)
         route, operation = envelope or (None, path)
         final = route is None or route.nodes[-1] == self.identity["nodeId"]
+        target = HOST_ROUTE.fullmatch(operation)
+        if target:
+            # A legacy pairing or shortcut never confers workspace administration.
+            if (not link.get("group") or not self.workspace.log or link["group"] != self.workspace.log.group
+                    or target[1] != (route.nodes[-1] if route else self.identity["nodeId"])):
+                return await Response(status_code=403)(scope, receive, send)
 
         def valid():
             if not (self.inbound_valid(peer, req) and self.links.get(peer.id) is link):
@@ -1168,6 +1271,8 @@ class Mesh:
                 self.reverse_hints[peer.id] = (link, time.monotonic() + 90, req.client.host)
         inner[TUNNEL] = valid
         inner[CALLER] = peer.id
+        if target:
+            inner["labtender.operator"] = route.nodes[0] if route else link["node"]
         unread = True
 
         async def replay():
@@ -1471,7 +1576,7 @@ class Mesh:
         try:
             # A signed overview gives the native peer a 90 s reverse-route hint.
             # Refresh via a new signed GET even when deltas arrive continuously.
-            renew_at = time.monotonic() + 40 if self.tailscale_proxy else None
+            renew_at = time.monotonic() + 40 if peer.overlay else None
             headers = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
             if peer.overlay:
                 headers["accept"] = FEED if poll_client else COMPACT
@@ -1710,6 +1815,11 @@ class Mesh:
                     and (not hit or (hit["node"] == link["node"] and hit["key"] == link["key"])))
 
     async def forward(self, node, path, req):
+        if target := HOST_ROUTE.fullmatch(path):
+            if (target[1] != node or req.scope.get("labtender.mcp") or not self.workspace.log
+                    or not any(v["node"] == node and v.get("group") == self.workspace.log.group
+                               for v in self.links.values())):
+                raise HTTPException(403, "仅可管理本工作室的有效成员")
         if path.startswith(AGENT) and not req.scope.get("labtender.mcp"):
             raise HTTPException(403)
         if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
@@ -1736,7 +1846,7 @@ class Mesh:
 
     async def send_device(self, target, path, req, body=None, upstream=None):
         route = target if isinstance(target, studio.Route) else None
-        if route and not upstream and device_operation(req.method, path) and (channel := self.fast(route)):
+        if route and not upstream and not HOST_ROUTE.fullmatch(path) and device_operation(req.method, path) and (channel := self.fast(route)):
             # Never retry a submitted write. A failed read-only preflight can
             # still choose the original route before consuming the request body.
             if req.method == "GET" or await channel.check():
@@ -1841,8 +1951,21 @@ class Mesh:
         return StreamingResponse(stream(), status_code=res.status_code, headers=safe)
 
     def install(self, admin):
+        @admin.get("/manage/control")
+        async def control(req: Request):
+            return dict(nodeId=self.identity["nodeId"], name=self.identity.get("name"),
+                        locationName=self.identity.get("locationName"), revision=self.identity.get("revision"),
+                        **self.network_status(req))
+
+        @admin.post("/manage/network")
+        async def network(req: Request):
+            if not self.path or not self.key:
+                raise HTTPException(409, "未开启工作室连接")
+            return self.network_edit(await settings_body(req), req)
+
         def managed_status(req, data):
-            if req.client.host != "127.0.0.1":
+            data.update(self.network_status(req))
+            if (req.client.host != "127.0.0.1" and not req.scope.get("labtender.remote")):
                 data["canOverlayOnly"] = False
                 if group := data.get("workspace"):
                     data["workspace"] = {k: group[k] for k in (
@@ -1858,15 +1981,18 @@ class Mesh:
             if not self.path:
                 raise HTTPException(403, "模拟模式不连接其他节点")
             data = await settings_body(req)
-            if req.client.host != "127.0.0.1" and (
+            if (req.client.host != "127.0.0.1" and not req.scope.get("labtender.remote")) and (
                     data.get("action") in ("enableOverlay", "overlayOnly", "pause") or self.overlay_only or self.paused
                     or self.workspace.log and data.get("action") == "disable"):
                 raise HTTPException(403, "请在本机管理工作室身份和连接范围")
+            if req.scope.get("labtender.remote") and data.get("action") in ("lan","pause","overlayOnly","keep"):
+                self.network_edit(data, req)
+                return managed_status(req, self.status())
             return managed_status(req, self.change(data))
 
         @admin.post("/manage/workspace")
         async def membership(req: Request):
-            if (not self.path or req.client.host != "127.0.0.1"
+            if (not self.path or (req.client.host != "127.0.0.1" and not req.scope.get("labtender.remote"))
                     or TUNNEL in req.scope or req.scope.get("labtender.mcp")):
                 raise HTTPException(403)
             return self.workspace.change(await settings_body(req, limit=studio_members.MAX_PACKET))
@@ -1953,8 +2079,7 @@ class Shortcut(Mesh):
                 return
         except ValueError:
             return
-        if ((r.tail and any(v.ip == ip for v in r.tail_peers.values()))
-                or (r.tailscale_proxy and ip != r.surge_ip)):
+        if r.overlay_candidate(ip):
             yield lan_mesh.Route(None, ip, m.node, m.contact["key"], self.remote.owner, self.context)
 
     def incoming_peer(self, req):

@@ -16,14 +16,14 @@
 
 ## 只读直连
 
-支持 Streamable HTTP 的客户端可以直接使用 `http://lab.local:8080/mcp`，无需插件或本地安装包。请将示例地址换成看板的 .local 名称或内网 IPv4 地址。同一客户端只注册一次 Labtender。
+Streamable HTTP 地址为 `http://127.0.0.1:8080/mcp`。同一客户端只注册一次。
 
 ```sh
 # Codex CLI
-codex mcp add labtender --url http://lab.local:8080/mcp
+codex mcp add labtender --url http://127.0.0.1:8080/mcp
 
 # Claude Code
-claude mcp add --scope user --transport http labtender http://lab.local:8080/mcp
+claude mcp add --scope user --transport http labtender http://127.0.0.1:8080/mcp
 ```
 
 ## 带本机上传的命令行连接
@@ -35,14 +35,14 @@ python3 -m venv "$HOME/.local/share/labtender-mcp"
 "$HOME/.local/share/labtender-mcp/bin/python" -m pip install --upgrade "$HOME/Downloads/labtender-mcp.zip"
 mkdir -p "$HOME/Labtender"
 
-codex mcp add labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode queue --root "$HOME/Labtender"
-claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://lab.local:8080 --mode print --root "$HOME/Labtender"
+codex mcp add labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://127.0.0.1:8080 --mode queue --root "$HOME/Labtender"
+claude mcp add --scope user --transport stdio labtender -- "$HOME/.local/share/labtender-mcp/bin/labtender-mcp" --url http://127.0.0.1:8080 --mode print --root "$HOME/Labtender"
 ```
 
 ## 权限和传输
 
-- 沿用看板的受信网络、主机名和局域网管理策略，模拟看板仅可读。仅用于可信局域网。当前 HTTP 连接无传输加密，也不提供用户登录。不要公开端口或通过反向代理绕过网络检查。
-- 直连默认只读。连接工具在每次请求中附带 `X-Labtender-Mode`，可选 `read`、`queue`、`print`。这是该客户端的权限上限。已拥有局域网管理权限的其他客户端仍可独立选择自己的权限。模式、来源或地址改变需重新连接。
+- MCP 仅接受本机回环连接，包括查询、会话、上传和路由。请在运行客户端的电脑上启动看板，使用 `http://127.0.0.1:8080`。原来的远程地址需重新配置。本机看板通过工作室访问远端设备，连接失败时不切换到远端 MCP。
+- 直连默认只读。连接工具的 `X-Labtender-Mode` 可选 `read`、`queue`、`print`。写入还需本机启用 `lan_management`。模拟看板仅供查询。
 - 看板使用 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。每个会话有独立的计划和暂存。会话空闲 15 分钟后失效，查询可重连，写操作不会自动重试。开印使用 [MCP 表单](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)，模型参数不能代替用户确认。只连接能将表单交给本人审核的客户端。
 - 本机连接工具把 `prepare_job` 的 `file_path` 换成一次性的 `upload_id`。它用当前 MCP 会话向 `POST /mcp/uploads` 发送二进制文件，带 `Mcp-Session-Id`、模式、`X-Labtender-Device`、百分号编码的 `X-Labtender-Filename`（仅文件名）、`X-Labtender-Sha256`、`Content-Type: application/octet-stream` 和文件长度。上传编号绑定当前设备及会话，60 秒有效。看板不接受电脑路径。仅需历史或队首任务时无需上传。
 
@@ -100,7 +100,7 @@ python -m unittest discover -s labtender-mcp/tests
 
 ## 工作室路由
 
-插件 0.6.0 使用已配置的可信看板作为回退入口。每次操作前通过 `/mcp/route` 的一次性随机挑战核验本机与该看板的直接配对。双方管理访问可用时优先使用本机 127.0.0.1:8080，继承原权限模式和上传目录。验证失败或旧版不支持时回到指定看板。验证需要指定看板在线。显式 CLI 地址和直接 HTTP 客户端固定入口。旧版主机或中继不支持新路径时，请升级相关节点，不得改用同名设备。
+MCP 仅接受本机回环连接，包括查询、会话、上传和路由。请在运行客户端的电脑上启动看板，使用 `http://127.0.0.1:8080`。原来的远程地址需重新配置。本机看板通过工作室访问远端设备，连接失败时不切换到远端 MCP。
 
 先用 `list_devices` 查 entryNode、sharedNodes 和设备。完整 ID 为 `@主机ID:设备ID`，保留 connections 和 alternateOf 用于识别同一实体的多个入口。队列、历史和任务属于原主机。先用完整 ID 调 `get_job_status`，按最新 revision 和条目 ID 操作。转移仅限同一归属主机。切换后预检仍绑定原会话，原会话消失就重新预检。开印始终要求本人清床确认。写回执不明时只读核对原队列和任务，转移核对双方，不自动重发。
 

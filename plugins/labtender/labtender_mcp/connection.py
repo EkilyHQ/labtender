@@ -72,7 +72,7 @@ def connection_key(connection):
 
 
 def form(connection):
-    address = {"type": "string", "title": "看板地址", "description": "例如 http://lab.local:8080"}
+    address = {"type": "string", "title": "看板地址", "description": "仅限本机，例如 http://127.0.0.1:8080"}
     mode = {"type": "string", "title": "权限", "enum": list(MODES), "default": "只读"}
     if connection:
         address["default"] = connection[0].url

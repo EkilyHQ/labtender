@@ -272,3 +272,159 @@ test("local download source uses an opaque choice, retains the last selection on
       .evaluate((el) => el.scrollWidth <= el.clientWidth),
   ).toBe(true);
 });
+
+test("workspace host controls are scoped and require an explicit fresh confirmation", async ({
+  page,
+}) => {
+  let trial = false;
+  const writes: string[] = [];
+  const root = "/manage/mesh/peer/" + node + "/manage/host/" + node + "/";
+  await page.route("**" + root + "*", async (route) => {
+    const path = new URL(route.request().url()).pathname.slice(root.length);
+    if (path === "plugins") return route.fulfill({ json: [] });
+    if (path === "devices")
+      return route.fulfill({
+        json: await (await page.request.get("/manage/devices")).json(),
+      });
+    if (path === "software")
+      return route.fulfill({
+        json: {
+          current: "0.31.5",
+          supported: true,
+          phase: "idle",
+          auto: false,
+          checked: 0,
+        },
+      });
+    if (path === "network") {
+      const body = route.request().postDataJSON();
+      writes.push(body.action);
+      if (body.action === "keep") expect(body.receipt).toBe("current");
+      trial = body.action === "overlayOnly";
+    }
+    return route.fulfill({
+      json: {
+        nodeId: node,
+        name: profile.name,
+        locationName: "西区",
+        revision: "r",
+        lanEnabled: !trial,
+        overlayOnly: trial,
+        canOverlayOnly: true,
+        ...(trial ? { seconds: 58, receipt: "current" } : {}),
+      },
+    });
+  });
+  const sheet = await open(page, { ...sample, managedMember: true });
+  await expect(sheet.locator(".resources")).toBeVisible();
+  const gallery = process.env.LAB_GALLERY;
+  if (gallery === "before") {
+    await sheet.getByText("管理本机共享").scrollIntoViewIfNeeded();
+  } else {
+    await sheet.getByText("管理此主机").click();
+    await expect(sheet.getByText(/添加设备到/)).toBeVisible();
+    await sheet.getByText("仅 Tailscale", { exact: true }).click();
+    await expect(sheet.getByText("保留新设置")).toBeEnabled();
+    await sheet.locator(".software").scrollIntoViewIfNeeded();
+  }
+  if (gallery)
+    await sheet.screenshot({
+      path: "artifacts/gallery/" + gallery + "-host.png",
+      animations: "disabled",
+    });
+  if (gallery !== "before") {
+    await sheet.getByText("保留新设置").click();
+    await expect(sheet.getByText("保留新设置")).toHaveCount(0);
+    expect(writes).toEqual(["overlayOnly", "keep"]);
+    await sheet.getByText(/添加设备到/).click();
+    await expect(page.getByRole("region", { name: "设备配置" })).toContainText(
+      "共享工作站",
+    );
+  }
+  if (gallery) {
+    await page.goto("/#settings");
+    await page.reload();
+    await page.getByRole("tab", { name: "智能体" }).click();
+    await expect(page.locator(".agent code").nth(1)).toBeVisible();
+    await page.locator(".agent").screenshot({
+      path: "artifacts/gallery/" + gallery + "-mcp.png",
+      animations: "disabled",
+    });
+  }
+});
+
+for (const width of [390, 1400]) {
+  test(
+    "remote plugin changes stay on the selected member " + width,
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const root = "/manage/mesh/peer/" + node + "/manage/host/" + node + "/";
+      const writes: string[] = [];
+      let mode = "unsupported";
+      let localWrites = 0;
+      await page.route("**/manage/plugins", (route) => {
+        if (route.request().method() === "POST") localWrites++;
+        return route.fulfill({ json: [] });
+      });
+      await page.route("**" + root + "*", (route) => {
+        const path = new URL(route.request().url()).pathname.slice(root.length);
+        if (path === "plugins") {
+          if (mode === "unsupported") return route.fulfill({ status: 404 });
+          if (mode === "empty") return route.fulfill({ json: [] });
+          if (route.request().method() === "POST") {
+            const data = route.request().postDataJSON();
+            expect(data.id).toBe("bed-inspector");
+            writes.push(data.action);
+            mode = data.action;
+          }
+          return route.fulfill({
+            json: [
+              {
+                id: "bed-inspector",
+                name: "清床辅助判断",
+                capability: "bed-infer",
+                version: "1.0.0",
+                installed: true,
+                available: true,
+                busy: mode === "busy",
+                enabled: mode === "enable",
+              },
+            ],
+          });
+        }
+        return route.fulfill({
+          json:
+            path === "software"
+              ? { current: "0.31.6", supported: true, phase: "idle" }
+              : path === "devices"
+                ? { devices: [], profiles: [] }
+                : { nodeId: node, name: profile.name, lanEnabled: true },
+        });
+      });
+      const sheet = await open(page, { ...sample, managedMember: true });
+      await sheet.getByText("管理此主机").click();
+      const pane = sheet.locator(".extensions");
+      const refresh = pane.getByRole("button", { name: "刷新插件列表" });
+      await expect(pane).toContainText("支持插件管理");
+      mode = "empty";
+      await refresh.click();
+      await expect(pane).toContainText("没有可管理的插件");
+      mode = "busy";
+      await refresh.click();
+      const enable = pane.getByRole("button", { name: "启用", exact: true });
+      await expect(enable).toBeDisabled();
+      mode = "disable";
+      await refresh.click();
+      await enable.click();
+      await pane.getByRole("button", { name: "停用", exact: true }).click();
+      await expect(enable).toBeEnabled();
+      expect(writes).toEqual(["enable", "disable"]);
+      expect(localWrites).toBe(0);
+      expect(
+        await sheet
+          .locator(".remote-control")
+          .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBeTruthy();
+    },
+  );
+}

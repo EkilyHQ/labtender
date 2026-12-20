@@ -128,6 +128,7 @@ export function transportName(value?: Transport) {
   return value === null ? "未连接" : "Tailscale";
 }
 export type SharedHost = {
+  managedMember?: boolean;
   syncAge?: number;
   automatic?: boolean;
   via?: string;

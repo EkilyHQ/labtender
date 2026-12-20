@@ -153,6 +153,13 @@ class Tests(unittest.TestCase):
             ) as client:
                 self.assertEqual(client.get("/manage/devices").status_code, 403)
                 cfg["lan_management"] = True
+                self.assertEqual(client.get("/manage/devices").status_code, 403)
+            import time
+            with patch.multiple(app, tail_destination="100.64.0.1", tail_until=time.monotonic()+10,
+                                peers={"100.64.0.2":"mobile"}), TestClient(
+                service, base_url=tail, client=("100.64.0.2", 4000)
+            ) as client:
+                cfg.update(local_only=True, lan_management=False)
                 r = client.get("/manage/devices")
                 self.assertEqual(r.status_code, 200)
                 self.assertEqual(
@@ -161,6 +168,7 @@ class Tests(unittest.TestCase):
                     ).status_code,
                     403,
                 )
+                cfg["local_only"] = False
                 payload = dict(
                     version=r.json()["version"],
                     name="Test",
@@ -169,7 +177,7 @@ class Tests(unittest.TestCase):
                 )
                 for headers in [
                     {"origin": "https://outside.invalid", "x-labtender": "manage"},
-                    {"origin": lan},
+                    {"origin": tail},
                 ]:
                     self.assertEqual(
                         client.post(
@@ -181,7 +189,7 @@ class Tests(unittest.TestCase):
                     client.post(
                         "/manage/save",
                         json=payload,
-                        headers={"origin": lan, "x-labtender": "manage"},
+                        headers={"origin": tail, "x-labtender": "manage"},
                     ).status_code,
                     200,
                 )

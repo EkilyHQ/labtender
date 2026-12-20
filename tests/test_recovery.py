@@ -118,7 +118,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(free_moves(rows, swap), swap)
 
     @patch("nodes.socket.gethostname", return_value="lab-node")
-    def test_lan_url_only_on_private_configured_node(self, _):
+    def test_no_lan_url_even_on_private_configured_node(self, _):
         identity = nodes.initialize(None, None)
         def describe(hosts, private=True):
             return nodes.describe(identity, dict(interface="eth0", devices=[], hosts=hosts),
@@ -126,8 +126,7 @@ class DiscoveryTests(unittest.TestCase):
                 demo=False, private=private, online=True, port=8180)
         self.assertNotIn("network", describe(["lab-node.local"], False))
         self.assertNotIn("dashboardUrl", describe(["other.local"])["network"])
-        self.assertEqual(describe(["lab-node.local"])["network"]["dashboardUrl"],
-                         "http://lab-node.local:8180/")
+        self.assertNotIn("dashboardUrl", describe(["lab-node.local"])["network"])
 
 
 class Device:

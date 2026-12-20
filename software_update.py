@@ -206,6 +206,18 @@ class Updates:
             self.checking = False
 
     async def change(self, body):
+        operation = body.get("operation")
+        if "operation" in body:
+            if (not isinstance(operation, str) or not mesh.NODE.fullmatch(operation)
+                    or set(body) != {"action","version","operation"} or body["action"] != "install"):
+                raise HTTPException(400, "无效的更新操作编号")
+            body = {k:v for k,v in body.items() if k != "operation"}
+            for old in self.data.get("operations", []):
+                if old["id"] == operation:
+                    if old["version"] != body["version"]:
+                        raise HTTPException(409, "操作编号已使用")
+                    return self.status()
+
         if not self.platform:
             raise HTTPException(409, "请先通过正式安装包安装更新服务")
         if self.switching or self.checking:
@@ -235,7 +247,13 @@ class Updates:
                 self.lease = None
         elif item and body == {"action": "install", "version": item["version"]}:
             if not self.data["scheduled"]:
-                self.write(scheduled="manual", skipped=None, error="")
+                fields = {}
+                if operation:
+                    fields["operations"] = self.data.get("operations", [])[-31:] + [
+                        {"id": operation, "version": item["version"]}]
+                self.write(scheduled="manual", skipped=None, error="", **fields)
+            elif operation:
+                raise HTTPException(409, "已有更新任务，请先核对状态")
         else:
             raise HTTPException(409, "请刷新后核对可用版本")
         self.idle_since = None
@@ -347,12 +365,17 @@ class Updates:
 
     def install(self, admin):
         @admin.get(API)
-        async def state():
-            return self.status()
+        async def state(req: Request):
+            result = self.status()
+            if mesh.TUNNEL in req.scope:
+                result["operations"] = self.data.get("operations", [])
+            return result
 
         @admin.post(API)
         async def change(req: Request):
             body = await mesh.settings_body(req, limit=512)
+            if mesh.TUNNEL in req.scope and body.get("action") == "install" and "operation" not in body:
+                raise HTTPException(400, "缺少更新操作编号")
             try:
                 return await self.change(body)
             except OSError:

@@ -39,6 +39,8 @@ type Directory = {
   workspace?: InstanceType<typeof WorkspaceMembers>["$props"]["scope"];
   lan?: boolean;
   lanEnabled?: boolean;
+  seconds?: number;
+  receipt?: string;
   paused?: boolean;
   overlayOnly?: boolean;
   canOverlayOnly?: boolean;
@@ -67,7 +69,7 @@ const other = computed(() => state.value?.peers.filter(p =>
   !p.member && (!state.value?.workspace || p.approved)) ?? []);
 const elsewhere = computed(() => indirect.value.filter(h =>
   !state.value?.workspace?.members?.some(m => m.node === h.id)));
-const editable = computed(() => state.value?.tailscaleProxy && (state.value.lanEnabled || state.value.overlayOnly) ?
+const editable = computed(() => state.value && (state.value.lanEnabled || state.value.overlayOnly) ?
   state.value.peers.filter(p => p.member && !p.changed && !p.connected).map(p => p.node) : []);
 function setAddress(node:string) {
   const peer=state.value?.peers.find(p=>p.node===node);
@@ -135,7 +137,7 @@ function address(peer: Peer) {
 let timer: number;
 let active: AbortController | undefined;
 async function update(
-  action?: "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "pause" | "lan" | Choice["action"],
+  action?: "keep" | "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "pause" | "lan" | Choice["action"],
   peer?: Peer,
   ip?: string,
 ) {
@@ -159,7 +161,7 @@ async function update(
               "X-Labtender": "manage",
             },
             body: JSON.stringify({
-              action, ip,
+              action, ip, receipt: action === "keep" ? state.value?.receipt : undefined,
               ...(action === "lan"
                 ? { enabled: true }
                 : {}),
@@ -283,8 +285,12 @@ onBeforeUnmount(() => {
       <p v-if="!state.workspace && state.peers.some((p) => p.approved)">
         工作室成员可经已配对的主机查看现场画面、管理队列和操作设备。每次开印仍需本人核对打印板和耗材。
       </p>
+      <div v-if="state.seconds != null" role="status">
+        {{ state.seconds }} 秒内未确认将恢复原连接
+        <button :disabled="pending || !state.receipt || failed" @click="update('keep')">保留新设置</button>
+      </div>
       <fieldset v-if="state.lanEnabled !== undefined && !state.mismatch"
-        class="modes" :disabled="pending || failed || !!state.workspace?.readOnly">
+        class="modes" :disabled="pending || failed || state.seconds != null || !!state.workspace?.readOnly">
         <legend>工作室连接</legend>
         <button v-for="mode in ([
           { action: 'lan', label: '自动选择（推荐）', hint: '优先局域网，不可用时尝试 Tailscale。', selected: state.lanEnabled },
@@ -318,7 +324,7 @@ onBeforeUnmount(() => {
           <code>{{ fingerprint(p.key) }}</code>
           <button v-if="!p.changed && canInvite(p.node)" class="subtle" :disabled="pending || !ready"
             @click="memberPanel?.inviteNode(p.node)">邀请加入</button>
-          <button class="subtle" v-if="state.tailscaleProxy && (state.lanEnabled || state.overlayOnly) && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
+          <button class="subtle" v-if="(state.lanEnabled || state.overlayOnly) && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
         </div>
         <span
           class="badge"

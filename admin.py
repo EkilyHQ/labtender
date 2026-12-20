@@ -241,7 +241,18 @@ def management(
         if mesh.TUNNEL in req.scope:
             if not req.scope[mesh.TUNNEL]() or not (mesh.agent_operation if req.scope.get("labtender.mcp") else mesh.permitted)(req.method, req.url.path):
                 return Response(status_code=403)
+            if match := mesh.HOST_ROUTE.fullmatch(req.url.path):
+                if (not req.scope.get("labtender.operator") or not room or match[1] != room.identity["nodeId"]
+                        or not mesh.host_operation(req.method, req.url.path)):
+                    return Response(status_code=403)
+                path = "/manage/" + match[2]
+                req.scope.update(path=path, raw_path=path.encode())
             return await call_next(req)
+        if (not req.client or len(req.headers.getlist("host")) != 1
+                or len(req.headers.getlist("origin")) > 1
+                or any(k == "forwarded" or k.startswith("x-forwarded-") or k == "x-real-ip"
+                       for k in req.headers)):
+            return Response(status_code=403)
         host = req.headers.get("host")
         if tuple(req.scope["server"]) == ("127.0.0.1", port):
             if req.client.host != "127.0.0.1" or host not in (
@@ -251,6 +262,9 @@ def management(
                 return Response(status_code=403)
         elif not dashboard_access or not dashboard_access(req):
             return Response(status_code=403)
+        if req.client.host != "127.0.0.1" and "labtender.tail.valid" in req.scope:
+            req.scope["labtender.remote"] = True
+            req.scope["labtender.operator"] = "tail:" + req.scope["labtender.tail"]
         if req.method != "GET" and (
             req.headers.get("origin") != "http://" + host
             or req.headers.get("x-labtender") != "manage"
@@ -263,6 +277,8 @@ def management(
         ):
             return Response(status_code=403)
         res = await call_next(req)
+        if req.scope.get("labtender.reconnect"):
+            res.headers["Connection"] = "close"
         res.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         res.headers["Cache-Control"] = "no-store"
         res.headers["Content-Security-Policy"] = (

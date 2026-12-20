@@ -50,7 +50,7 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.hosts = {}
         for index, key in enumerate("abcd", 1):
             machine = mesh.Machine(key, str(index), f"100.64.0.{index}", ["Mac", "Pi", "Ubuntu", "Desk"][index - 1])
-            host = self.hosts[key] = Host(Path(self.enterContext(tempfile.TemporaryDirectory())), machine, key)
+            host = self.hosts[key] = Host(Path(self.enterContext(tempfile.TemporaryDirectory())), machine, key, with_identity=True)
             self.addCleanup(host.db.db.close)
             self.addAsyncCleanup(host.room.files.close)
         self.a, self.b, self.c, self.d = [h.room for h in self.hosts.values()]
@@ -399,6 +399,104 @@ class Members(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await ui.post("/manage/workspace", json=body)).status_code, 403)
             self.assertEqual((await ui.post("/manage/mesh", json={"action": "disable"})).status_code, 403)
         self.assertTrue(a.workspace.log)
+
+    async def test_host_management_direct_relay_and_revocation(self):
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        await self.poll()
+        target = self.hosts["c"]
+        api = target.base + "/manage/host/" + "c"*32 + "/"
+        async with self.hosts["a"].browser() as ui:
+            self.assertEqual((await ui.get(api+"control")).json()["nodeId"], "c"*32)
+            with patch.object(target.printer, "snapshot", return_value={}):
+                self.assertEqual((await ui.get(api+"devices")).status_code, 200)
+            self.assertEqual((await ui.get(api+"workspace")).status_code, 404)
+            self.assertEqual((await ui.get(api.replace("host/"+"c"*32,"host/"+"b"*32)+"control")).status_code,403)
+            self.wire("a","b")
+            self.wire("c","b")
+            await self.poll()
+            self.assertEqual((await ui.get(api+"control")).json()["nodeId"], "c"*32)
+            target.empty = True
+            target.local.update(name="C", locationName="Lab", revision="initial")
+            change = dict(nodeId="c"*32, name="Pi", locationName="Lab", revision="initial")
+            response = await ui.post(api+"node", json=change)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(target.local["name"], "Pi")
+            self.assertEqual((await ui.post(api+"node", json=change)).status_code, 409)
+            remove(self.a, self.c)
+            self.assertEqual((await ui.get(api+"control")).status_code,403)
+
+    async def test_remote_plugins_are_bound_to_the_workspace_target(self):
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        await self.poll()
+        api = self.hosts["c"].base + "/manage/host/" + "c"*32 + "/plugins"
+        plugin = "bed-inspector"
+        async with self.hosts["a"].browser() as ui:
+            async def change(action):
+                return await ui.post(api, json=dict(id=plugin, action=action))
+            self.assertEqual((await ui.get(api)).status_code, 200)
+            self.assertEqual((await change("enable")).status_code, 200)
+            self.assertTrue(self.c.plugins.preferences[plugin])
+            self.assertNotIn(plugin, self.a.plugins.preferences)
+            self.assertNotIn(plugin, self.b.plugins.preferences)
+            self.assertFalse(mesh.agent_operation("POST", "/manage/host/" + "c"*32 + "/plugins"))
+            self.c.plugins.uploading = True
+            self.assertEqual((await change("disable")).status_code, 409)
+            self.c.plugins.uploading = False
+            self.wire("a","b")
+            self.wire("c","b")
+            await self.poll()
+            self.assertEqual((await change("disable")).status_code, 200)
+            self.assertFalse(self.c.plugins.preferences[plugin])
+            self.assertEqual((await change("remove")).status_code, 200)
+            self.assertNotIn(plugin, self.c.plugins.preferences)
+            remove(self.a, self.c)
+            self.assertEqual((await change("enable")).status_code, 403)
+            self.assertNotIn(plugin, self.c.plugins.preferences)
+
+    async def test_tail_trial_requires_fresh_connection(self):
+        create(self.a)
+        def request(method, port):
+            return mesh.Request(dict(type="http", method=method, client=("100.64.1.2", port),
+                                **{"labtender.operator":"tail:mobile", "labtender.remote":True}))
+        post = request("POST", 4001)
+        self.a.network_edit({"action":"pause"}, post)
+        self.assertTrue(post.scope["labtender.reconnect"])
+        self.assertNotIn("receipt", self.a.network_status(request("GET",4001)))
+        self.assertIn("receipt", self.a.network_status(request("GET",4002)))
+        self.a.finish_trial()
+
+    async def test_network_trial_timeout_confirmation_and_restart(self):
+        create(self.a)
+        room = self.a
+        def request(method, owner="test"):
+            return mesh.Request(dict(type="http",method=method, **{"labtender.operator":owner}))
+        post = request("POST")
+        original = room.state.copy()
+        self.assertNotIn("receipt", room.network_edit({"action":"pause"}, post))
+        self.assertTrue(room.paused)
+        self.assertNotIn("receipt", room.network_status(request("GET","other")))
+        token = room.network_status(request("GET"))["receipt"]
+        with self.assertRaises(HTTPException):
+            room.network_edit({"action":"keep","receipt":token},request("POST","other"))
+        room.trial_until = 0
+        with self.assertRaises(HTTPException):
+            room.network_edit({"action":"keep","receipt":token},post)
+        room.finish_trial()
+        self.assertEqual(room.state,original)
+        room.network_edit({"action":"pause"},post)
+        room.network_edit({"action":"keep","receipt":room.network_status(request("GET"))["receipt"]},post)
+        self.assertTrue(room.paused)
+        self.assertNotIn("networkTrial",room.state)
+        room.change({"action":"pause"})
+        room.network_edit({"action":"pause"},post)
+        room.trial_timer.cancel()
+        restored = mesh.Mesh(room.path, room.identity, room.persist)
+        self.assertNotIn("networkTrial",restored.state)
+        self.assertTrue(restored.paused)
 
     async def test_member_relay_still_requires_personal_confirmation(self):
         create(self.a)

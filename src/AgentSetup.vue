@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, ref } from "vue";
 import { Bot, Download, ShieldCheck } from "lucide-vue-next";
 import SetupCommand from "./SetupCommand.vue";
 
@@ -26,12 +26,11 @@ const client = ref(clients[0]);
 const mode = ref(modes[0].id);
 const plugin = computed(() => client.value === "Codex 插件");
 const fallback = "http://127.0.0.1:8080";
-const origin = location.origin;
-const current =
-  /^http:\/\/(?:localhost|[a-z0-9][a-z0-9-]{0,62}\.local|(?:127|10|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.[\d.]+)(?::\d{1,5})?$/i;
-const base = ref(props.embedded && current.test(origin) ? origin : fallback);
-const controller = new AbortController();
-const loading = ref(true);
+const base = ref(
+  props.embedded && ["localhost", "127.0.0.1"].includes(location.hostname)
+    ? location.origin
+    : fallback,
+);
 const binary = '"$HOME/.local/share/labtender-mcp/bin/labtender-mcp"';
 const install = [
   'python3 -m venv "$HOME/.local/share/labtender-mcp"',
@@ -53,32 +52,6 @@ const register = computed(() => {
     `${command} ${binary} --url ${base.value} --mode ${mode.value} --root "$HOME/Labtender"`
   );
 });
-onMounted(async () => {
-  const timer = window.setTimeout(() => controller.abort(), 3500);
-  try {
-    const response = await fetch("/manage/nodes", {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    if (!response.ok) return;
-    const rows = await response.json();
-    const url = rows.find((n: { local: boolean }) => n.local)?.network
-      ?.dashboardUrl;
-    // Never paste an untrusted string from a node into a shell command.
-    if (
-      typeof url === "string" &&
-      /^http:\/\/[a-z0-9][a-z0-9-]{0,62}\.local:[1-9]\d{0,4}\/$/i.test(url)
-    ) {
-      base.value = new URL(url).origin;
-    }
-  } catch {
-    /* Current origin also works without mDNS. */
-  } finally {
-    clearTimeout(timer);
-    loading.value = false;
-  }
-});
-onUnmounted(() => controller.abort());
 </script>
 
 <template>
@@ -126,13 +99,13 @@ onUnmounted(() => controller.abort());
       <li>
         <h3>填写看板地址，选择权限</h3>
         <p>把下面的地址粘贴到 Codex 表单。提交后看到设备数量，连接就完成了。</p>
-        <p v-if="loading" role="status">正在读取看板网址…</p>
-        <SetupCommand v-else :text="base" label="看板地址" />
+        <SetupCommand :text="base" label="看板地址" />
         <p v-if="props.demo" class="hint">
-          模拟看板仅供查询。连接实际设备时请换用工作室看板网址。
+          MCP 仅限本机。模拟看板仅供查询，操作实际设备请使用本机正式版。
         </p>
-        <p v-else-if="!loading && base.startsWith('http://127.')" class="hint">
-          从其他电脑连接时，请将本机地址替换为能访问的看板网址。
+        <p v-else class="hint">
+          MCP 仅限本机。在运行智能体的电脑上启动 Labtender
+          并加入工作室，即可操作其他主机的设备。
         </p>
         <p class="permissions">
           <ShieldCheck aria-hidden="true" />
@@ -186,18 +159,18 @@ onUnmounted(() => controller.abort());
       </li>
       <li>
         <h3>连接看板</h3>
-        <p v-if="loading" role="status">正在读取看板网址…</p>
-        <SetupCommand v-else :text="register" label="连接命令" />
+        <SetupCommand :text="register" label="连接命令" />
         <p v-if="mode !== 'read'" class="hint">
           只允许上传 ~/Labtender 中的文件。{{
             mode === "print" ? "客户端需支持 MCP 确认表单。" : ""
           }}
         </p>
         <p v-if="props.demo" class="hint">
-          模拟看板仅供查询。连接实际设备时请换用工作室看板网址。
+          MCP 仅限本机。模拟看板仅供查询，操作实际设备请使用本机正式版。
         </p>
-        <p v-else-if="base.startsWith('http://127.')" class="hint">
-          从其他电脑连接时，请将本机地址替换为能访问的看板网址。
+        <p v-else class="hint">
+          MCP 仅限本机。在运行智能体的电脑上启动 Labtender
+          并加入工作室，即可操作其他主机的设备。
         </p>
       </li>
       <li>

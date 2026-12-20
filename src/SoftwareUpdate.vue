@@ -7,7 +7,29 @@ import {
   PackageCheck,
 } from "lucide-vue-next";
 
-defineProps<{ summary?: boolean }>();
+const props = defineProps<{
+  summary?: boolean;
+  base?: string;
+  host?: string;
+}>();
+const label = props.host || "本机";
+const receiptKey = "labtender:update:" + props.base;
+const receipt = ref("");
+function record(id: string) {
+  try {
+    if (id) sessionStorage.setItem(receiptKey, id);
+    else sessionStorage.removeItem(receiptKey);
+  } catch {
+    /* storage may be disabled */
+  }
+  receipt.value = id;
+}
+if (props.base) {
+  try {
+    receipt.value = sessionStorage.getItem(receiptKey) || "";
+  } catch {}
+}
+const result = ref("");
 type Status = {
   current: string;
   linuxDependencies?: boolean;
@@ -39,7 +61,7 @@ const detail = computed(() => {
     return (s.reason || "正在确认设备空闲") + "，空闲后自动继续";
   if (s.phase === "preparing")
     return "正在核验安装包并准备更新，切换前会再次检查设备";
-  if (s.phase === "switching") return "正在重启本机看板，请稍候";
+  if (s.phase === "switching") return "等待" + label + "重新连接";
   if (s.phase === "checking") return "正在检查 GitHub Releases…";
   if (s.failed) return "上次更新未完成，仍在运行 v" + s.current;
   if (s.latest)
@@ -48,7 +70,9 @@ const detail = computed(() => {
       s.current +
       " · " +
       (s.latest.size / 1048576).toFixed(1) +
-      " MiB · 空闲后重启本机看板"
+      " MiB · 空闲后重启" +
+      label +
+      "看板"
     );
   if (!s.checked) return "每天自动检查官方发行版";
   return (
@@ -80,16 +104,25 @@ async function request(
   const current = (active = new AbortController());
   pending.value = !!action;
   const s = status.value;
+  if (props.base && action === "install") {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    record(Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""));
+    result.value = "";
+  }
   const body =
     action === "install"
-      ? { action, version: s?.latest?.version }
+      ? {
+          action,
+          version: s?.latest?.version,
+          operation: props.base ? receipt.value : undefined,
+        }
       : action === "configure"
         ? { action, auto: !s?.auto }
         : action === "source"
           ? { action, source }
           : { action };
   try {
-    const r = await fetch("/manage/software", {
+    const r = await fetch((props.base || "/manage/") + "software", {
       signal: current.signal,
       ...(action
         ? {
@@ -102,19 +135,42 @@ async function request(
           }
         : {}),
     });
-    if (!r.ok) throw Error();
+    if (!r.ok) {
+      if (
+        action === "install" &&
+        props.base &&
+        [400, 403, 409].includes(r.status)
+      )
+        record("");
+      throw Error();
+    }
     const next = await r.json();
     if (typeof next.current !== "string") throw Error();
     if (active !== current) return;
+    if (!action && props.base && receipt.value) {
+      const op = next.operations?.find(
+        (o: { id: string }) => o.id === receipt.value,
+      );
+      if (!op) result.value = "更新结果待核实，请检查目标主机或通过 SSH 核对。";
+      else if (next.current === op.version) {
+        result.value = label + " 已运行 v" + op.version;
+        record("");
+      } else if (["available", "idle"].includes(next.phase)) {
+        result.value = "更新未完成，当前版本 v" + next.current;
+        record("");
+      }
+    }
     status.value = next;
     error.value = "";
   } catch {
-    if (active === current)
+    if (active === current && receipt.value)
+      error.value = "更新结果待核实，等待" + label + "重新连接。";
+    else if (active === current)
       error.value =
         action === "source"
           ? "未能确认下载源变更，请稍后重试"
           : queued.value
-            ? "正在重新连接本机看板…"
+            ? "正在重新连接" + label + "看板…"
             : "未能读取更新状态，请稍后再试";
   } finally {
     if (active === current && !disposed) {
@@ -173,13 +229,26 @@ onBeforeUnmount(() => {
         <button
           v-else-if="status.latest"
           class="install"
-          :disabled="checking"
+          :disabled="checking || !!receipt"
           @click="request('install')"
         >
-          {{ status.failed ? "重试更新" : "更新本机" }}
+          {{ status.failed ? "重试更新" : "更新" + label }}
         </button>
       </div>
     </div>
+    <p v-if="result" role="status">
+      {{ result }}
+      <button v-if="receipt" @click="request()">重新核对</button>
+      <button
+        v-if="receipt"
+        @click="
+          record('');
+          result = '';
+        "
+      >
+        已人工核实
+      </button>
+    </p>
     <p v-if="error || status.error" class="problem" role="status">
       {{ error || status.error }}
     </p>
@@ -225,10 +294,22 @@ onBeforeUnmount(() => {
         <option value="ghproxy">国内加速 · GH-Proxy</option>
       </select>
       <p id="scope">
-        <template v-if="status.source === 'auto'">依次尝试 GH Fast、GH-Proxy 和 GitHub。</template>
-        <template v-else-if="status.source === 'github'">安装包从 GitHub 直连下载。</template>
-        <template v-else>加速源仅下载公开安装包，失败时回退到 GitHub。</template>
-        <template v-if="status.linuxDependencies">{{ status.source === 'github' ? 'Python 依赖从 PyPI 官方下载。' : 'Python 依赖优先使用清华镜像，失败时回退到 PyPI。' }}仅影响 Labtender，依赖按 SHA-256 校验。</template>
+        <template v-if="status.source === 'auto'"
+          >依次尝试 GH Fast、GH-Proxy 和 GitHub。</template
+        >
+        <template v-else-if="status.source === 'github'"
+          >安装包从 GitHub 直连下载。</template
+        >
+        <template v-else
+          >加速源仅下载公开安装包，失败时回退到 GitHub。</template
+        >
+        <template v-if="status.linuxDependencies"
+          >{{
+            status.source === "github"
+              ? "Python 依赖从 PyPI 官方下载。"
+              : "Python 依赖优先使用清华镜像，失败时回退到 PyPI。"
+          }}仅影响 Labtender，依赖按 SHA-256 校验。</template
+        >
         版本和安装包校验值始终从 GitHub 官方获取。
       </p>
     </div>

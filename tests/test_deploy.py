@@ -257,7 +257,7 @@ class PackagedDashboard(TestCase):
                         except httpx.TransportError:
                             pass
                         time.sleep(0.1)
-                    self.assertEqual(client.get(url + "/api/v1/access").json(), {"manage": False})
+                    self.assertEqual(client.get(url + "/api/v1/access").json(), {"manage": True})
                     self.assertEqual(client.get(url + "/api/v1/devices").json(), [])
                 version = json.loads((package.ROOT / "package.json").read_bytes())["version"]
                 asyncio.run(asyncio.wait_for(verify(url, version), 15))

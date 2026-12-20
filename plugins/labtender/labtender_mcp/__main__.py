@@ -9,7 +9,7 @@ from .stdio import run
 
 def main():
     parser = argparse.ArgumentParser(prog="labtender-mcp", description="Labtender MCP 连接与文件上传")
-    parser.add_argument("--url", help="可信局域网看板地址，含端口")
+    parser.add_argument("--url", help="本机回环看板地址，含端口")
     parser.add_argument(
         "--mode", choices=["read", "queue", "print"], help="只读、可预检与排队、可确认开印。默认只读"
     )

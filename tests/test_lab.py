@@ -14,23 +14,29 @@ from fastapi.testclient import TestClient
 
 class Tests(unittest.TestCase):
     def test_access(self):
-        status = dict(
-            Self=dict(UserID=1),
-            BackendState="Running",
-            Peer={
-                "a": dict(UserID=1, TailscaleIPs=["100.64.0.2"]),
-                "b": dict(UserID=2, TailscaleIPs=["100.64.0.3"]),
-                "c": dict(UserID=1, Tags=["tag:shared"], TailscaleIPs=["100.64.0.4"]),
-            },
-        )
-        with patch.object(app, "peers", app.own_peers(status)), patch.object(
-            app, "local", {"100.64.0.1": "tailscale0", "192.168.1.2": "eth0"}
-        ), patch.object(app, "config", dict(lan="192.168.1.0/24", interface="eth0")):
-            self.assertTrue(app.allowed("192.168.1.5", "192.168.1.2"))
+        with patch.multiple(app, peers={"100.64.0.2":"phone"}, tail_destination="100.64.0.1",
+                            tail_until=time.monotonic()+10, local={"100.64.0.1":"tailscale0"}):
+            self.assertFalse(app.allowed("192.168.1.5", "192.168.1.2"))
             self.assertTrue(app.allowed("100.64.0.2", "100.64.0.1"))
-            for src in ["100.64.0.3", "100.64.0.4", "203.0.113.2"]:
-                for dst in app.local:
-                    self.assertFalse(app.allowed(src, dst))
+            self.assertFalse(app.allowed("100.64.0.3", "100.64.0.1"))
+            self.assertFalse(app.allowed("100.64.0.2", "192.168.1.2"))
+            self.assertFalse(app.allowed("127.0.0.1", "192.168.1.2"))
+            with patch.object(app,"tail_until",0):
+                self.assertFalse(app.allowed("100.64.0.2", "100.64.0.1"))
+
+    def test_remote_web_never_grants_mcp_or_forwarded_access(self):
+        with patch.multiple(app, peers={"100.64.0.2":"phone"}, tail_destination="100.64.0.1",
+                            tail_until=time.monotonic()+10,local={"100.64.0.1":"tailscale0"}), \
+             TestClient(app.app,base_url="http://100.64.0.1:8080",client=("100.64.0.2",4040)) as c:
+            self.assertTrue(c.get("/api/v1/access").json()["manage"])
+            for method, path in [("POST","/mcp"),("DELETE","/mcp"),("POST","/mcp/uploads"),("GET","/mcp/route")]:
+                self.assertEqual(c.request(method,path).status_code,403)
+            self.assertEqual(c.get("/api/v1/access",headers={"host":"localhost:8080"}).status_code,403)
+            app.peers.clear()
+            self.assertEqual(c.get("/api/v1/overview").status_code,403)
+        with TestClient(app.app,base_url="http://localhost:8080",client=("127.0.0.1",4000)) as c:
+            for path in ("/mcp","/mcp/uploads","/mcp/route","/api/v1/access"):
+                self.assertEqual(c.get(path,headers={"x-forwarded-for":"100.64.0.2"}).status_code,403)
 
     def test_missing_and_error(self):
         d = normalize(

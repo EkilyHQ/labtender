@@ -295,7 +295,7 @@ class Direct:
                 self.sockets.append((tx, network))
             except OSError:
                 continue
-        if not self.listeners or (local and not self.sockets):
+        if (not self.listeners and not (self.room.overlay_only and self.room.outbound_overlay)) or (local and not self.sockets):
             raise OSError("Mesh port unavailable")
         if local:
             rx, _ = await loop.create_datagram_endpoint(lambda: Discovery(self), local_addr=("0.0.0.0", PORT))
@@ -345,7 +345,7 @@ class Direct:
                         if not nics or not self.room.tls_enabled:
                             self.failure = False
                     self.room.refresh_routes()
-                    usable = self.overlay or self.room.tailscale_proxy if self.room.overlay_only else self.nics
+                    usable = (self.overlay or self.room.tailscale_proxy or self.room.outbound_overlay) if self.room.overlay_only else self.nics
                     if usable and self.room.available and self.room.tls_enabled:
                         if not self.alive:
                             await self.open()

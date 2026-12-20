@@ -6,7 +6,7 @@ import re
 from contextlib import suppress
 from copy import deepcopy
 
-from .client import Expired, JobError, Endpoint, LOCAL, prefer_local
+from .client import Expired, JobError, Endpoint
 from .connection import (
     connection_key,
     current,
@@ -60,37 +60,12 @@ def local_tool(spec):
 
 class Bridge:
     def __init__(self, connection=None, *, plugin=False):
-        self.local = None
         self.plans = {}
         self.plugin = plugin
         self.connection = current() if plugin else connection
 
-    async def entry(self, forms, busy=False):
-        remote, mode, roots = self.connection
-        if not self.plugin or busy:
-            return self.local or remote
-        if await asyncio.to_thread(prefer_local, remote.url):
-            if not self.local:
-                candidate = Endpoint(LOCAL)
-                try:
-                    await candidate.connect(mode, forms)
-                    if "list_files" not in candidate.catalog:
-                        raise JobError("本机不支持工作室 MCP")
-                except JobError:
-                    await candidate.close()
-                    return remote
-                self.local = candidate
-            return self.local
-        if self.local:
-            previous, self.local = self.local, None
-            await previous.close()
-        return remote
-
     async def close(self):
         self.plans.clear()
-        if self.local:
-            await self.local.close()
-            self.local = None
         if self.connection:
             await self.connection[0].close()
 
@@ -115,7 +90,6 @@ class Bridge:
         if self.connection:
             remote, mode, _ = self.connection
             try:
-                remote = await self.entry(forms, busy)
                 if not busy and not remote.catalog:
                     await remote.connect(mode, forms)
                 if remote.catalog:
@@ -129,7 +103,7 @@ class Bridge:
         if not ask:
             raise JobError("客户端未启用 MCP 表单，请使用支持表单的 Codex 或查看看板「设置 → 智能体」")
         answer = await ask(
-            "连接可信的 Labtender 局域网看板。默认只读。可排队和可开印还允许上传 ~/Labtender 中的切片和照片。"
+            "连接本机 Labtender 看板。默认只读。可排队和可开印还允许上传 ~/Labtender 中的切片和照片。"
             "每次开印需另外确认。连接验证只读取设备和权限，成功后在本机保存。",
             form(self.connection),
         )
@@ -158,9 +132,6 @@ class Bridge:
         except BaseException:
             await remote.close()
             raise
-        if self.local:
-            await self.local.close()
-            self.local = None
         self.plans.clear()
         previous = self.connection
         self.connection = remote, mode, roots
@@ -212,8 +183,6 @@ class Bridge:
             self.ensure_unchanged()
             content = await ask(params["message"], schema)
             self.ensure_unchanged()
-            if remote is self.local and not await asyncio.to_thread(prefer_local, self.connection[0].url):
-                raise JobError("配对或权限已变更，请重新预检")
             if (
                 not isinstance(content, dict)
                 or content.keys() != fields.keys()
@@ -271,14 +240,10 @@ class Bridge:
         if not self.connection or name == "configure_labtender":
             raise JobError("请检查连接设置和工具参数")
         remote, mode, roots = self.connection
-        configured = remote
         plan_id = args.get("plan_id")
         pin = self.plans.pop(plan_id, None) if isinstance(plan_id, str) else None
-        remote = await self.entry(bool(ask))
         if pin:
             endpoint, sid, device = pin
-            if endpoint is configured:
-                remote = configured
             if endpoint is not remote or sid != remote.sid:
                 raise JobError("原预检入口已断开，请只读核对后重新预检")
             if args.get("device", device) != device:
@@ -292,7 +257,7 @@ class Bridge:
             await remote.connect(mode, bool(ask))
         if self.plugin and "list_files" in remote.catalog and args.get("device") and not str(args["device"]).startswith("@"):
             # Never reinterpret a short ID from a different installation.
-            if remote is self.local or name in ("prepare_job", "move_queue_item", "replace_queue_item",
+            if name in ("prepare_job", "move_queue_item", "replace_queue_item",
                                                  "remove_queue_item", "reorder_queue"):
                 raise JobError("请重新 list_devices，使用包含主机的完整设备 ID")
         read_only = (name in {"list_devices","get_device_status","get_materials","get_job_status",
@@ -320,11 +285,7 @@ class Bridge:
                 if checks:
                     raise JobError(f"{exc}。只读核对 {json.dumps(checks,ensure_ascii=False)}，不能据此断定成功，勿自动重试") from None
                 raise
-            if remote is self.local and not await asyncio.to_thread(prefer_local, configured.url):
-                self.local = None
-                await remote.close()
-                remote = configured
-            elif not isinstance(exc, Expired):
+            if not isinstance(exc, Expired):
                 raise
             await remote.connect(mode, bool(ask))
             return await self.forward(remote, roots, name, args, ask)

@@ -46,8 +46,10 @@ class InputTests(unittest.TestCase):
         ]:
             with self.subTest(url=url), self.assertRaises(LocalError):
                 dashboard_url(url)
-        self.assertEqual(dashboard_url("http://Desk.local:8010/"), "http://desk.local:8010")
-        for addr in ("127.0.0.1", "localhost", "192.168.7.10", "172.16.0.1", "10.0.0.2", "100.64.0.1"):
+        for host in ("desk.local", "192.168.7.10", "172.16.0.1", "10.0.0.2", "100.64.0.1"):
+            with self.assertRaises(LocalError):
+                dashboard_url("http://" + host + ":8080")
+        for addr in ("127.0.0.1", "localhost"):
             self.assertEqual(dashboard_url("http://" + addr + ":80"), "http://" + addr)
         for value in ["../manage", "%2E%2E", "a/other", "a?cmd=123", "..", "", "a" * 65]:
             with self.assertRaises(JobError):
@@ -121,10 +123,10 @@ class InputTests(unittest.TestCase):
         with patch.object(cli, "connection_path", return_value=path):
             with self.assertRaises(LocalError):
                 cli.read_connection()
-            cli.save_connection(Endpoint("http://lab.local:8080"), "queue", [self.root])
+            cli.save_connection(Endpoint("http://127.0.0.1:8080"), "queue", [self.root])
             self.assertEqual(path.stat().st_mode & 0o077, 0)
             api, mode, roots = cli.read_connection()
-            self.assertEqual((api.url, mode, roots), ("http://lab.local:8080", "queue", [self.root]))
+            self.assertEqual((api.url, mode, roots), ("http://127.0.0.1:8080", "queue", [self.root]))
             clean = json.loads(path.read_text())
             for override in [
                 {"url": "http://example.com"},

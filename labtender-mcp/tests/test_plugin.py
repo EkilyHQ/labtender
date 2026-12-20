@@ -200,9 +200,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     def test_address_shortcuts(self):
         for name, url in [
-            ("lab.local", "http://lab.local:8080"),
-            ("lab.local:9876", "http://lab.local:9876"),
-            ("192.168.1.5", "http://192.168.1.5:8080"),
+            ("localhost", "http://localhost:8080"),
+            ("127.0.0.1:9876", "http://127.0.0.1:9876"),
             (self.url + "/#settings", self.url),
             (self.url + "/mcp", self.url),
         ]:

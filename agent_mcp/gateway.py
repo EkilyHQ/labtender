@@ -32,7 +32,7 @@ def failure(message):
 
 
 class Gateway:
-    """Mounted behind the same LAN/Host checks as the normal dashboard."""
+    """Local transport only, independent of remote dashboard rights."""
 
     def __init__(self, app, can_manage, demo):
         self.app = app
@@ -109,7 +109,11 @@ class Gateway:
         mode = headers.get("x-labtender-mode", "read")
         session_id = headers.get("mcp-session-id")
         if (
-            any(
+            not request.client or request.client.host != "127.0.0.1"
+            or scope["server"][0] not in ("127.0.0.1", "localhost")
+            or host.split(":")[0].lower() not in ("127.0.0.1", "localhost")
+            or any(k == "forwarded" or k.startswith("x-forwarded-") or k == "x-real-ip" for k in headers)
+            or any(
                 len(headers.getlist(k)) > 1
                 for k in ("host", "origin", "mcp-session-id", "x-labtender-mode", "content-type")
             )

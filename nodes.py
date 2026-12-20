@@ -159,9 +159,6 @@ def describe(
                 else [ip for ip, iface in addresses.items() if iface == "tailscale0"]
             ),
         )
-        name = node["network"]["hostname"].lower().removesuffix(".local")
-        hostname = f"{name}.local"
-        if (not demo and node["network"]["lan"] and hostname in config.get("hosts", [])
-                and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name)):
-            node["network"]["dashboardUrl"] = f"http://{hostname}:{port}/"
+        if not demo and tail_state == "Running" and node["network"]["tailscale"]:
+            node["network"]["dashboardUrl"] = f'http://{node["network"]["tailscale"][0]}:{port}/'
     return node

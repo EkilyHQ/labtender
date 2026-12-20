@@ -42,7 +42,12 @@ import {
   sameIdentity,
   type TemplateRequest,
 } from "./templates";
-const props = defineProps<{ embedded?: boolean; live?: LiveDevice[] }>();
+const props = defineProps<{
+  target?: { base: string; name: string };
+  embedded?: boolean;
+  live?: LiveDevice[];
+}>();
+const api = props.target?.base ?? "/manage/";
 const emit = defineEmits<{ inspect: [id: string] }>();
 const network = ref<InstanceType<typeof NodePanel>>();
 const catalogOpen = ref(false);
@@ -302,7 +307,7 @@ function select(d?: Device) {
 }
 async function load(initial = false) {
   const request = ++requestId;
-  const r = await fetch("/manage/devices");
+  const r = await fetch(api + "devices");
   if (!r.ok) throw Error("无法读取设备列表");
   const v = await r.json();
   if (request !== requestId || (!initial && busy.value)) return;
@@ -394,7 +399,7 @@ async function action(a: string) {
     !confirm(
       "从 Labtender 移除 " +
         form.value.name +
-        "？这会删除本机保存的连接配置" +
+        "？这会删除该主机保存的连接配置" +
         (hasInput("serial")
           ? "，该设备的清床照片及标注会移入回收站，30 天后永久删除。"
           : "。"),
@@ -408,7 +413,7 @@ async function action(a: string) {
   error.value = message.value = "";
   checks.value = {};
   try {
-    const r = await fetch("/manage/" + a, {
+    const r = await fetch(api + a, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
       body: JSON.stringify(
@@ -482,7 +487,20 @@ onUnmounted(() => clearInterval(timer));
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
     <div :class="{ content: !embedded }">
-      <div class="row options-title">
+      <div v-if="target" class="remote-devices">
+        <button :disabled="busy || !profiles.length" @click="openEditor()">
+          <Plus />添加设备到 {{ target.name }}
+        </button>
+        <button
+          v-for="d in list"
+          :key="d.id"
+          :disabled="busy"
+          @click="openEditor(d)"
+        >
+          <Pencil />{{ d.name }}
+        </button>
+      </div>
+      <div v-if="!target" class="row options-title">
         <h1>选项</h1>
         <button
           v-if="tab === 0"
@@ -501,6 +519,7 @@ onUnmounted(() => clearInterval(timer));
         </button>
       </div>
       <div
+        v-if="!target"
         class="tabs"
         role="tablist"
         aria-label="选项分类"
@@ -530,6 +549,7 @@ onUnmounted(() => clearInterval(timer));
         aria-labelledby="tab-0"
       >
         <NodePanel
+          v-if="!target"
           ref="network"
           :active="tab === 0"
           manage
@@ -542,6 +562,7 @@ onUnmounted(() => clearInterval(timer));
         />
         <div
           v-if="
+            !target &&
             !mapped.length &&
             profiles.length &&
             !live?.some((d) => d.meshNode) &&
@@ -563,7 +584,7 @@ onUnmounted(() => clearInterval(timer));
         </p>
         <OptionSheet
           :open="editing"
-          :wide="catalogOpen || (!form.id && !demo)"
+          :wide="catalogOpen || (!target && !form.id && !demo)"
           :busy="busy"
           :title="catalogOpen ? '设备模板' : (activeDevice?.name ?? '添加设备')"
           :back="catalogOpen ? '返回设备配置' : undefined"
@@ -580,10 +601,13 @@ onUnmounted(() => clearInterval(timer));
             </button>
           </template>
           <div v-show="!catalogOpen" role="region" aria-label="设备配置">
-            <div class="configuration" :class="{ split: !form.id && !demo }">
-              <div v-show="!form.id && !demo" class="nearby">
+            <div
+              class="configuration"
+              :class="{ split: !target && !form.id && !demo }"
+            >
+              <div v-show="!target && !form.id && !demo" class="nearby">
                 <DeviceDiscovery
-                  v-if="tab === 0 && profiles.length && !demo"
+                  v-if="!target && tab === 0 && profiles.length && !demo"
                   :key="discoveryVersion"
                   :templates="templates"
                   :profiles="profiles"
@@ -601,7 +625,9 @@ onUnmounted(() => clearInterval(timer));
                       v-if="!form.id"
                       class="owner push"
                       :title="network?.localName"
-                      ><Server />添加到本机<span v-if="network?.localName">
+                      ><Server />{{
+                        target ? "添加到 " + target.name : "添加到本机"
+                      }}<span v-if="network?.localName">
                         · {{ network.localName }}</span
                       ></span
                     >
@@ -694,7 +720,11 @@ onUnmounted(() => clearInterval(timer));
                       </div>
                       <div v-if="selectedProfile" class="wide profile-hint">
                         <span>{{ selectedProfile.protocol }}</span>
-                        <button type="button" @click="manageTemplates">
+                        <button
+                          type="button"
+                          v-if="!target"
+                          @click="manageTemplates"
+                        >
                           管理模板<ChevronRight />
                         </button>
                         <p>{{ selectedProfile.help }}</p>
@@ -704,7 +734,11 @@ onUnmounted(() => clearInterval(timer));
                         class="wide profile-hint"
                       >
                         <span>请选择设备模板</span
-                        ><button type="button" @click="manageTemplates">
+                        ><button
+                          type="button"
+                          v-if="!target"
+                          @click="manageTemplates"
+                        >
                           管理模板<ChevronRight />
                         </button>
                       </div>
@@ -838,7 +872,7 @@ onUnmounted(() => clearInterval(timer));
                         </button>
                         <button
                           type="button"
-                          v-if="form.id"
+                          v-if="form.id && !target"
                           class="inspect"
                           @click="viewingSamples = true"
                         >
@@ -966,6 +1000,7 @@ onUnmounted(() => clearInterval(timer));
             class="template-page"
           >
             <TemplateLibrary
+              v-if="!target"
               ref="library"
               :templates="templates"
               :profiles="profiles"
@@ -981,6 +1016,7 @@ onUnmounted(() => clearInterval(timer));
         </OptionSheet>
       </div>
       <div
+        v-if="!target"
         v-show="tab === 1"
         role="tabpanel"
         id="panel-1"
@@ -990,6 +1026,7 @@ onUnmounted(() => clearInterval(timer));
         <BrandEditor :embedded="embedded" @name="updateName" />
       </div>
       <div
+        v-if="!target"
         v-show="tab === 2"
         role="tabpanel"
         id="panel-2"
@@ -1001,6 +1038,29 @@ onUnmounted(() => clearInterval(timer));
   </div>
 </template>
 <style scoped>
+.remote-devices {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.remote-devices button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  min-height: 36px;
+  font-weight: 600;
+  padding: 7px 12px;
+  border-radius: 9px;
+  font-size: 13px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.remote-devices svg {
+  width: 16px;
+}
+
 .management {
   display: block;
 }

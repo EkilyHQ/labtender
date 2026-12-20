@@ -42,7 +42,7 @@ python3 deploy/host.py check
 
 ## 选择一项操作
 
-- 新装时核实受信网卡和实际私网 CIDR，多网卡不确定时询问。运行 `python3 deploy/host.py install --interface "$interface" --lan "$cidr"`。确认已有 mDNS 名称后才追加 `--host lab.local`，改用实际名称。初始设备为空，局域网管理关闭。授权网段可以看设备和画面，不自动启用免登录管理。
+- 新装时核实网卡和私网 CIDR，多网卡不确定时询问。运行 `python3 deploy/host.py install --interface "$interface" --lan "$cidr"`。初始设备为空。本机打开 `http://127.0.0.1:8080`。手机等终端通过目标主机的 Tailscale IPv4 访问同一端口。本机原生 Tailscale 运行中、地址已绑定且能核实来源节点时自动开放完整看板。普通局域网、校园网和公网均不提供网页或只读入口。
 - 升级或回滚前先在看板核对任务、传输和待确认预检。无法确认时与使用者协调维护时间。status 只验证服务，不代表没有人在操作。
 - 升级前用 `python3 deploy/host.py status` 核实当前版本。说明服务会短暂离线、现有 MCP 会话及未完成确认会失效。正在发送任务、预检待确认或有人在操作时先等完成。若有运行中打印且未获准此时切换，先协调时机。运行 `python3 deploy/host.py upgrade`。仅在用户明确要迁移原版手工安装且已核实服务路径时追加 `--adopt`。自定义单元、额外配置或端口冲突时停下说明，勿强行替换。
 - 明确要求回滚时核对 `~/.local/share/labtender/previous-version` 与目标是否一致，运行 `python3 deploy/host.py rollback`。只切换代码和环境，保留当前数据，不擅自恢复快照。即使当前版本已故障也可显式回滚。失败时先查当前服务与私有备份，不重复切换。

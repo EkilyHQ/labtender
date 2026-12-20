@@ -103,7 +103,7 @@ class HTTPTests(IsolatedAsyncioTestCase):
                 ({"Sec-Fetch-Site": "cross-site"}, 403),
                 ({"X-Labtender-Mode": "print"}, 404),
                 ({"X-Labtender-Mode": "admin"}, 403),
-                ({"Host": "other.local:8080"}, 404),
+                ({"Host": "other.local:8080"}, 403),
                 ({"Mcp-Session-Id": "expired"}, 404),
             ]:
                 result = await c.post(self.url, json=body, headers=headers | extra)

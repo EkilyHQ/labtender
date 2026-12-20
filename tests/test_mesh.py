@@ -31,7 +31,7 @@ def choice(row, action="pair"):
 
 
 class Host:
-    def __init__(self, folder, machine, node):
+    def __init__(self, folder, machine, node, *, with_identity=False):
         self.host = machine
         self.local = {"nodeId": node * 32}
         self.extra = {}
@@ -41,7 +41,7 @@ class Host:
         self.printer = fake_printer()
         populate(self.db, archive())
         self.admin = management({"devices": [], "lan": "192.0.2.0/24"}, [self.printer],
-                                folder, 8081, history=self.db, room=self.room,
+                                folder, 8081, history=self.db, room=self.room, identity=self.local if with_identity else None,
                                 directory=lambda private: [dict(local=True, **self.local),
                                                            dict(local=False, nodeId="c" * 32)])
         self.base = "/manage/mesh/peer/" + self.local["nodeId"]

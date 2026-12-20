@@ -191,6 +191,20 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         self.subject.idle_since = time.monotonic() - 31
         return self.subject.worker(dict(action="claim"))
 
+    async def test_update_receipt_survives_restart_without_requeue(self):
+        update = self.subject
+        await update.change(dict(action="check"))
+        install = INSTALL | {"operation": "f"*32}
+        await update.change(install)
+        await update.change(dict(action="cancel"))
+        restored = self.start()
+        await restored.change(install)
+        self.assertIsNone(restored.data["scheduled"])
+        self.assertEqual(restored.data["operations"], [{"id":"f"*32,"version":TARGET}])
+        with self.assertRaises(HTTPException):
+            await restored.change(install | {"version":CURRENT})
+        self.assertEqual(self.start(TARGET).data["operations"], restored.data["operations"])
+
     async def test_device_bridge_defers_update_during_transfer_and_confirmation(self):
         s = self.subject
         called = []

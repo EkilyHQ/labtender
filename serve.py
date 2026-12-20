@@ -57,6 +57,13 @@ def main(on_server=None):
     async def dispatch(scope, receive, send):
         if scope["type"] == "http" and scope["path"].startswith(mesh.PREFIX + "/"):
             return await room.incoming(scope, receive, send, app, admin)
+        if scope["type"] == "http":
+            downstream = send
+            async def send(message):
+                valid = scope.get("labtender.tail.valid")
+                if valid and not valid():
+                    raise OSError("Dashboard connection no longer authorized")
+                await downstream(message)
         is_admin = scope["type"] == "http" and (
             scope["server"] == ("127.0.0.1", port)
             or scope["path"].startswith("/manage/")

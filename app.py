@@ -83,21 +83,11 @@ room = mesh.Mesh(None if demo else home / "mesh.json", identity, persist)
 hardware = nodes.hardware(demo)
 tail_state = "Running" if demo else None
 local = {}
-peers = set()
+peers = {}
+tail_destination = None
+tail_until = 0
 sample = {}
 last_tick = 0
-
-
-def own_peers(status):
-    owner = status["Self"]["UserID"]
-    if not owner or status["BackendState"] != "Running" or status["Self"].get("Tags"):
-        return set()
-    return {
-        ip
-        for peer in status["Peer"].values()
-        if peer.get("UserID") == owner and not peer.get("Tags")
-        for ip in peer["TailscaleIPs"]
-    }
 
 
 def network():
@@ -111,41 +101,50 @@ def network():
     here, visible = mesh.topology(status, addrs)
     if here:
         addrs[here.ip] = "tailscale0"
-    try:
-        same_user = own_peers(status)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        same_user = set()
-    return addrs, same_user, status.get("BackendState"), here, visible
+    online = {row["ID"] for row in status["Peer"].values()
+              if isinstance(row, dict) and isinstance(row.get("ID"), str)
+              and row.get("Online") is True} if here else set()
+    verified = {p.ip: p.id for p in visible.values() if p.id in online}
+    return addrs, verified, status.get("BackendState"), here, visible
 
 
 def allowed(source, destination):
-    ip = ipaddress.ip_address(source)
-    if ip.is_loopback:
+    if source == "127.0.0.1" and destination in ("127.0.0.1","localhost"):
         return True
-    if config.get("local_only"):
+    return bool(destination == tail_destination and local.get(destination) == "tailscale0"
+                and time.monotonic() < tail_until and source in peers)
+
+
+def dashboard_entry(request: Request):
+    if mesh.TUNNEL in request.scope or not request.client:
         return False
-    interface = local.get(destination)
-    if interface == "tailscale0":
-        return source in peers
-    if interface is None or interface != config.get("interface"):
+    source = request.client.host
+    dest, port = request.scope["server"]
+    if not allowed(source, dest):
         return False
-    return ip in ipaddress.ip_network(config["lan"])
+    if any(k == "forwarded" or k.startswith("x-forwarded-") or k == "x-real-ip" for k in request.headers):
+        return False
+    names = {"localhost", "127.0.0.1"} if dest in ("127.0.0.1","localhost") else {dest}
+    host = request.headers.get("host", "").lower()
+    expected = {f"{n}:{port}" for n in names} | (names if port in (None, 80) else set())
+    if len(request.headers.getlist("host")) != 1 or host not in expected:
+        return False
+    # Dashboard access does not grant additional MCP rights.
+    if request.scope.get("labtender.mcp") or request.scope.get("path","").startswith("/mcp"):
+        return dest == "127.0.0.1"
+    if dest not in ("127.0.0.1","localhost"):
+        key = request.scope.setdefault("labtender.tail", peers[source])
+        if key != peers[source]:
+            return False
+        request.scope["labtender.tail.valid"] = lambda: allowed(source, dest) and peers.get(source) == key
+    return True
 
 
 def can_manage(request: Request):
-    """Dashboard editing is opt-in and never inherited from tailnet read access."""
-    source = request.client.host
-    dest, port = request.scope["server"]
-    if config.get("lan_management") is not True or not allowed(source, dest):
-        return False
-    if ipaddress.ip_address(source).is_loopback:
-        names = {"localhost", "127.0.0.1"}
-    elif local.get(dest) == config.get("interface") and local.get(dest) != "tailscale0":
-        names = {dest, *config.get("hosts", [])}
-    else:
-        return False
-    host = request.headers.get("host", "").lower()
-    return host in {f"{name.lower()}:{port}" for name in names}
+    if request.scope.get("labtender.mcp") or request.scope.get("path","").startswith("/mcp"):
+        if config.get("lan_management") is not True:
+            return False
+    return dashboard_entry(request)
 
 
 def metrics():
@@ -406,12 +405,14 @@ def bed_sampler(dashboard):
 
 
 async def collect():
-    global local, peers, sample, last_tick, tail_state
+    global local, peers, sample, last_tick, tail_state, tail_destination, tail_until
     sampler = bed_sampler(app)
     next_check = 0
     while True:
         if not demo and time.monotonic() >= next_check:
             local, peers, tail_state, here, visible = await asyncio.to_thread(network)
+            tail_destination = here.ip if here else None
+            tail_until = time.monotonic() + 16
             room.update(here, visible, tail_state)
             next_check = time.monotonic() + 10
         sources = list(printers)
@@ -636,7 +637,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.5",
+    version="0.31.8",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -649,11 +650,7 @@ def healthy():
 
 @app.middleware("http")
 async def restrict(request: Request, call_next):
-    dest = request.scope["server"][0]
-    hosts = {"localhost", "127.0.0.1", *local, *config.get("hosts", [])}
-    if (not request.scope.get(mesh.TUNNEL) and
-            (request.headers.get("host", "").split(":")[0].lower() not in hosts
-             or not allowed(request.client.host, dest))):
+    if mesh.TUNNEL not in request.scope and not dashboard_entry(request):
         return Response(status_code=403)
     if not healthy():
         return Response(status_code=503)
