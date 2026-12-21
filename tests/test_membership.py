@@ -1,5 +1,6 @@
 """Independent, disposable dashboards. No printer, broadcast or live account."""
 import copy
+from dataclasses import replace
 import json
 import tempfile
 import time
@@ -74,6 +75,96 @@ class Members(unittest.IsolatedAsyncioTestCase):
                 room = self.hosts[key].room
                 for pk in list(room.links):
                     await room.pull(pk)
+
+    async def test_chat_images_events_and_access(self):
+        import base64
+        a, b = self.a, self.b
+        create(a)
+        enroll(a, b)
+        await self.poll()
+        async with self.hosts["a"].browser() as browser:
+            url = "/manage/chat"
+            epoch = (await browser.get(url)).json()["epoch"]
+            pic = base64.b64encode(b"\xff\xd8\xff" + b"x"*150000 + b"\xff\xd9").decode()
+            msg = dict(channel="studio", text="定位板", image=pic, epoch=epoch,
+                       nonce="9"*32, card=dict(type="file", node="", device="", key="f"*64, label="test.step"))
+            for _ in range(2):
+                self.assertEqual((await browser.post(url, json=msg)).status_code, 200)
+            self.assertEqual((await browser.post(url, json=msg | {"epoch":"stale"})).status_code, 409)
+            self.assertEqual((await browser.post(url, json=msg | {"channel":"events"})).status_code, 400)
+            self.assertEqual((await browser.post(url + "/exchange",json={})).status_code, 403)
+            self.assertEqual((await browser.post(url,json=msg | {"card":{"url":"bad"}})).status_code,400)
+            for i in range(52):
+                a.chat.publish("board",str(i))
+            device = dict(id="test",name="A1",state="RUNNING",online=True)
+            a.chat.observe([device])
+            for _ in range(2):
+                a.chat.observe([device | dict(state="FINISH", errors=["error"],
+                               materials=[dict(label="A1",type="PLA",remaining=7)])])
+        await self.poll(turns=5)
+        async with self.hosts["b"].browser() as client:
+            result=(await client.get(url+"?channel=studio")).json()
+            self.assertEqual(len(result["items"]),1)
+            self.assertEqual(result["unread"],dict(studio=1,events=3,board=52))
+            item=result["items"][0]
+            self.assertEqual(item["card"]["label"],"test.step")
+            self.assertTrue(item["image"])
+            self.assertEqual(item["node"],a.identity["nodeId"])
+            self.assertEqual((await client.get(f'{url}/image/{item["seq"]}?epoch={result["epoch"]}')).content,base64.b64decode(pic))
+            page=(await client.get(url+"?channel=board")).json()
+            self.assertTrue(page["more"])
+            prev=(await client.get(url+"?channel=board&before="+str(page["items"][-1]["seq"]))).json()
+            self.assertEqual(len(prev["items"]),12)
+            self.assertEqual((await client.get(url+"?epoch="+result["epoch"]+"&studio="+str(item["seq"]))).json()["unread"]["studio"],0)
+            remove(a,b)
+            await self.poll()
+            self.assertFalse((await client.get(url)).json()["enabled"])
+            self.assertEqual((await client.get(f'{url}/image/{item["seq"]}?epoch={result["epoch"]}')).status_code,404)
+
+    async def test_chat_store_forward(self):
+        import studio_chat
+        a,b,c,d=self.a,self.b,self.c,self.d
+        create(a)
+        for guest in (b,c,d):
+            enroll(a,guest)
+        await self.poll()
+        self.wire("a","b")
+        self.wire("b","ac")
+        self.wire("c","bd")
+        self.wire("d","c")
+        a.chat.publish("studio","你好")
+        d.chat.publish("board","公告")
+        await self.poll(turns=6)
+        def messages(r):
+            with r.chat.db() as db:
+                return [json.loads(row[0])["text"] for row in db.execute("SELECT doc FROM messages")]
+        for r in (a,b,c,d):
+            self.assertCountEqual(messages(r),["你好","公告"])
+        self.wire("d","")
+        d.chat.publish("studio","离线")
+        d.chat=studio_chat.Board(d)
+        await self.poll()
+        self.assertNotIn("离线",messages(a))
+        self.wire("d","c")
+        await self.poll(turns=6)
+        self.assertEqual(messages(a).count("离线"),1)
+        with a.chat.db() as db:
+            row=a.chat.page(db,["",0])["rows"][0]
+            with self.assertRaises(sm.INVALID):
+                a.chat.store(db,row|{"text":"伪造"})
+        self.wire("a")
+        self.wire("b")
+        self.wire("c")
+        self.wire("d")
+        remove(a,d)
+        await self.poll()
+        self.assertFalse(a.chat.active("d"))
+        async with self.hosts["a"].browser() as client:
+            for channel in ("studio", "board"):
+                page = (await client.get("/manage/chat?channel="+channel)).json()
+                self.assertFalse(any(item["node"] == d.identity["nodeId"] for item in page["items"]))
+        self.assertFalse(d.chat.active())
+        self.assertFalse(b.chat.active("d"))
 
     async def test_full_membership_without_creator_or_gateway(self):
         a, b, c, d = self.a, self.b, self.c, self.d
@@ -399,6 +490,203 @@ class Members(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await ui.post("/manage/workspace", json=body)).status_code, 403)
             self.assertEqual((await ui.post("/manage/mesh", json={"action": "disable"})).status_code, 403)
         self.assertTrue(a.workspace.log)
+
+    async def test_management_avoids_device_only_relay(self):
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        enroll(self.c, self.d)
+        await self.poll(turns=5)
+        for key, peers in zip("abcd", ("bc", "ad", "ad", "bc")):
+            self.wire(key, peers)
+        await self.poll(turns=4)
+        target = "d"*32
+        api = self.hosts["d"].base + "/manage/host/" + target + "/"
+        self.a.details["b"] = dict(name="Ubuntu", version="0.31.3")
+        self.assertEqual(self.a.members()[target].route.nodes[1], "b"*32)
+        self.assertEqual(self.a.studio.indirect(management=True)[target].route.nodes[1], "c"*32)
+        async with self.hosts["a"].browser() as ui:
+            res = await ui.get(api+"control")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.a.details["c"] = dict(name="Old", version="0.31.3")
+            with patch.object(self.a, "send_device", side_effect=AssertionError):
+                for res in (await ui.get(api+"control"), await ui.post(api+"plugins", json={})):
+                    self.assertEqual(res.status_code, 503)
+                    self.assertIn("Ubuntu", res.json()["detail"])
+            self.assertTrue(self.a.members()[target].online)
+            self.a.details["c"]["version"] = "0.31.9"
+            res = await ui.post(api+"plugins", json=dict(id="bed-inspector", action="enable"))
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(self.d.plugins.preferences["bed-inspector"])
+
+    async def test_relay_display_survives_disconnect_and_restart(self):
+        import peer_details
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        await self.poll()
+        self.wire("a", "b")
+        self.wire("c", "b")
+        await self.poll()
+        await self.a.views.start()
+        self.addAsyncCleanup(self.a.views.close)
+        node = "c"*32
+        self.b.details["c"] = peer_details.project(dict(
+            schema=1, nodeId=node, name="Pi 5", version="0.31.9",
+            locationName="Lab", studioName="Test", updated=time.time(),
+            system=dict.fromkeys(peer_details.METRICS, 8),
+            hardware=dict(model="Raspberry Pi 5", os="Debian", arch="arm64", cores=4),
+            devices=dict.fromkeys(peer_details.COUNTS, 1), tailscale="",
+            software=dict(phase="idle", latest=None, checked=0, supported=True,
+                          auto=False, failed=False), sync={}, receipt={},
+        ), node)
+        self.b.snapshots["c"][0].update(name="Remote A1", task="secret", state="RUNNING")
+        self.assertTrue(await self.a.pull("b"))
+        self.wire("a", "")
+        def verify(room):
+            peer = next(p for p in room.topology()["peers"] if p["node"] == node)
+            self.assertFalse(peer["connected"])
+            self.assertNotIn("detail", peer)
+            self.assertEqual(peer["lastHost"]["hardware"]["model"], "Raspberry Pi 5")
+            self.assertEqual(set(peer["lastHost"]), {"name", "hardware", "locationName", "nodeId"})
+            self.assertEqual(peer["devices"][0]["name"], "Remote A1")
+            self.assertFalse(peer["devices"][0]["online"])
+            row, = [d for d in room.devices(dashboard=True) if d["meshNode"] == node]
+            self.assertFalse(row["online"] or row["meshOnline"] or row["canReprint"])
+            self.assertNotIn("secret", json.dumps(row))
+            self.assertEqual(row["meshHost"], "Pi 5")
+        verify(self.a)
+        await self.a.views.close()
+        fresh = mesh.Mesh(self.a.path, self.a.identity.copy(), self.a.persist)
+        await fresh.views.start()
+        self.addAsyncCleanup(fresh.views.close)
+        verify(fresh)
+        with patch("time.time", return_value=time.time()+365*86400):
+            verify(fresh)
+        fresh.studio.revoked.add(node)
+        self.assertIsNone(fresh.views.host("c"))
+        self.assertIsNone(fresh.views.devices("c")[1])
+
+    async def test_relay_compute(self):
+        import asyncio
+        import compute
+        from test_compute_center import NAME, VIEW, scores, METRICS, archive, plate, analysis
+        self.enterContext(patch("compute.resources", return_value=METRICS))
+        self.enterContext(patch("compute.POLL", .01))
+        for h in self.hosts.values():
+            h.printer.snapshot = lambda: dict(kind="3d", state="FINISH", online=True)
+            self.addAsyncCleanup(h.room.plugins.close)
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        enroll(self.c, self.d)
+        await self.poll(turns=5)
+        for key, peers in zip("abcd", ("b", "ac", "bd", "c")):
+            self.wire(key, peers)
+        await self.poll(turns=5)
+        # A reaches C via B, but C can reach A directly. D learns C's shorter
+        # return path. The signed request must still take A -> B -> C -> D.
+        advertise = self.c.studio.advertise
+        def asymmetric(pk):
+            result = advertise(pk)
+            for host in result["hosts"]:
+                if pk == "d" and host["path"][-1] == "a"*32:
+                    host["path"] = ["a"*32]
+            return result
+        self.enterContext(patch.object(self.c.studio, "advertise", asymmetric))
+        await self.d.pull("c")
+        self.assertEqual(self.d.studio.learned["c"]["a"*32].route.nodes, tuple(k*32 for k in "dca"))
+        target = "d"*32
+        p = self.a.plugins
+        async with self.hosts["a"].browser() as ui, self.hosts["d"].browser() as worker:
+            enabled = await worker.post("/manage/plugins", json=dict(id=NAME, action="enable"))
+            self.assertEqual(enabled.status_code, 200, enabled.text)
+            # Older relays reject wrapped compute requests. Do not bypass them.
+            with patch.object(self.c, "verify", return_value=False):
+                await p.center.refresh_workers()
+                self.assertFalse(p.scheduler.candidates(plate().options(), target))
+            p.center.cache.clear()
+            await p.center.refresh_workers()
+            result = await ui.get(VIEW)
+            row = next(h for h in result.json()["hosts"] if h["node"] == target)
+            self.assertEqual(row["path"], [k*32 for k in "abcd"])
+            self.assertEqual(row["status"], "online", str(row))
+            route = self.a.replica_target("d")
+            self.assertFalse(self.d.studio.accepts(route, "c"))
+            learned = self.d.studio.learned["c"]
+            for n in ("a"*32, "b"*32):
+                entry = learned[n]
+                with patch.dict(learned, {n:replace(entry, route=replace(entry.route, seal="0"*64))}):
+                    self.assertFalse(self.d.studio.accepts(route, "c", work_origin=self.d.links["a"]))
+            url = "/manage/compute/measure"
+            with patch("compute_profile.benchmark", return_value=scores(950)) as bench:
+                r = await ui.post(url, json={"node":target})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(bench.call_count, 1)
+            result = await ui.get(VIEW)
+            row = next(h for h in result.json()["hosts"] if h["node"] == target)
+            self.assertEqual(row["summary"]["scores"], scores(950))
+            options = plate().options()
+            choices = p.scheduler.candidates(options, target)
+            self.assertEqual([w.get("relays") for w in choices], [2])
+            # Lose the first acceptance reply and restore the direct route
+            # before the status poll. The owner and job id must survive.
+            relay = p.scheduler.launch("f"*32, options, archive(), target=target)
+            await asyncio.wait_for(relay.runner, 5)
+            self.assertEqual(relay.phase, "ready", relay.message)
+            self.assertTrue(analysis.decode(relay.data, options))
+            original = self.a.file_request
+            submissions = []
+            async def interrupted(pk, path, *args, **kwargs):
+                reply = await original(pk, path, *args, **kwargs)
+                if compute.WORK_ID.fullmatch(path) and kwargs.get("body"):
+                    submissions.append(path)
+                    self.wire("a", "bd")
+                    self.wire("d", "ac")
+                    await self.poll(turns=2)
+                    raise HTTPException(502)
+                return reply
+            self.enterContext(patch.object(self.a, "file_request", interrupted))
+            task = p.scheduler.launch("e"*32, options, archive(), target=target)
+            await asyncio.wait_for(task.runner, 5)
+            self.assertEqual(task.phase, "ready", task.message)
+            self.assertEqual(task.attempts, 1)
+            self.assertEqual(task.node, target)
+            self.assertTrue(task.result)
+            self.assertEqual(len(submissions), 1)
+            self.assertTrue(self.a.connected("d"))
+            self.assertTrue(analysis.decode(task.data, options))
+            self.assertNotIn("relays", p.scheduler.candidates(options, target)[0])
+            remove(self.a, self.d)
+            self.assertFalse(p.scheduler.candidates(options, target))
+            self.assertNotEqual((await ui.post(url, json={"node":target})).status_code, 200)
+            self.assertFalse(self.b.plugins.items or self.c.plugins.items)
+
+    async def test_three_hop_management(self):
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.b, self.c)
+        enroll(self.c, self.d)
+        await self.poll(turns=5)
+        for key, peers in zip("abcd", ("b", "ac", "bd", "c")):
+            self.wire(key, peers)
+        await self.poll(turns=5)
+        target = "d"*32
+        self.assertEqual(self.a.members()[target].route.nodes, tuple(k*32 for k in "abcd"))
+        api = self.hosts["d"].base + "/manage/host/" + target + "/"
+        async with self.hosts["a"].browser() as ui:
+            middle = self.a.studio.learned["b"]["c"*32]
+            with patch.dict(self.a.studio.learned["b"], {"c"*32: replace(
+                    middle, detail=dict(version="0.31.3", name="Old Pi"))}):
+                res = await ui.get(api+"control")
+                self.assertEqual(res.status_code, 503)
+                self.assertIn("Old Pi", res.json()["detail"])
+            res = await ui.get(api+"control")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(res.json()["nodeId"], target)
+            res = await ui.post(api+"plugins", json=dict(id="bed-inspector", action="enable"))
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(self.d.plugins.preferences["bed-inspector"])
 
     async def test_host_management_direct_relay_and_revocation(self):
         create(self.a)
@@ -748,3 +1036,111 @@ class Members(unittest.IsolatedAsyncioTestCase):
         clone = mesh.Mesh(a.path, a.identity, a.persist, a.transport)
         clone.update(a.tail, {"b": b.tail})
         self.assertTrue(await clone.pull("b"))
+
+    async def test_restart_replica(self):
+        from fastapi import Request
+        import view_cache as vc
+        import studio_report
+        from test_studio_report import hardware
+        a, b, c, d = self.a, self.b, self.c, self.d
+        create(a)
+        for guest in (b, c, d):
+            enroll(a, guest)
+        await a.views.start()
+        self.addAsyncCleanup(a.views.close)
+        await self.poll()
+        for k, peers in zip("abcd", ("b", "ac", "bd", "c")):
+            self.wire(k, peers)
+        host = self.hosts["d"]
+        node = d.identity["nodeId"]
+        host.extra["state"] = "FINISH"
+        ids = list(range(24, 0, -1))
+        d.chat.publish("studio", "offline test")
+
+        @host.dashboard.get("/api/v1/print-history")
+        async def history(req: Request, before: int = 0):
+            rows = [dict(id=i, device="test", nodeId=node, task=f"job-{i}", open=False)
+                    for i in ids if not before or i < before]
+            return await vc.respond(req, dict(items=rows[:10], more=len(rows)>10))
+
+        @host.dashboard.get("/api/v1/materials")
+        async def materials(req: Request):
+            return await vc.respond(req, dict(nodeId=node, items=[dict(id="r", loaded=True, pricePerGram=.1)]))
+
+        @host.dashboard.get("/api/v1/print-timeline")
+        async def timeline(req: Request):
+            return await vc.respond(req, dict(nodeId=node, items=[dict(device="test")]))
+
+        @host.dashboard.get(mesh.REPORT)
+        async def source(req: Request):
+            return await vc.respond(req, studio_report.local(host.db, hardware("test")))
+
+        @host.dashboard.get("/api/v1/files")
+        async def files(req: Request):
+            use = dict(kind="archive", record=1, plate=1, printer="A1", device="test",
+                       at=10, filename="sample.gcode.3mf", task="sample")
+            return await vc.respond(req, dict(nodeId=node, items=[
+                dict(sha256="a"*64, size=1024, uses=[use])], verifiedCopies=[]))
+
+        await self.poll(turns=6)
+        self.assertFalse(a.connected("d"))
+        self.assertEqual(len(a.replica_target("d").nodes), 4)
+        await a.views.replicate("d", a.links["d"])
+        names = ("materials", "timeline", "files", "report", "history/test", "archive/test/15", "archive/test/5")
+        baseline = {}
+        for name in names:
+            record = await a.views.lookup("d", name)
+            self.assertIsNotNone(record, name)
+            baseline[name] = record.data
+        for k in "abcd":
+            self.wire(k, "")
+        await a.views.close()
+        # A different Python process cannot reuse any Mesh or browser memory.
+        import subprocess
+        import sys
+        import asyncio
+        probe = """
+import asyncio, json, mesh, sys
+from pathlib import Path
+async def cold():
+    room = mesh.Mesh(Path(sys.argv[1]), json.loads(sys.argv[2]), lambda *args: None)
+    await room.views.start()
+    assert not room.shared_nodes() and not room.replica_target("d")
+    assert room.chat.active()
+    with room.chat.db() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+    rows = room.devices(dashboard=True)
+    assert any(d["meshNode"] == "d"*32 and not d["online"] for d in rows)
+    print(json.dumps({name: (await room.views.lookup("d", name)).data.decode() for name in sys.argv[3:]}))
+    await room.views.close()
+asyncio.run(cold())
+"""
+        raw = await asyncio.to_thread(subprocess.check_output,
+                                      [sys.executable, "-B", "-c", probe, str(a.path), json.dumps(a.identity), *names],
+                                      timeout=20)
+        self.assertEqual(json.loads(raw), {name: value.decode() for name, value in baseline.items()})
+        fresh = mesh.Mesh(a.path, a.identity.copy(), a.persist)
+        await fresh.views.start()
+        self.addAsyncCleanup(fresh.views.close)
+        self.assertIsNone(fresh.replica_target("d"))
+        self.assertFalse(fresh.shared_nodes())
+        self.assertTrue(any(r["meshNode"] == node and not r["online"] for r in fresh.devices(True)))
+        for name in names:
+            self.assertEqual((await fresh.views.lookup("d", name)).data, baseline[name])
+        self.assertTrue(fresh.chat.active())
+        with fresh.chat.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 1)
+        result = await fresh.views.search_history("d", "test", 15, "job-", 10)
+        self.assertEqual([r["id"] for r in json.loads(result.body)["items"]], ids[10:20])
+        fresh.plugins = a.plugins
+        self.hosts["a"].room = fresh
+        ids.remove(18)
+        ids.insert(0, 25)
+        for k in "abcd":
+            self.wire(k)
+        await self.poll()
+        await fresh.views.replicate("d", fresh.links["d"])
+        result = await fresh.views.search_history("d", "test", 0, "", 50)
+        self.assertEqual([r["id"] for r in json.loads(result.body)["items"]], ids)
+        remove(fresh, d)
+        self.assertIsNone(await fresh.views.lookup("d", "materials"))

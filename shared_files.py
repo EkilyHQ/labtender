@@ -266,7 +266,9 @@ class Library:
         from replication import identity
         store = self.room.replication.store
         digests = set()
-        for link in self.room.links.values():
+        for pk, link in self.room.links.items():
+            if not self.room.can_snapshot(pk):
+                continue
             key = identity(link)
             receipt = store.copies.get(key, {})
             if receipt.get("recoverable") and not receipt.get("damaged"):
@@ -418,11 +420,23 @@ class Library:
                     current.setdefault("cachedParts", {}).setdefault(plate, []).append(part)
             replicas = getattr(self.room, "replication", None)
             if replicas:
+                # Capture pending entries before refresh can promote them.
+                pending = list(replicas.store.pending_index()) if mode else ()
                 for sha, saved in replicas.store.index().items():
                     current = files.setdefault(sha, dict(sha256=sha, size=saved["size"], uses=[]))
                     current["durable"] = current["cachedOriginal"] = True
                     present = {p for u in current["uses"] for p in plates(u)}
                     current["uses"].extend(dict(u) for u in saved["uses"] if u["plate"] not in present)
+                # Pending rows must never enter staging, asset lookup or receipts.
+                # A live source or an independently cached original takes precedence.
+                if mode:
+                    for saved, stamp in pending:
+                        digest = saved["sha256"]
+                        if digest not in files:
+                            files[digest] = dict(sha256=digest, size=saved["size"],
+                                                 uses=[dict(u) for u in saved["uses"]],
+                                                 snapshotOnly=True, snapshotAt=int(stamp))
+                            partial = True
             self.backup_summary(files, inventories)
             ordered = sorted(files.values(), key=lambda f: f["uses"][0].get("at") or 0, reverse=True)
             return ordered, stats, partial

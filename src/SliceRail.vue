@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Pause } from "lucide-vue-next";
+import { Pause } from "@lucide/vue";
 defineProps<{
   image?: string;
   marks: { layer: number; percent: number }[];
@@ -75,8 +75,8 @@ defineEmits<{ select: [layer: number] }>();
   align-items: center;
   gap: 2px;
   padding: 0 5px;
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
   font-size: 11px;
   border-radius: 6px;
   cursor: pointer;
@@ -89,7 +89,7 @@ defineEmits<{ select: [layer: number] }>();
   transform: translateX(-50%);
   border: 4px solid transparent;
 
-  border-bottom-color: var(--amber);
+  border-bottom-color: var(--warning-soft);
 }
 .layer-slider .pause-mark:is(:hover, :focus-visible, [aria-pressed="true"]) {
   background: #ffbf52;
@@ -169,6 +169,6 @@ defineEmits<{ select: [layer: number] }>();
   width: 100%;
   display: block;
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 </style>

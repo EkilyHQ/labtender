@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import { listing, photoRows } from "./dataset";
+import SyncBadge from "./SyncBadge.vue";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import {
   ref,
   shallowRef,
@@ -29,7 +34,7 @@ import {
   FolderPlus,
   Image as Photo,
   ChevronDown,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   labels,
   origins,
@@ -51,10 +56,15 @@ const cameras = shallowRef<Record<string, string>>({});
 const revision = ref(0);
 const props = defineProps<{
   mode: "studio" | "files" | "trash";
+  picking?: boolean;
   initial?: string;
   connections: string;
 }>();
-const emit = defineEmits<{ folders: []; dataset: [key?: string] }>();
+const emit = defineEmits<{
+  pick: [source: { node: string; id: string }];
+  folders: [];
+  dataset: [key?: string];
+}>();
 const studio = computed(() => props.mode === "studio");
 const files = computed(() => props.mode === "files");
 const trash = computed(() => props.mode === "trash");
@@ -80,16 +90,7 @@ const actions = [
   { id: "uncertain", icon: CircleHelp },
 ] as const;
 const rows = computed(() =>
-  sources.value
-    .flatMap((host) =>
-      host.items.map((r) => ({ ...r, key: host.node + "-" + r.id, host })),
-    )
-    .filter((r) =>
-      trash.value ? !!r.trashed : !r.trashed && (!studio.value || !r.excluded),
-    )
-    .sort((a, b) =>
-      trash.value ? b.trashed - a.trashed : b.captured - a.captured,
-    ),
+  photoRows(sources.value, trash.value, studio.value),
 );
 const place = (r: DatasetRow) => r.host.place || r.host.name;
 const deviceKey = (r: DatasetRow) => r.host.node + "/" + r.device;
@@ -110,9 +111,18 @@ const pending = computed(
   () => rows.value.filter((r) => r.label === "pending").length,
 );
 const opened = computed(() => rows.value.find((r) => r.key === current.value));
+const today = Date.now() / 1000;
+const search = ref(""),
+  since = ref(0);
 const visible = computed(() =>
   rows.value.filter(
     (r) =>
+      (!since.value || r.captured >= since.value) &&
+      (!search.value ||
+        [r.task?.name, r.printer, r.host.name]
+          .join(" ")
+          .toLowerCase()
+          .includes(search.value.trim().toLowerCase())) &&
       (!location.value || place(r) === location.value) &&
       (!device.value || deviceKey(r) === device.value) &&
       (!status.value ||
@@ -132,7 +142,7 @@ const allSelected = computed(
     chunk.value.length &&
     chunk.value.every((r) => choice.value.includes(r.key)),
 );
-watch([device, status, location, () => props.mode], () => {
+watch([search, since, device, status, location, () => props.mode], () => {
   page.value = batch.value = 0;
   choice.value = [];
   notice.value = "";
@@ -206,38 +216,7 @@ const restoring = ref(false),
 const indexKey = "/manage/dataset/list";
 // Keep only a small listing for navigation. Never store images, annotation
 // history, edit revisions, backup receipts or writable flags in the view cache.
-function listing(sources: Source[]) {
-  return sources.map((s) => ({
-    node: s.node,
-    name: s.name,
-    place: s.place,
-    local: s.local,
-    online: false,
-    writable: false,
-    placeholder: true,
-    items: s.items.map(
-      ({
-        id,
-        device,
-        printer,
-        captured,
-        label,
-        shared,
-        excluded,
-        trashed,
-      }) => ({
-        id,
-        device,
-        printer,
-        captured,
-        label,
-        shared,
-        excluded,
-        trashed,
-      }),
-    ),
-  }));
-}
+
 async function read(first = false) {
   const model = readModel(indexKey);
   if (first) {
@@ -462,32 +441,59 @@ onBeforeUnmount(() => {
 defineExpose({ refresh });
 </script>
 <template>
-  <section class="photos" :class="{ trash }">
+  <Card
+    as="section"
+    size="panel"
+    class="photos text-foreground text-sm min-w-0"
+    :class="{ trash }"
+  >
     <div v-if="studio" class="row title">
       <h2>清床照片</h2>
-      <button class="push" :disabled="!!phase" @click="emit('folders')">
+      <SyncBadge
+        scope="照片"
+        :note="
+          savedAt
+            ? syncText({
+                oldest: savedAt,
+                refreshing: phase === 'read' ? 1 : 0,
+              })
+            : restoring
+              ? '已显示本机和已同步的照片，后台更新中'
+              : ''
+        "
+      />
+      <button
+        v-if="!picking"
+        class="push"
+        :disabled="!!phase"
+        @click="emit('folders')"
+      >
         按设备浏览</button
-      ><button
+      ><Button
+        variant="ghost"
+        size="icon"
         class="icon"
         :disabled="!!phase"
         aria-label="刷新数据集"
         @click="refresh"
       >
         <RefreshCw :class="{ spin: phase === 'read' }" />
-      </button>
+      </Button>
     </div>
-    <div v-if="studio && local" class="summary">
+    <div v-if="studio && local && !picking" class="summary">
       <div>
         <Camera /><strong>{{ rows.length }}</strong
         ><span>全部照片</span>
       </div>
-      <button
+      <Button
+        variant="link"
+        size="inline"
         @click="status = status === 'pending' ? '' : 'pending'"
         :aria-pressed="status === 'pending'"
       >
         <AlertCircle /><strong>{{ pending }}</strong
         ><span>待标注</span>
-      </button>
+      </Button>
       <div>
         <Check /><strong>{{ rows.length - pending }}</strong
         ><span>已标注</span>
@@ -499,7 +505,7 @@ defineExpose({ refresh });
         ><span>在线来源</span>
       </div>
     </div>
-    <details class="health" v-if="studio && local">
+    <details class="health" v-if="studio && local && !picking">
       <summary>
         <CloudCheck /><strong>数据备份</strong>
         <span
@@ -561,7 +567,7 @@ defineExpose({ refresh });
       </p>
     </details>
     <BedModels
-      v-if="studio && local"
+      v-if="studio && local && !picking"
       :revision="revision"
       @models="cameras = $event"
     />
@@ -569,27 +575,40 @@ defineExpose({ refresh });
       <button v-if="device" aria-label="返回照片目录" @click="device = ''">
         <ChevronLeft />
       </button>
-      <button @click="device = ''">
+      <Button variant="link" size="inline" @click="device = ''">
         <Camera />{{ trash ? "回收站中的清床照片" : "清床照片" }}
-      </button>
+      </Button>
       <template v-if="device"
         ><ChevronRight /><b>{{ devices.get(device)?.row.printer }}</b></template
       >
-      <span>{{ visible.length }} 张</span
-      ><button v-if="files" class="push" @click="emit('dataset')">
+      <span>{{ visible.length }} 张</span>
+      <SyncBadge
+        scope="照片"
+        :note="
+          savedAt
+            ? syncText({
+                oldest: savedAt,
+                refreshing: phase === 'read' ? 1 : 0,
+              })
+            : restoring
+              ? '已显示本机和已同步的照片，后台更新中'
+              : ''
+        "
+      />
+      <Button
+        variant="link"
+        size="inline"
+        v-if="files"
+        class="push"
+        @click="emit('dataset')"
+      >
         在数据集中打开 <ArrowUpRight />
-      </button>
+      </Button>
     </div>
     <p v-if="trash" class="hint">
       照片移入回收站
       {{ days }}
       天后永久删除，已配对主机会在同步时清除相应副本。离线主机在重新连接后处理。
-    </p>
-    <p v-if="savedAt" role="status" class="hint">
-      {{ syncText({ oldest: savedAt, refreshing: phase === "read" ? 1 : 0 }) }}
-    </p>
-    <p v-else-if="restoring" role="status" class="hint">
-      已显示本机和已同步的照片，后台更新中
     </p>
     <p
       v-for="s in restoring || savedAt ? [] : incomplete"
@@ -601,33 +620,47 @@ defineExpose({ refresh });
       }}{{ s.replica ? "，显示只读恢复点" : "，暂未读取照片" }}
     </p>
     <div class="notice" v-if="error && !current" role="alert">
-      {{ error }}<button @click="refresh">刷新</button>
+      {{ error
+      }}<Button variant="link" size="inline" @click="refresh">刷新</Button>
     </div>
     <div class="notice success" v-if="notice && !current" role="status">
       {{ notice }}
     </div>
     <div class="filters" v-if="studio">
-      <select v-model="location" aria-label="筛选地点">
+      <template v-if="picking">
+        <input
+          class="border rounded-md px-3 h-9 min-w-0"
+          placeholder="搜索照片或设备"
+          v-model="search"
+        />
+        <NativeSelect v-model="since" aria-label="照片时间"
+          ><option :value="0">全部时间</option>
+          <option v-for="n in [1, 7, 30]" :key="n" :value="today - n * 86400">
+            最近 {{ n }} 天
+          </option></NativeSelect
+        >
+      </template>
+      <NativeSelect v-model="location" aria-label="筛选地点">
         <option value="">所有地点</option>
         <option v-for="name in locations" :key="name" :value="name">
           {{ name }}
         </option>
-      </select>
-      <select v-model="device" aria-label="筛选照片设备">
+      </NativeSelect>
+      <NativeSelect v-model="device" aria-label="筛选照片设备">
         <option value="">全部设备</option>
         <option v-for="[key, dev] of devices" :key="key" :value="key">
           {{ dev.row.printer }} · {{ dev.row.host.name }}
         </option>
-      </select>
-      <select v-model="status" aria-label="标注状态">
+      </NativeSelect>
+      <NativeSelect v-model="status" aria-label="标注状态">
         <option value="">全部状态</option>
         <option v-for="(name, label) in labels" :value="label" :key="label">
           {{ name }}
         </option>
-      </select>
+      </NativeSelect>
       <span class="push">共 {{ visible.length }} 张</span>
-      <select
-        v-if="visible.length > 100 && !choice.length"
+      <NativeSelect
+        v-if="!picking && visible.length > 100 && !choice.length"
         v-model="batch"
         aria-label="导出范围"
       >
@@ -638,17 +671,25 @@ defineExpose({ refresh });
         >
           第 {{ (n - 1) * 100 + 1 }}–{{ Math.min(n * 100, visible.length) }} 张
         </option>
-      </select>
-      <button
-        v-if="!choice.length"
+      </NativeSelect>
+      <Button
+        variant="link"
+        size="inline"
+        v-if="!picking && !choice.length"
         :disabled="!visible.length || !!phase"
         @click="download(visible.slice(batch * 100, (batch + 1) * 100))"
       >
         <Download />导出
-      </button>
+      </Button>
     </div>
-    <div v-if="folders && devices.size" class="dirs">
-      <button v-for="[key, d] of devices" :key="key" @click="device = key">
+    <div v-if="folders && devices.size" class="dirs grid gap-3.5">
+      <Button
+        variant="link"
+        size="inline"
+        v-for="[key, d] of devices"
+        :key="key"
+        @click="device = key"
+      >
         <Folder />
         <div>
           <b>{{ d.row.printer }}</b><span
@@ -656,10 +697,10 @@ defineExpose({ refresh });
           >
         </div>
         <ChevronRight class="push" />
-      </button>
+      </Button>
     </div>
     <template v-else-if="!folders && visible.length">
-      <div class="bulk">
+      <div v-if="!picking" class="bulk min-h-8.5">
         <label
           ><input
             type="checkbox"
@@ -671,12 +712,20 @@ defineExpose({ refresh });
           }}</label
         >
         <template v-if="checked.length">
-          <button v-if="!trash" :disabled="!!phase" @click="download(checked)">
+          <Button
+            variant="link"
+            size="inline"
+            v-if="!trash"
+            :disabled="!!phase"
+            @click="download(checked)"
+          >
             <Download />{{ studio ? "导出" : "下载" }}
-          </button>
+          </Button>
           <template v-if="manualWritable">
             <template v-if="!trash">
-              <button
+              <Button
+                variant="link"
+                size="inline"
                 v-if="checked.some((r) => !r.excluded)"
                 :disabled="!!phase"
                 @click="
@@ -687,8 +736,10 @@ defineExpose({ refresh });
                 "
               >
                 <FolderMinus />移出数据集
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 v-if="checked.some((r) => r.excluded)"
                 :disabled="!!phase"
                 @click="
@@ -699,41 +750,57 @@ defineExpose({ refresh });
                 "
               >
                 <FolderPlus />加入数据集
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 class="remove"
                 :disabled="!!phase"
                 @click="change('trash', checked)"
               >
                 <Trash2 />移入回收站
-              </button>
+              </Button>
             </template>
             <template v-else>
-              <button :disabled="!!phase" @click="change('restore', checked)">
+              <Button
+                variant="link"
+                size="inline"
+                :disabled="!!phase"
+                @click="change('restore', checked)"
+              >
                 <ArchiveRestore />恢复
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 class="remove"
                 :disabled="!!phase"
                 @click="change('purge', checked)"
               >
                 <Trash2 />永久删除
-              </button>
+              </Button>
             </template>
           </template>
           <span v-else>只读副本</span>
-          <button class="push" :disabled="!!phase" @click="choice = []">
+          <Button
+            variant="link"
+            size="inline"
+            class="push"
+            :disabled="!!phase"
+            @click="choice = []"
+          >
             取消
-          </button>
+          </Button>
         </template>
       </div>
-      <div class="gallery">
+      <div class="gallery grid gap-3.5">
         <article
           v-for="r in chunk"
           :key="r.key"
           :class="{ selected: choice.includes(r.key) }"
         >
           <input
+            v-if="!picking"
             class="pick"
             :disabled="r.host.placeholder"
             type="checkbox"
@@ -743,19 +810,28 @@ defineExpose({ refresh });
           />
           <button
             class="shot"
+            :class="{ choice: picking }"
             :disabled="r.host.placeholder"
-            @click="choice.length ? choose(r) : open(r.key)"
+            @click="
+              picking
+                ? emit('pick', { node: r.host.node, id: r.id })
+                : choice.length
+                  ? choose(r)
+                  : open(r.key)
+            "
           >
-            <span class="screen"
-              ><span v-if="r.host.placeholder" class="placeholder"
+            <span class="screen block relative"
+              ><span
+                v-if="r.host.placeholder"
+                class="placeholder flex gap-1.5 items-center justify-center h-full text-muted-foreground"
                 ><Photo />上次记录</span
               ><StudioImage v-else :item="r" /><span
-                class="tag"
+                class="tag bg-muted text-muted-foreground rounded-sm text-2xs font-semibold px-2 py-1"
                 :class="r.label"
                 >{{ r.excluded ? "已移出" : labels[r.label] }}</span
               ></span
             >
-            <span class="body">
+            <span class="body px-3.5 py-3 grid gap-1">
               <b>{{ r.printer }}</b><span
                 >{{ r.host.name
                 }}{{
@@ -770,7 +846,7 @@ defineExpose({ refresh });
           </button>
         </article>
       </div>
-      <div class="pages" v-if="visible.length > count">
+      <div class="pages justify-center" v-if="visible.length > count">
         <button :disabled="!page" aria-label="上一页" @click="page--">
           <ChevronLeft /></button
         >{{ page + 1 }} / {{ Math.ceil(visible.length / count)
@@ -783,7 +859,11 @@ defineExpose({ refresh });
         </button>
       </div>
     </template>
-    <div v-else-if="!error" class="placeholder" role="status">
+    <div
+      v-else-if="!error"
+      class="placeholder flex gap-1.5 items-center justify-center h-full text-muted-foreground"
+      role="status"
+    >
       <LoaderCircle v-if="phase === 'read'" class="spin" /><Photo v-else />
       {{
         phase === "read"
@@ -810,18 +890,20 @@ defineExpose({ refresh });
             <h2>{{ opened.printer }}</h2>
             <span>{{ opened.host.name }} · {{ date(opened.captured) }}</span>
           </div>
-          <button
+          <Button
+            variant="ghost"
+            size="icon"
             class="icon push"
             :disabled="!!phase"
             aria-label="关闭"
             @click="close"
           >
             <X />
-          </button>
+          </Button>
         </header>
         <div class="viewer">
           <StudioImage :item="opened" full @ready="ready = $event" />
-          <div class="strip">
+          <div class="strip mt-3">
             <button
               :disabled="pos <= 0 || !!phase"
               aria-label="上一张"
@@ -840,7 +922,11 @@ defineExpose({ refresh });
             <span class="push">{{
               origins[opened.origin] || opened.origin
             }}</span>
-            <b class="tag" :class="opened.label">{{ labels[opened.label] }}</b>
+            <b
+              class="tag bg-muted text-muted-foreground rounded-sm text-2xs font-semibold px-2 py-1"
+              :class="opened.label"
+              >{{ labels[opened.label] }}</b
+            >
           </div>
           <p
             v-if="
@@ -898,78 +984,85 @@ defineExpose({ refresh });
             </div>
           </details>
           <p v-if="error" role="alert" class="warning">
-            {{ error }}<button @click="refresh">刷新</button>
+            {{ error
+            }}<Button variant="link" size="inline" @click="refresh"
+              >刷新</Button
+            >
           </p>
           <p v-else-if="notice" role="status" class="success">{{ notice }}</p>
         </div>
         <footer>
           <template v-if="!trash">
-            <button
+            <Button
+              variant="soft"
               v-if="files && !opened.excluded"
               class="accent"
               @click="emit('dataset', opened.key)"
             >
               在数据集中打开 <ArrowUpRight />
-            </button>
-            <button :disabled="!!phase" @click="download([opened])">
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
+              :disabled="!!phase"
+              @click="download([opened])"
+            >
               <Download />{{ studio ? "导出" : "下载" }}
-            </button>
+            </Button>
             <template v-if="opened.host.writable">
-              <button
+              <Button
+                variant="link"
+                size="inline"
                 :disabled="!!phase"
                 @click="
                   change(opened.excluded ? 'include' : 'exclude', [opened])
                 "
               >
                 {{ opened.excluded ? "加入数据集" : "移出数据集" }}
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 class="remove"
                 :disabled="!!phase"
                 @click="change('trash', [opened])"
               >
                 <Trash2 />删除
-              </button>
+              </Button>
             </template>
           </template>
           <template v-else-if="opened.host.writable">
-            <button
+            <Button
+              variant="soft"
               class="accent"
               :disabled="!!phase"
               @click="change('restore', [opened])"
             >
               <ArchiveRestore />恢复
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
               class="remove"
               :disabled="!!phase"
               @click="change('purge', [opened])"
             >
               <Trash2 />永久删除
-            </button>
+            </Button>
           </template>
         </footer>
       </template>
     </dialog>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .placeholder {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  color: var(--sub);
   font-size: 0.83rem;
   background: var(--soft, var(--card));
 }
 
 .photos {
   container: photos / inline-size;
-  color: var(--ink);
-  font-size: 14px;
-  min-width: 0;
 }
 .photos
   :is(
@@ -1000,7 +1093,7 @@ button {
 }
 .photos button:not(.shot, .icon):enabled:hover,
 summary:hover {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .photos svg {
   width: 17px;
@@ -1011,7 +1104,7 @@ summary:hover {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 17px;
   padding: 17px 0;
   box-shadow: var(--elevation);
@@ -1026,24 +1119,24 @@ summary:hover {
   text-align: left;
 }
 .summary > * + * {
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--border);
 }
 .summary svg {
   grid-row: 1/3;
   width: 35px;
   height: 35px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
   border-radius: 11px;
   padding: 8px;
 }
 .summary > :nth-child(2) svg {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .summary > :nth-child(3) svg {
-  background: var(--positive-soft);
-  color: var(--positive);
+  background: var(--success-soft);
+  color: var(--success);
 }
 .summary > :nth-child(4) svg {
   background: var(--queue-soft);
@@ -1063,17 +1156,17 @@ summary:hover {
 header span,
 .placeholder span {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .summary button[aria-pressed="true"] span {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
 }
 .health {
   margin-top: 14px;
 }
 details {
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 13px;
   background: var(--card);
   padding: 0 16px;
@@ -1083,7 +1176,7 @@ details summary {
   list-style: none;
   cursor: pointer;
   min-height: 45px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 summary::-webkit-details-marker {
   display: none;
@@ -1092,12 +1185,12 @@ details[open] summary > svg:last-child {
   transform: rotate(180deg);
 }
 summary :is(strong, svg:first-child) {
-  color: var(--ink);
+  color: var(--foreground);
   flex: none;
 }
 details p,
 .hint {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   line-height: 1.65;
 }
@@ -1113,7 +1206,7 @@ details p,
 .safe,
 .copy span.safe,
 .success {
-  color: var(--positive);
+  color: var(--success);
 }
 .crumb,
 .filters,
@@ -1123,22 +1216,19 @@ details p,
   margin-block: 15px;
 }
 .crumb button {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
   padding: 4px 0;
 }
 .crumb b {
   overflow-wrap: anywhere;
 }
-.bulk {
-  min-height: 34px;
-}
 .bulk label {
-  color: var(--sub);
+  color: var(--muted-foreground);
   cursor: pointer;
 }
 .photos input[type="checkbox"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   width: 16px;
   height: 16px;
   cursor: pointer;
@@ -1147,10 +1237,10 @@ details p,
 .photos :is(.filters, .choices, .bulk, footer, .pages) button,
 select {
   border-radius: 10px;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   background: var(--card);
   padding: 9px 12px;
-  color: var(--ink);
+  color: var(--foreground);
   min-width: 0;
   max-width: 100%;
   font-size: 13px;
@@ -1163,19 +1253,19 @@ select {
 .filters button,
 .photos .choices button[aria-pressed="true"],
 .photos footer .accent {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  border-color: var(--accent-foreground);
+  background: var(--accent);
   opacity: 1;
 }
 .photos .remove,
 .photos button.remove:enabled:hover {
-  color: var(--danger);
+  color: var(--destructive);
 }
 .warning,
 .notice {
-  color: var(--alert);
-  background: var(--amber);
+  color: var(--warning);
+  background: var(--warning-soft);
   border-radius: 10px;
   padding: 11px 14px;
   margin: 12px 0;
@@ -1183,14 +1273,12 @@ select {
   overflow-wrap: anywhere;
 }
 .notice.success {
-  color: var(--positive);
-  background: var(--positive-soft);
+  color: var(--success);
+  background: var(--success-soft);
 }
 .gallery,
 .dirs {
-  display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(222px, 100%), 1fr));
-  gap: 14px;
 }
 .dirs button,
 article {
@@ -1199,7 +1287,7 @@ article {
   text-align: left;
   background: var(--card);
   border-radius: 16px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   box-shadow: var(--elevation);
   position: relative;
 }
@@ -1209,8 +1297,8 @@ article {
 .dirs button > svg:first-child {
   width: 32px;
   height: 32px;
-  color: var(--accent);
-  fill: var(--accent-soft);
+  color: var(--accent-foreground);
+  fill: var(--accent);
 }
 .dirs div {
   display: grid;
@@ -1220,7 +1308,7 @@ article {
 .dirs div span,
 .body span {
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .photos .shot:not(.icon) {
   display: block;
@@ -1231,13 +1319,13 @@ article {
 article:hover,
 .dirs button:hover,
 article.selected {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 article.selected {
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent);
 }
 article:focus-within {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
 }
 .pick {
   position: absolute;
@@ -1248,39 +1336,24 @@ article:focus-within {
   border-radius: 4px;
 }
 .screen {
-  display: block;
   aspect-ratio: 16/10;
-  position: relative;
 }
 .screen .tag {
   position: absolute;
   right: 9px;
   top: 9px;
 }
-.tag {
-  background: var(--panel);
-  color: var(--sub);
-  border-radius: 8px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 4px 8px;
-}
 .tag.pending {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .tag.clear {
-  background: var(--positive-soft);
-  color: var(--positive);
+  background: var(--success-soft);
+  color: var(--success);
 }
 .tag.occupied {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-.body {
-  padding: 12px 14px;
-  display: grid;
-  gap: 4px;
+  background: var(--destructive-soft);
+  color: var(--destructive);
 }
 .body > *,
 .dirs div > * {
@@ -1289,17 +1362,14 @@ article:focus-within {
   white-space: nowrap;
 }
 .body .remove {
-  color: var(--danger);
-}
-.pages {
-  justify-content: center;
+  color: var(--destructive);
 }
 .placeholder {
   display: grid;
   justify-items: center;
   gap: 10px;
   text-align: center;
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 42px 12px;
 }
 .photos.trash {
@@ -1315,7 +1385,7 @@ article:focus-within {
   padding-block: 24px 12px;
 }
 .photos.trash .placeholder svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 30px;
   height: 30px;
 }
@@ -1329,8 +1399,8 @@ dialog {
   width: min(690px, calc(100vw - 24px));
   max-height: 94dvh;
   background: var(--card);
-  color: var(--ink);
-  border: 1px solid var(--line);
+  color: var(--foreground);
+  border: 1px solid var(--border);
   border-radius: 20px;
   box-shadow: 0 16px 60px #0813323a;
 }
@@ -1344,7 +1414,7 @@ footer,
   padding: 16px 20px;
 }
 header {
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 header div {
   min-width: 0;
@@ -1354,13 +1424,10 @@ h2 {
   margin: 0 0 5px;
   overflow-wrap: anywhere;
 }
-.strip {
-  margin-top: 12px;
-}
 .strip button {
   padding: 7px;
   border-radius: 9px;
-  background: var(--panel);
+  background: var(--muted);
 }
 .choices button {
   flex: 1;
@@ -1368,14 +1435,14 @@ h2 {
 }
 kbd {
   font: inherit;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 11px;
   padding: 2px 5px;
   border-radius: 5px;
-  background: var(--panel);
+  background: var(--muted);
 }
 footer {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   justify-content: flex-end;
 }
 @container photos (max-width:655px) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount } from "vue";
-import { Download, LoaderCircle } from "lucide-vue-next";
+import { Download, LoaderCircle } from "@lucide/vue";
 
 const props = defineProps<{ href: string; name: string }>();
 const emit = defineEmits<{ requested: [] }>();
@@ -54,7 +54,7 @@ async function save(event: MouseEvent) {
 }
 </script>
 <template>
-  <div class="download-action">
+  <div class="download-action flex flex-wrap gap-1.5 items-center">
     <a
       :href="href"
       :download="name"
@@ -71,12 +71,6 @@ async function save(event: MouseEvent) {
   </div>
 </template>
 <style scoped>
-.download-action {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
 .download-action a {
   display: inline-flex;
   align-items: center;
@@ -85,21 +79,21 @@ async function save(event: MouseEvent) {
   font-size: 13px;
   line-height: 1.4;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   text-decoration: none;
   padding: 7px 10px;
   border-radius: 9px;
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 .download-action a:hover {
-  background: var(--line);
+  background: var(--border);
 }
 .download-action svg {
   width: 16px;
   height: 16px;
 }
 [role="alert"] {
-  color: var(--alert);
+  color: var(--warning);
   font-size: 13px;
 }
 </style>

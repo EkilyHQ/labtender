@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ref, computed, onMounted, onBeforeUnmount } from "vue";
-import { X, RefreshCw, Scale } from "lucide-vue-next";
+import { X, RefreshCw, Scale } from "@lucide/vue";
 import RollPrice from "./RollPrice.vue";
 import { manager } from "./studioRequest";
 import { weight } from "./studioReport";
@@ -142,16 +145,28 @@ onBeforeUnmount(() => {
     <div class="frame">
       <header>
         <h2>卷重与余量</h2>
-        <button class="icon" aria-label="关闭卷重" @click="dialog?.close()">
+        <Button
+          variant="ghost"
+          size="icon"
+          class="icon"
+          aria-label="关闭卷重"
+          @click="dialog?.close()"
+        >
           <X />
-        </button>
+        </Button>
       </header>
       <div class="body">
         <div class="row">
           <b>工作室耗材卷</b
-          ><button class="row push" :disabled="busy" @click="load">
+          ><Button
+            variant="link"
+            size="inline"
+            class="row push"
+            :disabled="busy"
+            @click="load"
+          >
             <RefreshCw />刷新
-          </button>
+          </Button>
         </div>
         <p v-if="error" role="alert">{{ error }}</p>
         <p role="status" v-if="busy">正在核对工作室记录…</p>
@@ -159,18 +174,18 @@ onBeforeUnmount(() => {
         <template v-if="data">
           <label
             >选择耗材卷
-            <select v-model="selected" :disabled="busy" @change="choose">
+            <NativeSelect v-model="selected" :disabled="busy" @change="choose">
               <option value="">＋ 登记无标签卷</option>
               <option v-for="[id, name] in options" :key="id" :value="id">
                 {{ name }}
               </option>
-            </select>
+            </NativeSelect>
           </label>
-          <div class="balance" v-if="row">
+          <div class="balance bg-muted rounded-lg" v-if="row">
             <div class="row">
               <Scale />预计剩余<b>{{ weight(row.remaining, true) }}</b>
             </div>
-            <div class="meter">
+            <div class="meter overflow-hidden bg-border mx-0 my-2">
               <i
                 :style="{
                   width: Math.min(100, (row.remaining / row.grams) * 100) + '%',
@@ -206,7 +221,7 @@ onBeforeUnmount(() => {
           <form @submit.prevent="save">
             <template v-if="!selected">
               <label
-                >无标签卷编号<input
+                >无标签卷编号<Input
                   v-model.trim="label"
                   maxlength="32"
                   required
@@ -220,7 +235,7 @@ onBeforeUnmount(() => {
             </template>
             <div class="row">
               <label
-                >初始净重（g）<input
+                >初始净重（g）<Input
                   :disabled="busy"
                   type="number"
                   step="0.01"
@@ -230,9 +245,9 @@ onBeforeUnmount(() => {
                   v-model.number="grams"
                   placeholder="不含空盘"
               /></label>
-              <button class="primary" :disabled="busy">
+              <Button type="submit" class="primary" :disabled="busy">
                 {{ row && grams === "" ? "清除净重" : "保存净重" }}
-              </button>
+              </Button>
             </div>
             <p>
               从开始追踪时的重量扣除可归到此卷的已完成用量。历史切片、取消任务和无法分摊的部分不扣减。估算独立于机器上报的余量。
@@ -247,33 +262,28 @@ onBeforeUnmount(() => {
 <style scoped>
 @import "./ledgerDialog.css";
 .balance {
-  background: var(--panel);
   padding: 15px;
-  border-radius: 12px;
   margin: 14px 0 0;
 }
 .balance .row {
-  color: var(--positive);
+  color: var(--success);
 }
 .balance b {
   margin-left: auto;
   font-size: 21px;
 }
 small {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .meter {
   height: 7px;
   border-radius: 5px;
-  overflow: hidden;
-  background: var(--line);
-  margin: 8px 0;
 }
 .meter i {
   display: block;
   border-radius: 4px;
   height: 100%;
-  background: var(--positive);
+  background: var(--success);
 }
 form {
   margin-top: 14px;
@@ -290,7 +300,7 @@ form .row button {
   flex: none;
 }
 button.row {
-  color: var(--accent);
+  color: var(--accent-foreground);
   gap: 5px;
 }
 </style>

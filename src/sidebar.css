@@ -7,11 +7,11 @@ aside {
   --nav-accent: #9cbfff;
   --secondary: #afc0db;
   --selected: #273f67;
-  --accent: #8cb7ff;
-  --positive: #54d6af;
-  --sub: #bbc6d8;
-  --alert: #ffc16d;
-  --danger: #ff929c;
+  --accent-foreground: #8cb7ff;
+  --success: #54d6af;
+  --muted-foreground: #bbc6d8;
+  --warning: #ffc16d;
+  --destructive: #ff929c;
   display: flex;
   flex-direction: column;
   position: sticky;
@@ -19,7 +19,7 @@ aside {
   height: 100dvh;
   min-width: 0;
   overflow: hidden;
-  background: var(--rail-bg);
+  background: var(--sidebar);
   box-shadow: inset -1px 0 var(--rule);
   color: #f5f8ff;
 }
@@ -229,7 +229,7 @@ aside {
   inset-block: 10px;
   width: 3px;
   border-radius: 3px;
-  background: var(--accent);
+  background: var(--accent-foreground);
 }
 .entry-name {
   gap: 8px;
@@ -407,7 +407,7 @@ aside {
 
 .pause-eta {
   margin-top: 6px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 550;
   font-size: 13px;
 }

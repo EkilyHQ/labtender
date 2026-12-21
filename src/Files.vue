@@ -1,4 +1,15 @@
 <script setup lang="ts">
+import FileArt from "./FileArt.vue";
+import SyncBadge from "./SyncBadge.vue";
+import { NativeSelect } from "@/components/ui/native-select";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   computed,
   ref,
@@ -31,8 +42,6 @@ import {
   Ellipsis,
   Check,
   Folder,
-  File,
-  FileBox,
   Box,
   FolderOpen,
   RefreshCw,
@@ -40,7 +49,7 @@ import {
   LoaderCircle,
   Clock3,
   ListOrdered,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   bytes,
   filename,
@@ -78,6 +87,8 @@ import ReprintDialog from "./ReprintDialog.vue";
 import { maxFile } from "./jobUpload";
 import CacheSettings, { type CacheStats } from "./CacheSettings.vue";
 const props = defineProps<{
+  picking?: boolean;
+  requestedFile?: string;
   initialTrash?: boolean;
   offline: boolean;
   manage: boolean;
@@ -85,6 +96,7 @@ const props = defineProps<{
   connections: string;
 }>();
 const emit = defineEmits<{
+  pick: [sha: string, label: string];
   dataset: [];
   task: [target: TaskTarget];
   queue: [id: string, queue: PrintQueue];
@@ -124,6 +136,7 @@ const busy = ref(false),
   mesh = ref(""),
   device = ref("");
 const selected = ref<string>();
+let requested = props.requestedFile;
 const pageSize = 24;
 const organization = shallowRef<Organization>();
 const location = ref(0);
@@ -398,13 +411,16 @@ async function load(force = false) {
       syncNote.value = syncText(
         view.memory ? { oldest: view.snapshot, refreshing: 1 } : data.sync,
       );
-      error.value =
-        data.partial && !syncNote.value
-          ? "部分主机的文件未同步，列表可能包含上次同步的记录"
-          : data.error
-            ? "部分任务尚未同步"
-            : "";
+      if (data.partial && !syncNote.value)
+        syncNote.value = "部分主机的文件未同步，列表可能包含上次同步的记录";
+      error.value = data.error ? "部分任务尚未同步" : "";
       items.value = data.items;
+      if (requested && !view.memory) {
+        if (items.value?.some((f) => f.sha256 === requested)) {
+          selected.value = requested;
+          requested = undefined;
+        } else error.value = "分享的文件暂不可用，请核对来源主机或回收站";
+      }
       if (selected.value && !detail.value) selected.value = undefined;
     }
   } catch (cause) {
@@ -612,7 +628,12 @@ const {
   visited,
 } = useExplorer(
   entries,
-  () => props.manage && !!organization.value && !memory.value && !props.offline,
+  () =>
+    !props.picking &&
+    props.manage &&
+    !!organization.value &&
+    !memory.value &&
+    !props.offline,
   openItem,
   () => trash.value,
   feedback,
@@ -651,13 +672,23 @@ function displayName(use: FileUse) {
 <template>
   <div class="row title">
     <h1>文件</h1>
+    <SyncBadge scope="文件" :note="!error && !offline ? syncNote : ''">
+      <Button v-if="!busy" variant="link" size="inline" @click="retry"
+        >刷新</Button
+      >
+    </SyncBadge>
     <span v-if="items" class="muted" aria-live="polite"
       >{{ filtered.length }} 个文件 · {{ total }}</span
     >
-    <CacheSettings v-if="manage" class="push" :stats="cache" @changed="retry" />
-    <template v-if="manage && !trash">
+    <CacheSettings
+      v-if="manage && !picking"
+      class="push"
+      :stats="cache"
+      @changed="retry"
+    />
+    <template v-if="manage && !trash && !picking">
       <input hidden ref="picker" type="file" multiple @change="importFiles" />
-      <button
+      <Button
         type="button"
         class="import-files"
         aria-label="上传文件"
@@ -666,9 +697,11 @@ function displayName(use: FileUse) {
         @click="picker?.click()"
       >
         <Upload /><span>上传文件</span>
-      </button>
+      </Button>
     </template>
-    <button
+    <Button
+      variant="ghost"
+      size="icon"
       class="icon"
       :class="{ push: !manage }"
       type="button"
@@ -677,59 +710,76 @@ function displayName(use: FileUse) {
       @click="retry"
     >
       <RefreshCw :class="{ spin: busy }" />
-    </button>
+    </Button>
   </div>
   <div class="library" :class="{ rows: !grid, trash }">
     <FileTabs
-      v-if="manage"
+      v-if="manage && !picking"
       :pane="pane"
       @select="(id) => (id === 'dataset' ? emit('dataset') : switchPane(id))"
     />
-    <div v-if="uploading || results.length" class="import-status" role="status">
-      <button v-if="!uploading" aria-label="关闭上传结果" @click="results = []">
+    <div
+      v-if="uploading || results.length"
+      class="import-status px-3.5 py-3 mb-3.5 bg-accent text-foreground rounded-lg wrap-anywhere overflow-auto"
+      role="status"
+    >
+      <Button
+        variant="ghost"
+        size="icon"
+        v-if="!uploading"
+        aria-label="关闭上传结果"
+        @click="results = []"
+      >
         <X />
-      </button>
+      </Button>
       <div v-if="uploading">{{ uploading }}</div>
       <div v-for="(result, index) in results" :key="index">{{ result }}</div>
     </div>
     <div class="file-browser">
       <div class="toolbar">
-        <div class="filters" role="group" aria-label="筛选文件">
-          <button
+        <div
+          class="filters segments bg-border/60"
+          role="group"
+          aria-label="筛选文件"
+        >
+          <Button
+            variant="segment"
+            size="default"
             v-for="[key, name] in filters"
             :key="key"
             :aria-pressed="filter === key"
             @click="filter = key"
           >
             {{ name }}
-          </button>
+          </Button>
         </div>
-        <div class="pickers">
+        <div class="pickers gap-2.5 min-w-0">
           <label class="picker source-filter">
-            <select v-model="source" aria-label="上传来源">
+            <NativeSelect v-model="source" aria-label="上传来源">
               <option value="">上传来源</option>
               <option value="web">网页上传</option>
-              <option value="mcp">MCP 上传</option></select
+              <option value="mcp">MCP 上传</option></NativeSelect
             ><ChevronDown aria-hidden="true" />
           </label>
           <label class="picker mesh-filter">
-            <select v-model="mesh" aria-label="筛选网格">
+            <NativeSelect v-model="mesh" aria-label="筛选网格">
               <option value="">网格状态</option>
               <option value="yes">有网格</option>
               <option value="no">无网格</option>
-              <option value="unknown">尚未确认</option></select
+              <option value="unknown">尚未确认</option></NativeSelect
             ><ChevronDown aria-hidden="true" />
           </label>
           <label class="picker"
-            ><select v-model="device" aria-label="筛选设备">
+            ><NativeSelect v-model="device" aria-label="筛选设备">
               <option value="">全部设备</option>
               <option v-for="[id, name] in devices" :value="id" :key="id">
                 {{ name }}
-              </option></select
+              </option></NativeSelect
             ><ChevronDown aria-hidden="true"
           /></label>
           <label class="search"
-            ><Search aria-hidden="true" /><input
+            ><Search aria-hidden="true" /><Input
+              embedded
               v-model="query"
               type="search"
               aria-label="搜索文件、设备或耗材"
@@ -741,22 +791,41 @@ function displayName(use: FileUse) {
           /></label>
         </div>
       </div>
-      <div v-if="syncNote && !error && !offline" class="notice" role="status">
-        {{ syncNote }}
-        <button v-if="!busy" type="button" @click="retry">刷新</button>
-      </div>
-      <div class="notice" v-if="error || offline" role="alert">
+      <div
+        class="notice text-muted-foreground rounded-xl bg-card border border-border mb-4 gap-3"
+        v-if="error || offline"
+        role="alert"
+      >
         {{ error || "看板连接中断，正在重新连接…"
-        }}<button type="button" :disabled="busy" @click="retry">重试</button>
+        }}<Button
+          variant="link"
+          size="inline"
+          type="button"
+          :disabled="busy"
+          @click="retry"
+          >重试</Button
+        >
       </div>
-      <div v-if="trash && organization?.deferred" class="notice" role="status">
+      <div
+        v-if="trash && organization?.deferred"
+        class="notice text-muted-foreground rounded-xl bg-card border border-border mb-4 gap-3"
+        role="status"
+      >
         {{ organization.deferred }} 个到期的 3MF 文件仍有任务使用，已暂缓清理。
       </div>
-      <div v-if="feedback" class="notice" role="alert">
-        {{ feedback }} <button @click="feedback = ''">关闭</button>
+      <div
+        v-if="feedback"
+        class="notice text-muted-foreground rounded-xl bg-card border border-border mb-4 gap-3"
+        role="alert"
+      >
+        {{ feedback }}
+        <Button variant="link" size="inline" @click="feedback = ''"
+          >关闭</Button
+        >
       </div>
       <template v-if="manage && organization">
         <FileFolders
+          v-if="!picking"
           ref="editor"
           :data="organization"
           :location="location"
@@ -766,31 +835,41 @@ function displayName(use: FileUse) {
           @error="feedback = $event"
           @refresh="retry"
         />
-        <div class="directory">
-          <nav class="crumbs" aria-label="文件夹路径" v-if="pane === 'studio'">
-            <button
+        <div class="directory justify-between flex-wrap gap-3 text-xs">
+          <nav
+            class="crumbs min-w-0 max-w-full flex-wrap text-muted-foreground"
+            aria-label="文件夹路径"
+            v-if="pane === 'studio'"
+          >
+            <Button
+              variant="ghost"
+              size="icon"
               title="返回"
               aria-label="返回上一个文件夹"
               :disabled="!backStack.length"
               @click="navigate(true)"
             >
               <ArrowLeft />
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               title="前进"
               aria-label="前进"
               :disabled="!forwardStack.length"
               @click="navigate(false)"
             >
               <ArrowRight />
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               v-if="location"
               aria-label="上一级"
               @click="enter(trail.at(-1)?.parent || 0)"
             >
               <ArrowUp />
-            </button>
+            </Button>
             <button
               class="part"
               :class="{ drop: dragTarget === 0 }"
@@ -819,11 +898,13 @@ function displayName(use: FileUse) {
                 <X /></button
             ></template>
           </nav>
-          <div v-else class="aside-note">
+          <div v-else class="aside-note text-muted-foreground text-xs">
             模型与切片保留 30 天，使用中的项目暂不清理
           </div>
-          <div class="actions">
-            <button
+          <div class="actions gap-1.5 flex-wrap">
+            <Button
+              variant="link"
+              size="inline"
               v-if="trash"
               class="warn"
               :disabled="
@@ -835,16 +916,21 @@ function displayName(use: FileUse) {
               @click="command('empty', [])"
             >
               清空文件
-            </button>
-            <button
-              v-if="pane === 'studio'"
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
+              v-if="!picking && pane === 'studio'"
               class="new-folder"
               :disabled="memory || offline"
               @click="command('create')"
             >
               <FolderPlus />新建文件夹
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
+              v-if="!picking"
               :aria-pressed="multi"
               :disabled="memory || offline || (!multi && !entries.length)"
               @click="
@@ -855,16 +941,19 @@ function displayName(use: FileUse) {
               aria-label="选择文件"
             >
               <CheckCheck />{{ multi ? "取消选择" : "选择" }}
-            </button>
+            </Button>
             <label class="sort"
-              ><ArrowDownAZ /><select v-model="sort" aria-label="排序方式">
+              ><ArrowDownAZ /><NativeSelect
+                v-model="sort"
+                aria-label="排序方式"
+              >
                 <option value="recent">最新优先</option>
                 <option value="oldest">最早优先</option>
                 <option value="name">名称</option>
                 <option value="size">大小</option>
-              </select></label
+              </NativeSelect></label
             >
-            <div class="modes">
+            <div class="modes gap-px rounded-md">
               <button
                 :aria-pressed="grid"
                 aria-label="网格视图"
@@ -882,16 +971,31 @@ function displayName(use: FileUse) {
           </div>
         </div>
         <Teleport to=".shell">
-          <div class="selected-items actions" v-if="multi || chosen.length">
+          <div
+            class="selected-items actions gap-1.5 flex-wrap border border-input bg-card text-xs px-2.5 py-2"
+            v-if="multi || chosen.length"
+          >
             <b>已选 {{ chosen.length }} 项</b>
-            <button @click="selectAll" :disabled="!entries.length">
+            <Button
+              variant="link"
+              size="inline"
+              @click="selectAll"
+              :disabled="!entries.length"
+            >
               {{ entries.length > 512 ? "选择前 512 项" : "全选" }}
-            </button>
+            </Button>
             <template v-if="!trash">
-              <button v-if="single" @click="openChosen">
+              <Button
+                variant="link"
+                size="inline"
+                v-if="single"
+                @click="openChosen"
+              >
                 <SquareArrowOutUpRight />打开
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 v-if="chosen.length"
                 :disabled="offline"
                 @click="command(unpin ? 'unpin' : 'pin')"
@@ -899,57 +1003,90 @@ function displayName(use: FileUse) {
                 <PinOff v-if="unpin" /><Pin v-else />{{
                   unpin ? "取消置顶" : "置顶"
                 }}
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 v-if="single"
                 @click="command(single.folder ? 'edit' : 'rename')"
               >
                 <Pencil />重命名
-              </button>
-              <button :disabled="!chosen.length" @click="command('move')">
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
+                :disabled="!chosen.length"
+                @click="command('move')"
+              >
                 <FolderInput />移动到
-              </button>
-              <button v-if="onlyFiles" :disabled="downloading" @click="bundle">
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
+                v-if="onlyFiles"
+                :disabled="downloading"
+                @click="bundle"
+              >
                 <Download />打包下载
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 class="warn"
                 :disabled="!chosen.length"
                 @click="command('trash')"
               >
                 <Trash2 />移入回收站
-              </button>
+              </Button>
             </template>
-            <button
+            <Button
+              variant="link"
+              size="inline"
               v-else
               :disabled="!chosen.length"
               @click="command('restore')"
             >
               <ArchiveRestore />恢复
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
               v-if="trash"
               class="warn"
               :disabled="!chosen.length"
               @click="command('purge')"
             >
               <Trash2 />永久删除
-            </button>
-            <button class="push" aria-label="取消选择" @click="clear">
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
+              class="push"
+              aria-label="取消选择"
+              @click="clear"
+            >
               <X />
-            </button>
+            </Button>
           </div>
           <div
             v-if="menu"
-            class="file-menu"
+            class="file-menu border border-input bg-card text-xs overflow-y-auto p-1.5"
             role="menu"
             :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
           >
             <template v-if="!trash">
-              <button v-if="single" role="menuitem" @click="openChosen">
+              <Button
+                variant="link"
+                size="inline"
+                v-if="single"
+                role="menuitem"
+                @click="openChosen"
+              >
                 <FolderOpen />打开
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 role="menuitem"
                 v-if="chosen.length"
                 :disabled="offline"
@@ -958,63 +1095,104 @@ function displayName(use: FileUse) {
                 <PinOff v-if="unpin" /><Pin v-else />{{
                   unpin ? "取消置顶" : "置顶"
                 }}
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 v-if="single"
                 role="menuitem"
                 @click="command(single.folder ? 'edit' : 'rename')"
               >
                 <Pencil />重命名
-              </button>
-              <button role="menuitem" @click="command('move')">
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
+                role="menuitem"
+                @click="command('move')"
+              >
                 <FolderInput />移动到
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
                 v-if="onlyFiles"
                 role="menuitem"
                 :disabled="downloading"
                 @click="bundle"
               >
                 <Download />打包下载
-              </button>
-              <button class="warn" role="menuitem" @click="command('trash')">
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
+                class="warn"
+                role="menuitem"
+                @click="command('trash')"
+              >
                 <Trash2 />移入回收站
-              </button>
+              </Button>
             </template>
             <template v-else>
-              <button role="menuitem" @click="command('restore')">
+              <Button
+                variant="link"
+                size="inline"
+                role="menuitem"
+                @click="command('restore')"
+              >
                 <ArchiveRestore />恢复
-              </button>
-              <button class="warn" role="menuitem" @click="command('purge')">
+              </Button>
+              <Button
+                variant="link"
+                size="inline"
+                class="warn"
+                role="menuitem"
+                @click="command('purge')"
+              >
                 <Trash2 />永久删除
-              </button>
+              </Button>
             </template>
           </div>
         </Teleport>
       </template>
-      <div v-if="!items && busy" role="status" class="empty">
-        <LoaderCircle class="spin" />正在读取文件…
-      </div>
-      <div
+      <Empty
+        v-if="!items && busy"
+        role="status"
+        class="surface min-h-48 gap-2 text-muted-foreground"
+      >
+        <LoaderCircle class="spin" aria-hidden="true" />正在读取文件…
+      </Empty>
+      <Empty
         v-else-if="items && !filtered.length && !children.length"
         role="status"
-        class="empty"
+        class="empty surface gap-2 p-5"
+        :class="trash ? 'min-h-32' : 'min-h-48'"
       >
-        <FolderOpen aria-hidden="true" /><template v-if="mesh && detecting"
-          >正在检测模型网格…</template
-        ><template v-else-if="filter || device || query || mesh || source"
-          >没有符合条件的文件<button @click="reset">清除筛选</button></template
-        ><template v-else-if="trash">回收站中没有模型或切片</template>
-        <template v-else-if="location > 0"
-          >此文件夹中还没有文件
-          <button @click="enter(0)">返回工作室文件</button></template
+        <EmptyMedia
+          variant="icon"
+          class="mb-1 bg-accent text-accent-foreground"
         >
-        <template v-else
-          >暂无文件<span
-            >保存的模型、归档文件和排队中的切片会显示在这里</span
-          ></template
-        >
-      </div>
+          <FolderOpen aria-hidden="true" />
+        </EmptyMedia>
+        <EmptyTitle v-if="mesh && detecting">正在检测模型网格…</EmptyTitle>
+        <template v-else-if="filter || device || query || mesh || source">
+          <EmptyTitle>没有符合条件的文件</EmptyTitle>
+          <Button variant="link" size="inline" @click="reset">清除筛选</Button>
+        </template>
+        <EmptyTitle v-else-if="trash">回收站中没有模型或切片</EmptyTitle>
+        <template v-else-if="location > 0">
+          <EmptyTitle>此文件夹中还没有文件</EmptyTitle>
+          <Button variant="link" size="inline" @click="enter(0)"
+            >返回工作室文件</Button
+          >
+        </template>
+        <template v-else>
+          <EmptyTitle>暂无文件</EmptyTitle>
+          <EmptyDescription
+            >保存的模型、归档文件和排队中的切片会显示在这里</EmptyDescription
+          >
+        </template>
+      </Empty>
       <div
         v-for="group in shown"
         :key="String(group.pinned)"
@@ -1023,9 +1201,13 @@ function displayName(use: FileUse) {
           mixed: group.files.length && group.dirs.length,
         }"
       >
-        <div class="folder-grid" v-if="group.dirs.length" aria-label="子文件夹">
+        <div
+          class="folder-grid grid mb-4"
+          v-if="group.dirs.length"
+          aria-label="子文件夹"
+        >
           <div
-            class="folder-tile"
+            class="folder-tile bg-card border border-border shadow-panel min-w-0 pr-2"
             v-for="item in group.dirs"
             :key="item.key"
             :class="{
@@ -1035,22 +1217,24 @@ function displayName(use: FileUse) {
             @dragover="over(item.folder.id, $event)"
             @dragleave="dragTarget = undefined"
             @drop="drop(item.folder.id, $event)"
-            @contextmenu="context(item.key, $event)"
+            @contextmenu="!picking && context(item.key, $event)"
           >
             <button
               class="folder-open"
-              :draggable="!memory && !offline && !trash"
+              :draggable="!picking && !memory && !offline && !trash"
               @dragstart="startDrag(item.key, $event)"
               @dragend="endDrag"
               :aria-pressed="!!selection?.includes(item.key)"
-              @click="clicked(item.key, $event)"
-              @dblclick="dbl(item.key)"
+              @click="
+                picking ? enter(item.folder.id) : clicked(item.key, $event)
+              "
+              @dblclick="!picking && dbl(item.key)"
             >
               <Folder /><span
                 ><b
                   ><Pin
                     v-if="group.pinned"
-                    class="pin-icon"
+                    class="pin-icon inline-block w-3.5 h-3.5 text-accent-foreground"
                     aria-label="已置顶"
                   />{{ item.name }}</b
                 ><small v-if="all">{{
@@ -1062,27 +1246,31 @@ function displayName(use: FileUse) {
                 ></span
               >
             </button>
-            <button
+            <Button
+              variant="ghost"
+              size="icon"
               class="edit-dir"
-              v-if="!trash"
+              v-if="!trash && !picking"
               :aria-label="'编辑文件夹 ' + item.name"
               @click="command('edit', [item])"
             >
               <Ellipsis />
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               class="edit-dir"
               v-else
               :aria-label="'恢复 ' + item.name"
               @click="command('restore', [item])"
             >
               <ArchiveRestore />
-            </button>
+            </Button>
           </div>
         </div>
         <div
           v-if="group.files.length"
-          class="file-grid"
+          class="file-grid grid"
           role="list"
           aria-label="打印文件"
         >
@@ -1106,8 +1294,10 @@ function displayName(use: FileUse) {
           >
             <button
               class="file"
+              :class="{ choice: picking }"
               :title="alias || filename(use)"
               :draggable="
+                !picking &&
                 manage &&
                 !!organization &&
                 !trash &&
@@ -1117,51 +1307,41 @@ function displayName(use: FileUse) {
               "
               @dragstart="startDrag(file.sha256, $event)"
               @dragend="endDrag"
-              @contextmenu="!file.snapshotOnly && context(file.sha256, $event)"
+              @contextmenu="
+                !picking && !file.snapshotOnly && context(file.sha256, $event)
+              "
               :aria-haspopup="selection ? undefined : 'dialog'"
               :aria-pressed="selection?.includes(file.sha256)"
               :disabled="
-                memory ||
+                (!picking && memory) ||
                 (file.snapshotOnly && (trash || !!selection)) ||
                 (!!selection &&
                   selection.length >= 512 &&
                   !selection.includes(file.sha256))
               "
               @click="
-                file.snapshotOnly
-                  ? openItem({ key: file.sha256, name: filename(use) })
-                  : clicked(file.sha256, $event)
+                picking
+                  ? emit('pick', file.sha256, alias || filename(use))
+                  : file.snapshotOnly
+                    ? openItem({ key: file.sha256, name: filename(use) })
+                    : clicked(file.sha256, $event)
               "
-              @dblclick="dbl(file.sha256)"
+              @dblclick="!picking && dbl(file.sha256)"
             >
-              <span class="picture">
-                <img
-                  v-if="
-                    !file.attachment &&
-                    base &&
-                    (!memory ||
-                      file.cachedOriginal ||
-                      file.cachedParts?.[plate]?.includes('cover') ||
-                      file.uses.some((u) => !u.device.startsWith('@'))) &&
-                    (!file.snapshotOnly ||
-                      file.cachedOriginal ||
-                      file.cachedParts?.[plate]?.includes('cover')) &&
-                    !(file.project && /\.stl$/i.test(use.filename)) &&
-                    !unavailable.has(base)
-                  "
-                  :key="base"
-                  :draggable="false"
-                  loading="lazy"
-                  decoding="async"
-                  alt=""
-                  :src="base + '/cover'"
-                  @error="unavailable.add(base)"
+              <span
+                class="picture w-full relative grid place-items-center text-ring"
+              >
+                <FileArt
+                  :file="file"
+                  :use="use"
+                  :base="base"
+                  :plate="plate"
+                  :memory="memory"
+                  :unavailable="unavailable"
                 />
-                <File v-else-if="file.attachment" aria-hidden="true" />
-                <FileBox v-else aria-hidden="true" />
                 <span
                   v-if="!file.attachment"
-                  class="mesh-state"
+                  class="mesh-state items-center gap-1 absolute right-2 text-muted-foreground border border-hairline"
                   :class="{ positive: file.mesh?.[plate] === true }"
                 >
                   <LoaderCircle
@@ -1172,14 +1352,14 @@ function displayName(use: FileUse) {
                   <Box v-else aria-hidden="true" />{{ meshLabel(file, plate) }}
                 </span>
                 <span
-                  class="markers"
+                  class="markers absolute justify-between gap-1"
                   v-if="selection && (multi || selection.includes(file.sha256))"
                 >
                   <span class="check" aria-hidden="true"
                     ><Check v-if="selection.includes(file.sha256)"
                   /></span>
                 </span>
-                <span v-else class="markers">
+                <span v-else class="markers absolute justify-between gap-1">
                   <span v-if="queued" class="queued"
                     ><ListOrdered aria-hidden="true" />排队中</span
                   >
@@ -1190,28 +1370,35 @@ function displayName(use: FileUse) {
                   ><span v-if="mcp" class="mcp">MCP</span>
                 </span>
               </span>
-              <span class="caption">
+              <span class="caption w-full flex flex-col">
                 <b
                   ><Pin
                     v-if="group.pinned"
-                    class="pin-icon"
+                    class="pin-icon inline-block w-3.5 h-3.5 text-accent-foreground"
                     aria-label="已置顶"
                   />{{ alias || displayName(use) }}</b
                 >
                 <span v-if="!grid && !file.attachment" class="mesh-row">{{
                   meshLabel(file, plate)
                 }}</span>
-                <span v-if="!grid" class="origin moment">{{
-                  stamp && stamp > 1
-                    ? new Date(stamp * 1000).toLocaleString("zh-CN", {
-                        month: "2-digit",
-                        day: "2-digit",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })
-                    : "—"
-                }}</span>
-                <span class="origin" v-if="use.device.startsWith('@')">
+                <span
+                  v-if="!grid"
+                  class="origin moment block text-muted-foreground text-2xs truncate"
+                  >{{
+                    stamp && stamp > 1
+                      ? new Date(stamp * 1000).toLocaleString("zh-CN", {
+                          month: "2-digit",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })
+                      : "—"
+                  }}</span
+                >
+                <span
+                  class="origin block text-muted-foreground text-2xs truncate"
+                  v-if="use.device.startsWith('@')"
+                >
                   {{ use.printer.split(" · ").at(-1) }} ·
                   {{
                     file.durable
@@ -1228,12 +1415,15 @@ function displayName(use: FileUse) {
                           : "共享"
                   }}
                 </span>
-                <span v-if="path && all" class="file-path" :title="path"
+                <span
+                  v-if="path && all"
+                  class="file-path block text-muted-foreground mt-1 text-2xs truncate"
+                  :title="path"
                   ><Folder aria-hidden="true" />{{ path }}</span
                 >
                 <span
                   v-if="file.backup"
-                  class="origin backup"
+                  class="origin backup block text-muted-foreground text-2xs truncate"
                   :title="
                     [
                       ...file.backup.hosts,
@@ -1247,7 +1437,9 @@ function displayName(use: FileUse) {
                 >
                   {{ backupLabel(file) }}
                 </span>
-                <span class="info">
+                <span
+                  class="info gap-1.5 mt-1 text-2xs justify-between text-muted-foreground"
+                >
                   <span
                     :title="
                       slice?.model ? '切片机型 · ' + slice.model : use.printer
@@ -1258,7 +1450,7 @@ function displayName(use: FileUse) {
                 </span>
                 <span
                   v-if="spec"
-                  class="nozzle"
+                  class="nozzle text-muted-foreground tabular-nums block wrap-anywhere"
                   :title="'切片喷嘴 · ' + spec"
                   >{{ spec }}</span
                 >
@@ -1267,10 +1459,12 @@ function displayName(use: FileUse) {
                     slice &&
                     (slice.seconds || slice.grams != null || colors.length)
                   "
-                  class="estimates"
+                  class="estimates text-muted-foreground tabular-nums flex items-center"
                   :title="'第 ' + plate + ' 盘 · 切片预估'"
                 >
-                  <span v-if="slice.seconds" class="time"
+                  <span
+                    v-if="slice.seconds"
+                    class="time flex items-center gap-1"
                     ><Clock3 aria-hidden="true" />{{
                       compactTime(slice.seconds)
                     }}</span
@@ -1278,7 +1472,7 @@ function displayName(use: FileUse) {
                   <span v-if="slice.grams != null">{{ slice.grams }} g</span>
                   <span
                     v-if="colors.length"
-                    class="swatches"
+                    class="swatches flex items-center ml-auto"
                     role="list"
                     aria-label="切片耗材"
                   >
@@ -1286,7 +1480,7 @@ function displayName(use: FileUse) {
                       v-for="(f, i) of colors.slice(0, 4)"
                       :key="i"
                       role="listitem"
-                      class="swatch"
+                      class="swatch w-3.5 h-3.5 rounded-full"
                       :class="{ unknown: !f.color }"
                       :style="{
                         backgroundColor: f.color ? '#' + f.color : undefined,
@@ -1307,13 +1501,15 @@ function displayName(use: FileUse) {
           </div>
         </div>
       </div>
-      <button
+      <Button
+        variant="link"
+        size="inline"
         v-if="filtered.length > limit"
         class="more"
         @click="limit += pageSize"
       >
         加载更多文件 <ChevronDown />
-      </button>
+      </Button>
       <StudioPhotos
         v-if="manage && trash"
         key="trash"
@@ -1387,7 +1583,7 @@ function displayName(use: FileUse) {
   justify-content: center;
   gap: 6px;
   border-radius: 10px;
-  background: var(--accent);
+  background: var(--accent-foreground);
   color: white;
   height: 36px;
   padding: 0 13px;
@@ -1404,20 +1600,13 @@ function displayName(use: FileUse) {
   height: 17px;
 }
 .import-status {
-  padding: 12px 14px;
-  margin-bottom: 14px;
-  background: var(--accent-soft);
-  color: var(--ink);
-  border-radius: 12px;
-  overflow-wrap: anywhere;
   max-height: 150px;
-  overflow: auto;
   font-size: 13px;
   line-height: 1.65;
 }
 .import-status button {
   float: right;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 @media (max-width: 600px) {
   .import-files {
@@ -1429,20 +1618,10 @@ function displayName(use: FileUse) {
     display: none;
   }
 }
-
-.origin {
-  display: block;
-  color: var(--sub);
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-}
 .library {
   container: files / inline-size;
 }
 .toolbar,
-.filters,
 .pickers,
 label,
 .info,
@@ -1459,43 +1638,17 @@ label,
   margin-bottom: 18px;
   flex-wrap: wrap;
 }
-.filters {
-  gap: 3px;
-  padding: 4px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--line) 62%, var(--bg));
-}
-.filters button {
-  text-align: center;
-  font-size: 14px;
-  border-radius: 8px;
-  padding: 7px 14px;
-  color: var(--sub);
-  white-space: nowrap;
-}
-.filters button:hover {
-  background: var(--card);
-}
-.filters button[aria-pressed="true"] {
-  background: var(--card);
-  color: var(--accent);
-  font-weight: 600;
-  box-shadow: var(--selection-shadow);
-}
-.pickers {
-  gap: 10px;
-  min-width: 0;
-}
 label {
   min-width: 0;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 10px;
   background: var(--card);
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 label:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent-foreground);
+  box-shadow: 0 0 0 3px
+    color-mix(in srgb, var(--accent-foreground) 16%, transparent);
 }
 label svg,
 .more svg {
@@ -1505,9 +1658,10 @@ label svg,
 }
 input,
 select {
+  box-shadow: none;
   background: transparent;
   font-size: 14px;
-  color: var(--ink);
+  color: var(--foreground);
   min-width: 0;
   width: 100%;
   border: none;
@@ -1528,23 +1682,17 @@ select:focus-visible {
 }
 .mesh-state {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  position: absolute;
   bottom: 7px;
-  right: 8px;
   font-size: 11px;
   font-weight: 550;
   padding: 3px 6px;
   border-radius: 7px;
-  color: var(--sub);
   background: color-mix(in srgb, var(--card) 92%, transparent);
-  border: 1px solid var(--hairline);
 }
 .mesh-state.positive {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent-soft) 94%, var(--card));
-  border-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent-foreground);
+  background: color-mix(in srgb, var(--accent) 94%, var(--card));
+  border-color: color-mix(in srgb, var(--accent-foreground) 14%, transparent);
 }
 .mesh-state svg {
   width: 13px;
@@ -1567,7 +1715,6 @@ select {
   gap: 8px;
 }
 .file-grid {
-  display: grid;
   grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
   gap: clamp(12px, 1.6cqi, 20px);
 }
@@ -1576,7 +1723,7 @@ select {
   text-align: left;
   overflow: hidden;
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   box-shadow: var(--elevation);
   border-radius: var(--panel-radius);
 }
@@ -1589,30 +1736,16 @@ select {
   flex-direction: column;
   height: 100%;
 }
-.picture,
-.caption {
-  width: 100%;
-}
 .caption {
   flex: 1;
 }
 .nozzle,
 .estimates {
-  color: var(--sub);
   font-size: 12px;
   line-height: 1.5;
-  font-variant-numeric: tabular-nums;
 }
 .nozzle {
-  display: block;
   margin-top: 3px;
-  overflow-wrap: anywhere;
-}
-.estimates,
-.time,
-.swatches {
-  display: flex;
-  align-items: center;
 }
 .estimates {
   border-top: 1px solid var(--hairline);
@@ -1622,29 +1755,23 @@ select {
   flex-wrap: wrap;
   gap: 5px 12px;
 }
-.time {
-  gap: 4px;
-}
 .time svg {
   width: 14px;
   height: 14px;
 }
 .swatches {
-  margin-left: auto;
   gap: 3px;
 }
 .swatch {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 17%, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--foreground) 17%, transparent);
   outline: 1px solid var(--card);
 }
 .swatch.unknown {
   background: repeating-linear-gradient(
     135deg,
-    var(--panel) 0 3px,
-    var(--line) 3px 5px
+    var(--muted) 0 3px,
+    var(--border) 3px 5px
   );
 }
 .extra {
@@ -1686,12 +1813,12 @@ select {
   }
 }
 .file:hover {
-  border-color: var(--field-focus);
+  border-color: var(--ring);
   box-shadow: var(--hover-elevation);
 }
 .file[aria-pressed="true"] {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent);
+  border-color: var(--accent-foreground);
+  box-shadow: 0 0 0 2px var(--accent-foreground);
 }
 .file:disabled {
   opacity: 0.6;
@@ -1700,29 +1827,20 @@ select {
   margin-left: auto;
   width: 23px;
   height: 23px;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 50%;
   padding: 3px;
   background: var(--card);
 }
 [aria-pressed="true"] .markers .check {
-  color: var(--button-ink);
-  border-color: var(--button);
-  background: var(--button);
+  color: var(--primary-foreground);
+  border-color: var(--primary);
+  background: var(--primary);
 }
 .markers .check svg {
   width: 16px;
   height: 16px;
   stroke-width: 3px;
-}
-.file-path {
-  display: block;
-  color: var(--sub);
-  margin-top: 4px;
-  font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .file-path svg {
   width: 13px;
@@ -1735,12 +1853,8 @@ select {
 }
 .picture {
   height: clamp(105px, 12.2cqi, 148px);
-  position: relative;
-  display: grid;
-  place-items: center;
   isolation: isolate;
-  color: var(--field-focus);
-  background: linear-gradient(180deg, var(--panel), var(--card));
+  background: linear-gradient(180deg, var(--muted), var(--card));
 }
 .picture::before {
   content: "";
@@ -1770,10 +1884,7 @@ select {
   stroke-width: 1.45;
 }
 .markers {
-  position: absolute;
   inset: 9px 9px auto;
-  justify-content: space-between;
-  gap: 4px;
 }
 .markers span {
   gap: 4px;
@@ -1788,21 +1899,19 @@ select {
   color: var(--queue-ink);
 }
 .markers .staged {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .markers .mcp {
   margin-left: auto;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .markers svg {
   width: 13px;
   height: 13px;
 }
 .caption {
-  display: flex;
-  flex-direction: column;
   padding: 9px 14px 14px;
 }
 .caption > :has(+ .estimates) {
@@ -1820,53 +1929,15 @@ select {
   font-weight: 600;
   line-height: 1.55;
 }
-.info {
-  gap: 6px;
-  margin-top: 4px;
-  font-size: 12px;
-  justify-content: space-between;
-  color: var(--sub);
-}
 .info span:last-child {
   flex-shrink: 0;
 }
-.empty,
 .notice {
   padding: 15px;
-  color: var(--sub);
-  border-radius: var(--panel-radius);
-  background: var(--card);
-  border: 1px solid var(--line);
-}
-.empty {
-  display: flex;
-  min-height: 190px;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: 7px;
-  text-align: center;
-}
-.library.trash .empty {
-  min-height: 130px;
-}
-.empty svg {
-  width: 30px;
-  height: 30px;
-  color: var(--accent);
-  margin-bottom: 4px;
-}
-.empty span {
-  font-size: 13px;
-}
-.notice {
-  margin-bottom: 16px;
-  gap: 12px;
 }
 .more,
-.empty button,
 .notice button {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
 }
 .more {
@@ -2010,18 +2081,10 @@ select {
   margin-bottom: 14px;
 }
 .directory {
-  justify-content: space-between;
-  flex-wrap: wrap;
   margin-bottom: 15px;
-  gap: 12px;
-  font-size: 13px;
 }
 .crumbs {
-  min-width: 0;
-  max-width: 100%;
   gap: 3px;
-  flex-wrap: wrap;
-  color: var(--sub);
 }
 .crumbs > svg {
   width: 14px;
@@ -2036,11 +2099,11 @@ select {
   overflow-wrap: anywhere;
 }
 .crumbs button.part {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
 }
 .crumbs button:not(:last-child) {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .crumbs button:disabled {
   opacity: 0.36;
@@ -2050,12 +2113,8 @@ select {
 .actions button[aria-pressed="true"],
 .edit-dir:hover,
 .file-menu button:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.actions {
-  gap: 6px;
-  flex-wrap: wrap;
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .actions button,
 .edit-dir,
@@ -2063,16 +2122,16 @@ select {
   font-size: 13px;
   padding: 8px 10px;
   font-weight: 550;
-  color: var(--sub);
+  color: var(--muted-foreground);
   border-radius: 9px;
   white-space: nowrap;
 }
 .actions .new-folder {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .actions .warn,
 .file-menu .warn {
-  color: var(--danger);
+  color: var(--destructive);
 }
 .sort {
   padding-inline: 8px 3px;
@@ -2085,9 +2144,7 @@ select {
   cursor: pointer;
 }
 .modes {
-  gap: 1px;
-  background: color-mix(in srgb, var(--line) 62%, var(--bg));
-  border-radius: 10px;
+  background: color-mix(in srgb, var(--border) 62%, var(--background));
   padding: 3px;
 }
 .modes button {
@@ -2102,13 +2159,10 @@ select {
 .file-menu {
   z-index: 12;
   position: fixed;
-  border: 1px solid var(--field-line);
-  background: var(--card);
   box-shadow:
     0 9px 34px #0e224424,
     0 2px 5px #0e224410;
   border-radius: 16px;
-  font-size: 13px;
 }
 .selected-items {
   bottom: max(18px, env(safe-area-inset-bottom));
@@ -2116,18 +2170,13 @@ select {
   max-width: calc(100% - 28px);
   left: 50%;
   transform: translateX(-50%);
-  padding: 8px 10px;
 }
 .selected-items b {
-  color: var(--accent);
+  color: var(--accent-foreground);
   padding: 0 10px;
 }
 .pin-icon {
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  color: var(--accent);
-  fill: var(--accent-soft);
+  fill: var(--accent);
   margin-right: 5px;
   vertical-align: -1px;
   transform: rotate(30deg);
@@ -2156,9 +2205,7 @@ select {
 }
 .file-menu {
   max-height: calc(100dvh - 12px);
-  overflow-y: auto;
   width: 181px;
-  padding: 6px;
 }
 .file-menu button {
   width: 100%;
@@ -2166,18 +2213,11 @@ select {
   padding: 10px;
 }
 .folder-grid {
-  display: grid;
   grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
   gap: clamp(12px, 1.6cqi, 20px);
-  margin-bottom: 16px;
 }
 .folder-tile {
-  background: var(--card);
-  border: 1px solid var(--line);
   border-radius: 15px;
-  box-shadow: var(--elevation);
-  min-width: 0;
-  padding-right: 8px;
 }
 .folder-open {
   width: 100%;
@@ -2191,8 +2231,8 @@ select {
   width: 32px;
   height: 32px;
   stroke-width: 1.55;
-  color: var(--accent);
-  fill: var(--accent-soft);
+  color: var(--accent-foreground);
+  fill: var(--accent);
 }
 .folder-open > span {
   display: grid;
@@ -2208,11 +2248,11 @@ select {
 }
 .folder-open b {
   font-size: 14px;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .folder-open small {
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .edit-dir {
   flex: none;
@@ -2220,12 +2260,12 @@ select {
 }
 .folder-tile:hover,
 .folder-tile.chosen {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .folder-tile.chosen,
 .library .drop {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-foreground);
 }
 .file {
   user-select: none;
@@ -2271,7 +2311,7 @@ select {
 }
 .rows .picture {
   height: 44px;
-  background: var(--panel);
+  background: var(--muted);
   border-radius: 8px;
 }
 .rows .picture > svg {
@@ -2338,15 +2378,11 @@ select {
   grid-row: 1;
   grid-column: 4;
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .rows .moment {
   grid-row: 2;
   grid-column: 4;
-}
-.aside-note {
-  color: var(--sub);
-  font-size: 13px;
 }
 @media (min-width: 970px) {
   .selected-items {

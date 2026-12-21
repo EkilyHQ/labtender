@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Textarea } from "@/components/ui/textarea";
 import { computed, ref, nextTick } from "vue";
 import {
   Check,
@@ -10,7 +13,7 @@ import {
   UserPlus,
   UserMinus,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { transportName, type Transport } from "./topology";
 
 type Identity = { node: string; name: string; fingerprint: string };
@@ -188,30 +191,34 @@ function join() {
 </script>
 
 <template>
-  <div class="membership">
+  <div class="membership mt-3.5 pt-4 border-t border-t-hairline text-sm">
     <div class="heading">
       <Network aria-hidden="true" />
       <b>工作室成员</b>
-      <span v-if="scope.group && !scope.revoked" class="count"
+      <span v-if="scope.group && !scope.revoked" class="count text-2xs"
         >{{ scope.members?.length }} 台</span
       >
       <div v-if="!scope.readOnly" class="buttons">
         <template v-if="!scope.group">
-          <button :disabled="disabled" @click="open('create')">
+          <Button
+            variant="outline"
+            :disabled="disabled"
+            @click="open('create')"
+          >
             创建工作室
-          </button>
-          <button class="primary" :disabled="disabled" @click="open('join')">
+          </Button>
+          <Button class="primary" :disabled="disabled" @click="open('join')">
             加入工作室
-          </button>
+          </Button>
         </template>
-        <button
+        <Button
           class="primary"
           v-else-if="!scope.revoked"
           :disabled="disabled"
           @click="open('invite')"
         >
           <UserPlus />邀请主机
-        </button>
+        </Button>
       </div>
     </div>
     <p v-if="scope.readOnly">
@@ -226,14 +233,19 @@ function join() {
         只需加入一次。同一工作室的主机会自动互连，任一成员都能邀请或移出其他主机。
       </p>
       <div v-for="offer in scope.invitations" :key="offer.id" class="person">
-        <span class="symbol"><UserPlus /></span>
+        <span
+          class="symbol grid place-items-center w-9 h-9 rounded-md text-accent-foreground bg-accent"
+          ><UserPlus
+        /></span>
         <div>
           <b>{{ offer.by.name }} 邀请你加入工作室</b
-          ><span class="caption"
+          ><span class="caption text-2xs block mt-0.5"
             >工作室 {{ display(offer.group.slice(0, 12)) }}</span
           >
         </div>
-        <button :disabled="disabled" @click="review(offer)">查看邀请</button>
+        <Button variant="soft" :disabled="disabled" @click="review(offer)"
+          >查看邀请</Button
+        >
       </div>
     </template>
     <template v-else>
@@ -241,30 +253,45 @@ function join() {
         所有成员权限相同，均可邀请或移出其他主机。直连不可用时，设备请求可经其他成员中转。
       </p>
       <div class="person">
-        <span class="symbol"><Laptop /></span>
+        <span
+          class="symbol grid place-items-center w-9 h-9 rounded-md text-accent-foreground bg-accent"
+          ><Laptop
+        /></span>
         <div>
-          <b>{{ scope.local.name }}</b><span class="caption"
+          <b>{{ scope.local.name }}</b><span
+            class="caption text-2xs block mt-0.5"
             >工作室 {{ display(scope.group.slice(0, 12)) }}</span
           >
         </div>
-        <span class="badge" data-tone="printing">本机</span>
+        <Badge variant="status" class="badge" data-tone="printing">本机</Badge>
       </div>
       <div v-for="m in members" :key="m.node" class="person">
-        <span class="symbol"><Monitor /></span>
+        <span
+          class="symbol grid place-items-center w-9 h-9 rounded-md text-accent-foreground bg-accent"
+          ><Monitor
+        /></span>
         <div>
-          <b>{{ m.name }}</b><span class="caption">{{ routeText(m) }}</span>
-          <button
+          <b>{{ m.name }}</b><span class="caption text-2xs block mt-0.5">{{
+            routeText(m)
+          }}</span>
+          <Button
+            variant="link"
+            size="action"
             v-if="canAddress.includes(m.node)"
             :disabled="disabled"
             @click="emit('address', m.node)"
           >
             设置 Tailscale 地址
-          </button>
+          </Button>
         </div>
-        <span class="badge" :data-tone="m.online ? 'ready' : 'neutral'">{{
-          m.online ? "在线" : "未连接"
-        }}</span>
-        <button
+        <Badge
+          variant="status"
+          class="badge"
+          :data-tone="m.online ? 'ready' : 'neutral'"
+          >{{ m.online ? "在线" : "未连接" }}</Badge
+        >
+        <Button
+          variant="soft"
           v-if="!scope.readOnly"
           class="manage"
           :aria-label="'管理 ' + m.name"
@@ -272,7 +299,7 @@ function join() {
           @click="open('manage', m)"
         >
           管理
-        </button>
+        </Button>
       </div>
     </template>
 
@@ -289,9 +316,15 @@ function join() {
       <div class="dialog-heading">
         <ShieldCheck />
         <h3 id="membership-title">{{ title[mode] }}</h3>
-        <button aria-label="关闭" :disabled="working" @click="panel?.close()">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="关闭"
+          :disabled="working"
+          @click="panel?.close()"
+        >
           <X />
-        </button>
+        </Button>
       </div>
       <template v-if="mode === 'create'">
         <p>
@@ -308,22 +341,22 @@ function join() {
           在任一成员的看板上点「邀请主机」。如果列表里找不到本机，把下面的身份码交给对方。
         </p>
         <div class="copy">
-          <textarea
+          <Textarea
             readonly
             aria-label="本机身份码"
-            :value="scope.code"
+            :model-value="scope.code"
             @focus="($event.target as HTMLTextAreaElement).select()"
-          /><button @click="copy(scope.code!)">
+          /><Button variant="link" size="action" @click="copy(scope.code!)">
             <component :is="copied ? Check : Copy" />{{
               copied ? "已复制" : "复制身份码"
             }}
-          </button>
+          </Button>
         </div>
         <p>
           本机指纹 <code>{{ display(scope.local.fingerprint) }}</code>
         </p>
         <label
-          >粘贴收到的专属邀请<textarea
+          >粘贴收到的专属邀请<Textarea
             v-model="pasted"
             maxlength="262144"
             placeholder="LTW1.…"
@@ -334,23 +367,29 @@ function join() {
       <template v-if="mode === 'invite'">
         <p>选择要加入的主机，或粘贴对方在「加入工作室」中复制的身份码。</p>
         <div class="choices">
-          <button
+          <Button
+            variant="ghost"
             v-for="c in scope.candidates"
             :key="c.node"
-            class="person"
+            class="person whitespace-normal"
             :disabled="working"
             @click="select(c)"
           >
-            <span class="symbol"><Monitor /></span>
+            <span
+              class="symbol grid place-items-center w-9 h-9 rounded-md text-accent-foreground bg-accent"
+              ><Monitor
+            /></span>
             <span
               ><b>{{ c.name }}</b
-              ><span class="caption">{{ display(c.fingerprint) }}</span></span
+              ><span class="caption text-2xs block mt-0.5">{{
+                display(c.fingerprint)
+              }}</span></span
             >
             <span>选择</span>
-          </button>
+          </Button>
         </div>
         <label
-          >主机身份码<textarea
+          >主机身份码<Textarea
             v-model="pasted"
             maxlength="2048"
             placeholder="LT1.…"
@@ -360,7 +399,7 @@ function join() {
       </template>
       <template v-if="mode === 'review' && preview">
         <p>来自 {{ preview.by.name }} 的邀请，请与邀请方核对工作室指纹。</p>
-        <div class="identity">
+        <div class="identity mx-0 my-3">
           工作室 <code>{{ display(preview.group.slice(0, 12)) }}</code>
         </div>
         <p>成员包括 {{ preview.members.map((c) => c.name).join("、") }}。</p>
@@ -370,7 +409,7 @@ function join() {
           subject && ['manage', 'confirm', 'remove', 'ticket'].includes(mode)
         "
       >
-        <div class="identity">
+        <div class="identity mx-0 my-3">
           <b>{{ subject.name }}</b><code>{{
             display(subject.fingerprint)
           }}</code>
@@ -389,16 +428,16 @@ function join() {
             请在对方看板上查看邀请。若没有自动出现，请将专属邀请复制给对方，在「加入工作室」中粘贴。
           </p>
           <div class="copy">
-            <textarea
+            <Textarea
               aria-label="专属邀请"
               readonly
-              :value="ticket"
+              :model-value="ticket"
               @focus="($event.target as HTMLTextAreaElement).select()"
-            /><button @click="copy(ticket)">
+            /><Button variant="link" size="action" @click="copy(ticket)">
               <component :is="copied ? Check : Copy" />{{
                 copied ? "已复制" : "复制邀请"
               }}
-            </button>
+            </Button>
           </div>
           <p>
             邀请文本仅限这台主机使用，15
@@ -414,47 +453,49 @@ function join() {
         成员名单已变化，请关闭后重新核对。
       </p>
       <footer>
-        <button
+        <Button
+          variant="secondary"
           v-if="mode === 'ticket'"
           :disabled="working"
           @click="panel?.close()"
         >
           完成
-        </button>
+        </Button>
         <template v-else>
-          <button
+          <Button
+            variant="secondary"
             v-if="mode !== 'manage'"
             class="muted"
             :disabled="working"
             @click="panel?.close()"
           >
             取消
-          </button>
+          </Button>
           <fieldset :disabled="working || disabled || changed">
-            <button
+            <Button
               v-if="mode === 'create'"
               class="primary"
               @click="send('create', { fingerprint: scope.local.fingerprint })"
             >
               确认创建
-            </button>
-            <button
+            </Button>
+            <Button
               v-if="mode === 'join'"
               class="primary"
               :disabled="!pasted.trim()"
               @click="send('preview', { code: pasted.trim() })"
             >
               核对邀请
-            </button>
-            <button
+            </Button>
+            <Button
               v-if="mode === 'invite'"
               class="primary"
               :disabled="!pasted.trim()"
               @click="send('inspect', { code: pasted.trim() })"
             >
               核对身份
-            </button>
-            <button
+            </Button>
+            <Button
               v-if="mode === 'confirm' && subject"
               class="primary"
               @click="
@@ -465,16 +506,17 @@ function join() {
               "
             >
               确认邀请
-            </button>
-            <button
+            </Button>
+            <Button
               v-if="mode === 'review' && preview"
               class="primary"
               @click="join"
             >
               确认加入
-            </button>
+            </Button>
             <template v-if="mode === 'manage' && subject">
-              <button
+              <Button
+                variant="destructive"
                 class="danger"
                 @click="
                   mode = 'remove';
@@ -482,8 +524,8 @@ function join() {
                 "
               >
                 <UserMinus />移出工作室
-              </button>
-              <button
+              </Button>
+              <Button
                 class="primary"
                 @click="
                   send('ticket', {
@@ -493,11 +535,11 @@ function join() {
                 "
               >
                 获取邀请
-              </button>
+              </Button>
             </template>
-            <button
+            <Button
+              variant="confirm"
               v-if="mode === 'remove' && subject"
-              class="primary danger"
               @click="
                 send('remove', {
                   node: subject.node,
@@ -506,7 +548,7 @@ function join() {
               "
             >
               确认移出
-            </button>
+            </Button>
           </fieldset>
         </template>
       </footer>
@@ -514,15 +556,8 @@ function join() {
   </div>
 </template>
 <style scoped>
-.membership {
-  margin-top: 14px;
-  padding-top: 16px;
-  border-top: 1px solid var(--hairline);
-  font-size: 14px;
-}
 .heading,
 .dialog-heading,
-button,
 footer,
 .buttons,
 fieldset,
@@ -543,38 +578,14 @@ fieldset {
 .heading > svg,
 .dialog-heading > svg {
   width: 17px;
-  color: var(--accent);
-}
-button {
-  min-height: 34px;
-  color: var(--accent);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-button svg {
-  width: 16px;
-  height: 16px;
-}
-button.primary {
-  padding: 7px 13px;
-  color: var(--card);
-  background: var(--accent);
-  border-radius: 9px;
-}
-button.danger {
-  color: var(--danger);
-}
-button.primary.danger {
-  background: var(--danger);
-  color: var(--card);
+  color: var(--accent-foreground);
 }
 p,
 .caption,
 .muted,
 .count,
 .manage {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 p {
   margin: 8px 0;
@@ -582,11 +593,7 @@ p {
   line-height: 1.65;
 }
 p.error {
-  color: var(--alert);
-}
-.count,
-.caption {
-  font-size: 12px;
+  color: var(--warning);
 }
 .person {
   display: grid;
@@ -600,29 +607,16 @@ p.error {
   border: 0;
   padding-bottom: 0;
 }
-.symbol {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  color: var(--accent);
-  background: var(--accent-soft);
-}
 .symbol svg {
   width: 20px;
   height: 20px;
 }
-.caption {
-  display: block;
-  margin-top: 2px;
-}
 dialog {
   width: min(450px, calc(100% - 28px));
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   padding: 20px;
   border-radius: 16px;
-  color: var(--ink);
+  color: var(--foreground);
   background: var(--card);
   box-shadow: 0 20px 60px #07132838;
 }
@@ -659,8 +653,8 @@ label {
 textarea,
 .identity {
   display: block;
-  color: var(--ink);
-  background: var(--panel);
+  color: var(--foreground);
+  background: var(--muted);
   border: 1px solid var(--hairline);
   padding: 10px;
   border-radius: 10px;
@@ -676,14 +670,11 @@ textarea {
   word-break: break-all;
 }
 code {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font:
     13px/1.6 ui-monospace,
     monospace;
   letter-spacing: 0.02em;
-}
-.identity {
-  margin: 12px 0;
 }
 .identity b {
   display: block;
@@ -701,7 +692,7 @@ b {
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
 .choices b {
-  color: var(--ink);
+  color: var(--foreground);
 }
 .choices .caption {
   font-weight: 400;

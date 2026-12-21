@@ -77,7 +77,13 @@ def load_devices(config, home):
     return devices
 
 
+def hardware_identities():
+    return {d["id"]: key for d in config.get("devices", [])
+            if (key := shared_devices.fingerprint(d))}
+
+
 printers = load_devices(config, home)
+inventory.bind_ribbons(hardware_identities())
 identity = {}
 room = mesh.Mesh(None if demo else home / "mesh.json", identity, persist)
 hardware = nodes.hardware(demo)
@@ -334,9 +340,13 @@ def fixtures():
 def read_materials(devices, sources=None):
     batches = []
     missing = []
+    physical = hardware_identities()
     for pos, row in enumerate(devices):
         if row["kind"] == "photo":
-            batches.append(ribbon_batch(row))
+            key = physical.get(row["id"])
+            if not key and sources and pos < len(sources):
+                key = shared_devices.fingerprint({"ipp_uuid": getattr(sources[pos], "ipp_uuid", None)})
+            batches.append(ribbon_batch(row, key))
         elif row["kind"] == "3d":
             same_snapshot = True
             if demo:
@@ -475,6 +485,7 @@ async def collect():
             demo=demo,
             timestamp=time.time(),
         )
+        room.chat.observe(devices)
         last_tick = time.monotonic()
         await asyncio.sleep(2)
 
@@ -565,6 +576,7 @@ async def lifespan(app):
     mesh_task = None if demo else asyncio.create_task(room.run())
     syncing = asyncio.create_task(room.replication.run()) if room.replication else None
     task = asyncio.create_task(collect())
+    replication = None if demo else asyncio.create_task(room.views.maintain())
     warmer = None if demo else asyncio.create_task(warm_previews())
     software = (asyncio.create_task(app.state.updates.run())
                 if not demo and hasattr(app.state, "updates") else None)
@@ -601,6 +613,10 @@ async def lifespan(app):
             syncing.cancel()
             with suppress(asyncio.CancelledError):
                 await syncing
+        if replication:
+            replication.cancel()
+            with suppress(asyncio.CancelledError):
+                await replication
         if mesh_task:
             mesh_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -637,7 +653,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.9",
+    version="0.31.27",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -1014,13 +1030,98 @@ async def files(request: Request, response: Response):
     return await view_cache.respond(request, dict(items=items, error=history.error, **extra) | nodes.source(identity))
 
 
-def report_identities():
-    return {d["id"]: key for d in config.get("devices", [])
-            if (key := shared_devices.fingerprint(d))}
+async def telegram_daily(day):
+    from datetime import datetime, timedelta
+    start = int(datetime.combine(day, datetime.min.time()).timestamp())
+    end = int(datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp())
+    sources, status = await studio_report.sources_for(history, hardware_identities(), room, report_printers())
+    runs = [row for row in studio_report.distinct(sources) if start <= row[0].ended < end]
+    stats = studio_report.summarize(runs, start)
+    return (f"{day} 工作室战报（已同步记录）\n完成 {stats['finished']} 盘 · 失败 {stats['failed']} 盘"
+            f" · 取消 {stats['cancelled']} 盘")
+
+
+async def telegram_details(card, detail, want_cover):
+    import telegram_cards
+    import supply_records
+
+    node, device, key = card["node"], card["device"], card["key"]
+    local = node == room.identity["nodeId"]
+    pk = None if local else room.compute_member(node)
+    if not local and (not pk or not room.chat.active(pk)):
+        return
+    if card["type"] == "material" and key.startswith(("roll:", "source:", "ribbon:")):
+        if local:
+            catalog = inventory.response(None if demo else {d["id"] for d in config.get("devices", [])})
+        else:
+            cached = await room.views.lookup(pk, "materials")
+            if not cached:
+                return
+            catalog = json.loads(cached.data)
+        for item in catalog.get("items", []) + catalog.get("ribbons", []):
+            if key.startswith("ribbon:"):
+                match = item.get("physical") and key == f"ribbon:{item['physical']}:{item.get('slot')}"
+            elif key.startswith("roll:"):
+                match = item.get("identified") and item.get("id") == key[5:]
+            else:
+                match = item.get("id") == key[7:]
+            if match:
+                detail["remaining"] = item.get("remaining")
+                break
+        return
+    rows = sample["devices"] if local else room.devices(dashboard=True)
+    target = device if local else f"@{node}:{device}"
+    row = next((d for d in rows if d["id"] == target), None)
+    if not row:
+        return
+    if card["type"] == "device":
+        detail["online"] = row.get("online", False)
+    elif card["type"] == "material":
+        for tray in row.get("materials") or []:
+            name = tray.get("materialName") or tray.get("type")
+            if (tray.get("label") == key and name and card["label"].startswith(key+" · "+name+" · ")
+                    and (not tray.get("color") or "#"+tray["color"][:6].lower() in card["label"].lower())):
+                detail["remaining"] = tray.get("remaining")
+                break
+    elif card["type"] == "task":
+        idx = int(key)
+        path = "/api/v1/print-history/" + key
+        if local:
+            item = await print_record(idx)
+        else:
+            cache = await room.views.lookup(pk, view_cache.history_slot(device, 0))
+            item = next((i for i in json.loads(cache.data)["items"] if i["id"] == idx), None) if cache else None
+            if not item:
+                item = json.loads(await room.file_request(pk, path, 512000))
+        if item["device"] != device or item["id"] != idx:
+            return
+        detail.update(state=item["state"], slice=item.get("slice"))
+        async def cost():
+            if local:
+                values = await asyncio.to_thread(supply_records.estimates, history, device, [idx],
+                                                 config.get("materialPrices", {}))
+                value = values.get(idx)
+            else:
+                values = json.loads(await room.file_request(pk, "/manage/history-links/costs", 8192,
+                                    query=f"device={device}&ids={key}"))
+                value = values.get(key)
+            if value:
+                detail["estimatedCost"] = (("部分 " if value.get("partial") else "") +
+                    ("推断 " if value.get("inferred") else "") + f"约 ¥{value['amount']:.2f}")
+        async def cover():
+            if want_cover and item.get("archived"):
+                raw = ((await asyncio.to_thread(archived_job, idx, "cover")).body if local else
+                       await room.file_request(pk, path+"/archive/cover", 4000000))
+                detail["photo"] = await asyncio.to_thread(telegram_cards.jpeg, raw)
+        await asyncio.gather(cost(), cover(), return_exceptions=True)
+
+
+room.chat.bridge.card_details = telegram_details
+room.chat.bridge.report = telegram_daily
 
 
 def report_printers():
-    physical = report_identities()
+    physical = hardware_identities()
     return {studio_report._digest(d["id"]): studio_report.Printer(
         name=d["name"][:128], site=(identity.get("locationName") or "地点未知")[:128],
         physical=physical.get(d["id"])) for d in sample.get("devices", []) if d.get("kind") == "3d"}
@@ -1030,7 +1131,7 @@ def report_printers():
 async def report_source(request: Request):
     if mesh.CALLER not in request.scope or not request.scope.get(mesh.TUNNEL, lambda: False)():
         raise HTTPException(403)
-    source = await asyncio.to_thread(studio_report.local, history, report_identities(), report_printers())
+    source = await asyncio.to_thread(studio_report.local, history, hardware_identities(), report_printers())
     version = request.query_params.get("v")
     if version == "3":
         return await view_cache.respond(request, source)
@@ -1056,7 +1157,7 @@ async def report_summary(request: Request, response: Response, offset: int = Que
     shared = (mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
               and can_manage(request))
     mode = view_cache.mode(request) if shared else None
-    data = await studio_report.report(history, report_identities(), room if shared else None, month, week,
+    data = await studio_report.report(history, hardware_identities(), room if shared else None, month, week,
                                       report_printers(), config.get("materialPrices", {}) if shared else {}, offset,
                                       mode=mode)
     if mode:
@@ -1109,7 +1210,7 @@ async def read_history(**filters):
 
 @app.get("/api/v1/materials")
 async def materials(request: Request):
-    result = inventory.response()
+    result = inventory.response(None if demo else {d["id"] for d in config.get("devices", [])})
     prices = config.get("materialPrices", {})
     for row in result["items"] + result["ribbons"]:
         amount = prices.get(row["id"])

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { scopedId, sharedCatalog, type Catalog } from "./mesh";
 
 import {
@@ -15,7 +18,7 @@ import {
   ChevronRight,
   LocateFixed,
   RotateCw,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { active, type Device } from "./devices";
 import { useTimelineScroll } from "./useTimelineScroll";
 import { kindIcon } from "./templates";
@@ -44,6 +47,7 @@ const printers = computed(() =>
 const hours = ref(12);
 const history = shallowRef<TimelineTask[]>();
 const warning = ref("");
+const syncWarning = computed(() => /快照|后台更新|未同步/.test(warning.value));
 const limited = ref(false);
 let controller: AbortController | undefined;
 let timer: number;
@@ -331,29 +335,39 @@ function note(device: Device) {
 </script>
 
 <template>
-  <section
+  <Card
+    as="section"
+    size="panel"
     v-if="printers.length"
-    class="gantt"
+    class="gantt @container mb-gutter text-2xs text-muted-foreground"
     aria-label="任务甘特图"
     @keydown.esc.stop="dismiss"
   >
     <div class="controls">
       <h3><ChartNoAxesGantt aria-hidden="true" />任务时间线</h3>
-      <div class="legend">
+      <SyncBadge scope="时间线" :note="syncWarning ? warning : ''">
+        <Button v-if="!warning.includes('后台更新中')" variant="link" size="inline" @click="refresh(true)">重试</Button>
+      </SyncBadge>
+      <div class="legend min-w-0 gap-3 flex-wrap">
         <span v-for="[color, label] in legend" :key="color"
-          ><span class="swatch" :class="color"></span>{{ label }}</span
+          ><span class="swatch w-2.5 h-2.5" :class="color"></span
+          >{{ label }}</span
         >
       </div>
-      <div class="navigate" role="group" aria-label="移动时间线">
-        <button
+      <div class="navigate ml-auto gap-px" role="group" aria-label="移动时间线">
+        <Button
+          variant="ghost"
+          size="icon-sm"
           aria-label="查看更早"
           title="查看更早"
           :disabled="start <= bounds.min"
           @click="move(-2)"
         >
           <ChevronLeft />
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
           class="today"
           aria-label="回到现在"
           title="回到现在"
@@ -361,18 +375,23 @@ function note(device: Device) {
           @click="move()"
         >
           <LocateFixed /><span>现在</span>
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
           aria-label="查看更晚"
           title="查看更晚"
           :disabled="start >= bounds.max"
           @click="move(2)"
         >
           <ChevronRight />
-        </button>
+        </Button>
       </div>
-      <div class="ranges" role="group" aria-label="时间范围">
-        <button
+      <div class="ranges segments" role="group" aria-label="时间范围">
+        <Button
+          variant="segment"
+          size="xs"
+          class="h-7 gap-0 px-3"
           v-for="n in [6, 12, 24]"
           :key="n"
           :aria-pressed="hours === n"
@@ -383,11 +402,11 @@ function note(device: Device) {
           "
         >
           {{ n }}<span> 小时</span>
-        </button>
+        </Button>
       </div>
     </div>
     <div
-      class="time-scroll"
+      class="time-scroll overflow-x-auto overflow-y-hidden select-none"
       ref="scroller"
       tabindex="0"
       role="group"
@@ -406,10 +425,13 @@ function note(device: Device) {
       @keydown.right.prevent="move(1)"
       @keydown.home.prevent="move()"
     >
-      <div class="canvas" :style="{ width: 'calc(100% + ' + distance + 'px)' }">
+      <div
+        class="canvas p-1"
+        :style="{ width: 'calc(100% + ' + distance + 'px)' }"
+      >
         <div class="chart" :style="{ '--now': range.marker + '%' }">
-          <span class="dates">{{ range.days }}</span>
-          <div class="axis" ref="axis" aria-hidden="true">
+          <span class="dates absolute">{{ range.days }}</span>
+          <div class="axis relative" ref="axis" aria-hidden="true">
             <template v-for="tick in range.ticks" :key="tick.time">
               <span
                 v-if="showTick(tick.left, tick.major)"
@@ -419,7 +441,7 @@ function note(device: Device) {
             </template>
             <b v-if="range.live">{{ hhmm(now) }}</b>
           </div>
-          <div class="lanes">
+          <div class="lanes relative">
             <div class="guides" aria-hidden="true">
               <span
                 v-for="tick in range.ticks"
@@ -430,7 +452,7 @@ function note(device: Device) {
             <div
               v-for="{ device, bars, hint } in rows"
               :key="device.id"
-              class="lane"
+              class="lane grid items-center h-9.5"
               :class="{ additional: hint }"
             >
               <button
@@ -451,10 +473,12 @@ function note(device: Device) {
                 <span v-else>{{ device.name }}</span>
                 <small v-if="hint">{{ hint }}</small>
               </button>
-              <div class="plot">
-                <span v-if="!bars.length" class="empty">{{
-                  note(device)
-                }}</span>
+              <div class="plot relative h-6.5">
+                <span
+                  v-if="!bars.length"
+                  class="empty absolute left-2.5 bg-card"
+                  >{{ note(device) }}</span
+                >
                 <template v-for="(bar, i) in bars" :key="bar.id">
                   <button
                     class="bar"
@@ -487,10 +511,13 @@ function note(device: Device) {
                   >
                     <span
                       v-if="pixels(bar.width) < 24"
-                      class="hit-area"
+                      class="hit-area absolute"
                       aria-hidden="true"
                     ></span>
-                    <span class="fill" :style="{ right: bar.forecast + '%' }">
+                    <span
+                      class="fill absolute inset-0 @container flex items-center"
+                      :style="{ right: bar.forecast + '%' }"
+                    >
                       <span v-if="bar.order" class="ordinal">{{
                         bar.order
                       }}</span>
@@ -502,14 +529,14 @@ function note(device: Device) {
                     </span>
                     <span
                       v-if="bar.forecast"
-                      class="estimate forecast"
+                      class="estimate forecast absolute right-0"
                       :style="{ width: bar.forecast + '%' }"
                     ></span>
                   </button>
                   <div
                     v-if="selected === bar.id"
                     v-tip
-                    class="tip"
+                    class="tip m-0 border border-border bg-card text-muted-foreground rounded-lg pointer-events-none"
                     popover="manual"
                     aria-hidden="true"
                   >
@@ -518,7 +545,9 @@ function note(device: Device) {
                       :key="item.id"
                     >
                       <div v-if="index < 3">
-                        <div class="tip-heading">
+                        <div
+                          class="tip-heading flex items-baseline gap-2.5 justify-between"
+                        >
                           <b>{{ item.title }}</b><span>{{ item.label }}</span>
                         </div>
                         {{ item.interval }}
@@ -530,8 +559,14 @@ function note(device: Device) {
                   </div>
                 </template>
                 <template v-if="bars.length">
-                  <span class="edge-blur left" aria-hidden="true"></span>
-                  <span class="edge-blur right" aria-hidden="true"></span>
+                  <span
+                    class="edge-blur left pointer-events-none"
+                    aria-hidden="true"
+                  ></span>
+                  <span
+                    class="edge-blur right pointer-events-none"
+                    aria-hidden="true"
+                  ></span>
                 </template>
               </div>
             </div>
@@ -540,24 +575,26 @@ function note(device: Device) {
         </div>
       </div>
     </div>
-    <div class="warning" role="status" v-if="warning || limited">
-      {{ warning || "仅显示最近 500 条任务" }}
-      <button
-        v-if="warning && !warning.includes('后台更新中')"
+    <div
+      class="warning gap-2 mt-2 text-warning"
+      role="status"
+      v-if="(warning && !syncWarning) || limited"
+    >
+      {{ (!syncWarning && warning) || "仅显示最近 500 条任务" }}
+      <Button
+        variant="link"
+        size="inline"
+        v-if="warning && !syncWarning"
         @click="refresh(true)"
       >
         <RotateCw />重试
-      </button>
+      </Button>
     </div>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .gantt {
-  container-type: inline-size;
   padding: 16px clamp(16px, 1.55vw, 24px) 14px;
-  margin-bottom: var(--gap);
-  font-size: 12px;
-  color: var(--sub);
 }
 .controls,
 .controls h3,
@@ -577,19 +614,16 @@ function note(device: Device) {
   flex-wrap: wrap;
 }
 h3 {
-  color: var(--ink);
+  color: var(--foreground);
   gap: 8px;
   font-size: 15px;
 }
 h3 svg,
 .warning button {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .legend {
   flex: 1 1 0;
-  min-width: 0;
-  gap: 12px;
-  flex-wrap: wrap;
   line-height: 1.3;
 }
 .legend > span {
@@ -597,22 +631,8 @@ h3 svg,
   white-space: nowrap;
 }
 .swatch {
-  width: 10px;
-  height: 10px;
   border-radius: 3px;
   background: var(--paint);
-}
-.navigate {
-  margin-left: auto;
-  gap: 1px;
-}
-.navigate button {
-  justify-content: center;
-  gap: 5px;
-  border-radius: 8px;
-  height: 32px;
-  min-width: 30px;
-  color: var(--sub);
 }
 @media (prefers-reduced-motion: no-preference) {
   .navigate button {
@@ -630,58 +650,29 @@ h3 svg,
   padding-inline: 6px;
   font-weight: 580;
 }
-.navigate button:disabled {
-  opacity: 0.32;
-}
 .navigate button:enabled:hover,
 .navigate .away {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .navigate svg {
   width: 16px;
   height: 16px;
 }
-.ranges {
-  background: var(--bg);
-  border-radius: 10px;
-  padding: 3px;
-  gap: 2px;
-}
-.ranges button {
-  font-size: 12px;
-  line-height: 26px;
-  text-align: center;
-  padding-inline: 11px;
-  border-radius: 7px;
-  white-space: nowrap;
-}
-.ranges button[aria-pressed="true"] {
-  background: var(--card);
-  color: var(--accent);
-  font-weight: 650;
-  box-shadow: var(--selection-shadow);
-}
 .ranges button:hover,
 .who:hover,
 .who:hover svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .time-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   margin: 6px -4px -4px;
   border-radius: 7px;
-  user-select: none;
   -webkit-user-select: none;
 }
 .time-scroll::-webkit-scrollbar {
   display: none;
-}
-.canvas {
-  padding: 4px;
 }
 .chart {
   position: sticky;
@@ -699,13 +690,11 @@ h3 svg,
   box-shadow: 0 0 0 1px var(--card);
 }
 .dates {
-  position: absolute;
   line-height: 20px;
   font-size: 11.5px;
 }
 .axis {
   margin-left: var(--name);
-  position: relative;
   height: 27px;
   font-size: 11.5px;
 }
@@ -722,8 +711,8 @@ h3 svg,
 .axis b {
   left: clamp(24px, var(--now), calc(100% - 24px));
   transform: translateX(-50%);
-  background: var(--button);
-  color: var(--button-ink);
+  background: var(--primary);
+  color: var(--primary-foreground);
   font-weight: 650;
   padding: 0 7px;
   border-radius: 6px;
@@ -735,11 +724,7 @@ h3 svg,
   bottom: 0;
   left: var(--now);
   height: 7px;
-  background: var(--button);
-}
-.lanes,
-.plot {
-  position: relative;
+  background: var(--primary);
 }
 .guides,
 .cursor {
@@ -751,21 +736,18 @@ h3 svg,
   position: absolute;
   top: 0;
   bottom: 0;
-  border-left: 1px dashed var(--line);
+  border-left: 1px dashed var(--border);
 }
 .cursor::before {
   position: absolute;
   content: "";
   left: var(--now);
   inset-block: 0;
-  background: var(--button);
+  background: var(--primary);
   width: 1px;
 }
 .lane {
-  display: grid;
   grid-template-columns: var(--name) minmax(0, 1fr);
-  align-items: center;
-  height: 38px;
 }
 .lane.additional {
   height: 54px;
@@ -787,7 +769,7 @@ h3 svg,
 }
 .who {
   font-size: 13px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 570;
   gap: 8px;
   min-width: 0;
@@ -803,14 +785,14 @@ h3 svg,
   display: block;
 }
 .who .linked span + span {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 11px;
   font-weight: 470;
 }
 .who svg {
   width: 16px;
   height: 16px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .who span:not(.linked),
 .caption {
@@ -819,15 +801,9 @@ h3 svg,
   text-overflow: ellipsis;
 }
 .empty {
-  position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  left: 10px;
-  background: var(--card);
   padding-inline: 3px;
-}
-.plot {
-  height: 26px;
 }
 .bar {
   cursor: pointer;
@@ -855,7 +831,6 @@ h3 svg,
   display: none;
 }
 .hit-area {
-  position: absolute;
   inset: -5px var(--hit-right) -5px var(--hit-left);
 }
 .bar > .fill,
@@ -867,7 +842,7 @@ h3 svg,
 .bar:focus-visible {
   box-shadow:
     0 0 0 1px var(--card),
-    0 0 0 3px var(--field-focus);
+    0 0 0 3px var(--ring);
   z-index: 2;
   outline: none;
 }
@@ -881,7 +856,6 @@ h3 svg,
   inset-block: -3px;
   width: min(52px, 14%);
   z-index: 3;
-  pointer-events: none;
   background: linear-gradient(
     var(--fade-direction),
     var(--card) 15%,
@@ -914,13 +888,6 @@ h3 svg,
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
 }
-.fill {
-  position: absolute;
-  inset: 0;
-  container-type: inline-size;
-  display: flex;
-  align-items: center;
-}
 .caption {
   font-size: 12px;
   font-weight: 580;
@@ -944,13 +911,11 @@ h3 svg,
 }
 .estimate {
   border-radius: 0 6px 6px 0;
-  position: absolute;
-  right: 0;
   inset-block: 0;
 }
 .running {
-  --paint: var(--button);
-  --text: var(--button-ink);
+  --paint: var(--primary);
+  --text: var(--primary-foreground);
 }
 .cut .estimate {
   border-top-left-radius: 0;
@@ -964,9 +929,9 @@ h3 svg,
     repeating-linear-gradient(
       120deg,
       transparent 0 4px,
-      color-mix(in srgb, var(--accent) 35%, transparent) 4px 6px
+      color-mix(in srgb, var(--accent-foreground) 35%, transparent) 4px 6px
     ),
-    var(--accent-soft);
+    var(--accent);
 }
 .queued {
   --paint: var(--queue-soft);
@@ -984,52 +949,42 @@ h3 svg,
   position: relative;
 }
 .predicted.beyond::after {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .queued.beyond::after {
   border-color: var(--queue-ink);
 }
 .done {
-  --paint: color-mix(in srgb, var(--positive) 14%, var(--positive-soft));
-  --text: color-mix(in srgb, var(--positive) 78%, var(--ink));
+  --paint: color-mix(in srgb, var(--success) 14%, var(--success-soft));
+  --text: color-mix(in srgb, var(--success) 78%, var(--foreground));
 }
 .cancel,
 .unknown {
-  --paint: color-mix(in srgb, var(--sub) 17%, var(--line));
-  --text: var(--ink);
+  --paint: color-mix(in srgb, var(--muted-foreground) 17%, var(--border));
+  --text: var(--foreground);
 }
 .paused {
-  --paint: color-mix(in srgb, var(--alert) 12%, var(--amber));
-  --text: var(--alert);
+  --paint: color-mix(in srgb, var(--warning) 12%, var(--warning-soft));
+  --text: var(--warning);
 }
 .failed {
-  --paint: color-mix(in srgb, var(--danger) 12%, var(--danger-soft));
-  --text: var(--danger);
+  --paint: color-mix(in srgb, var(--destructive) 12%, var(--destructive-soft));
+  --text: var(--destructive);
 }
 .tip {
   position: fixed;
-  margin: 0;
   inset: auto;
   width: var(--tip);
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--sub);
-  border-radius: 12px;
   padding: 10px 13px;
   box-shadow: 0 6px 24px #0b193524;
   z-index: 4;
-  pointer-events: none;
 }
 .tip > div + div {
   margin-top: 5px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 5px;
 }
 .tip-heading {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  justify-content: space-between;
   margin-bottom: 3px;
 }
 .tip b {
@@ -1039,15 +994,10 @@ h3 svg,
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .tip span {
   white-space: nowrap;
-}
-.warning {
-  gap: 8px;
-  margin-top: 8px;
-  color: var(--alert);
 }
 .warning button {
   gap: 4px;

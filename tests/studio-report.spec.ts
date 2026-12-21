@@ -281,3 +281,42 @@ test("compact light and dark layouts at desktop and mobile widths", async ({
     await page.keyboard.press("Escape");
   }
 });
+
+test("report details keep production alongside the summary on wide screens", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await region(page).getByRole("button", { name: "战报明细" }).click();
+  const dialog = page.getByRole("dialog", { name: "战报明细" });
+  await expect(dialog.getByText("生产节奏")).toBeVisible();
+  for (const width of [1440, 960, 959, 390, 320]) {
+    await page.setViewportSize({ width, height: 720 });
+    const layout = await dialog.evaluate((el) => {
+      const rect = (selector: string) =>
+        el.querySelector(selector)!.getBoundingClientRect();
+      const summary = rect(".summary-block"),
+        production = rect(".production"),
+        materials = rect(".materials");
+      const body = el.querySelector(".body")!;
+      return {
+        wide:
+          production.left >= summary.right &&
+          production.top === summary.top &&
+          materials.left === summary.left,
+        stacked:
+          production.top >= summary.bottom &&
+          materials.top >= production.bottom,
+        overflow: body.scrollWidth - body.clientWidth,
+      };
+    });
+    expect(layout, String(width)).toEqual({
+      wide: width >= 960,
+      stacked: width < 960,
+      overflow: 0,
+    });
+  }
+  await dialog.locator(".source").scrollIntoViewIfNeeded();
+  await expect(dialog.getByRole("button", { name: "关闭" })).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});

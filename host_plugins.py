@@ -238,6 +238,8 @@ class Plugins:
         self.training_blocked = self.archive_busy = self.control_busy = lambda: False
         self.analysis = self.matcher = None
         self.center_peers = set()
+        self.relay_workers = {}
+        self.center = None
         self.local_analyzer = filament_analysis.Analyzer()
         self.limits = compute_policy.LIMITS.copy()
         self.limit_path = self.path and self.path.with_name("compute-limits.json")
@@ -359,6 +361,15 @@ class Plugins:
         return ""
 
     async def maintain(self):
+        await asyncio.gather(self.maintain_local(), self.maintain_routes())
+
+    async def maintain_routes(self):
+        while not self.scheduler.closing:
+            await asyncio.sleep(5)
+            if self.center and self.room.workspace.log:
+                await self.center.refresh_workers()
+
+    async def maintain_local(self):
         while not self.scheduler.closing:
             await asyncio.sleep(5)
             if self.scheduler.profile.scores is None and self.path:
@@ -418,11 +429,12 @@ class Plugins:
         local = self.room.identity
         rows = []
 
-        def add(node, name, transport, capabilities):
+        def add(node, name, transport, capabilities, hops=0):
             for d in capabilities:
                 if not all_capabilities and d["capability"] != "slice":
                     continue
                 rows.append(dict(node=node, name=name, transport=transport, provider=d["id"],
+                                 **({"relays": hops} if hops else {}),
                                  engine=d["name"], capability=d["capability"], compute=d.get("compute"),
                                  reslice=d.get("reslice", False), presets=d["presets"], busy=d["busy"],
                                  blocked=d.get("blocked", ""), analysisVersion=d.get("analysisVersion")))
@@ -433,6 +445,10 @@ class Plugins:
                 name = (self.room.details.get(pk) or {}).get("name") or link["name"]
                 add(link["node"], name, "lan" if self.room.visible[pk].direct and self.room.visible[pk].direct.source else "tailscale",
                     self.room.capabilities.get(pk, []))
+            elif all_capabilities and pk in self.relay_workers:
+                saved, route, stamp, capabilities = self.relay_workers[pk]
+                if saved is link and time.monotonic() - stamp < 20 and self.room.replica_target(pk) == route:
+                    add(link["node"], link["name"], "relay", capabilities, len(route.nodes) - 2)
         return rows
 
     async def change(self, data):

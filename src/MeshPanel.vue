@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Card } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { onBeforeUnmount, onMounted, ref, nextTick, computed } from "vue";
 import {
   ExternalLink,
@@ -9,16 +12,19 @@ import {
   ShieldCheck,
   Search,
   RefreshCw,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 
 import WorkspaceMembers from "./WorkspaceMembers.vue";
 import { transportName, type Transport, type Host } from "./topology";
 const props = defineProps<{ hosts?: Host[] }>();
 const indirect = computed(() => {
   const hosts = props.hosts ?? [];
-  return hosts.filter(h => h.via || h.automatic).map(h => ({
-    ...h, parent: hosts.find(parent => parent.id === h.via)?.name,
-  }));
+  return hosts
+    .filter((h) => h.via || h.automatic)
+    .map((h) => ({
+      ...h,
+      parent: hosts.find((parent) => parent.id === h.via)?.name,
+    }));
 });
 const emit = defineEmits<{ changed: [] }>();
 type Peer = {
@@ -62,22 +68,37 @@ const state = ref<Directory>();
 const memberPanel = ref<InstanceType<typeof WorkspaceMembers>>();
 function canInvite(node: string) {
   const workspace = state.value?.workspace;
-  return !workspace?.revoked && !workspace?.readOnly &&
-    workspace?.candidates?.some((item) => item.node === node);
+  return (
+    !workspace?.revoked &&
+    !workspace?.readOnly &&
+    workspace?.candidates?.some((item) => item.node === node)
+  );
 }
-const other = computed(() => state.value?.peers.filter(p =>
-  !p.member && (!state.value?.workspace || p.approved)) ?? []);
-const elsewhere = computed(() => indirect.value.filter(h =>
-  !state.value?.workspace?.members?.some(m => m.node === h.id)));
-const editable = computed(() => state.value && (state.value.lanEnabled || state.value.overlayOnly) ?
-  state.value.peers.filter(p => p.member && !p.changed && !p.connected).map(p => p.node) : []);
-function setAddress(node:string) {
-  const peer=state.value?.peers.find(p=>p.node===node);
-  if(peer) address(peer);
+const other = computed(
+  () =>
+    state.value?.peers.filter(
+      (p) => !p.member && (!state.value?.workspace || p.approved),
+    ) ?? [],
+);
+const elsewhere = computed(() =>
+  indirect.value.filter(
+    (h) => !state.value?.workspace?.members?.some((m) => m.node === h.id),
+  ),
+);
+const editable = computed(() =>
+  state.value && (state.value.lanEnabled || state.value.overlayOnly)
+    ? state.value.peers
+        .filter((p) => p.member && !p.changed && !p.connected)
+        .map((p) => p.node)
+    : [],
+);
+function setAddress(node: string) {
+  const peer = state.value?.peers.find((p) => p.node === node);
+  if (peer) address(peer);
 }
 function refreshWorkspace() {
   active?.abort();
-  active=undefined;
+  active = undefined;
   void update();
   emit("changed");
 }
@@ -131,13 +152,23 @@ function status(peer: Peer) {
   return peer.requesting ? "邀请你配对" : "可配对";
 }
 function address(peer: Peer) {
-  const ip = window.prompt("请输入对方的 Tailscale IPv4 地址。连接前仍会验证配对密钥。");
+  const ip = window.prompt(
+    "请输入对方的 Tailscale IPv4 地址。连接前仍会验证配对密钥。",
+  );
   if (ip?.trim()) void update("overlay", peer, ip.trim());
 }
 let timer: number;
 let active: AbortController | undefined;
 async function update(
-  action?: "keep" | "overlay" | "enable" | "enableOverlay" | "overlayOnly" | "pause" | "lan" | Choice["action"],
+  action?:
+    | "keep"
+    | "overlay"
+    | "enable"
+    | "enableOverlay"
+    | "overlayOnly"
+    | "pause"
+    | "lan"
+    | Choice["action"],
   peer?: Peer,
   ip?: string,
 ) {
@@ -161,10 +192,10 @@ async function update(
               "X-Labtender": "manage",
             },
             body: JSON.stringify({
-              action, ip, receipt: action === "keep" ? state.value?.receipt : undefined,
-              ...(action === "lan"
-                ? { enabled: true }
-                : {}),
+              action,
+              ip,
+              receipt: action === "keep" ? state.value?.receipt : undefined,
+              ...(action === "lan" ? { enabled: true } : {}),
               ...(peer ? { id: peer.id, node: peer.node, key: peer.key } : {}),
             }),
           }
@@ -214,11 +245,17 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <section class="mesh" aria-label="共享实验室">
+  <Card
+    as="section"
+    size="panel"
+    class="mesh px-4 py-3 rounded-lg"
+    aria-label="共享实验室"
+  >
     <div class="row line">
-      <Network class="mark" aria-hidden="true" />
+      <Network class="mark text-accent-foreground" aria-hidden="true" />
       <h3>共享实验室</h3>
-      <span
+      <Badge
+        variant="status"
         v-if="state || failed"
         class="badge"
         :data-tone="ready && !state?.paused ? 'ready' : 'neutral'"
@@ -226,35 +263,53 @@ onBeforeUnmount(() => {
         <i />{{
           failed
             ? "连接中断"
-            : state?.paused ? "已暂停" : ready
-              ? state?.overlayOnly
-                ? (state.tailscale || state.tailscaleProxy ? "仅用 Tailscale" : "等待 Tailscale")
-                : state?.lan && (state?.lanEnabled || !state?.enabled)
-                ? "局域网可用"
-                : state?.tailscale === false
-                  ? "等待连接"
-                  : "Tailscale 已连接"
-              : state?.workspaceInvalid
-                ? "共享已暂停"
-                : state?.mismatch
-                ? "身份有变"
-                : "网络未连接"
+            : state?.paused
+              ? "已暂停"
+              : ready
+                ? state?.overlayOnly
+                  ? state.tailscale || state.tailscaleProxy
+                    ? "仅用 Tailscale"
+                    : "等待 Tailscale"
+                  : state?.lan && (state?.lanEnabled || !state?.enabled)
+                    ? "局域网可用"
+                    : state?.tailscale === false
+                      ? "等待连接"
+                      : "Tailscale 已连接"
+                : state?.workspaceInvalid
+                  ? "共享已暂停"
+                  : state?.mismatch
+                    ? "身份有变"
+                    : "网络未连接"
         }}
-      </span>
-      <button v-if="failed" class="push" @click="update()">
+      </Badge>
+      <Button
+        variant="link"
+        size="action"
+        v-if="failed"
+        class="push"
+        @click="update()"
+      >
         <RefreshCw />重试
-      </button>
-      <span v-else-if="state?.enabled && state.tailscaleProxy === 'Surge' && !state.paused" class="push proxy-note">已检测到 Surge</span>
-      <button
+      </Button>
+      <span
+        v-else-if="
+          state?.enabled && state.tailscaleProxy === 'Surge' && !state.paused
+        "
+        class="push proxy-note block font-normal text-muted-foreground"
+        >已检测到 Surge</span
+      >
+      <Button
         v-else-if="ready && !state?.enabled"
         class="primary push"
         :disabled="pending"
         @click="update('enable')"
       >
         开启发现
-      </button>
+      </Button>
       <a
-        v-else-if="state && !state.enabled && !state.backend && !state.tailscaleProxy"
+        v-else-if="
+          state && !state.enabled && !state.backend && !state.tailscaleProxy
+        "
         class="push"
         href="https://tailscale.com/download"
         target="_blank"
@@ -274,12 +329,18 @@ onBeforeUnmount(() => {
     <p v-else-if="!state.ready">{{ tip }}</p>
     <p v-else-if="!state.enabled">
       开启发现后，可创建工作室或接受邀请。
-      <template v-if="state.canOverlayOnly">校园网等公共网络建议仅用 Tailscale，不在局域网广播。</template>
+      <template v-if="state.canOverlayOnly"
+        >校园网等公共网络建议仅用 Tailscale，不在局域网广播。</template
+      >
       <template v-else>请仅在可信局域网开启发现。</template>
     </p>
-    <button v-if="ready && state?.canOverlayOnly && !state.enabled"
-      class="overlay-option" :disabled="pending" @click="update('enableOverlay')">
-      <ShieldCheck/>仅用 Tailscale 开启
+    <button
+      v-if="ready && state?.canOverlayOnly && !state.enabled"
+      class="overlay-option"
+      :disabled="pending"
+      @click="update('enableOverlay')"
+    >
+      <ShieldCheck />仅用 Tailscale 开启
     </button>
     <template v-if="state?.enabled && !state.workspaceInvalid">
       <p v-if="!state.workspace && state.peers.some((p) => p.approved)">
@@ -287,46 +348,135 @@ onBeforeUnmount(() => {
       </p>
       <div v-if="state.seconds != null" role="status">
         {{ state.seconds }} 秒内未确认将恢复原连接
-        <button :disabled="pending || !state.receipt || failed" @click="update('keep')">保留新设置</button>
+        <Button
+          variant="soft"
+          :disabled="pending || !state.receipt || failed"
+          @click="update('keep')"
+          >保留新设置</Button
+        >
       </div>
-      <fieldset v-if="state.lanEnabled !== undefined && !state.mismatch"
-        class="modes" :disabled="pending || failed || state.seconds != null || !!state.workspace?.readOnly">
+      <fieldset
+        v-if="state.lanEnabled !== undefined && !state.mismatch"
+        class="modes min-w-0 p-0 mx-0 my-4"
+        :disabled="
+          pending ||
+          failed ||
+          state.seconds != null ||
+          !!state.workspace?.readOnly
+        "
+      >
         <legend>工作室连接</legend>
-        <button v-for="mode in ([
-          { action: 'lan', label: '自动选择（推荐）', hint: '优先局域网，不可用时尝试 Tailscale。', selected: state.lanEnabled },
-          { action: 'overlayOnly', label: '仅 Tailscale', hint: state.canOverlayOnly || state.overlayOnly ? '适合校园网、酒店等公共网络。' : '请先连接 Tailscale。', selected: state.overlayOnly },
-          { action: 'pause', label: '暂停连接', hint: '暂时断开，保留工作室成员身份。', selected: state.paused },
-        ] as const)" :key="mode.action" type="button" :aria-pressed="!!mode.selected"
-          :disabled="(mode.action === 'overlayOnly' && !state.canOverlayOnly) || (mode.action === 'pause' && state.paused === undefined)"
-          @click="!mode.selected && update(mode.action)">
-          <span>{{ mode.label }}<span class="mode-note">{{ mode.hint }}</span></span>
+        <button
+          v-for="mode in [
+            {
+              action: 'lan',
+              label: '自动选择（推荐）',
+              hint: '优先局域网，不可用时尝试 Tailscale。',
+              selected: state.lanEnabled,
+            },
+            {
+              action: 'overlayOnly',
+              label: '仅 Tailscale',
+              hint:
+                state.canOverlayOnly || state.overlayOnly
+                  ? '适合校园网、酒店等公共网络。'
+                  : '请先连接 Tailscale。',
+              selected: state.overlayOnly,
+            },
+            {
+              action: 'pause',
+              label: '暂停连接',
+              hint: '暂时断开，保留工作室成员身份。',
+              selected: state.paused,
+            },
+          ] as const"
+          :key="mode.action"
+          type="button"
+          :aria-pressed="!!mode.selected"
+          :disabled="
+            (mode.action === 'overlayOnly' && !state.canOverlayOnly) ||
+            (mode.action === 'pause' && state.paused === undefined)
+          "
+          @click="!mode.selected && update(mode.action)"
+        >
+          <span
+            >{{ mode.label
+            }}<span class="mode-note block font-normal text-muted-foreground">{{
+              mode.hint
+            }}</span></span
+          >
         </button>
-        <p v-if="state.overlayOnly">已停止局域网的工作室广播和直连。看板访问范围保持不变。</p>
-        <p v-if="state.lanError && !state.paused" role="alert">工作室监听失败，请检查 TCP 18742。</p>
+        <p v-if="state.overlayOnly">
+          已停止局域网的工作室广播和直连。看板访问范围保持不变。
+        </p>
+        <p v-if="state.lanError && !state.paused" role="alert">
+          工作室监听失败，请检查 TCP 18742。
+        </p>
       </fieldset>
-      <WorkspaceMembers ref="memberPanel" v-if="state.workspace" :scope="state.workspace"
-        :disabled="pending || !ready || !!state.workspace.readOnly" :can-address="editable"
-        @refresh="refreshWorkspace" @address="setAddress"/>
-      <p v-if="state.workspace && other.length" class="looking">已有连接 · 尚未加入工作室</p>
-      <div v-if="ready && !state.workspace" class="local">
+      <WorkspaceMembers
+        ref="memberPanel"
+        v-if="state.workspace"
+        :scope="state.workspace"
+        :disabled="pending || !ready || !!state.workspace.readOnly"
+        :can-address="editable"
+        @refresh="refreshWorkspace"
+        @address="setAddress"
+      />
+      <p v-if="state.workspace && other.length" class="looking">
+        已有连接 · 尚未加入工作室
+      </p>
+      <div
+        v-if="ready && !state.workspace"
+        class="local text-xs text-muted-foreground"
+      >
         <span>本机</span><b>{{ state.name }}</b
         ><span>配对码</span><code>{{ fingerprint(state.key) }}</code>
       </div>
-      <div v-for="p in other" :key="p.id" class="peer">
-        <span class="symbol"><Monitor aria-hidden="true" /></span>
+      <div
+        v-for="p in other"
+        :key="p.id"
+        class="peer grid items-center gap-3.5 border-t border-t-hairline mt-3.5 pt-3.5"
+      >
+        <span
+          class="symbol w-9 h-9 grid place-items-center bg-accent text-accent-foreground rounded-md"
+          ><Monitor aria-hidden="true"
+        /></span>
         <div class="peer-name">
           <b
             >{{ p.name }}
-            <span v-if="p.transport" class="transport">{{
-              transportName(p.transport)
-            }}</span></b
+            <span
+              v-if="p.transport"
+              class="transport text-2xs text-muted-foreground font-medium"
+              >{{ transportName(p.transport) }}</span
+            ></b
           >
           <code>{{ fingerprint(p.key) }}</code>
-          <button v-if="!p.changed && canInvite(p.node)" class="subtle" :disabled="pending || !ready"
-            @click="memberPanel?.inviteNode(p.node)">邀请加入</button>
-          <button class="subtle" v-if="(state.lanEnabled || state.overlayOnly) && p.approved && !p.changed && !p.connected" :disabled="pending" @click="address(p)">设置 Tailscale 地址</button>
+          <Button
+            variant="link"
+            size="action"
+            v-if="!p.changed && canInvite(p.node)"
+            class="subtle"
+            :disabled="pending || !ready"
+            @click="memberPanel?.inviteNode(p.node)"
+            >邀请加入</Button
+          >
+          <Button
+            variant="link"
+            size="action"
+            class="subtle"
+            v-if="
+              (state.lanEnabled || state.overlayOnly) &&
+              p.approved &&
+              !p.changed &&
+              !p.connected
+            "
+            :disabled="pending"
+            @click="address(p)"
+            >设置 Tailscale 地址</Button
+          >
         </div>
-        <span
+        <Badge
+          variant="status"
           class="badge"
           :data-tone="
             p.connected && ready
@@ -337,47 +487,95 @@ onBeforeUnmount(() => {
                   ? 'neutral'
                   : 'printing'
           "
-          >{{ status(p) }}</span
+          >{{ status(p) }}</Badge
         >
-        <button
+        <Button
+          variant="link"
+          size="action"
           v-if="p.approved"
           class="subtle"
           :disabled="pending"
           @click="ask({ action: 'remove', peer: p })"
         >
           <Link2Off />解除配对
-        </button>
-        <button
+        </Button>
+        <Button
           v-else
           class="primary"
           :disabled="pending || !ready || !p.online"
           @click="ask({ action: 'pair', peer: p })"
         >
           <Link2 />配对
-        </button>
+        </Button>
       </div>
       <template v-if="state.enabled && elsewhere.length">
         <p>{{ state.workspace ? "其他已发现主机" : "其他工作室主机" }}</p>
-        <div v-for="h in elsewhere" :key="h.id" class="peer indirect">
-          <span class="symbol"><Monitor aria-hidden="true" /></span>
-          <div class="peer-name"><b>{{ h.name }}</b><span class="transport">{{ h.automatic ? "自动直连 · " + transportName(h.transport!) : "经 " + h.parent }}</span></div>
-          <span class="badge" :data-tone="ready && h.online ? 'ready' : 'muted'">{{ ready && h.online ? '在线' : '离线' }}</span>
-          <button v-if="h.online && canInvite(h.id)" class="subtle" :disabled="pending || !ready"
-            @click="memberPanel?.inviteNode(h.id)">邀请加入</button>
+        <div
+          v-for="h in elsewhere"
+          :key="h.id"
+          class="peer indirect grid items-center gap-3.5 border-t border-t-hairline mt-3.5 pt-3.5"
+        >
+          <span
+            class="symbol w-9 h-9 grid place-items-center bg-accent text-accent-foreground rounded-md"
+            ><Monitor aria-hidden="true"
+          /></span>
+          <div class="peer-name">
+            <b>{{ h.name }}</b
+            ><span
+              class="transport text-2xs text-muted-foreground font-medium"
+              >{{
+                h.automatic
+                  ? "自动直连 · " + transportName(h.transport!)
+                  : "经 " + h.parent
+              }}</span
+            >
+          </div>
+          <Badge
+            variant="status"
+            class="badge"
+            :data-tone="ready && h.online ? 'ready' : 'neutral'"
+            >{{ ready && h.online ? "在线" : "离线" }}</Badge
+          >
+          <Button
+            variant="link"
+            size="action"
+            v-if="h.online && canInvite(h.id)"
+            class="subtle"
+            :disabled="pending || !ready"
+            @click="memberPanel?.inviteNode(h.id)"
+            >邀请加入</Button
+          >
         </div>
       </template>
-      <p class="looking" v-if="ready && !state.workspace && !state.peers.length">
+      <p
+        class="looking"
+        v-if="ready && !state.workspace && !state.peers.length"
+      >
         <Search />正在寻找其他主机，请在对方的「网络拓扑」中点开本机，也开启发现。
       </p>
       <p v-if="state.peers.some((p) => p.changed)" class="error">
-        {{ state.workspace?.group ? "对方身份已变化。核实后，请先移出旧身份，再邀请新主机。" : "对方身份已经变化。请先核实，再解除原配对并重新连接。" }}
+        {{
+          state.workspace?.group
+            ? "对方身份已变化。核实后，请先移出旧身份，再邀请新主机。"
+            : "对方身份已经变化。请先核实，再解除原配对并重新连接。"
+        }}
       </p>
     </template>
-    <button v-if="state?.enabled" class="leave"
-      :disabled="pending || failed || state.workspaceInvalid || !!state.workspace?.readOnly"
-      @click="ask({ action: 'disable' })">
+    <Button
+      variant="link"
+      size="action"
+      v-if="state?.enabled"
+      class="leave"
+      :disabled="
+        pending ||
+        failed ||
+        state.workspaceInvalid ||
+        !!state.workspace?.readOnly
+      "
+      @click="ask({ action: 'disable' })"
+    >
       {{ state.workspace?.group ? "退出工作室" : "关闭共享" }}
-    </button>
+    </Button>
     <p v-if="message && !choice" class="error" role="alert">{{ message }}</p>
     <dialog
       v-if="choice"
@@ -390,17 +588,19 @@ onBeforeUnmount(() => {
       "
     >
       <h3 id="pair-title" class="row">
-        <ShieldCheck class="mark" />{{
+        <ShieldCheck class="mark text-accent-foreground" />{{
           choice.action === "pair"
             ? "确认配对"
             : choice.action === "remove"
               ? "解除配对"
-              : state?.workspace?.group ? "退出工作室" : "关闭共享"
+              : state?.workspace?.group
+                ? "退出工作室"
+                : "关闭共享"
         }}
       </h3>
       <template v-if="choice.action === 'pair'">
         <p>请核对下方主机名和配对码，确认与对方屏幕上显示的一致。</p>
-        <div class="verify">
+        <div class="verify grid gap-1.5 bg-muted p-3.5 rounded-lg">
           <b>{{ choice.peer.name }}</b><code>{{
             fingerprint(choice.peer.key)
           }}</code>
@@ -424,16 +624,19 @@ onBeforeUnmount(() => {
             : "关闭发现并清除本机的成员身份与已有连接"
         }}。停止同步，保留双方的打印任务、队列、缓存和已有恢复副本。
       </p>
-      <p v-if="choice.action==='disable' && state?.workspace?.group">退出后，本机需要重新获邀才能加入。请在其他成员上移出本机的旧身份。</p>
+      <p v-if="choice.action === 'disable' && state?.workspace?.group">
+        退出后，本机需要重新获邀才能加入。请在其他成员上移出本机的旧身份。
+      </p>
       <p v-if="!sameKey || failed" class="error" role="alert">
         连接状态已变化，请返回列表核对。
       </p>
       <p v-else-if="message" class="error" role="alert">{{ message }}</p>
-      <div class="actions">
-        <button :disabled="pending" @click="dialog?.close()">取消</button>
-        <button
-          class="primary"
-          :class="{ danger: choice.action !== 'pair' }"
+      <div class="actions justify-end gap-4.5 mt-4.5">
+        <Button variant="secondary" :disabled="pending" @click="dialog?.close()"
+          >取消</Button
+        >
+        <Button
+          :variant="choice.action === 'pair' ? 'default' : 'confirm'"
           :disabled="pending || failed || !sameKey"
           @click="update(choice.action, choice.peer)"
         >
@@ -442,35 +645,37 @@ onBeforeUnmount(() => {
               ? "确认配对"
               : choice.action === "remove"
                 ? "确认解除"
-                : state?.workspace?.group ? "确认退出" : "确认关闭"
+                : state?.workspace?.group
+                  ? "确认退出"
+                  : "确认关闭"
           }}
-        </button>
+        </Button>
       </div>
     </dialog>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .mesh {
   margin: 0 0 var(--gap);
-  padding: 12px 16px;
   box-shadow: none;
-  border-radius: 12px;
 }
 .overlay-option {
   font-size: 13px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   padding-inline: 0;
 }
 .modes {
-  min-width: 0;
   border: 0;
-  padding: 0;
-  margin: 16px 0;
 }
-.modes legend { font-size: 14px; font-weight: 600; padding: 0; margin-bottom: 6px; }
+.modes legend {
+  font-size: 14px;
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 6px;
+}
 .modes button {
   border-radius: 10px;
-  color: var(--ink);
+  color: var(--foreground);
   display: flex;
   align-items: center;
   width: 100%;
@@ -491,14 +696,25 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   border: 1px solid currentColor;
 }
-.modes button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent); }
-.modes button[aria-pressed="true"]::before { border-width: 5px; }
-.mode-note, .proxy-note { display: block; font-weight: 400; font-size: 12px; color: var(--sub); line-height: 1.6; }
-.leave { color: var(--danger); margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); width: 100%; justify-content: center; }
-.transport {
+.modes button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-foreground) 8%, transparent);
+  color: var(--accent-foreground);
+}
+.modes button[aria-pressed="true"]::before {
+  border-width: 5px;
+}
+.mode-note,
+.proxy-note {
   font-size: 12px;
-  color: var(--sub);
-  font-weight: 500;
+  line-height: 1.6;
+}
+.leave {
+  color: var(--destructive);
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+  width: 100%;
+  justify-content: center;
 }
 .line,
 .local {
@@ -507,20 +723,17 @@ onBeforeUnmount(() => {
 h3 {
   font-size: 17px;
 }
-.mark {
-  color: var(--accent);
-}
 p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 7px 0 0;
   font-size: 13px;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .mesh p.error {
-  color: var(--alert);
+  color: var(--warning);
 }
-button,
+button:not([data-slot]),
 a,
 .local,
 .looking,
@@ -529,39 +742,34 @@ a,
   align-items: center;
   gap: 6px;
 }
-button,
+button:not([data-slot]),
 a {
   min-height: 36px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-size: 13px;
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
 }
-button svg,
+button:not([data-slot]) svg,
 a svg {
   width: 15px;
   height: 15px;
 }
-button.primary {
-  padding: 7px 14px;
-}
 .subtle {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .subtle:hover,
 a:hover {
-  color: var(--accent);
+  color: var(--accent-foreground);
   text-decoration: underline;
 }
 .local {
   margin: 5px 0;
-  font-size: 13px;
-  color: var(--sub);
   gap: 5px 9px;
 }
 .local b {
-  color: var(--ink);
+  color: var(--foreground);
   margin-right: 9px;
 }
 b {
@@ -574,29 +782,14 @@ code {
   white-space: nowrap;
 }
 .peer {
-  display: grid;
-  align-items: center;
-  gap: 14px;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
-  border-top: 1px solid var(--hairline);
-  margin-top: 14px;
-  padding-top: 14px;
-}
-.symbol {
-  width: 36px;
-  height: 36px;
-  display: grid;
-  place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-radius: 10px;
 }
 .peer-name {
   display: grid;
   gap: 2px;
 }
 .peer-name code {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 .looking {
@@ -606,10 +799,10 @@ code {
 }
 dialog {
   background: var(--card);
-  color: var(--ink);
+  color: var(--foreground);
   width: min(430px, calc(100% - 24px));
   padding: 22px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: var(--panel-radius);
   box-shadow: 0 20px 60px #07132838;
 }
@@ -621,26 +814,10 @@ dialog p {
   font-size: 14px;
   margin-block: 14px;
 }
-.verify {
-  display: grid;
-  gap: 6px;
-  background: var(--panel);
-  padding: 14px;
-  border-radius: 12px;
-}
 .verify code {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-size: 16px;
   font-weight: 600;
-}
-.actions {
-  justify-content: flex-end;
-  gap: 18px;
-  margin-top: 18px;
-}
-.actions .danger {
-  background: var(--danger);
-  color: var(--card);
 }
 @media (max-width: 580px) {
   .mesh {

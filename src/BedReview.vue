@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { photoLabels } from "./dataset";
 import { route } from "./mesh";
 
@@ -12,7 +13,7 @@ import {
   LoaderCircle,
   Printer,
   RefreshCw,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 
 import BedImage from "./BedImage.vue";
 import BedPrediction from "./BedPrediction.vue";
@@ -155,7 +156,11 @@ onBeforeUnmount(() => {
       <p>{{ filename.replace(/\.gcode\.3mf$/i, "") }}</p>
       <p>{{ bed }} · {{ slots.join("、") }}</p>
     </div>
-    <div v-if="status === 'loading'" class="waiting" role="status">
+    <div
+      v-if="status === 'loading'"
+      class="waiting justify-center text-muted-foreground"
+      role="status"
+    >
       <LoaderCircle class="spin" />正在获取打印板新画面…
     </div>
     <template v-else>
@@ -166,35 +171,56 @@ onBeforeUnmount(() => {
           @load="showImage = true"
           @error="showImage = false"
         />
-        <div class="caption">
+        <div class="caption justify-between">
           <span
             ><Clock3 />{{
               current.capturedAt ? time(current.capturedAt) : ""
             }}
             拍摄</span
           >
-          <button :disabled="busy" @click="request()">
+          <Button
+            variant="link"
+            size="inline"
+            :disabled="busy"
+            @click="request()"
+          >
             <RefreshCw />重新拍摄
-          </button>
+          </Button>
         </div>
         <BedPrediction
           v-if="showImage && current.prediction"
           :prediction="current.prediction"
         />
-        <div class="labels" role="group" aria-label="画面中的打印板状态">
-          <button
+        <div
+          class="labels grid grid-cols-3 gap-2"
+          role="group"
+          aria-label="画面中的打印板状态"
+        >
+          <Button
+            variant="outline"
+            class="bg-muted aria-pressed:border-success aria-pressed:bg-success-soft aria-pressed:text-success"
             :aria-pressed="checked"
             :disabled="busy || !showImage"
             @click="checked = !checked"
           >
             <Check />{{ photoLabels.clear }}
-          </button>
-          <button :disabled="busy || !showImage" @click="request('occupied')">
+          </Button>
+          <Button
+            variant="outline"
+            class="bg-muted"
+            :disabled="busy || !showImage"
+            @click="request('occupied')"
+          >
             <AlertCircle />{{ photoLabels.occupied }}
-          </button>
-          <button :disabled="busy" @click="request('uncertain')">
+          </Button>
+          <Button
+            variant="outline"
+            class="bg-muted"
+            :disabled="busy"
+            @click="request('uncertain')"
+          >
             <CircleHelp />{{ photoLabels.uncertain }}
-          </button>
+          </Button>
         </div>
         <p class="hint">
           {{
@@ -205,7 +231,7 @@ onBeforeUnmount(() => {
         </p>
       </template>
       <template v-else>
-        <div class="warning" role="status">
+        <div class="warning m-0" role="status">
           <AlertCircle v-if="status === 'occupied'" /><CameraOff v-else />
           <div>
             <strong v-if="status === 'occupied'"
@@ -225,9 +251,15 @@ onBeforeUnmount(() => {
             <p v-else-if="current">本次不保存照片。</p>
           </div>
         </div>
-        <button class="retry" :disabled="busy" @click="request()">
+        <Button
+          variant="link"
+          size="inline"
+          class="retry"
+          :disabled="busy"
+          @click="request()"
+        >
           <RefreshCw />重新拍摄
-        </button>
+        </Button>
       </template>
       <label v-if="current && !current.image" class="onsite">
         <input type="checkbox" v-model="checked" :disabled="busy" />
@@ -242,20 +274,21 @@ onBeforeUnmount(() => {
     </template>
   </div>
   <footer>
-    <button
+    <Button
+      variant="secondary"
       class="secondary"
       @click="emit('back')"
       :disabled="busy && status !== 'loading'"
     >
       上一步
-    </button>
-    <button
+    </Button>
+    <Button
       class="primary"
       :disabled="busy || !current || !checked"
       @click="start"
     >
       <Printer />开始打印
-    </button>
+    </Button>
   </footer>
 </template>
 
@@ -274,7 +307,7 @@ onBeforeUnmount(() => {
 .hint,
 .confirm {
   margin: 0;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -288,12 +321,11 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 .caption {
-  justify-content: space-between;
   min-height: 41px;
 }
 .caption button,
 .retry {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-size: 13px;
   min-height: 40px;
   padding: 0 2px;
@@ -305,24 +337,14 @@ onBeforeUnmount(() => {
   height: 16px;
 }
 .labels {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
   margin: 3px 0 10px;
 }
 .labels button {
   padding-inline: 4px;
   gap: 5px;
-  border: 1px solid var(--line);
-  background: var(--panel);
 }
 .labels button:hover {
-  border-color: var(--field-focus);
-}
-.labels button[aria-pressed="true"] {
-  background: var(--positive-soft);
-  border-color: var(--positive);
-  color: var(--positive);
+  border-color: var(--ring);
 }
 .hint {
   font-size: 12px;
@@ -331,15 +353,10 @@ onBeforeUnmount(() => {
   margin-top: 14px;
   border-top: 1px solid var(--hairline);
   padding-top: 12px;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .waiting {
   min-height: 150px;
-  justify-content: center;
-  color: var(--sub);
-}
-.warning {
-  margin: 0;
 }
 .warning strong {
   margin: 0;
@@ -363,7 +380,7 @@ onBeforeUnmount(() => {
   width: 18px;
   height: 18px;
   margin: 0;
-  accent-color: var(--button);
+  accent-color: var(--primary);
 }
 @media (max-width: 400px) {
   .labels {

@@ -4,7 +4,7 @@ const remoteId = "e".repeat(32);
 const scoped = "@" + remoteId + ":a1";
 async function setup(page: Page) {
   const peer = {
-    name: "西区工作站",
+    name: "西区工作站", transport:"tailscale",
     node: remoteId,
     connected: true,
     online: true,
@@ -99,11 +99,12 @@ test("one map shows direct ownership; only local host details have sharing contr
     "网络拓扑",
     "看板外观",
     "智能体",
+    "关于",
   ]);
   await expect(page.getByRole("heading", { name: "选项" })).toBeVisible();
   const sharing = page.getByRole("region", { name: "共享实验室" });
   await expect(sharing).toHaveCount(0);
-  await expect(map.locator(".wires path.vpn")).toHaveCount(2);
+  await expect(map.locator(".wires path.vpn")).toHaveCount(1);
   await expect(map.locator(".wires path:not(.vpn)")).toHaveCount(3);
   await expect(map.locator(".wires path.down")).toHaveCount(1);
   await expect(map.getByRole("button", { name: /工位 02/ })).toContainText(
@@ -120,7 +121,7 @@ test("one map shows direct ownership; only local host details have sharing contr
   await expect(dialog.locator(".resources")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await map.locator(".map-relay").click();
+  await map.locator(".map-host").filter({hasText:"本地主机"}).click();
   await expect(sharing).toBeVisible();
   await expect(dialog).toContainText("本地主机");
   expect(requests).toContain("/manage/mesh");
@@ -151,6 +152,14 @@ test("stale peers lose live actions and changed identities lose their device lis
   page,
 }) => {
   const { map, peer } = await setup(page);
+  Object.assign(peer, {
+    lastHost: {
+      nodeId: peer.node,
+      name: peer.name,
+      locationName: "西区",
+      hardware: { model: "Raspberry Pi 5", os: "Debian", arch: "arm64", cores: 4 },
+    },
+  });
   peer.online = peer.connected = false;
   await expect(
     map.locator(".map-host").filter({ hasText: peer.name }),
@@ -162,9 +171,13 @@ test("stale peers lose live actions and changed identities lose their device lis
   await page.keyboard.press("Escape");
   const host = page.getByRole("dialog", { name: "主机详情" });
   await expect(host).toContainText("上次收到");
+  await expect(host).toContainText("Raspberry Pi 5 · Debian");
+  await expect(host.locator('.hardware [data-host-icon="pi:linux"]')).toBeVisible();
+  await expect(host.getByText("管理此主机")).toHaveCount(0);
   peer.changed = true;
   await expect(host).toContainText("身份已变化", { timeout: 7000 });
   await expect(host.locator(".peer-device")).toHaveCount(0);
+  await expect(host).not.toContainText("Raspberry Pi 5");
   await page.keyboard.press("Escape");
   await expect(map.locator(".map-leaf")).toHaveCount(2);
 });

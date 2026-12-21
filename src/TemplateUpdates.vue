@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { Checkbox } from "@/components/ui/checkbox";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { computed, ref } from "vue";
 import {
   Download,
@@ -10,7 +14,7 @@ import {
   CloudDownload,
   Network,
   Trash2,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import type {
   DeviceTemplate,
   LibraryAction,
@@ -132,10 +136,16 @@ function checked(time: number) {
 }
 </script>
 <template>
-  <div class="sync" role="region" aria-label="官方模板更新">
+  <div
+    class="sync border-t border-t-border text-muted-foreground text-xs wrap-anywhere"
+    role="region"
+    aria-label="官方模板更新"
+  >
     <div class="line">
       <strong>官方模板库</strong><span>v{{ state.revision }}</span>
-      <button
+      <Button
+        variant="link"
+        size="action"
         class="right"
         :disabled="active || checking || demo"
         @click="change()"
@@ -144,14 +154,13 @@ function checked(time: number) {
         <RefreshCw :class="{ spin: checking }" />{{
           checking ? "检查中" : "检查更新"
         }}
-      </button>
+      </Button>
     </div>
     <label class="auto"
-      ><input
-        type="checkbox"
+      ><Checkbox
         :disabled="active || demo"
-        :checked="state.automatic"
-        @click.prevent="change({ automatic: !state.automatic })"
+        :model-value="state.automatic"
+        @update:model-value="change({ automatic: $event === true })"
       />每天自动更新</label
     >
     <p v-if="(error && !dialog?.open) || state.error" role="alert">
@@ -162,15 +171,25 @@ function checked(time: number) {
       上次检查 {{ checked(state.checked) }}
     </p>
     <p>自动更新官方库和订阅库。已添加的设备保留原模板，手动换版。</p>
-    <div class="line links">
-      <button type="button" :disabled="active" @click="open(false)">
+    <div class="line links gap-x-4.5 gap-y-2">
+      <Button
+        variant="soft"
+        type="button"
+        :disabled="active"
+        @click="open(false)"
+      >
         <LibraryBig />管理订阅<span v-if="sources.length">{{
           sources.length
         }}</span>
-      </button>
-      <button type="button" :disabled="active" @click="open(true)">
+      </Button>
+      <Button
+        variant="soft"
+        type="button"
+        :disabled="active"
+        @click="open(true)"
+      >
         <Send />分享模板
-      </button>
+      </Button>
     </div>
     <p v-if="sources.some((s) => s.error)" role="alert">
       部分订阅更新失败，已保留本地模板。
@@ -184,14 +203,16 @@ function checked(time: number) {
       <div class="body">
         <header class="line">
           <h2>{{ sharing ? "分享模板" : "管理订阅" }}</h2>
-          <button
+          <Button
+            variant="ghost"
+            size="icon"
             class="right close"
             type="button"
             aria-label="关闭"
             @click="dialog?.close()"
           >
             <X />
-          </button>
+          </Button>
         </header>
         <template v-if="!sharing">
           <div v-for="item in sources" :key="item.id" class="source">
@@ -200,7 +221,9 @@ function checked(time: number) {
                 item.name
               }}</strong>
               <span>{{ item.count }} 份</span>
-              <button
+              <Button
+                variant="link"
+                size="action"
                 class="right"
                 type="button"
                 :aria-label="'更新 ' + item.name"
@@ -208,15 +231,17 @@ function checked(time: number) {
                 @click="change({ action: 'check', id: item.id })"
               >
                 <RefreshCw :class="{ spin: item.checking }" />更新
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="action"
                 type="button"
                 :aria-label="'取消订阅 ' + item.name"
                 :disabled="active || demo"
                 @click="remove(item)"
               >
                 <Trash2 />
-              </button>
+              </Button>
             </div>
             <p>
               {{ item.url || "来自已配对主机"
@@ -226,37 +251,45 @@ function checked(time: number) {
           </div>
           <form @submit.prevent="subscribe">
             <h3>添加工作室模板库</h3>
-            <div class="modes">
-              <button
+            <div class="segments mb-3.5">
+              <Button
+                variant="segment"
+                size="sm"
+                class="flex-1 px-1"
                 type="button"
                 :aria-pressed="mode === 'peer'"
                 @click="mode = 'peer'"
               >
                 <Network />已配对主机
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="segment"
+                size="sm"
+                class="flex-1 px-1"
                 type="button"
                 :aria-pressed="mode === 'url'"
                 @click="mode = 'url'"
               >
                 <CloudDownload />HTTPS 链接
-              </button>
+              </Button>
             </div>
             <template v-if="mode === 'peer'">
               <label v-if="peers.length"
-                >主机<select v-model="peer" required>
+                >主机<NativeSelect v-model="peer" required>
                   <option v-for="p in peers" :key="p.node" :value="p.node">
                     {{ p.name }}
                   </option>
-                </select></label
+                </NativeSelect></label
               >
-              <p v-else>暂无已连接的主机。请先在「网络拓扑」中点开本机完成配对。</p>
+              <p v-else>
+                暂无已连接的主机。请先在「网络拓扑」中点开本机完成配对。
+              </p>
               <p v-if="peers.length">
                 对方在「管理模板 → 分享模板」发布后即可订阅。
               </p>
             </template>
             <label v-else
-              >模板库链接<input
+              >模板库链接<Input
                 v-model.trim="url"
                 type="url"
                 required
@@ -264,7 +297,7 @@ function checked(time: number) {
                 placeholder="https://example.com/templates.json"
             /></label>
             <label v-if="mode === 'url' || peers.length"
-              >模板库名称<input
+              >模板库名称<Input
                 v-model.trim="name"
                 :required="mode === 'url'"
                 :placeholder="
@@ -275,14 +308,14 @@ function checked(time: number) {
             <p>
               只订阅可信来源。订阅会下载设备定义和发现规则，连接设备仍需单独确认。
             </p>
-            <div class="line bottom">
-              <button
+            <div class="line bottom mt-4.5 gap-3 justify-end">
+              <Button
                 class="primary"
                 type="submit"
                 :disabled="active || demo || (mode === 'peer' && !target)"
               >
                 <Plus />{{ working === "subscribe" ? "读取中…" : "订阅" }}
-              </button>
+              </Button>
             </div>
           </form>
         </template>
@@ -304,11 +337,17 @@ function checked(time: number) {
             发布后，已配对的主机可以订阅这份副本。修改模板后需重新发布。也可以导出
             JSON，放在自己的 HTTPS 网站或 GitHub 上。
           </p>
-          <div class="line bottom">
-            <button type="button" :disabled="!chosen.length" @click="download">
+          <div class="line bottom mt-4.5 gap-3 justify-end">
+            <Button
+              variant="link"
+              size="action"
+              type="button"
+              :disabled="!chosen.length"
+              @click="download"
+            >
               <Download />导出模板库
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               class="primary"
               :disabled="
@@ -321,7 +360,7 @@ function checked(time: number) {
                   ? "发布所选模板"
                   : "停止发布"
               }}
-            </button>
+            </Button>
           </div>
         </template>
         <p v-if="error" role="alert">{{ error }}</p>
@@ -334,14 +373,9 @@ function checked(time: number) {
 .sync {
   margin: 16px 8px 0;
   padding: 16px 0 0;
-  border-top: 1px solid var(--line);
-  color: var(--sub);
-  font-size: 13px;
-  overflow-wrap: anywhere;
 }
 .line,
-label,
-button {
+label {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -349,19 +383,7 @@ button {
 }
 strong {
   font-size: 14px;
-  color: var(--ink);
-}
-button {
-  font-weight: 550;
-  color: var(--accent);
-  min-height: 32px;
-  gap: 5px;
-  font-size: 13px;
-  border-radius: 8px;
-  justify-content: center;
-}
-button:not(:disabled):hover {
-  background: var(--accent-soft);
+  color: var(--foreground);
 }
 .right {
   margin-inline-start: auto;
@@ -371,34 +393,30 @@ svg {
   height: 15px;
   flex-shrink: 0;
 }
-button:disabled {
-  opacity: 0.55;
-}
 label {
   margin: 8px 0;
-  color: var(--ink);
+  color: var(--foreground);
 }
 input[type="checkbox"] {
   width: 15px;
   height: 15px;
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 p {
   margin: 6px 0 0;
   line-height: 1.6;
 }
 [role="alert"] {
-  color: var(--alert);
+  color: var(--warning);
 }
 .links {
-  gap: 8px 18px;
   margin-top: 7px;
 }
 dialog {
   padding: 0;
-  border: 1px solid var(--line);
-  color: var(--sub);
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
   background: var(--card);
   border-radius: 20px;
   width: min(490px, calc(100% - 26px));
@@ -414,8 +432,8 @@ dialog::backdrop {
   padding: 20px 22px 22px;
 }
 .close {
-  color: var(--sub);
-  background: var(--bg);
+  color: var(--muted-foreground);
+  background: var(--background);
   border-radius: 50%;
   width: 32px;
 }
@@ -426,7 +444,7 @@ h2,
 h3 {
   margin: 0;
   font-weight: 650;
-  color: var(--ink);
+  color: var(--foreground);
   letter-spacing: 0;
 }
 h2 {
@@ -439,7 +457,7 @@ h3 {
 .source,
 .picks {
   margin: 12px 0 18px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
   padding-bottom: 12px;
 }
 .source strong {
@@ -450,24 +468,7 @@ h3 {
 }
 .picks span {
   margin-inline-start: auto;
-  color: var(--positive);
-}
-.modes {
-  display: flex;
-  margin: 0 0 14px;
-  gap: 4px;
-  padding: 4px;
-  background: var(--bg);
-  border-radius: 12px;
-}
-.modes button {
-  flex: 1;
-  color: var(--sub);
-}
-.modes button[aria-pressed="true"] {
-  background: var(--card);
-  box-shadow: 0 1px 4px #1c325425;
-  color: var(--accent);
+  color: var(--success);
 }
 form label {
   display: grid;
@@ -483,16 +484,8 @@ select {
   font-size: 14px;
   font-weight: 400;
 }
-.bottom {
-  margin-top: 18px;
-  gap: 12px;
-  justify-content: flex-end;
-}
-.primary {
-  padding: 10px 16px;
-}
 .success {
-  color: var(--positive);
+  color: var(--success);
 }
 @media (prefers-reduced-motion: no-preference) {
   .spin {

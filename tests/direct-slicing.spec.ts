@@ -210,8 +210,8 @@ test("topology works without Tailscale and plugin settings stay on the local nod
   const map = page.locator(".map-host");
   await expect(map.filter({ hasText: workerName })).toContainText("局域网直连");
   await expect(map.filter({ hasText: workerName })).toContainText("切片");
-  await expect(page.getByText("Tailscale", { exact: true })).toHaveCount(0);
-  await expect(page.getByText(/本机也已添加/)).toBeVisible();
+  await expect(page.locator("svg [data-from].vpn")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "A1 · 工作室 Pi · 2 / 2 条连接在线" })).toBeVisible();
   await map.filter({ hasText: sharing.name }).click();
   const local = page.getByRole("region", { name: "主机插件" });
   await local.getByRole("button", { name: "启用插件" }).click();

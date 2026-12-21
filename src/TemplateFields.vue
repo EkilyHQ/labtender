@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Input } from "@/components/ui/input";
 import { computed } from "vue";
-import { Check, ChevronDown, Link2, TableProperties } from "lucide-vue-next";
+import { Check, ChevronDown, Link2, TableProperties } from "@lucide/vue";
 import {
   panelLabels,
   optionText,
@@ -45,8 +47,8 @@ const destinations = computed(() =>
 );
 </script>
 <template>
-  <div class="source">
-    <div class="source-text">
+  <div class="source bg-muted p-3.5 rounded-lg">
+    <div class="source-text flex items-baseline flex-wrap">
       <b>{{ protocol.protocol }}</b>
       <span>{{ requires }}</span>
     </div>
@@ -65,7 +67,10 @@ const destinations = computed(() =>
       class="block"
     >
       <h3>{{ section.label }}</h3>
-      <div class="fields" :class="{ reading: !mutable }">
+      <div
+        class="fields mt-3 grid gap-x-5 gap-y-3 grid-cols-2"
+        :class="{ reading: !mutable }"
+      >
         <label
           v-for="field of section.fields"
           :key="field.key"
@@ -75,7 +80,7 @@ const destinations = computed(() =>
           <strong v-if="!mutable">{{
             optionText(field, spec.options[field.key])
           }}</strong>
-          <select
+          <NativeSelect
             v-else-if="field.type === 'select'"
             v-model="spec.options[field.key]"
             :disabled="!available(field)"
@@ -88,7 +93,7 @@ const destinations = computed(() =>
             >
               {{ c.label }}
             </option>
-          </select>
+          </NativeSelect>
           <input
             v-else-if="field.type === 'number'"
             type="number"
@@ -97,10 +102,13 @@ const destinations = computed(() =>
             :max="field.max"
             required
           />
-          <input
+          <Input
             v-else
             type="text"
-            v-model.trim="spec.options[field.key]"
+            :model-value="String(spec.options[field.key] ?? '')"
+            @update:model-value="
+              spec.options[field.key] = String($event).trim()
+            "
             maxlength="48"
             required
           />
@@ -113,7 +121,7 @@ const destinations = computed(() =>
   </template>
   <div v-if="protocol.panels.length && spec.panels" class="block">
     <h3>详情页</h3>
-    <div class="options" v-if="edit">
+    <div class="options flex items-center flex-wrap mt-3 text-sm" v-if="edit">
       <label v-for="key in protocol.panels" :key="key">
         <input
           type="checkbox"
@@ -123,7 +131,7 @@ const destinations = computed(() =>
         />{{ panelLabels[key] }}
       </label>
     </div>
-    <div class="options" v-else>
+    <div class="options flex items-center flex-wrap mt-3 text-sm" v-else>
       <span v-for="label of ['打印任务', ...destinations]" :key="label"
         ><Check />{{ label }}</span
       >
@@ -136,11 +144,14 @@ const destinations = computed(() =>
       <span>{{ protocol.bindings.length }} 项</span><ChevronDown />
     </summary>
     <p>从 MQTT 消息的 print 对象读取数值。填写一级字段名，未上报的值留空。</p>
-    <div class="fields" :class="{ reading: !mutable }">
+    <div
+      class="fields mt-3 grid gap-x-5 gap-y-3 grid-cols-2"
+      :class="{ reading: !mutable }"
+    >
       <label v-for="f in protocol.bindings" :key="f.key" :data-binding="f.key">
         <span>{{ f.label }}</span>
         <code v-if="!mutable">{{ spec.bindings[f.key] }}</code>
-        <input
+        <Input
           v-else
           v-model.trim="spec.bindings[f.key]"
           :placeholder="f.default"
@@ -167,28 +178,22 @@ const destinations = computed(() =>
 <style scoped>
 .source {
   margin: 14px 0 4px;
-  background: var(--panel);
-  padding: 14px;
-  border-radius: 12px;
 }
 .source-text {
-  display: flex;
-  align-items: baseline;
   gap: 5px 16px;
-  flex-wrap: wrap;
   font-size: 13px;
   line-height: 1.55;
 }
 .source-text b {
   font-weight: 550;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .source-text span,
 .fields span,
 p,
 dt,
 summary span {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 p {
   font-size: 13px;
@@ -196,7 +201,7 @@ p {
   margin: 8px 0 0;
 }
 .block {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding: 16px 0 3px;
   margin-top: 13px;
 }
@@ -207,12 +212,6 @@ h3 {
   font-size: 15px;
   font-weight: 630;
   margin: 0;
-}
-.fields {
-  margin-top: 12px;
-  display: grid;
-  gap: 12px 20px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .fields label {
   display: flex;
@@ -225,7 +224,7 @@ h3 {
 .fields strong,
 .fields code {
   font-weight: 500;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 14px;
   overflow-wrap: anywhere;
   white-space: normal;
@@ -253,12 +252,7 @@ select {
   width: 100%;
 }
 .options {
-  display: flex;
   gap: 10px 17px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin-top: 12px;
-  font-size: 14px;
 }
 .options label,
 .options span,
@@ -268,19 +262,19 @@ summary {
   gap: 6px;
 }
 input[type="checkbox"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   width: 16px;
   height: 16px;
   margin: 0;
 }
 .options span svg {
-  color: var(--positive);
+  color: var(--success);
 }
 .options svg,
 summary svg {
   width: 16px;
   height: 16px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   flex: none;
 }
 summary {
@@ -300,7 +294,7 @@ summary span {
   margin-left: auto;
 }
 summary svg:last-child {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 details[open] summary svg:last-child {
   transform: rotate(180deg);

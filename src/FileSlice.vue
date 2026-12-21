@@ -5,7 +5,7 @@ import {
   SlidersHorizontal,
   Spool,
   CircleAlert,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   type SliceInfo,
   type SliceFilament,
@@ -104,7 +104,11 @@ function material(f: SliceFilament) {
 }
 </script>
 <template>
-  <div class="slice" role="region" aria-label="切片参数">
+  <div
+    class="slice min-w-0 text-xs tabular-nums"
+    role="region"
+    aria-label="切片参数"
+  >
     <h3 v-if="!embedded"><SlidersHorizontal aria-hidden="true" />切片参数</h3>
     <dl class="grid" v-if="specs.length">
       <div v-for="([k, v], index) in specs" :key="index">
@@ -121,15 +125,18 @@ function material(f: SliceFilament) {
       <ul>
         <li v-for="(f, i) in info.filaments" :key="i">
           <span
-            class="dot"
+            class="dot w-6 h-6 flex-none rounded-full"
             :class="{ unknown: !f.color }"
             :style="{ backgroundColor: f.color ? '#' + f.color : undefined }"
             aria-hidden="true"
           ></span>
-          <div class="material">
-            <div class="heading">
+          <div class="material min-w-0 flex-1 text-muted-foreground">
+            <div class="heading flex-wrap">
               <b>{{ colorName(f) }}</b>
-              <span class="number" v-if="f.nozzle">喷嘴 {{ f.nozzle }}</span
+              <span
+                class="number px-1.5 py-0.5 bg-accent text-accent-foreground font-semibold"
+                v-if="f.nozzle"
+                >喷嘴 {{ f.nozzle }}</span
               ><span v-if="usage(f)" class="usage">{{ usage(f) }}</span>
               <strong>{{
                 join(measure(f.grams, " g"), measure(f.meters, " m"))
@@ -174,9 +181,6 @@ function material(f: SliceFilament) {
 </template>
 <style scoped>
 .slice {
-  min-width: 0;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
   container: specs / inline-size;
 }
 h3,
@@ -199,10 +203,10 @@ svg {
   flex: none;
 }
 h3 svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 h3 span {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 450;
 }
@@ -225,7 +229,7 @@ h3 span {
   grid-column: 1/-1;
 }
 dt {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   flex: none;
 }
@@ -254,49 +258,38 @@ li + li {
   margin-top: 11px;
 }
 .dot {
-  width: 24px;
-  height: 24px;
-  flex: none;
-  border-radius: 50%;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--foreground) 18%, transparent);
 }
 .dot.unknown {
   background: repeating-linear-gradient(
     135deg,
-    var(--panel) 0 3px,
-    var(--line) 3px 5px
+    var(--muted) 0 3px,
+    var(--border) 3px 5px
   );
 }
 .material {
-  min-width: 0;
-  flex: 1;
   font-size: 12px;
-  color: var(--sub);
   line-height: 1.65;
 }
 .material > div + div {
   margin-top: 2px;
 }
 .heading {
-  flex-wrap: wrap;
   gap: 4px 7px;
   line-height: 1.45;
 }
 .heading b {
   font-size: 14px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 620;
 }
 .number {
   border-radius: 6px;
-  padding: 2px 6px;
   font-size: 11px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
 }
 strong {
-  color: var(--ink);
+  color: var(--foreground);
   margin: 0 0 0 auto;
   font-size: 13px;
   font-weight: 600;
@@ -304,7 +297,7 @@ strong {
 }
 p {
   margin: 6px 0 0;
-  color: var(--alert);
+  color: var(--warning);
   font-size: 12px;
   line-height: 1.55;
   align-items: flex-start;
@@ -323,7 +316,7 @@ summary::-webkit-details-marker {
   display: none;
 }
 summary svg {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 details:not([open]) svg {
   transform: rotate(-90deg);

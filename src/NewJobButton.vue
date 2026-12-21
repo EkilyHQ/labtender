@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { nextTick, ref } from "vue";
-import { Plus } from "lucide-vue-next";
+import { Plus } from "@lucide/vue";
 import type { Device, PrintQueue } from "./devices";
 import ReprintDialog from "./ReprintDialog.vue";
 import PhotoJobDialog from "./PhotoJobDialog.vue";
@@ -18,9 +19,14 @@ async function added(queue: PrintQueue) {
 }
 </script>
 <template>
-  <button class="new-job" aria-haspopup="dialog" @click="open = true">
+  <Button
+    size="lg"
+    class="new-job ml-auto compact:px-2.5 compact:text-xs max-[365px]:[&_svg]:hidden"
+    aria-haspopup="dialog"
+    @click="open = true"
+  >
     <Plus aria-hidden="true" />新建任务
-  </button>
+  </Button>
   <Teleport v-if="open" to=".shell">
     <PhotoJobDialog
       v-if="device.kind === 'photo'"
@@ -35,41 +41,3 @@ async function added(queue: PrintQueue) {
     />
   </Teleport>
 </template>
-<style scoped>
-.new-job {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  gap: 6px;
-  margin-left: auto;
-  min-height: 38px;
-  padding-inline: 15px;
-  border-radius: 12px;
-  background: var(--button);
-  color: var(--button-ink);
-  font-weight: 600;
-  white-space: nowrap;
-}
-.new-job:hover {
-  background: var(--button-hover);
-}
-.new-job svg {
-  width: 17px;
-  height: 17px;
-  stroke-width: 2.2;
-}
-@media (max-width: 740px) {
-  .new-job {
-    gap: 3px;
-    font-size: 13px;
-    min-height: 40px;
-    padding-inline: 10px;
-  }
-}
-@media (max-width: 365px) {
-  .new-job svg {
-    display: none;
-  }
-}
-</style>

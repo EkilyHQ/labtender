@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { TriangleAlert } from "lucide-vue-next";
+import { Card } from "@/components/ui/card";
+import { TriangleAlert } from "@lucide/vue";
 import { computed } from "vue";
 
 import { colorName, type FilamentColor } from "./filamentColors";
@@ -54,12 +55,15 @@ const x = computed(() => 41 + 66 * (props.ams.slot.id % 4));
 </script>
 
 <template>
-  <section class="feed-notice" aria-label="换料示意">
+  <Card as="section" size="panel" class="feed-notice" aria-label="换料示意">
     <strong>
       <TriangleAlert :size="17" aria-hidden="true" />
       请对调这两卷耗材
     </strong>
-    <div class="diagram" aria-live="polite">
+    <div
+      class="diagram grid justify-between items-center text-center text-2xs"
+      aria-live="polite"
+    >
       <svg class="routes" viewBox="0 0 400 54" fill="none" aria-hidden="true">
         <g :style="{ '--fil': paint(ams.row) }">
           <path
@@ -74,24 +78,27 @@ const x = computed(() => 41 + 66 * (props.ams.slot.id % 4));
           <path d="M337 44 l5 6 5 -6" />
         </g>
       </svg>
-      <div class="housing">
+      <div class="housing grid relative items-center grid-cols-4">
         <div
           v-for="(roll, i) in rolls"
           :key="i"
-          class="bay"
+          class="bay grid relative h-full place-items-center"
           :class="{ chosen: bays[i]?.id === ams.slot.id }"
           :title="roll.name"
           :style="roll.style"
           :data-level="roll.amount ?? 'unknown'"
         >
-          <div v-if="roll.style['--fil']" class="spindle">
+          <div
+            v-if="roll.style['--fil']"
+            class="spindle relative grid place-items-center"
+          >
             <div v-if="roll.amount !== 0" class="winding"></div>
           </div>
           <span v-else>?</span>
         </div>
       </div>
       <div
-        class="stand"
+        class="stand grid relative items-center justify-items-center"
         :style="outside.style"
         :data-level="outside.amount ?? 'unknown'"
       >
@@ -102,7 +109,7 @@ const x = computed(() => 41 + 66 * (props.ams.slot.id % 4));
           <div class="hub"></div>
         </div>
       </div>
-      <div class="legend">
+      <div class="legend grid-cols-4 grid">
         <div
           v-for="(roll, i) in rolls"
           :key="i"
@@ -118,35 +125,35 @@ const x = computed(() => 41 + 66 * (props.ams.slot.id % 4));
           outside.amount == null ? "未知" : outside.amount + "%"
         }}</span>
       </div>
-      <div class="caption">
+      <div class="caption justify-center mt-2.5 text-2xs">
         AMS {{ number }} <span>喷嘴 {{ ams.row.tool + 1 }}</span>
       </div>
-      <div class="caption">
+      <div class="caption justify-center mt-2.5 text-2xs">
         {{ external.slot.label }} <span>喷嘴 {{ external.row.tool + 1 }}</span>
       </div>
     </div>
-    <div class="directions">
+    <div class="directions gap-x-4.5 gap-y-1.5 flex-wrap pt-2.5 font-semibold">
       <div v-for="{ slot, row } in [ams, external]" :key="slot.id">
         <i :style="{ background: paint(row) }"></i>将{{ colorName(row) }}装入
         {{ slot.label }}
       </div>
     </div>
-    <div class="footnote">
+    <div class="footnote block mt-1.5 text-muted-foreground">
       换料后核对槽位并重新检查。要保持当前装料，请重新切片。
     </div>
-  </section>
+  </Card>
 </template>
 
 <style scoped>
 section.feed-notice {
   container-type: inline-size;
   margin-top: 14px;
-  --warning-line: color-mix(in srgb, var(--alert) 30%, transparent);
-  background: color-mix(in srgb, var(--amber) 55%, var(--card));
+  --warning-line: color-mix(in srgb, var(--warning) 30%, transparent);
+  background: color-mix(in srgb, var(--warning-soft) 55%, var(--card));
   border: 1px solid var(--warning-line);
   border-radius: 16px;
   padding: 13px 14px;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 13px;
 }
 .caption,
@@ -159,16 +166,11 @@ strong {
   display: flex;
   align-items: center;
   gap: 7px;
-  color: var(--alert);
+  color: var(--warning);
   font-size: 14px;
 }
 .diagram {
-  display: grid;
   grid-template-columns: 70% 24%;
-  justify-content: space-between;
-  align-items: center;
-  text-align: center;
-  font-size: 12px;
   margin: 10px 0 12px;
 }
 .routes {
@@ -181,18 +183,14 @@ strong {
   stroke-linejoin: round;
 }
 .routes g {
-  stroke: color-mix(in srgb, var(--fil) 70%, var(--ink));
+  stroke: color-mix(in srgb, var(--fil) 70%, var(--foreground));
 }
 .housing,
 .stand {
   height: 21cqw;
-  display: grid;
-  position: relative;
-  align-items: center;
 }
 .housing,
 .legend {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding-inline: 2cqw;
 }
 .housing {
@@ -205,12 +203,8 @@ strong {
     0 3px 8px #11264512;
 }
 .bay {
-  display: grid;
-  position: relative;
-  height: 100%;
   margin: 0 0.5cqw;
   border-radius: 1.9cqw;
-  place-items: center;
   background: #101927;
   color: #8799ad;
 }
@@ -221,9 +215,6 @@ strong {
 .spindle {
   width: 6.1cqw;
   height: 84%;
-  position: relative;
-  display: grid;
-  place-items: center;
   background: linear-gradient(
     transparent 34%,
     #536175 34% 66%,
@@ -252,9 +243,6 @@ strong {
     repeating-linear-gradient(90deg, #fff1 0 1px, transparent 1px 3px),
     var(--fil);
 }
-.stand {
-  justify-items: center;
-}
 .reel,
 .well,
 .coil,
@@ -270,7 +258,7 @@ strong {
   background: #182232;
   box-shadow:
     0 0 0 2px var(--card),
-    0 0 0 3px color-mix(in srgb, var(--fil) 72%, var(--ink));
+    0 0 0 3px color-mix(in srgb, var(--fil) 72%, var(--foreground));
 }
 .reel:before {
   content: "";
@@ -313,9 +301,6 @@ strong {
     repeating-linear-gradient(-45deg, #fff5 0 1.5px, transparent 1.5px 5px),
     var(--fil);
 }
-.legend {
-  display: grid;
-}
 .legend,
 .marked {
   align-self: start;
@@ -331,36 +316,29 @@ strong {
   opacity: 0.75;
 }
 .marked {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 650;
 }
 .legend span,
 .marked span {
   display: block;
   font-variant-numeric: tabular-nums;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 11px;
   margin-top: 2px;
   font-weight: 500;
 }
 .caption {
-  justify-content: center;
   gap: 5px;
-  margin-top: 10px;
   font-weight: 650;
-  font-size: 12px;
 }
 .caption span {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 400;
   font-size: 11px;
 }
 .directions {
-  gap: 6px 18px;
-  flex-wrap: wrap;
   border-top: 1px solid var(--warning-line);
-  padding-top: 10px;
-  font-weight: 600;
 }
 .directions div {
   gap: 6px;
@@ -372,11 +350,8 @@ i {
   box-shadow: inset 0 0 0 1px #0002;
 }
 .footnote {
-  display: block;
-  margin-top: 6px;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--sub);
 }
 @container (max-width:360px) {
   .caption {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { FileBox, ImagePlus, Replace } from "lucide-vue-next";
+import { FileBox, ImagePlus, Replace } from "@lucide/vue";
 
 defineProps<{
   photo?: boolean;
@@ -45,7 +45,10 @@ function drop(event: DragEvent) {
     />
     <template v-if="replace"><Replace aria-hidden="true" />重新选择</template>
     <template v-else>
-      <span class="mark"><ImagePlus v-if="photo" /><FileBox v-else /></span>
+      <span
+        class="mark grid place-items-center w-11.5 h-11.5 rounded-lg bg-accent"
+        ><ImagePlus v-if="photo" /><FileBox v-else
+      /></span>
       <strong>{{
         photo
           ? "选择照片"
@@ -55,7 +58,7 @@ function drop(event: DragEvent) {
               ? "选择模型文件"
               : "选择已切片的 3MF 文件"
       }}</strong>
-      <span class="detail">{{
+      <span class="detail text-xs text-muted-foreground">{{
         photo
           ? "JPEG、PNG 或 WebP · 最大 24 MiB"
           : unified
@@ -74,9 +77,9 @@ function drop(event: DragEvent) {
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  color: var(--accent);
-  border: 1px dashed var(--field-focus);
-  background: var(--panel);
+  color: var(--accent-foreground);
+  border: 1px dashed var(--ring);
+  background: var(--muted);
   border-radius: 16px;
   padding: 28px 12px;
   cursor: pointer;
@@ -84,10 +87,10 @@ function drop(event: DragEvent) {
 }
 .upload.drag,
 .upload:hover {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 .upload:focus-within {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: -2px;
 }
 input {
@@ -102,13 +105,7 @@ input::file-selector-button {
   cursor: pointer;
 }
 .mark {
-  display: grid;
-  place-items: center;
   margin-bottom: 5px;
-  width: 46px;
-  height: 46px;
-  border-radius: 14px;
-  background: var(--accent-soft);
 }
 .mark svg {
   width: 24px;
@@ -116,10 +113,6 @@ input::file-selector-button {
 }
 strong {
   font-size: 16px;
-}
-.detail {
-  font-size: 13px;
-  color: var(--sub);
 }
 .replace {
   flex-direction: row;

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { address, route } from "./mesh";
 
 import { computed, ref, watch, onBeforeUnmount } from "vue";
@@ -40,13 +41,17 @@ async function load() {
   const request = (controller = new AbortController());
   error.value = "";
   try {
-    const response = await fetch(route(target.device, "/api/v1/print-history/" + target.record), {
-      cache: "no-store",
-      signal: request.signal,
-    });
+    const response = await fetch(
+      route(target.device, "/api/v1/print-history/" + target.record),
+      {
+        cache: "no-store",
+        signal: request.signal,
+      },
+    );
     if (!response.ok) throw Error();
     const row: Entry = await response.json();
-    if (row.id !== target.record || row.device !== address(target.device).id) throw Error();
+    if (row.id !== target.record || row.device !== address(target.device).id)
+      throw Error();
     row.device = target.device;
     if (!request.signal.aborted) record.value = row;
   } catch {
@@ -111,7 +116,11 @@ function added(queue: PrintQueue) {
   <HistoryTaskDialog
     v-else-if="record"
     :r="record"
-    :device-name="device?.meshNode ? device.name : record.printer || device?.name || target.device"
+    :device-name="
+      device?.meshNode
+        ? device.name
+        : record.printer || device?.name || target.device
+    "
     :photo="!!record.format || device?.kind === 'photo'"
     :can-reprint="canReprint"
     @reprint="review = true"
@@ -129,22 +138,31 @@ function added(queue: PrintQueue) {
     :facts="[]"
     @close="emit('close')"
   >
-    <div class="message" v-if="target.kind === 'queue'" role="status">
+    <div
+      class="message text-muted-foreground text-sm"
+      v-if="target.kind === 'queue'"
+      role="status"
+    >
       这项任务已不在当前队列中
     </div>
-    <div class="message" v-else-if="error" role="alert">
-      {{ error }}<button type="button" @click="load">重试</button>
+    <div
+      class="message text-muted-foreground text-sm"
+      v-else-if="error"
+      role="alert"
+    >
+      {{ error
+      }}<Button variant="link" size="inline" type="button" @click="load"
+        >重试</Button
+      >
     </div>
-    <div class="message" v-else role="status">正在读取任务详情…</div>
+    <div class="message text-muted-foreground text-sm" v-else role="status">
+      正在读取任务详情…
+    </div>
   </TaskDialog>
 </template>
 <style scoped>
-.message {
-  color: var(--sub);
-  font-size: 14px;
-}
 button {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
   margin-left: 0.6rem;
 }

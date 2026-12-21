@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import { computed, onBeforeUnmount, ref } from "vue";
-import { ChevronDown, RefreshCw, Spool } from "lucide-vue-next";
+import { ChevronDown, RefreshCw, Spool } from "@lucide/vue";
 import { address, route } from "./mesh";
 import { date } from "./taskDetails";
 import { weight } from "./studioReport";
@@ -205,7 +207,7 @@ function toggle() {
 onBeforeUnmount(() => lifetime.abort());
 </script>
 <template>
-  <div class="supplies">
+  <div class="supplies text-xs wrap-anywhere border-t border-t-hairline mt-4">
     <button
       type="button"
       :aria-expanded="open"
@@ -214,15 +216,21 @@ onBeforeUnmount(() => lifetime.abort());
     >
       <Spool />供料记录<ChevronDown class="push" />
     </button>
-    <div v-if="open" class="body">
+    <div v-if="open" class="body mt-3 bg-muted px-4 py-3.5">
       <div class="row">
         <b v-if="data">{{
           data.tracked ? "实际供料追踪" : "按历史切片登记"
         }}</b>
         <span v-if="busy">正在核对…</span>
-        <button class="row push" :disabled="busy" @click="load()">
+        <Button
+          variant="link"
+          size="inline"
+          class="row push"
+          :disabled="busy"
+          @click="load()"
+        >
           <RefreshCw />刷新记录
-        </button>
+        </Button>
       </div>
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-if="message" role="status">{{ message }}</p>
@@ -235,7 +243,11 @@ onBeforeUnmount(() => lifetime.abort());
         </p>
         <p v-else>重量取自切片。位置和用量均为估算，打印百分比只作时间记录。</p>
         <h4>切片耗材</h4>
-        <div class="line" v-for="(m, i) in data.planned" :key="i">
+        <div
+          class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+          v-for="(m, i) in data.planned"
+          :key="i"
+        >
           <span
             ><i :style="{ background: m.rgb ? '#' + m.rgb : '' }" />耗材
             {{ m.filament ?? i + 1 }} · {{ name(m)
@@ -246,7 +258,11 @@ onBeforeUnmount(() => lifetime.abort());
         <p v-if="!data.planned.length">还没有可用的切片明细。</p>
         <template v-if="data.legacy.length">
           <h4>历史卷关联</h4>
-          <div class="line" v-for="(m, i) in data.legacy" :key="i">
+          <div
+            class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+            v-for="(m, i) in data.legacy"
+            :key="i"
+          >
             <span>{{ name(m) }}</span><span :title="m.tag"
               >{{ roll(m.tag) }}{{ m.inferred ? " · 推断" : "" }}</span
             >
@@ -254,7 +270,11 @@ onBeforeUnmount(() => lifetime.abort());
         </template>
         <template v-if="data.selected.length">
           <h4>开印选择 · {{ data.verified ? "切片已核对" : "未核对原件" }}</h4>
-          <div class="line" v-for="(f, i) in data.selected" :key="i">
+          <div
+            class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+            v-for="(f, i) in data.selected"
+            :key="i"
+          >
             <span
               ><i :style="{ background: f.rgb ? '#' + f.rgb : '' }" />耗材
               {{ f.filament }} · {{ name(f) }}</span
@@ -266,8 +286,14 @@ onBeforeUnmount(() => lifetime.abort());
           <h4>设备上报</h4>
           <p v-if="!data.events.length">未收到可靠的活动槽位。</p>
           <div class="events">
-            <div v-for="c in data.events" :key="c.seq" class="event">
-              <div class="line">
+            <div
+              v-for="c in data.events"
+              :key="c.seq"
+              class="event px-0 py-2 border-t border-t-hairline"
+            >
+              <div
+                class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+              >
                 <b
                   ><i
                     :style="{ background: c.feed.rgb ? '#' + c.feed.rgb : '' }"
@@ -276,7 +302,9 @@ onBeforeUnmount(() => lifetime.abort());
                 <span v-if="c.transition">{{ transitions[c.transition] }}</span>
                 <span>{{ slot(c.feed) }}</span>
               </div>
-              <div class="line">
+              <div
+                class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+              >
                 <span :title="date(c.point.stamp)"
                   >{{ c.point.previous ? hour(c.point.previous) + " – " : ""
                   }}{{ hour(c.point.stamp) }} · {{ coordinates(c) }}</span
@@ -293,11 +321,14 @@ onBeforeUnmount(() => lifetime.abort());
                   {{ c.manual ? "修改登记" : "登记用卷" }}
                 </button>
               </div>
-              <div v-if="editing === c.seq" class="assign">
+              <div
+                v-if="editing === c.seq"
+                class="assign p-2.5 bg-card rounded-md"
+              >
                 <p v-if="!Object.keys(rolls).length">
                   请先在「耗材库 → 卷重与余量」登记无标签卷。
                 </p>
-                <select
+                <NativeSelect
                   v-model="tag"
                   aria-label="选择实际耗材卷"
                   :disabled="busy"
@@ -308,37 +339,59 @@ onBeforeUnmount(() => lifetime.abort());
                   <option v-for="(label, key) in rolls" :key="key" :value="key">
                     {{ label }}
                   </option>
-                </select>
+                </NativeSelect>
                 <p>
                   仅关联这次供料，不改设备上报。若中途换过卷但没有上报，请保留未知。
                 </p>
                 <div class="row">
-                  <button :disabled="busy" @click="editing = undefined">
+                  <Button
+                    variant="secondary"
+                    :disabled="busy"
+                    @click="editing = undefined"
+                  >
                     取消
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     class="confirm"
                     :disabled="busy || tag === c.feed.tag"
                     @click="save(c)"
                   >
                     {{ tag ? "确认登记" : "确认撤销" }}
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
           </div>
           <div class="row" v-if="pages.length || data.more">
-            <button v-if="pages.length" :disabled="busy" @click="load('back')">
+            <Button
+              variant="link"
+              size="inline"
+              v-if="pages.length"
+              :disabled="busy"
+              @click="load('back')"
+            >
               上一页
-            </button>
-            <button v-if="data.more" :disabled="busy" @click="load('next')">
+            </Button>
+            <Button
+              variant="link"
+              size="inline"
+              v-if="data.more"
+              :disabled="busy"
+              @click="load('next')"
+            >
               下一页
-            </button>
+            </Button>
           </div>
           <h4>按卷用量与费用</h4>
           <p v-if="!data.parts.length">暂无可核实的分配结果。</p>
-          <div class="portion" v-for="(p, i) in data.parts" :key="i">
-            <div class="line">
+          <div
+            class="portion px-0 py-2 border-t border-t-hairline"
+            v-for="(p, i) in data.parts"
+            :key="i"
+          >
+            <div
+              class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+            >
               <b :title="p.feed.tag"
                 >耗材 {{ p.filament }} ·
                 {{ p.method === "unsplit" ? "多卷合计" : roll(p.feed.tag) }}</b
@@ -348,7 +401,9 @@ onBeforeUnmount(() => lifetime.abort());
                 {{ p.cost == null ? "未计价" : "约 ¥" + p.cost.toFixed(2) }}</b
               >
             </div>
-            <div class="line">
+            <div
+              class="line flex items-center flex-wrap justify-between px-0 py-0.5"
+            >
               <span
                 >{{ p.inferred ? "推断" : methods[p.method]
                 }}<template v-if="p.high > p.low">
@@ -365,31 +420,22 @@ onBeforeUnmount(() => lifetime.abort());
   </div>
 </template>
 <style scoped>
-.supplies {
-  font-size: 13px;
-  overflow-wrap: anywhere;
-  border-top: 1px solid var(--hairline);
-  margin-top: 16px;
-}
 .toggle {
   font-weight: 620;
   font-size: 14px;
   width: 100%;
   padding: 14px 0 0;
-  color: var(--ink);
+  color: var(--foreground);
 }
 button,
 .toggle svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .toggle[aria-expanded="true"] .push {
   transform: rotate(180deg);
 }
 .body {
-  margin-top: 12px;
-  background: var(--panel);
   border-radius: 13px;
-  padding: 14px 16px;
 }
 h4 {
   margin: 16px 0 7px;
@@ -397,27 +443,22 @@ h4 {
 p,
 .line {
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 p {
   margin: 6px 0;
 }
 [role="alert"] {
-  color: var(--alert);
+  color: var(--warning);
 }
 [role="status"] {
-  color: var(--positive);
+  color: var(--success);
 }
 .line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: space-between;
   gap: 3px 10px;
-  padding: 2px 0;
 }
 .line b {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 570;
 }
 i {
@@ -429,35 +470,25 @@ i {
   vertical-align: -1px;
   margin-right: 7px;
 }
-.event,
-.portion {
-  padding: 8px 0;
-  border-top: 1px solid var(--hairline);
-}
 .events {
   max-height: 320px;
   overflow: auto;
-}
-.assign {
-  padding: 10px;
-  background: var(--card);
-  border-radius: 10px;
 }
 .assign .row {
   justify-content: flex-end;
 }
 select {
   width: 100%;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 16px;
   background: var(--card);
   padding: 6px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 .confirm {
-  color: var(--button-ink);
-  background: var(--button);
+  color: var(--primary-foreground);
+  background: var(--primary);
   padding: 6px 10px;
   border-radius: 8px;
 }

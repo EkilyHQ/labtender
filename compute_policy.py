@@ -120,7 +120,7 @@ def points(row, policy):
     single, multi, ai = hardware(m)
     factors = (single * cpu, multi * cpu, ai * cpu, min(1000, m["memory"] / 8),
                1000 if route == "local" else 0,
-               {"local": 1000, "lan": 850, "tailscale": 300}[route])
+               {"local": 1000, "lan": 850, "tailscale": 300, "relay": 180 / row.get("relays", 1)}[route])
     performance = sum(w * v for w, v in zip(policy.weights[:3], factors[:3])) / max(1, sum(policy.weights[:3]))
     total = sum(w * v for w, v in zip(policy.weights, factors)) / 100
     return round(performance), round(total)

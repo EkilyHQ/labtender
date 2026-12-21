@@ -2,6 +2,9 @@
 export type CacheStats = { used: number; limitMiB: number; originals: number };
 </script>
 <script setup lang="ts">
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { computed, ref, onBeforeUnmount } from "vue";
 import {
   HardDrive,
@@ -12,7 +15,7 @@ import {
   Camera,
   ListOrdered,
   Clock3,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { bytes } from "./fileLibrary";
 const props = defineProps<{ stats?: CacheStats }>();
 const emit = defineEmits<{ changed: [] }>();
@@ -122,9 +125,16 @@ async function save() {
 </script>
 <template>
   <div class="cache-settings">
-    <button class="icon" aria-label="存储管理" title="存储管理" @click="open">
+    <Button
+      variant="ghost"
+      size="icon"
+      class="icon"
+      aria-label="存储管理"
+      title="存储管理"
+      @click="open"
+    >
       <HardDrive /><b>存储管理</b>
-    </button>
+    </Button>
     <dialog
       ref="modal"
       aria-labelledby="cache-title"
@@ -133,7 +143,9 @@ async function save() {
       <form @submit.prevent="save">
         <header>
           <h2 id="cache-title">存储管理</h2>
-          <button
+          <Button
+            variant="ghost"
+            size="icon"
             class="icon"
             type="button"
             aria-label="关闭"
@@ -141,9 +153,9 @@ async function save() {
             @click="modal?.close()"
           >
             <X />
-          </button>
+          </Button>
         </header>
-        <div class="drive">
+        <div class="drive flex items-center gap-2.5 tabular-nums">
           <span>本机磁盘剩余空间</span>
           <strong v-if="detail?.disk"
             >{{ bytes(detail.disk.free) }}
@@ -151,8 +163,12 @@ async function save() {
           >
           <span v-else>{{ reading ? "读取中…" : "未知" }}</span>
         </div>
-        <div class="records">
-          <div v-for="row in groups" :key="row.title" class="record">
+        <div class="records grid gap-3 my-4 border-b border-b-hairline pb-3.5">
+          <div
+            v-for="row in groups"
+            :key="row.title"
+            class="record flex items-center gap-2.5 tabular-nums"
+          >
             <component :is="row.icon" aria-hidden="true" />
             <div>
               <b>{{ row.title }}</b>
@@ -171,14 +187,14 @@ async function save() {
         <p>
           归档、队列与临时上传按内容依次去重。照片含回收站，副本按实际占用统计，含保留版本和传输中的文件。
         </p>
-        <section v-if="stats">
+        <Card as="section" size="panel" v-if="stats">
           <div>
             <strong>远程缓存</strong
             ><span>{{ bytes(stats.used) }} / {{ label }}</span>
           </div>
           <progress :value="stats.used" :max="capacity" aria-label="缓存占用" />
           <label
-            >容量上限（MiB）<input
+            >容量上限（MiB）<Input
               v-model.number="limit"
               type="number"
               required
@@ -191,19 +207,25 @@ async function save() {
             默认 2
             GiB，仅限制远程缓存。超过上限会先清理最久未使用的共享预览和缓存原件。归档、队列、容灾副本和清床照片不参与淘汰。
           </p>
-        </section>
+        </Card>
         <p v-else-if="!reading" class="warn">缓存容量暂不可编辑</p>
         <p role="alert" v-if="error">{{ error }}</p>
         <footer>
-          <button type="button" :disabled="saving" @click="modal?.close()">
+          <Button
+            variant="secondary"
+            type="button"
+            :disabled="saving"
+            @click="modal?.close()"
+          >
             取消
-          </button>
-          <button
+          </Button>
+          <Button
+            type="submit"
             class="apply"
             :disabled="!stats || reading || saving || limit === stats.limitMiB"
           >
             {{ saving ? "保存中…" : "保存" }}
-          </button>
+          </Button>
         </footer>
       </form>
     </dialog>
@@ -211,19 +233,19 @@ async function save() {
 </template>
 <style scoped>
 .cache-settings > .icon {
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: var(--card);
   box-shadow: var(--elevation);
 }
 .cache-settings > .icon:hover {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 dialog {
   width: min(520px, calc(100% - 28px));
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 20px;
   background: var(--card);
-  color: var(--ink);
+  color: var(--foreground);
   padding: 0;
   box-shadow: 0 18px 68px #0a203533;
 }
@@ -249,7 +271,7 @@ h2 {
 }
 section {
   margin: 16px 0;
-  background: var(--panel);
+  background: var(--muted);
   padding: 14px;
   border-radius: 12px;
 }
@@ -261,25 +283,25 @@ progress {
   border: 0;
   border-radius: 8px;
   overflow: hidden;
-  background: var(--line);
+  background: var(--border);
   margin: 12px 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 progress::-webkit-progress-bar {
-  background: var(--line);
+  background: var(--border);
 }
 progress::-webkit-progress-value {
-  background: var(--accent);
+  background: var(--accent-foreground);
   border-radius: inherit;
 }
 progress::-moz-progress-bar {
-  background: var(--accent);
+  background: var(--accent-foreground);
   border-radius: inherit;
 }
 p,
 span {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   line-height: 1.65;
 }
 p {
@@ -290,26 +312,26 @@ input {
   width: 92px;
   background: var(--card);
   color: inherit;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 9px;
   padding: 9px;
 }
 .warn,
 [role="alert"] {
-  color: var(--alert);
+  color: var(--warning);
 }
 footer {
   margin-top: 20px;
   justify-content: flex-end;
 }
 footer button {
-  background: var(--panel);
+  background: var(--muted);
   border-radius: 10px;
   padding: 10px 18px;
 }
 .apply {
-  background: var(--button);
-  color: var(--button-ink);
+  background: var(--primary);
+  color: var(--primary-foreground);
 }
 .cache-settings > .icon {
   border-radius: 999px;
@@ -318,18 +340,11 @@ footer button {
   padding-inline: 12px;
   display: flex;
   align-items: center;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 .cache-settings > .icon b {
   font-weight: 600;
-}
-.drive,
-.record {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-variant-numeric: tabular-nums;
 }
 .drive {
   justify-content: space-between;
@@ -340,18 +355,11 @@ footer button {
 .drive strong {
   font-size: 17px;
 }
-.records {
-  display: grid;
-  gap: 12px;
-  margin-block: 16px;
-  border-bottom: 1px solid var(--hairline);
-  padding-bottom: 14px;
-}
 .record {
   font-size: 14px;
 }
 .record svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 16px;
   height: 16px;
   flex: none;

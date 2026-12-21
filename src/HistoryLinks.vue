@@ -1,12 +1,9 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import {
-  RefreshCw,
-  Upload,
-  FileCheck2,
-  ChevronRight,
-  X,
-} from "lucide-vue-next";
+import { RefreshCw, Upload, FileCheck2, ChevronRight, X } from "@lucide/vue";
 import { date } from "./taskDetails";
 import { manager } from "./studioRequest";
 import { address, scopedId } from "./mesh";
@@ -204,16 +201,22 @@ onBeforeUnmount(() => {
     <div class="frame">
       <header>
         <h2>关联历史切片</h2>
-        <button class="icon" aria-label="关闭关联" @click="dialog?.close()">
+        <Button
+          variant="ghost"
+          size="icon"
+          class="icon"
+          aria-label="关闭关联"
+          @click="dialog?.close()"
+        >
           <X />
-        </button>
+        </Button>
       </header>
       <div class="body">
         <p>
           按主机列出所有已完成、缺少原件的历史任务。完整摘要、机型和盘号都匹配时会自动关联。手动补录只更新归档和统计，保留原打印记录。
         </p>
         <div class="row">
-          <select
+          <NativeSelect
             v-model="source"
             aria-label="历史任务主机"
             :disabled="!!busy"
@@ -223,10 +226,16 @@ onBeforeUnmount(() => {
             <option v-for="p in peers" :key="p.node" :value="p.node">
               {{ p.name }}
             </option>
-          </select>
-          <button @click="load()" :disabled="!!busy" class="link">
+          </NativeSelect>
+          <Button
+            variant="link"
+            size="inline"
+            @click="load()"
+            :disabled="!!busy"
+            class="link"
+          >
             <RefreshCw />刷新
-          </button>
+          </Button>
         </div>
         <p v-if="message" class="success" role="status">{{ message }}</p>
         <p role="alert" v-if="error">{{ error }}</p>
@@ -236,7 +245,7 @@ onBeforeUnmount(() => {
           <template v-else-if="run">
             <label
               >待关联 · {{ list.rows.length }} 盘
-              <select
+              <NativeSelect
                 :disabled="!!busy"
                 v-model="record"
                 @change="
@@ -252,9 +261,9 @@ onBeforeUnmount(() => {
                   #{{ r.record }} · {{ r.printer }} · {{ date(r.first) }} ·
                   {{ r.task }}
                 </option>
-              </select>
+              </NativeSelect>
             </label>
-            <div class="record">
+            <div class="record rounded-lg p-3.5 mx-0 my-3.5 bg-muted">
               <b>{{ run.task || "未命名任务" }}</b>
               <p>
                 {{ run.printer }} · {{ date(run.first) }} 开始{{
@@ -275,30 +284,39 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <template v-if="!run.conflict">
-              <div v-if="preview" class="review">
+              <div
+                v-if="preview"
+                class="review rounded-lg p-3.5 mt-3.5 border border-border bg-card"
+              >
                 <b class="row"><FileCheck2 />{{ preview.name }}</b>
                 <code>SHA-256 {{ preview.sha256 }}</code>
                 <label
                   >{{ preview.model }} · 打印盘
-                  <select v-model="plate" :disabled="!!busy">
+                  <NativeSelect v-model="plate" :disabled="!!busy">
                     <option disabled :value="undefined">请选择原打印盘</option>
                     <option v-for="n in preview.plates" :key="n" :value="n">
                       第 {{ n }} 盘
                     </option>
-                  </select>
+                  </NativeSelect>
                 </label>
                 <p>请核实这是当时使用的切片和盘号。核对结果保留 3 分钟。</p>
                 <div class="row">
-                  <button :disabled="!!busy" class="link" @click="reset()">
+                  <Button
+                    variant="link"
+                    size="inline"
+                    :disabled="!!busy"
+                    class="link"
+                    @click="reset()"
+                  >
                     重新选择
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     :disabled="!!busy || !plate"
                     class="primary"
                     @click="link"
                   >
                     确认关联并补算
-                  </button>
+                  </Button>
                 </div>
               </div>
               <template v-else>
@@ -317,14 +335,14 @@ onBeforeUnmount(() => {
                     source ? "此处列出所选主机的切片。" : ""
                   }}{{ list.partial ? "部分来源不可用。" : "" }}
                 </p>
-                <input
+                <Input
                   type="search"
                   :disabled="!!busy"
                   aria-label="搜索切片"
                   v-model="search"
                   placeholder="搜索文件名或 SHA-256"
                 />
-                <div class="files">
+                <div class="files overflow-auto">
                   <button
                     v-for="{ f, score } in files.slice(0, 80)"
                     :key="f.sha256"
@@ -361,7 +379,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 560;
 }
 .upload {
@@ -377,7 +395,7 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 .upload:focus-within {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
 }
 .row select {
   width: auto;
@@ -387,13 +405,6 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
 }
-.record,
-.review {
-  border-radius: 12px;
-  padding: 14px;
-  margin: 14px 0;
-  background: var(--panel);
-}
 .record p,
 .review p {
   margin: 6px 0;
@@ -402,13 +413,8 @@ code,
 small {
   display: block;
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   overflow-wrap: anywhere;
-}
-.review {
-  border: 1px solid var(--line);
-  background: var(--card);
-  margin-bottom: 0;
 }
 .review .row:first-child {
   justify-content: start;
@@ -419,20 +425,19 @@ small {
 }
 .files {
   max-height: 31dvh;
-  overflow: auto;
 }
 .files button {
   width: 100%;
   justify-content: space-between;
   padding: 10px 4px;
   border-bottom: 1px solid var(--hairline);
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 500;
 }
 .files button:hover {
-  background: var(--panel);
+  background: var(--muted);
 }
 .files b {
-  color: var(--positive);
+  color: var(--success);
 }
 </style>

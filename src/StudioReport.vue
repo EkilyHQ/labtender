@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import {
   computed,
   onBeforeUnmount,
@@ -16,7 +19,7 @@ import {
   Repeat2,
   RotateCw,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { AccessChanged, readViews, syncText } from "./viewCache";
 import HistoryLinks from "./HistoryLinks.vue";
 import ReportInsights from "./ReportInsights.vue";
@@ -83,9 +86,9 @@ const coverage = computed(() => {
 const status = computed(() => {
   const r = report.value;
   if (failed.value) return r ? "未能刷新，保留上次统计" : "暂时无法读取战报";
-  if (!r) return "正在汇总打印记录…";
+  if (!r) return "";
   return [
-    syncText(r.sync),
+
     r.offline ? r.offline + " 台主机离线" : "",
     r.unavailable ? r.unavailable + " 台主机未返回统计" : "",
     r.incomplete ? "部分记录不完整" : "",
@@ -183,17 +186,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="studio-report" aria-label="工作室战报">
-    <div class="head">
+  <Card
+    as="section"
+    size="panel"
+    class="studio-report @container mb-gutter text-muted-foreground text-2xs tabular-nums"
+    aria-label="工作室战报"
+  >
+    <div class="head gap-3 flex-wrap">
       <h3>
-        <button
+        <Button
+          variant="soft"
           :aria-expanded="!folded"
           aria-controls="studio-metrics"
           @click="folded = !folded"
         >
-          <ChartColumn />工作室战报<ChevronDown class="fold-icon" />
-        </button>
+          <ChartColumn />工作室战报<ChevronDown
+            class="fold-icon w-3.5 text-muted-foreground"
+          />
+        </Button>
       </h3>
+      <SyncBadge scope="战报" :note="!report && !failed ? '正在汇总打印记录…' : syncText(report?.sync)" >
+        <Button v-if="report?.sync?.snapshots && !report.sync.refreshing" variant="link" size="inline" @click="refresh(true)">重试</Button>
+      </SyncBadge>
       <span class="count" v-if="stats">完成 {{ stats.finished }} 盘</span>
       <button
         v-if="stats?.palette.count"
@@ -209,15 +223,23 @@ onBeforeUnmount(() => {
         /></span>
         {{ stats.palette.count }} 种颜色
       </button>
-      <div v-if="stats" class="periods" role="group" aria-label="战报时段">
-        <button
+      <div
+        v-if="stats"
+        class="periods segments ml-auto"
+        role="group"
+        aria-label="战报时段"
+      >
+        <Button
+          variant="segment"
+          size="xs"
+          class="h-7 gap-0 px-3"
           v-for="(name, key) in periods"
           :key="key"
           :aria-pressed="key === period"
           @click="period = key"
         >
           {{ name }}
-        </button>
+        </Button>
       </div>
       <button
         v-if="stats"
@@ -236,12 +258,15 @@ onBeforeUnmount(() => {
         aria-haspopup="dialog"
         @click="modal?.showModal()"
       >
-        <span v-for="field in fields" :key="field.key" class="reading">
+        <span v-for="field in fields" :key="field.key" class="reading min-w-0">
           <span class="main-number"
             >{{ field.label
             }}<strong>{{ field.format(stats[field.key].total) }}</strong></span
           >
-          <span class="meter" aria-hidden="true">
+          <span
+            class="meter flex overflow-hidden w-full gap-0.5 bg-background"
+            aria-hidden="true"
+          >
             <template v-for="(_, key) in parts" :key="key">
               <span
                 v-if="stats[field.key][key]"
@@ -254,14 +279,14 @@ onBeforeUnmount(() => {
               />
             </template>
           </span>
-          <span class="split-legend">
+          <span class="split-legend flex-wrap">
             <span v-for="key in labels" :key="key">
               <i :class="key" />{{ parts[key] }}
               <b>{{ field.format(stats[field.key][key]) }}</b>
             </span>
           </span>
         </span>
-        <span class="insights">
+        <span class="insights grid border-l border-l-border gap-1">
           <span
             ><Clock3 />累计机时<b>{{ duration(stats.elapsed) }}</b></span
           >
@@ -309,28 +334,32 @@ onBeforeUnmount(() => {
           }}</b></span
         >
       </button>
-      <div v-if="stats && !total && !status" class="notice">
+      <div
+        v-if="stats && !total && !status"
+        class="notice gap-2 mt-2 flex-wrap"
+      >
         这段时间还没有已结束的 3D 打印任务。
       </div>
-      <div v-if="stats?.unlinked" class="notice">
+      <div v-if="stats?.unlinked" class="notice gap-2 mt-2 flex-wrap">
         <button v-if="manage" aria-haspopup="dialog" @click="matching = true">
           {{ stats.unlinked }} 盘待关联切片<ChevronRight />
         </button>
         <span v-else>{{ stats.unlinked }} 盘待关联切片</span>
       </div>
-      <div v-if="status" class="notice" role="status">
+      <div v-if="status" class="notice gap-2 mt-2 flex-wrap" role="status">
         {{ status }}
-        <button
+        <Button
+          variant="link"
+          size="inline"
           v-if="
             failed ||
             report?.unavailable ||
-            report?.incomplete ||
-            (report?.sync?.snapshots && !report.sync.refreshing)
+            report?.incomplete
           "
           @click="refresh(true)"
         >
           <RotateCw />重试
-        </button>
+        </Button>
       </div>
     </div>
     <HistoryLinks
@@ -345,131 +374,144 @@ onBeforeUnmount(() => {
       v-if="report && stats"
       ref="modal"
       class="report-dialog"
+      :class="{ wide: stats.extra && total }"
       aria-label="战报明细"
       @click.self="modal?.close()"
     >
-      <div class="sheet">
-        <div class="heading">
+      <div class="sheet flex flex-col">
+        <div class="heading border-b border-b-border gap-3">
           <h2>战报明细</h2>
           <span>{{ periods[period] }}</span>
-          <button
+          <Button
+            variant="ghost"
+            size="icon"
             class="icon"
             aria-label="关闭"
             autofocus
             @click="modal?.close()"
           >
             <X />
-          </button>
+          </Button>
         </div>
-        <div class="body">
-          <div class="tally">
-            <b>完成 {{ stats.finished }} 盘</b>取消 {{ stats.cancelled }} 盘 ·
-            失败 {{ stats.failed }} 盘
-          </div>
-          <div class="facts">
-            <div>
-              累计机时<b>{{ duration(stats.elapsed) }}</b>
+        <div class="body overflow-auto">
+          <div class="summary-block min-w-0">
+            <div class="tally gap-2.5 flex-wrap">
+              <b>完成 {{ stats.finished }} 盘</b>取消 {{ stats.cancelled }} 盘 ·
+              失败 {{ stats.failed }} 盘
             </div>
-            <div>
-              多机并行<b>{{ duration(stats.parallel) }}</b>
+            <div class="facts grid gap-3.5 bg-muted rounded-lg p-3.5 mt-3.5">
+              <div>
+                累计机时<b>{{ duration(stats.elapsed) }}</b>
+              </div>
+              <div>
+                多机并行<b>{{ duration(stats.parallel) }}</b>
+              </div>
+              <div>
+                最长一盘<b>{{ duration(stats.longest) }}</b>
+              </div>
+              <div>
+                预计换料<b>{{
+                  stats.changes === null ? "未知" : stats.changes + " 次"
+                }}</b>
+              </div>
             </div>
-            <div>
-              最长一盘<b>{{ duration(stats.longest) }}</b>
-            </div>
-            <div>
-              预计换料<b>{{
-                stats.changes === null ? "未知" : stats.changes + " 次"
-              }}</b>
-            </div>
-          </div>
-          <p v-if="total">
-            按结束日统计，{{ stats.recorded }} /
-            {{ total }}
-            盘有起止记录。机时从首次上报到结束逐台累加，可能含预热和暂停。<template
-              v-if="stats.occupied"
-              >重叠时段只算一次，共工作
-              {{ duration(stats.occupied) }}。</template
-            ><template v-if="stats.cancelled + stats.failed"
-              >取消和失败只计机时。</template
-            >
-          </p>
-          <p v-else>所选时段没有已结束的 3D 打印任务。</p>
-          <template v-if="stats.finished">
-            <table>
-              <thead>
-                <tr>
-                  <th>已完成任务</th>
-                  <th>耗材估算</th>
-                  <th>用时估算</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="key in ['flush', 'tower', 'other', 'unknown'] as const"
-                  :key="key"
-                  v-show="
-                    key !== 'unknown' ||
-                    stats.grams.unknown ||
-                    stats.seconds.unknown
-                  "
-                >
-                  <th scope="row"><i :class="key" />{{ parts[key] }}</th>
-                  <td>{{ weight(stats.grams[key], true) }}</td>
-                  <td>{{ duration(stats.seconds[key]) }}</td>
-                </tr>
-              </tbody>
-              <tfoot>
-                <tr>
-                  <th>已知合计</th>
-                  <td>{{ weight(stats.grams.total, true) }}</td>
-                  <td>{{ duration(stats.seconds.total) }}</td>
-                </tr>
-              </tfoot>
-            </table>
-            <div class="coverage">
-              <span
-                v-if="
-                  stats.grams.covered === stats.finished &&
-                  stats.seconds.covered === stats.finished
-                "
-                >已拆分全部 {{ stats.finished }} 盘的耗材和用时</span
+            <p v-if="total">
+              按结束日统计，{{ stats.recorded }} /
+              {{ total }}
+              盘有起止记录。机时从首次上报到结束逐台累加，可能含预热和暂停。<template
+                v-if="stats.occupied"
+                >重叠时段只算一次，共工作
+                {{ duration(stats.occupied) }}。</template
+              ><template v-if="stats.cancelled + stats.failed"
+                >取消和失败只计机时。</template
               >
-              <span v-else v-for="field in fields" :key="field.key"
-                >{{ field.label }} {{ stats[field.key].known }} /
-                {{ stats.finished }} 盘，已拆分
-                {{ stats[field.key].covered }} 盘</span
-              >
-            </div>
-            <p v-if="perHundred" class="ratio">
-              按可拆分的切片估算，每 100 g 耗材中约有
-              <b>{{ perHundred }}</b> 用于冲刷和擦料塔。
             </p>
-            <div v-if="stats.palette.count" class="palette">
-              <h3>
-                用色排行 · 工作室代表色 {{ stats.palette.top[0]?.name }}
+            <p v-else>所选时段没有已结束的 3D 打印任务。</p>
+            <template v-if="stats.finished">
+              <table>
+                <thead>
+                  <tr>
+                    <th>已完成任务</th>
+                    <th>耗材估算</th>
+                    <th>用时估算</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="key in [
+                      'flush',
+                      'tower',
+                      'other',
+                      'unknown',
+                    ] as const"
+                    :key="key"
+                    v-show="
+                      key !== 'unknown' ||
+                      stats.grams.unknown ||
+                      stats.seconds.unknown
+                    "
+                  >
+                    <th scope="row"><i :class="key" />{{ parts[key] }}</th>
+                    <td>{{ weight(stats.grams[key], true) }}</td>
+                    <td>{{ duration(stats.seconds[key]) }}</td>
+                  </tr>
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <th>已知合计</th>
+                    <td>{{ weight(stats.grams.total, true) }}</td>
+                    <td>{{ duration(stats.seconds.total) }}</td>
+                  </tr>
+                </tfoot>
+              </table>
+              <div class="coverage flex-wrap text-2xs">
                 <span
-                  >颜色完整 · {{ stats.palette.known }} /
-                  {{ stats.finished }} 盘</span
+                  v-if="
+                    stats.grams.covered === stats.finished &&
+                    stats.seconds.covered === stats.finished
+                  "
+                  >已拆分全部 {{ stats.finished }} 盘的耗材和用时</span
                 >
-              </h3>
-              <ol>
-                <li v-for="c in stats.palette.top" :key="c.rgb">
-                  <i :style="{ backgroundColor: '#' + c.rgb }" />{{ c.name
-                  }}<b>{{ weight(c.grams) }}</b>
-                </li>
-              </ol>
-            </div>
-            <details>
-              <summary>如何计算耗材和用时</summary>
-              <p>
-                总量取自切片。新任务按可核实的实际供料统计颜色，历史任务按切片登记。冲刷和擦料塔按标记内的挤出量与指令速度估算，不含换料等待。冲入模型或支撑的用料不单列为冲刷。总量已知但分项不可靠的部分列为“未拆分”。
+                <span v-else v-for="field in fields" :key="field.key"
+                  >{{ field.label }} {{ stats[field.key].known }} /
+                  {{ stats.finished }} 盘，已拆分
+                  {{ stats[field.key].covered }} 盘</span
+                >
+              </div>
+              <p v-if="perHundred" class="ratio">
+                按可拆分的切片估算，每 100 g 耗材中约有
+                <b>{{ perHundred }}</b> 用于冲刷和擦料塔。
               </p>
-              <p>
-                换料次数覆盖 {{ stats.changeCoverage }} /
-                {{ stats.finished }} 盘。最长一盘仅计已完成任务。
-              </p>
-            </details>
-          </template>
+              <div
+                v-if="stats.palette.count"
+                class="palette mx-0 my-3.5 px-0 py-3"
+              >
+                <h3>
+                  用色排行 · 工作室代表色 {{ stats.palette.top[0]?.name }}
+                  <span
+                    >颜色完整 · {{ stats.palette.known }} /
+                    {{ stats.finished }} 盘</span
+                  >
+                </h3>
+                <ol>
+                  <li v-for="c in stats.palette.top" :key="c.rgb">
+                    <i :style="{ backgroundColor: '#' + c.rgb }" />{{ c.name
+                    }}<b>{{ weight(c.grams) }}</b>
+                  </li>
+                </ol>
+              </div>
+              <details>
+                <summary>如何计算耗材和用时</summary>
+                <p>
+                  总量取自切片。新任务按可核实的实际供料统计颜色，历史任务按切片登记。冲刷和擦料塔按标记内的挤出量与指令速度估算，不含换料等待。冲入模型或支撑的用料不单列为冲刷。总量已知但分项不可靠的部分列为“未拆分”。
+                </p>
+                <p>
+                  换料次数覆盖 {{ stats.changeCoverage }} /
+                  {{ stats.finished }} 盘。最长一盘仅计已完成任务。
+                </p>
+              </details>
+            </template>
+          </div>
           <ReportInsights
             v-if="stats.extra && total"
             :key="period"
@@ -486,7 +528,7 @@ onBeforeUnmount(() => {
               )
             "
           />
-          <div class="source">
+          <div class="source border-t border-t-border mt-3.5 pt-3 text-2xs">
             {{ report.hosts }} 台主机提供记录<span v-if="stats.duplicates">
               · 合并 {{ stats.duplicates }} 条重复上报</span
             >
@@ -498,7 +540,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </dialog>
-  </section>
+  </Card>
 </template>
 
 <style scoped>
@@ -506,12 +548,7 @@ onBeforeUnmount(() => {
   --rest: #507ae1;
   --flush: #ec9541;
   --tower: #14ac92;
-  container-type: inline-size;
   padding: 13px clamp(16px, 1.55vw, 24px);
-  margin-bottom: var(--gap);
-  color: var(--sub);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 .dark .studio-report {
   --rest: #729afb;
@@ -534,44 +571,18 @@ h3 button,
   display: flex;
   align-items: center;
 }
-.head {
-  gap: 12px;
-}
 h3 button {
   gap: 8px;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 15px;
 }
 h3 svg:first-child,
 .details-trigger,
 .notice button {
-  color: var(--accent);
-}
-.fold-icon {
-  width: 14px;
-  color: var(--sub);
+  color: var(--accent-foreground);
 }
 h3 button[aria-expanded="false"] .fold-icon {
   transform: rotate(-90deg);
-}
-.periods {
-  background: var(--bg);
-  margin-left: auto;
-  border-radius: 9px;
-  padding: 3px;
-  gap: 1px;
-}
-.periods button {
-  padding: 4px 12px;
-  white-space: nowrap;
-  border-radius: 7px;
-  text-align: center;
-}
-.periods [aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--card);
-  box-shadow: var(--selection-shadow);
-  font-weight: 650;
 }
 .details-trigger {
   gap: 1px;
@@ -614,18 +625,16 @@ h3 button[aria-expanded="false"] .fold-icon {
   margin-left: -4px;
 }
 .palette {
-  margin: 14px 0;
   border-block: 1px solid var(--hairline);
-  padding: 12px 0;
 }
 .palette h3 {
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 14px;
   gap: 10px;
   flex-wrap: wrap;
 }
 .palette h3 span {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 400;
 }
@@ -645,7 +654,7 @@ h3 button[aria-expanded="false"] .fold-icon {
 }
 .palette b {
   grid-column: 2;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .readings {
   width: 100%;
@@ -659,12 +668,12 @@ h3 button[aria-expanded="false"] .fold-icon {
   display: grid;
   width: 100%;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding: 11px 0 0;
   margin-top: 13px;
   text-align: left;
   gap: 10px 16px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 .quick span {
@@ -676,7 +685,7 @@ h3 button[aria-expanded="false"] .fold-icon {
 }
 .quick b {
   font-size: 14px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 650;
 }
 .quick small {
@@ -697,9 +706,6 @@ h3 button[aria-expanded="false"] .fold-icon {
     flex-direction: column;
   }
 }
-.reading {
-  min-width: 0;
-}
 .main-number {
   gap: 6px;
   justify-content: space-between;
@@ -711,7 +717,7 @@ strong,
 .facts b,
 .tally b,
 td {
-  color: var(--ink);
+  color: var(--foreground);
 }
 strong {
   margin: 0;
@@ -724,13 +730,8 @@ strong {
   line-height: 1.25;
 }
 .meter {
-  display: flex;
-  overflow: hidden;
-  width: 100%;
   height: 7px;
-  gap: 2px;
   border-radius: 5px;
-  background: var(--bg);
   margin: 9px 0 8px;
 }
 .meter > span {
@@ -748,13 +749,12 @@ strong {
 .unknown {
   background: repeating-linear-gradient(
     120deg,
-    var(--field-line) 0 3px,
-    var(--line) 3px 6px
+    var(--input) 0 3px,
+    var(--border) 3px 6px
   );
 }
 .split-legend {
   gap: 3px 14px;
-  flex-wrap: wrap;
 }
 .split-legend > span {
   gap: 5px;
@@ -771,11 +771,8 @@ i {
   flex: none;
 }
 .insights {
-  display: grid;
   align-content: space-between;
-  border-left: 1px solid var(--line);
   padding-left: clamp(16px, 2.5cqw, 28px);
-  gap: 4px;
 }
 .insights > span {
   gap: 6px;
@@ -787,26 +784,35 @@ i {
 .insights svg {
   width: 15px;
   height: 15px;
-  color: var(--accent);
-}
-.notice {
-  gap: 8px;
-  margin-top: 8px;
-  flex-wrap: wrap;
+  color: var(--accent-foreground);
 }
 .notice button {
   gap: 4px;
 }
 .report-dialog {
   width: min(590px, calc(100vw - 24px));
-  color: var(--sub);
+  color: var(--muted-foreground);
   background: var(--card);
   padding: 0;
   max-height: none;
   border-radius: 20px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   font-size: 13px;
   box-shadow: 0 16px 60px #081b4233;
+}
+@media (min-width: 960px) {
+  .report-dialog.wide {
+    width: min(1180px, 96vw);
+  }
+  .wide .body {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto 1fr auto;
+    column-gap: var(--pad);
+  }
+  .wide .source {
+    grid-column: 1 / -1;
+  }
 }
 .report-dialog::backdrop {
   background: #09142a66;
@@ -815,42 +821,27 @@ i {
 .sheet {
   --pad: clamp(16px, 4vw, 24px);
   max-height: calc(100dvh - 32px);
-  display: flex;
-  flex-direction: column;
 }
 .heading {
   padding: 14px var(--pad);
-  border-bottom: 1px solid var(--line);
-  gap: 12px;
 }
 h2 {
   font-size: 19px;
-  color: var(--ink);
+  color: var(--foreground);
   margin: 0;
 }
 .icon {
   margin-left: auto;
-  background: var(--bg);
+  background: var(--background);
 }
 .body {
   padding: 18px var(--pad);
-  overflow: auto;
-}
-.tally {
-  gap: 10px;
-  flex-wrap: wrap;
 }
 .tally b {
   font-size: 15px;
 }
 .facts {
-  display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
-  background: var(--panel);
-  border-radius: 12px;
-  padding: 14px;
-  margin-top: 14px;
 }
 .facts b {
   display: block;
@@ -879,7 +870,7 @@ td {
 tfoot td,
 tfoot th {
   font-weight: 660;
-  background: var(--panel);
+  background: var(--muted);
 }
 th:first-child {
   padding-left: 8px;
@@ -895,26 +886,18 @@ th i {
   margin: 7px 0 0;
 }
 .ratio b {
-  color: var(--accent);
+  color: var(--accent-foreground);
   white-space: nowrap;
 }
 .coverage {
   gap: 3px 16px;
-  flex-wrap: wrap;
-  font-size: 12px;
 }
 details {
   margin-top: 14px;
 }
 summary {
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
-}
-.source {
-  border-top: 1px solid var(--line);
-  margin-top: 14px;
-  padding-top: 12px;
-  font-size: 12px;
 }
 @container (max-width: 760px) {
   .colors-preview {

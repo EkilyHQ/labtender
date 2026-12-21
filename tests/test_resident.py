@@ -1,0 +1,267 @@
+import asyncio
+import base64
+import io
+import json
+import time
+import unittest
+from unittest.mock import patch, AsyncMock
+
+import test_membership as lab
+import telegram_bridge as tg
+import resident
+from PIL import Image
+
+TOKEN="123456789:"+"A"*35
+
+class Service(unittest.IsolatedAsyncioTestCase):
+    wire=lab.Members.wire
+    poll=lab.Members.poll
+
+    async def asyncSetUp(self):
+        await lab.Members.asyncSetUp(self)
+        lab.create(self.a)
+        lab.enroll(self.a,self.b)
+        lab.enroll(self.b,self.c)
+        lab.enroll(self.c,self.d)
+        await self.poll(turns=5)
+        for k,peers in zip("abcd",("b","ac","bd","c")):
+            self.wire(k,peers)
+        self.hosts2=[x.room.chat.bridge for x in self.hosts.values()]
+        for s in self.hosts2:
+            self.assertTrue(s.r.ready())
+        self.ids=[s.r.me for s in self.hosts2]
+        self.mac,self.ubuntu,self.third,self.last=self.hosts2
+        self.mac.configure(TOKEN,{self.ids[0]:50,self.ids[1]:80},True)
+        await self.poll(turns=5)
+        self.cfg=self.mac.config()
+        self.assertEqual(self.last.config(),self.cfg)
+        self.assertEqual(self.ubuntu.secret(self.cfg),TOKEN)
+        self.assertNotIn(TOKEN,json.dumps(self.cfg))
+        with self.assertRaises(KeyError):
+            self.third.secret(self.cfg)
+        self.base=int(time.time()//60)*60+10
+
+    async def step(self,dt,online=None,down=(),alive=None):
+        now=self.base+dt
+        for i,s in enumerate(self.hosts2):
+            if alive is not None and i not in alive: continue
+            if i<2:
+                s.lease.health(i not in down,now)
+            s.lease.pulse(self.cfg,now,s.acks(self.cfg))
+        await self.poll(keys=online or "abcd",turns=4)
+
+    async def test_handoff(self):
+        for dt in (0,5,10):
+            await self.step(dt)
+        self.assertTrue(self.ubuntu.lease.allowed(self.cfg,self.base+10))
+        for dt in (15,20,25):
+            await self.step(dt,down=(1,))
+        self.assertFalse(self.ubuntu.lease.allowed(self.cfg,self.base+25))
+        for dt in (40,48,60,65):
+            await self.step(dt,down=(1,))
+        self.assertTrue(self.mac.lease.allowed(self.cfg,self.base+65))
+        for dt in range(70,131,10):
+            await self.step(dt)
+        self.assertTrue(self.mac.lease.allowed(self.cfg,self.base+130))
+        for dt in range(140,191,10):
+            await self.step(dt)
+        self.assertTrue(self.ubuntu.lease.allowed(self.cfg,self.base+190))
+        for dt in range(200,251,10):
+            await self.step(dt,alive={0,2,3})
+        self.assertTrue(self.mac.lease.allowed(self.cfg,self.base+250))
+        lab.remove(self.a,self.b)
+        self.assertNotIn(self.ids[1],self.mac.r.active)
+        self.assertFalse(self.ubuntu.lease.allowed(self.cfg,self.base+250))
+
+    async def test_partition_restart(self):
+        for dt in (0,5,10):
+            await self.step(dt)
+        for k,peers in zip("abcd",("b","a","d","c")):
+            self.wire(k,peers)
+        for dt in (20,35,45,60,65):
+            await self.step(dt)
+        self.assertFalse(any(s.lease.allowed(self.cfg,self.base+65) for s in self.hosts2))
+        restarted=tg.Bridge(self.b.chat)
+        self.assertEqual(restarted.config(),self.cfg)
+        restarted.lease.pulse(self.cfg,self.base+66,[])
+        self.assertEqual(restarted.r.get("pulse/"+restarted.r.me)["choice"],self.ids[1])
+
+    async def test_messages(self):
+        s=self.ubuntu
+        cfg=self.cfg
+        root=s.prefix(cfg)
+        code=self.mac.change(dict(action="code",channel="studio"))["code"]
+        await self.poll(turns=3)
+        msg=dict(chat=dict(id=-10,type="supergroup",title="QA"),message_thread_id=7,
+            text="/bind "+code,message_id=22)
+        await s.incoming(cfg,dict(update_id=1,message=msg))
+        binding=s.status()["binding"]
+        self.assertEqual(binding["dest"]["message_thread_id"],7)
+        self.assertFalse(s.routes(cfg))
+        s.change(dict(action="confirm",binding=binding,outgoing=True,incoming=True))
+        await s.incoming(cfg,dict(update_id=1,message=msg))
+        self.assertFalse(s.status()["binding"])
+        await self.poll(turns=4)
+        self.assertEqual(self.mac.routes(cfg),s.routes(cfg))
+        with patch.object(s,"live",return_value=True):
+            msg.update(text="hello",photo=[dict(file_id="photo")])
+            image=io.BytesIO()
+            Image.new("RGB",(10,20)).save(image,"JPEG")
+            encoded=base64.b64encode(image.getvalue()).decode()
+            with patch.object(s,"api",new=AsyncMock(side_effect=[dict(file_path="photos/img.jpg"),encoded]*2)):
+                for _ in range(2):
+                    await s.incoming(cfg,dict(update_id=2,message=msg))
+            with s.board.db() as db:
+                rows=db.execute("SELECT doc FROM messages WHERE channel='studio'").fetchall()
+                self.assertEqual(len(rows),1)
+                self.assertEqual(json.loads(rows[0][0])["image"],encoded)
+            with patch.object(s,"api",new=AsyncMock(return_value={"message_id":99})) as send:
+                await s.outbound(cfg)
+                send.assert_not_called()
+                s.board.publish("studio","outbound",image=encoded)
+                await s.outbound(cfg)
+                send.assert_not_called()
+                with patch.object(s,"committed",return_value=True):
+                    await s.outbound(cfg)
+                    await s.outbound(cfg)
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[1],"sendPhoto")
+                    s.board.publish("studio","second")
+                    await s.outbound(cfg)
+                    send.side_effect=TimeoutError
+                    with self.assertRaises(TimeoutError):
+                        await s.outbound(cfg)
+                    await s.outbound(cfg)
+                    self.assertEqual(send.call_count,2)
+                    self.assertEqual(len(s.status()["uncertain"]),1)
+        await self.poll(turns=4)
+        self.assertEqual(self.mac.status()["uncertain"],s.status()["uncertain"])
+
+    async def test_quorum_receipt(self):
+        s=self.ubuntu
+        key=s.prefix(self.cfg)+"cursor"
+        s.r.put(key,77)
+        for i in range(70):
+            s.r.put(s.prefix(self.cfg)+"out/"+str(i),dict(status="sent"))
+        self.assertFalse(s.committed(self.cfg,key))
+        for dt in (0,5,10):
+            await self.step(dt)
+        with patch("time.time",return_value=self.base+10):
+            self.assertTrue(s.committed(self.cfg,key))
+            with patch.object(s,"api",new=AsyncMock(return_value=[])) as api:
+                await s.poll(self.cfg)
+                self.assertEqual(api.call_args.args[2]["offset"],77)
+
+    async def test_poll_only_failure(self):
+        s=self.ubuntu
+        with patch.object(s,"live",return_value=True),patch.object(s,"api",new=AsyncMock(side_effect=TimeoutError)):
+            for _ in range(3):
+                await s.tick()
+        self.assertFalse(s.lease.healthy)
+        self.assertGreater(s.retry_after,time.time())
+
+    async def test_panel(self):
+        async with self.hosts["a"].browser() as ui:
+            path="/manage/resident"
+            result=await ui.get(path)
+            self.assertEqual(result.status_code,200)
+            self.assertTrue(result.json()["enabled"])
+            self.assertNotIn(TOKEN,result.text)
+            self.assertNotIn("boxes",result.text)
+            self.assertEqual((await ui.post(path,json={"action":"stop"},headers={"origin":"https://other"})).status_code,403)
+            self.assertEqual((await ui.post(path,json={"action":"stop"})).status_code,200)
+            self.assertFalse(self.mac.config()["enabled"])
+
+    async def test_telegram_cards(self):
+        import telegram_cards as cards
+        from types import SimpleNamespace
+        import urllib.error
+        s=self.ubuntu
+        cfg=self.cfg
+        node=s.board.room.identity["nodeId"]
+        card=dict(type="task",node=node,device="a1",key="116",label="<Sona> · A1 · Pi 3")
+        dest=dict(chat_id=-10,message_thread_id=3)
+        key=s.prefix(cfg)+"out/qa"
+        room=SimpleNamespace(identity={"nodeId":node,"name":"树莓派 3"},tail=SimpleNamespace(ip="100.80.1.2"))
+        self.assertEqual(cards.remote(room,{"m":dict(node=node)}),"100.80.1.2")
+        room.tail.ip="192.168.0.1"
+        self.assertIsNone(cards.remote(room,{"m":dict(node=node)}))
+        async def details(c,d,want):
+            d.update(state="FINISH",slice={"seconds":3540,"grams":10.68},photo=b"photo")
+        send=AsyncMock(return_value={"message_id":22})
+        with patch.object(s,"live",return_value=True), patch.object(s,"committed",return_value=True), \
+             patch.object(s,"api",send), patch.object(s,"card_details",details), \
+             patch.object(cards,"remote",return_value="100.80.1.2"):
+            for _ in range(3):
+                await s.deliver(cfg,key,dest,"Mac · <b>test",None,card)
+            send.assert_called_once()
+            _,method,data,image=send.call_args.args
+            self.assertEqual((method,image,data["message_thread_id"]),("sendPhoto",b"photo",3))
+            for value in ("59 分钟","10.68 g","&lt;Sona&gt;","&lt;b&gt;test","已完成"):
+                self.assertIn(value,data["caption"])
+            rows=json.loads(data["reply_markup"])["inline_keyboard"]
+            self.assertEqual(rows[0][0]["url"],f"http://127.0.0.1:8080/#task/{node}/116")
+            self.assertEqual(rows[1][1]["url"],f"http://100.80.1.2:8080/#device/{node}/a1")
+            send.side_effect=[urllib.error.HTTPError("",400,"",{},io.BytesIO(b"BUTTON_URL_INVALID")),{"message_id":23}]
+            for _ in range(3):
+                await s.deliver(cfg,key+"2",dest,"Mac",None,card)
+            self.assertEqual(send.call_count,3)
+            self.assertNotIn("reply_markup",send.call_args.args[2])
+            send.side_effect=TimeoutError()
+            await s.deliver(cfg,key+"3",dest,"Mac",None,card)
+            with self.assertRaises(TimeoutError):
+                await s.deliver(cfg,key+"3",dest,"Mac",None,card)
+            await s.deliver(cfg,key+"3",dest,"Mac",None,card)
+            self.assertEqual(send.call_count,4)
+        material=dict(card,type="material",key="槽 1 / 2",label="槽 1 / 2 · PLA · 黑色")
+        data=cards.render(material,"Mac",dict(remaining=70),None,False)
+        self.assertIn("▰"*7+"▱"*3+"  70%",data["text"])
+        url=json.loads(data["reply_markup"])["inline_keyboard"][0][0]["url"]
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(url.split("/")[-1]+"===")),[node,"a1",material["key"]])
+        file=cards.render(dict(card,type="file",key="a"*64),"Mac",{},None,False)
+        self.assertIn("#file/"+"a"*64,file["reply_markup"])
+
+    async def test_batch_outbound(self):
+        s=self.ubuntu
+        cfg=self.cfg
+        node=s.board.room.identity["nodeId"]
+        binding=dict(dest=dict(chat_id=-10),outgoing=True,start=0)
+        s.r.put(s.prefix(cfg)+"routes",{"studio":binding})
+        for kind,key in [("task","139"),("material","slot"),("device",""),("file","f"*64)]:
+            s.board.publish("studio",kind,card=dict(type=kind,key=key,label=kind,node=node,device="a1"))
+        with patch.object(s,"live",return_value=True),patch.object(s,"committed",return_value=True), \
+             patch.object(s,"api",new=AsyncMock(return_value={"message_id":22})) as send:
+            for _ in range(10):
+                await s.outbound(cfg)
+            self.assertEqual(send.call_count,4)
+            with s.board.db() as db:
+                self.assertEqual(sum(json.loads(raw)["data"].get("status")=="sent"
+                    for raw, in db.execute("SELECT document FROM services WHERE id LIKE '%/out/%'")),4)
+
+    async def test_send_window_and_receipt(self):
+        s=self.ubuntu
+        cfg=self.cfg
+        key=s.prefix(cfg)+"out/window"
+        dest=dict(chat_id=-10)
+        with patch.object(s,"live",side_effect=lambda cfg,seconds=0: seconds<15):
+            await s.deliver(cfg,key,dest,"test",None)
+            self.assertFalse(s.receipt(key))
+        with patch.object(s,"live",return_value=True),patch.object(s,"committed",return_value=True):
+            await s.deliver(cfg,key,dest,"test",None)
+            with patch.object(s,"api",new=AsyncMock(side_effect=TimeoutError())) as send:
+                with self.assertRaises(TimeoutError):
+                    await s.deliver(cfg,key,dest,"test",None)
+                self.assertEqual(s.receipt(key)["reason"],"TimeoutError")
+                await s.deliver(cfg,key,dest,"test",None)
+                send.assert_called_once()
+        with patch.object(s,"live",side_effect=[True,False]),patch.object(tg,"request",return_value={"message_id":91}):
+            self.assertEqual((await s.api(cfg,"sendMessage",{}))["message_id"],91)
+
+    async def test_bot_wire(self):
+        with patch("urllib.request.build_opener") as opener:
+            response=opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value=b'{"ok":true,"result":{"message_id":31}}'
+            self.assertEqual(tg.request(TOKEN,"sendPhoto",dict(chat_id=-10),b"test")["message_id"],31)
+            req=opener.return_value.open.call_args.args[0]
+            self.assertIn(b'name="photo"',req.data)
+            self.assertNotIn(TOKEN.encode(),req.data)

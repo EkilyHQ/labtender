@@ -191,7 +191,7 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         self.a.printer.client.publish.assert_not_called()
         self.b.printer.client.publish.assert_not_called()
 
-    async def test_versions_dedupe_and_offline_library_survive_revocation(self):
+    async def test_versions_survive_revocation_but_dashboard_access_ends(self):
         await self.receiver.tick()
         before = self.store.manifest_paths()[0]
         base = self.store.usage()
@@ -207,19 +207,101 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         restore(self.store, before, self.temp / "previous")
         self.assertTrue(list((self.temp / "previous/queue-review").glob("*.3mf")))
         self.left.change(fixtures.choice(self.left.status()["peers"][0], "remove"))
-        self.receiver.store = Store(self.store.root)
+        self.receiver = replication.Replication(self.left, self.one, self.a.db, self.receiver.updates, {})
+        self.assertFalse(list(self.receiver.store.pending_index()))
         self.receiver.store.refresh()
-        files, _, _ = await self.left.files.merged([])
-        self.assertTrue(files and all(f["durable"] for f in files))
-        item = files[0]
-        key = item["sha256"]
-        url = f'/manage/files/library/{key}/{item["uses"][0]["plate"]}/download'
-        for _ in range(2):
-            async with self.a.browser() as client:
-                self.assertEqual(sha((await client.get(url)).content), key)
+        self.assertTrue(self.receiver.store.manifest_paths())
+        files, _, _ = await self.left.files.merged([], mode="first")
+        self.assertFalse(files)
+        key = self.payload.info["sha256"]
+        url = f"/manage/files/library/{key}/1/download"
+        async with self.a.browser() as client:
+            self.assertNotEqual((await client.get(url)).status_code, 200)
         self.assertEqual(self.left.topology()["peers"], [])
         with patch.object(self.a.db, "original", return_value=None):
             self.assertIsNone(await self.left.files.local(key, owned=True))
+
+    async def test_cold_catalog_is_display_only_until_verified(self):
+        raw = sliced(extra={"Metadata/plate_2.png": PNG})
+        key = sha(raw)
+        with self.b.db.db as db:
+            db.execute("INSERT INTO slice_files VALUES (?,?)", (key, raw))
+        await self.rescan()
+        keys = set(self.store.index())
+        self.assertTrue(keys)
+        self.left.update(fixtures.A, {})
+        def cold():
+            return replication.Replication(self.left, self.one, self.a.db, self.receiver.updates, {}).store
+        with patch.object(Store, "read", side_effect=AssertionError("SQLite should suffice")):
+            store = cold()
+        self.assertEqual({i["sha256"] for i, _ in store.pending_index()}, keys)
+        self.assertFalse(store.index() or store.copies or self.left.files.verified_copies())
+        files, _, partial = await self.left.files.merged([], mode="first")
+        self.assertTrue(partial)
+        self.assertEqual({f["sha256"] for f in files}, keys)
+        self.assertEqual(len(files), len(keys))
+        self.assertTrue(all(f["snapshotOnly"] and not f.get("durable") and not f.get("cachedOriginal")
+                            for f in files))
+        self.assertFalse((await self.left.files.merged([]))[0])
+        self.assertIn(key, keys)
+        self.assertIsNone(store.original(key))
+        self.assertIsNone(await self.left.files.local(key, owned=True))
+        self.assertFalse(self.left.files.sources)
+        async with self.a.browser() as client:
+            url = f"/manage/files/library/{key}/1/download"
+            self.assertNotEqual((await client.get(url)).status_code, 200)
+        self.left.studio.revoked.add(self.node)
+        self.assertFalse(list(store.pending_index()))
+        self.left.studio.revoked.clear()
+        store.refresh()
+        self.assertFalse(list(store.pending_index()))
+        self.assertEqual(set(store.index()), keys)
+        self.assertTrue(store.original(key))
+        self.assertEqual(set(self.left.files.verified_copies()), keys)
+
+    async def test_catalog_migration_damage_and_interruption(self):
+        await self.receiver.tick()
+        keys = set(self.store.index())
+        path = self.store.catalog_path
+        path.unlink()
+        def restore_index():
+            store = Store(self.store.root)
+            store.restore_catalog()
+            self.assertEqual({i["sha256"] for i, _ in store.pending_index()}, keys)
+            self.assertFalse(store.copies or store.library)
+            return store
+        store = restore_index()
+        store.refresh()
+        prior = path.read_bytes()
+        with patch("replica_store.os.replace", side_effect=OSError("interrupted")):
+            store._save_catalog()
+        self.assertEqual(path.read_bytes(), prior)
+        path.write_bytes(b"damaged")
+        store = restore_index()
+        store.refresh()
+        self.assertEqual(set(store.index()), keys)
+        store.blob(next(iter(keys))).write_bytes(b"bad")
+        store = restore_index()
+        store.refresh()
+        self.assertFalse(store.index() or list(store.pending_index()))
+        self.assertFalse(any(x["recoverable"] for x in store.copies.values()))
+
+    async def test_catalog_tracks_changed_manifest_even_after_failed_checkpoint(self):
+        extra = b"added"
+        with self.b.db.db as db:
+            db.execute("INSERT INTO slice_files VALUES (?,?)", (sha(extra), extra))
+        await self.rescan()
+        def pending():
+            cold = Store(self.store.root)
+            cold.restore_catalog()
+            return {i["sha256"] for i, _ in cold.pending_index()}
+        self.assertIn(sha(extra), pending())
+        with self.b.db.db as db:
+            db.execute("DELETE FROM slice_files WHERE sha=?", (sha(extra),))
+        with patch.object(self.store, "_save_catalog"):
+            await self.rescan()
+        self.assertNotIn(sha(extra), pending())
+        self.assertEqual(set(self.store.index()), pending())
 
     async def test_durable_offline_previews_reuse_cache_without_lending_another_host_our_copy(self):
         raw = sliced(extra={"Metadata/plate_2.png": PNG})

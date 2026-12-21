@@ -157,6 +157,7 @@ class Member:
     detail: dict | None
     slicer: bool
     contact: dict | None = None
+    neighbors: tuple = ()  # display only, never route or authorize from these
 
     @property
     def node(self):
@@ -199,6 +200,19 @@ def contact(value, digest):
         return result
 
 
+def neighbors(value):
+    rows = value.get("neighbors")
+    if not isinstance(rows, list) or len(rows) > MAX_HOSTS:
+        return
+    for row in rows:
+        if (isinstance(row, dict) and isinstance(row.get("node"), str)
+                and NODE.fullmatch(row["node"]) and isinstance(row.get("seal"), str)
+                and SEAL.fullmatch(row["seal"]) and type(row.get("online")) is bool
+                and row.get("transport") in ("lan", "tailscale", None)
+                and (not row["online"] or row.get("transport"))):
+            yield {k: row.get(k) for k in ("node", "seal", "online", "transport")}
+
+
 def read_member(value, here, neighbour):
     chain = value["path"]
     check(isinstance(chain, list) and 1 <= len(chain) < MAX_HOPS)
@@ -223,6 +237,7 @@ def read_member(value, here, neighbour):
         detail,
         value.get("slicer") is True,
         contact(value.get("contact"), value["seal"]),
+        tuple(neighbors(value)),
     )
 
 
@@ -285,9 +300,28 @@ class Directory:
                 room.details.get(pk),
                 any(c.get("capability") == "slice" for c in room.capabilities.get(pk, [])),
                 getattr(room, "contacts", {}).get(pk) if online else None,
+                tuple(dict(node=m.node, seal=m.route.seal, online=m.online, transport=m.transport)
+                      for m in self.learned.get(pk, {}).values()
+                      if len(m.route.nodes) == 3 and self.same_scope(pk, m.route.nodes)
+                      and m.node not in self.blocked()) if online else (),
             )
 
-    def indirect(self):
+    def management_blocker(self, path):
+        """Version hints can exclude a route, never grant access to one."""
+        room = self.room
+        pk = next((k for k, link in room.links.items() if link["node"] == path[1]), None)
+        for node in path[1:]:
+            if node == path[1]:
+                detail = room.details.get(pk)
+            else:
+                member = self.learned.get(pk, {}).get(node)
+                detail = member.detail if member else None
+            version = (detail or {}).get("version", "")
+            if peer_details.VERSION.fullmatch(version) and tuple(map(int, version.split("."))) < (0, 31, 7):
+                role = "目标主机" if node == path[-1] else "中转主机"
+                return f"{role}「{detail['name']}」v{version} 不支持远程管理，请升级至 v0.31.8 或更新版本。"
+
+    def indirect(self, *, management=False):
         room = self.room
         if not room.available:
             return {}
@@ -321,6 +355,8 @@ class Directory:
             node, path = item.node, item.route.nodes
             if len(identities[node]) != 1:
                 continue
+            if management and self.management_blocker(path):
+                continue
             if len(path) > 3:
                 parent = result.get(path[-2])
                 if not parent or not parent.online or parent.route.nodes != path[:-1]:
@@ -340,6 +376,35 @@ class Directory:
         known = {v["node"]: v.get("group") for v in self.room.links.values()}
         return all(n == self.here or known.get(n) == group for n in path)
 
+    def edges(self, visible):
+        """Project only observations bound to known installations in this scope."""
+        blocked = self.blocked()
+        edges = {}
+
+        def record(a, b, online, transport):
+            key = tuple(sorted((a, b)))
+            if a != b and (key not in edges or online and not edges[key]["online"]):
+                edges[key] = {"from": a, "to": b, "online": online, "transport": transport}
+
+        for pk, members in self.learned.items():
+            if pk not in self.room.links or not self.room.connected(pk):
+                continue
+            for m in members.values():
+                path = m.route.nodes
+                if (blocked.intersection(path) or not self.same_scope(pk, path)
+                        or path[1] not in visible or any(
+                            (part := members.get(node)) is None or part.route.nodes != path[:i+1]
+                            or visible.get(node) != part.route.seal or (i < len(path)-1 and not part.online)
+                            for i, node in enumerate(path[2:], 2))):
+                    continue
+                record(path[-2], m.node, m.online, m.transport)
+                for row in m.neighbors if m.online else ():
+                    node = row["node"]
+                    if (visible.get(node) == row["seal"] and node not in blocked
+                            and self.same_scope(pk, (*path, node))):
+                        record(m.node, node, row["online"], row["transport"])
+        return list(edges.values())
+
     def advertise(self, pk):
         room = self.room
         hosts = []
@@ -348,6 +413,7 @@ class Directory:
             return dict(version=1, hosts=hosts)
         target = room.links[pk]["node"]
         relayed = self.indirect()
+        reports = []
         for member in (*self.direct(), *relayed.values()):
             # Split horizon, including indirect ancestors. Never feed an
             # advertisement back along the path we learned it from.
@@ -364,12 +430,22 @@ class Directory:
             if size + length > MAX_BYTES:
                 continue
             hosts.append(row)
+            reports.append(member)
             size += length
             if len(hosts) >= MAX_HOSTS:
                 break
+        # Optional adjacency cannot displace device or routing data.
+        known = {m.node: m.route.seal for m in reports}
+        for row, member in zip(hosts, reports):
+            links = [r for r in member.neighbors if known.get(r["node"]) == r["seal"]]
+            if links and member.online:
+                cost = encoded_size({"neighbors": links})
+                if size + cost <= MAX_BYTES:
+                    row["neighbors"] = links
+                    size += cost
         return dict(version=1, hosts=hosts)
 
-    def accepts(self, route, caller):
+    def accepts(self, route, caller, *, work_origin=None):
         path = route.nodes
         if self.here not in path[1:] or self.blocked().intersection(path):
             return False
@@ -382,11 +458,27 @@ class Directory:
             # Advertisements are bidirectional. A caller cannot invent an
             # origin outside its own currently authenticated branch.
             source = self.learned.get(caller, {}).get(path[0])
-            if not source or not source.online or source.route.nodes != tuple(reversed(path[: index + 1])):
+            if not source or not source.online:
+                return False
+            if work_origin is not None:
+                # Compute binds the full forward path to a proof checked at
+                # the destination. Each relay still checks the incoming edge
+                # and the previous edge, independent of preferred return routes.
+                if (work_origin["node"] != path[0] or source.route.seal != seal(work_origin)
+                        or self.blocked().intersection(source.route.nodes)
+                        or not self.same_scope(caller, source.route.nodes)):
+                    return False
+                previous = self.learned[caller].get(path[index - 2])
+                prior = next((v for v in self.room.links.values() if v["node"] == path[index - 2]), None)
+                if (not previous or not previous.online or not prior
+                        or previous.route.seal != seal(prior)
+                        or previous.route.nodes != tuple(reversed(path[index - 2:index + 1]))):
+                    return False
+            elif source.route.nodes != tuple(reversed(path[:index + 1])):
                 return False
         return True
 
-    def gateway(self, route):
+    def gateway(self, route, *, management=False):
         """Resolve an exact suffix. No on-demand address, alternate host or write retry."""
         room = self.room
         path = route.nodes
@@ -398,5 +490,5 @@ class Directory:
             return None
         if len(suffix.nodes) == 2:
             return pk if seal(room.links[pk]) == route.seal else None
-        item = self.indirect().get(path[-1])
+        item = self.indirect(management=management).get(path[-1])
         return pk if item and item.online and item.route == suffix else None

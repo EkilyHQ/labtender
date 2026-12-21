@@ -1,12 +1,19 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ref, onUnmounted, nextTick, computed, watch } from "vue";
 import { dark } from "./theme";
+import AboutPanel from "./AboutPanel.vue";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Switch } from "@/components/ui/switch";
 import ThemePicker from "./ThemePicker.vue";
 import {
   Plus,
   Server,
   ShieldCheck,
   Palette,
+  Info,
   Network,
   Bot,
   ArrowLeft,
@@ -19,7 +26,7 @@ import {
   Radio,
   Pencil,
   ChevronRight,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import "./style.css";
 import "./settings.css";
 import DeviceDiscovery from "./DeviceDiscovery.vue";
@@ -118,7 +125,12 @@ const list = ref<Device[]>([]),
   demo = ref(false);
 const library = ref<InstanceType<typeof TemplateLibrary>>();
 const tab = ref(0);
-const tabs = ["网络拓扑", "看板外观", "智能体"];
+const tabs = [
+  { title: "网络拓扑", icon: Network },
+  { title: "看板外观", icon: Palette },
+  { title: "智能体", icon: Bot },
+  { title: "关于", icon: Info },
+];
 const mapped = computed<MappedDevice[]>(() => {
   const catalog = new Map(templates.value.map((t) => [t.id, t.definition]));
   const kinds = new Map(profiles.value.map((p) => [p.id, p.kind]));
@@ -149,14 +161,10 @@ const viewable = computed(() =>
 watch(discoveryVersion, () => {
   found.value = 0;
 });
-function changeTab(index: number) {
-  tab.value = index;
-  document.getElementById("tab-" + index)?.focus();
-}
 const editing = ref(false);
 const viewingSamples = ref(false);
 const pending = ref("");
-const firstField = ref<HTMLInputElement>();
+const firstField = ref<InstanceType<typeof Input>>();
 function manageTemplates() {
   catalogOpen.value = true;
   if (
@@ -486,25 +494,38 @@ onUnmounted(() => clearInterval(timer));
       <Server />{{ dashboardName }} <small v-if="demo">模拟数据</small
       ><span class="push muted"><ShieldCheck /> 本机管理</span>
     </header>
-    <div :class="{ content: !embedded }">
-      <div v-if="target" class="remote-devices">
-        <button :disabled="busy || !profiles.length" @click="openEditor()">
+    <Tabs
+      v-model="tab"
+      :unmount-on-hide="false"
+      :class="{ content: !embedded }"
+    >
+      <div v-if="target" class="flex flex-wrap gap-2 text-left wrap-anywhere">
+        <Button
+          variant="soft"
+          class="max-w-full whitespace-normal"
+          :disabled="busy || !profiles.length"
+          @click="openEditor()"
+        >
           <Plus />添加设备到 {{ target.name }}
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="soft"
+          class="max-w-full whitespace-normal"
           v-for="d in list"
           :key="d.id"
           :disabled="busy"
           @click="openEditor(d)"
         >
           <Pencil />{{ d.name }}
-        </button>
+        </Button>
       </div>
-      <div v-if="!target" class="row options-title">
+      <div v-if="!target" class="row options-title min-h-10">
         <h1>选项</h1>
-        <button
+        <Button
           v-if="tab === 0"
           class="primary push add"
+          aria-haspopup="dialog"
+          size="lg"
           aria-label="添加设备"
           :disabled="busy || !profiles.length"
           @click="openEditor()"
@@ -512,46 +533,35 @@ onUnmounted(() => clearInterval(timer));
           <Plus />添加设备
           <span
             v-if="found"
-            class="new-count"
+            class="new-count inline-block rounded-full text-2xs px-1.5 py-0"
             :title="'局域网发现 ' + found + ' 台新设备'"
             >{{ found }}</span
           >
-        </button>
+        </Button>
       </div>
-      <div
+      <TabsList
         v-if="!target"
-        class="tabs"
-        role="tablist"
+        variant="line"
         aria-label="选项分类"
-        :style="{ '--active': tab }"
-        @keydown.right.prevent="changeTab((tab + 1) % tabs.length)"
-        @keydown.left.prevent="changeTab((tab + tabs.length - 1) % tabs.length)"
-        @keydown.home.prevent="changeTab(0)"
-        @keydown.end.prevent="changeTab(tabs.length - 1)"
+        class="mt-3"
       >
-        <button
-          v-for="(title, index) in tabs"
-          :key="title"
-          role="tab"
-          :id="'tab-' + index"
-          :aria-selected="tab === index"
-          :aria-controls="'panel-' + index"
-          :tabindex="tab === index ? 0 : -1"
-          @click="tab = index"
+        <TabsTrigger
+          v-for="(item, index) in tabs"
+          :key="item.title"
+          :value="index"
+          class="nav-tab"
         >
-          <component :is="[Network, Palette, Bot][index]" />{{ title }}
-        </button>
-      </div>
-      <div
-        v-show="tab === 0"
-        role="tabpanel"
-        id="panel-0"
-        aria-labelledby="tab-0"
-      >
+          <component :is="item.icon" aria-hidden="true" />{{ item.title }}
+        </TabsTrigger>
+      </TabsList>
+      <TabsContent :value="0" :id="target ? undefined : 'panel-0'">
         <NodePanel
           v-if="!target"
           ref="network"
-          :active="tab === 0"
+          :active="
+            tab === 0 ||
+            (tab === 3 && (!network?.localHost || network.usingSnapshot))
+          "
           manage
           :devices="mapped"
           :readings="live"
@@ -568,15 +578,20 @@ onUnmounted(() => clearInterval(timer));
             !live?.some((d) => d.meshNode) &&
             !network?.hasSharedDevices
           "
-          class="empty-hint"
+          class="empty-hint px-0.5 py-4.5 text-muted-foreground text-xs"
         >
           <h3>{{ windows ? "连接你的设备" : "还没有添加设备" }}</h3>
           <p>
             通过「添加设备」选择局域网内的设备或手动配置。也可以点开本机，创建或加入工作室。
           </p>
-          <button :disabled="!network?.localName" @click="network?.openLocal()">
+          <Button
+            variant="link"
+            size="inline"
+            :disabled="!network?.localName"
+            @click="network?.openLocal()"
+          >
             连接实验室<ChevronRight />
-          </button>
+          </Button>
         </div>
         <p v-if="error && !editing" role="alert" class="error">{{ error }}</p>
         <p v-if="message && !editing" role="status" class="feedback">
@@ -592,20 +607,25 @@ onUnmounted(() => clearInterval(timer));
           @close="closeEditor"
         >
           <template #actions>
-            <button
+            <Button
+              variant="link"
+              size="inline"
               v-if="!catalogOpen && viewable && form.id"
               class="view"
               @click="emit('inspect', form.id)"
             >
               <ExternalLink />查看设备
-            </button>
+            </Button>
           </template>
           <div v-show="!catalogOpen" role="region" aria-label="设备配置">
             <div
               class="configuration"
               :class="{ split: !target && !form.id && !demo }"
             >
-              <div v-show="!target && !form.id && !demo" class="nearby">
+              <div
+                v-show="!target && !form.id && !demo"
+                class="nearby min-w-0 bg-muted border-r border-r-border"
+              >
                 <DeviceDiscovery
                   v-if="!target && tab === 0 && profiles.length && !demo"
                   :key="discoveryVersion"
@@ -617,13 +637,13 @@ onUnmounted(() => clearInterval(timer));
                   @count="found = $event"
                 />
               </div>
-              <div class="editor">
+              <div class="editor min-w-0 @container">
                 <form :key="form.id || 'new'" @submit.prevent="action('save')">
-                  <div class="row heading">
+                  <div class="row heading min-h-8.5 flex-wrap">
                     <h2>{{ form.id ? "编辑设备" : "设备信息" }}</h2>
                     <span
                       v-if="!form.id"
-                      class="owner push"
+                      class="owner push text-2xs text-muted-foreground flex items-center min-w-0 gap-1 whitespace-nowrap"
                       :title="network?.localName"
                       ><Server />{{
                         target ? "添加到 " + target.name : "添加到本机"
@@ -633,7 +653,7 @@ onUnmounted(() => clearInterval(timer));
                     >
                     <span
                       v-if="hasInput('code') && activeDevice?.enabled"
-                      class="push camera-label"
+                      class="push camera-label text-muted-foreground font-normal"
                       ><Camera />摄像头{{
                         activeDevice.camera == null
                           ? "未测试"
@@ -644,17 +664,17 @@ onUnmounted(() => clearInterval(timer));
                     >
                   </div>
                   <fieldset :disabled="busy">
-                    <div class="fields">
+                    <div class="fields grid grid-cols-2">
                       <label
-                        >设备名称<input
+                        >设备名称<Input
                           ref="firstField"
                           v-model.trim="form.name"
                           maxlength="64"
                           required
                       /></label>
                       <label
-                        >设备模板<select
-                          :value="form.templateId"
+                        >设备模板<NativeSelect
+                          :model-value="form.templateId"
                           :disabled="!!form.id && availableTemplates.length < 2"
                           @change="
                             chooseTemplate(
@@ -673,7 +693,7 @@ onUnmounted(() => clearInterval(timer));
                           >
                             {{ templateLabel(item) }}
                           </option>
-                        </select></label
+                        </NativeSelect></label
                       >
                       <div
                         v-if="
@@ -681,27 +701,31 @@ onUnmounted(() => clearInterval(timer));
                           (form.templateId === pinned.id ||
                             form.templateId === replacement?.id)
                         "
-                        class="wide profile-hint locked"
+                        class="wide profile-hint locked bg-muted rounded-lg grid items-center gap-x-3 gap-y-1 text-muted-foreground text-xs"
                       >
                         <span>{{
                           form.templateId === pinned.id
                             ? "已锁定原模板"
                             : "已选新版，待保存"
                         }}</span>
-                        <button
+                        <Button
+                          variant="link"
+                          size="inline"
                           v-if="replacement && form.templateId === pinned.id"
                           type="button"
                           @click="chooseTemplate(replacement.id)"
                         >
                           选用新版<ChevronRight />
-                        </button>
-                        <button
+                        </Button>
+                        <Button
+                          variant="link"
+                          size="inline"
                           v-else-if="replacement"
                           type="button"
                           @click="chooseTemplate(pinned.id)"
                         >
                           保留原版
-                        </button>
+                        </Button>
                         <p v-if="!replacement">
                           模板来源已移除，仍可使用当前配置。
                         </p>
@@ -718,31 +742,40 @@ onUnmounted(() => clearInterval(timer));
                           </details>
                         </template>
                       </div>
-                      <div v-if="selectedProfile" class="wide profile-hint">
+                      <div
+                        v-if="selectedProfile"
+                        class="wide profile-hint bg-muted rounded-lg grid items-center gap-x-3 gap-y-1 text-muted-foreground text-xs"
+                      >
                         <span>{{ selectedProfile.protocol }}</span>
-                        <button
+                        <Button
+                          variant="link"
+                          size="inline"
                           type="button"
                           v-if="!target"
                           @click="manageTemplates"
                         >
                           管理模板<ChevronRight />
-                        </button>
+                        </Button>
                         <p>{{ selectedProfile.help }}</p>
                       </div>
                       <div
                         v-else-if="profiles.length"
-                        class="wide profile-hint"
+                        class="wide profile-hint bg-muted rounded-lg grid items-center gap-x-3 gap-y-1 text-muted-foreground text-xs"
                       >
                         <span>请选择设备模板</span
-                        ><button
+                        ><Button
+                          variant="link"
+                          size="inline"
                           type="button"
                           v-if="!target"
                           @click="manageTemplates"
                         >
                           管理模板<ChevronRight />
-                        </button>
+                        </Button>
                       </div>
-                      <div class="wide connection-heading">
+                      <div
+                        class="wide connection-heading flex items-center justify-between flex-wrap gap-x-3 gap-y-2"
+                      >
                         <h3>连接信息</h3>
                         <span v-if="address" class="address-mode">
                           <component :is="addressModes[address.mode].icon" />
@@ -753,14 +786,14 @@ onUnmounted(() => clearInterval(timer));
                         v-if="
                           address?.suggested && form.host === activeDevice?.host
                         "
-                        class="wide address-offer"
+                        class="wide address-offer flex items-center justify-between flex-wrap gap-x-3 gap-y-2 p-3.5 rounded-lg bg-accent"
                         role="status"
                       >
                         <div>
                           <b>发现同名设备 · {{ address.suggested }}</b>
                           <p>请核对设备上的 IP，确认后仅更新地址。</p>
                         </div>
-                        <button
+                        <Button
                           type="button"
                           class="primary"
                           @click="action('confirm-address')"
@@ -774,7 +807,7 @@ onUnmounted(() => clearInterval(timer));
                               ? "正在验证"
                               : "确认切换"
                           }}
-                        </button>
+                        </Button>
                       </div>
                       <p
                         v-else-if="address?.status"
@@ -788,7 +821,7 @@ onUnmounted(() => clearInterval(timer));
                         :class="{
                           wide: !hasInput('serial') && !hasInput('port'),
                         }"
-                        >IP 地址<input
+                        >IP 地址<Input
                           v-model.trim="form.host"
                           required
                           placeholder="192.168.1.100"
@@ -805,13 +838,13 @@ onUnmounted(() => clearInterval(timer));
                       >
                       <template v-if="hasInput('serial')"
                         ><label
-                          >序列号<input
+                          >序列号<Input
                             v-model.trim="form.serial"
                             required
                             :disabled="!!form.id"
                         /></label>
                         <label class="wide"
-                          >访问码<input
+                          >访问码<Input
                             type="password"
                             autocomplete="new-password"
                             v-model="form.code"
@@ -832,14 +865,14 @@ onUnmounted(() => clearInterval(timer));
                             }}
                           </summary>
                           <label
-                            >已独立验证的 SHA-256<input
+                            >已独立验证的 SHA-256<Input
                               v-model.trim="form.certificate_sha256"
                               placeholder="可选，留空保留原设置"
                           /></label></details
                       ></template>
                       <template v-else-if="hasInput('path')">
                         <label
-                          >端口<input
+                          >端口<Input
                             type="number"
                             v-model.number="form.port"
                             required
@@ -847,7 +880,7 @@ onUnmounted(() => clearInterval(timer));
                             max="65535"
                         /></label>
                         <label class="wide"
-                          >只读路径<input
+                          >只读路径<Input
                             v-model.trim="form.path"
                             required
                             maxlength="160"
@@ -858,26 +891,29 @@ onUnmounted(() => clearInterval(timer));
                         </p>
                       </template>
                     </div>
-                    <div class="bed-setting" v-if="hasInput('serial') && !demo">
+                    <div
+                      class="bed-setting border-t border-t-border mb-4.5 pt-3"
+                      v-if="hasInput('serial') && !demo"
+                    >
                       <div class="bed-row">
-                        <button
-                          type="button"
-                          role="switch"
-                          :aria-checked="!!form.saveBedPhotos"
-                          aria-label="保存清床照片"
-                          @click="form.saveBedPhotos = !form.saveBedPhotos"
-                        >
-                          <span class="toggle" aria-hidden="true"></span>
+                        <label class="flex items-center gap-2 font-semibold">
+                          <Switch
+                            :model-value="!!form.saveBedPhotos"
+                            aria-label="保存清床照片"
+                            @update:model-value="form.saveBedPhotos = $event"
+                          />
                           保存清床照片
-                        </button>
-                        <button
+                        </label>
+                        <Button
+                          variant="link"
+                          size="inline"
                           type="button"
                           v-if="form.id && !target"
                           class="inspect"
                           @click="viewingSamples = true"
                         >
                           查看标注<ChevronRight />
-                        </button>
+                        </Button>
                       </div>
                       <p>
                         开启后，核对打印板和手动拍照可留存照片。打印到第 3
@@ -911,7 +947,7 @@ onUnmounted(() => clearInterval(timer));
                     <div
                       v-if="candidatePin"
                       ref="certificateReview"
-                      class="cert-review"
+                      class="cert-review grid gap-2 p-4 rounded-lg bg-accent wrap-anywhere"
                       role="status"
                     >
                       <strong>请核对打印机序列号</strong>
@@ -923,19 +959,20 @@ onUnmounted(() => clearInterval(timer));
                         与下方完全一致。
                       </p>
                       <code>{{ form.serial }}</code>
-                      <button
+                      <Button
                         type="button"
                         class="primary"
                         @click="confirmCertificate"
                       >
                         序列号一致，测试连接
-                      </button>
+                      </Button>
                       <small
                         >核对后将使用此证书测试连接。点击「保存配置」后才会记住指纹。</small
                       >
                     </div>
-                    <div v-else class="row actions">
-                      <button
+                    <div v-else class="row actions justify-end">
+                      <Button
+                        variant="soft"
                         type="button"
                         :disabled="!selectedProfile"
                         class="test"
@@ -945,28 +982,35 @@ onUnmounted(() => clearInterval(timer));
                           class="spin"
                           v-if="pending === 'test'"
                         />测试连接
-                      </button>
-                      <button class="primary" :disabled="!selectedProfile">
+                      </Button>
+                      <Button
+                        type="submit"
+                        class="primary"
+                        :disabled="!selectedProfile"
+                      >
                         <LoaderCircle
                           class="spin"
                           v-if="pending === 'save'"
                         />保存配置
-                      </button>
+                      </Button>
                     </div>
                     <div v-if="form.id" class="row bottom">
-                      <button
+                      <Button
+                        variant="link"
+                        size="inline"
                         type="button"
                         @click="action(form.enabled ? 'disable' : 'enable')"
                       >
                         <Power />{{ form.enabled ? "停用" : "启用" }}
-                      </button>
-                      <button
+                      </Button>
+                      <Button
+                        variant="destructive"
                         type="button"
                         class="remove push"
                         @click="action('remove')"
                       >
                         <Trash2 />移除设备
-                      </button>
+                      </Button>
                     </div>
                   </fieldset>
                 </form>
@@ -1014,53 +1058,26 @@ onUnmounted(() => clearInterval(timer));
             />
           </div>
         </OptionSheet>
-      </div>
-      <div
-        v-if="!target"
-        v-show="tab === 1"
-        role="tabpanel"
-        id="panel-1"
-        aria-labelledby="tab-1"
-      >
+      </TabsContent>
+      <TabsContent v-if="!target" :value="1" id="panel-1">
         <ThemePicker />
         <BrandEditor :embedded="embedded" @name="updateName" />
-      </div>
-      <div
-        v-if="!target"
-        v-show="tab === 2"
-        role="tabpanel"
-        id="panel-2"
-        aria-labelledby="tab-2"
-      >
+      </TabsContent>
+      <TabsContent v-if="!target" :value="2" id="panel-2">
         <AgentSetup v-if="tab === 2" :embedded="embedded" :demo="demo" />
-      </div>
-    </div>
+      </TabsContent>
+      <TabsContent v-if="!target" :value="3" id="panel-3">
+        <AboutPanel
+          v-if="tab === 3"
+          :host="network?.localHost"
+          :cached="network?.usingSnapshot"
+          :demo="demo"
+        />
+      </TabsContent>
+    </Tabs>
   </div>
 </template>
 <style scoped>
-.remote-devices {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.remote-devices button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--accent);
-  background: var(--accent-soft);
-  min-height: 36px;
-  font-weight: 600;
-  padding: 7px 12px;
-  border-radius: 9px;
-  font-size: 13px;
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-.remote-devices svg {
-  width: 16px;
-}
-
 .management {
   display: block;
 }
@@ -1071,51 +1088,11 @@ onUnmounted(() => clearInterval(timer));
 .content {
   max-width: 1240px;
 }
-button,
 .camera-label,
 .management header span {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-button {
-  color: var(--accent);
-  font-weight: 550;
-  min-height: 36px;
-}
-.tabs {
-  --tab-width: min(112px, calc((100% - 2 * var(--tab-gap)) / 3));
-  --tab-gap: 0px;
-  display: flex;
-  gap: var(--tab-gap);
-  border-bottom: 1px solid var(--line);
-  margin: 12px 0 22px;
-  position: relative;
-}
-.tabs button {
-  width: var(--tab-width);
-  justify-content: center;
-  height: 46px;
-  border-radius: 10px 10px 0 0;
-  color: var(--sub);
-}
-.tabs [aria-selected="true"] {
-  color: var(--accent);
-  font-weight: 620;
-}
-.tabs::after {
-  position: absolute;
-  content: "";
-  bottom: -1px;
-  left: 0;
-  width: var(--tab-width);
-  height: 3px;
-  background: var(--accent);
-  border-radius: 4px;
-  transform: translateX(calc(var(--active) * (100% + var(--tab-gap))));
-}
-.options-title {
-  min-height: 40px;
 }
 .add svg,
 .view svg {
@@ -1123,19 +1100,10 @@ button {
   width: 16px;
 }
 .new-count {
-  display: inline-block;
-  border-radius: 999px;
   background: #fff3;
-  font-size: 12px;
-  padding: 0 6px;
-}
-.empty-hint {
-  padding: 18px 2px;
-  color: var(--sub);
-  font-size: 13px;
 }
 .empty-hint h3 {
-  color: var(--ink);
+  color: var(--foreground);
 }
 .empty-hint p {
   display: inline;
@@ -1146,14 +1114,7 @@ button {
   grid-template-columns: minmax(278px, 32%) minmax(0, 1fr);
 }
 .nearby {
-  min-width: 0;
-  background: var(--panel);
   padding: 9px;
-  border-right: 1px solid var(--line);
-}
-.heading {
-  min-height: 34px;
-  flex-wrap: wrap;
 }
 h2 {
   font-size: 17px;
@@ -1164,14 +1125,7 @@ h2 {
   font-size: 13px;
 }
 .owner {
-  font-size: 12px;
-  color: var(--sub);
-  display: flex;
-  align-items: center;
-  min-width: 0;
   max-width: 69%;
-  gap: 4px;
-  white-space: nowrap;
 }
 .owner svg {
   width: 14px;
@@ -1182,10 +1136,6 @@ h2 {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.camera-label {
-  color: var(--sub);
-  font-weight: 400;
-}
 .template-page {
   padding: 18px;
 }
@@ -1195,8 +1145,6 @@ h2 {
 }
 .editor {
   padding: 18px clamp(18px, 2.3vw, 38px) 12px;
-  min-width: 0;
-  container-type: inline-size;
 }
 fieldset {
   border: 0;
@@ -1205,8 +1153,6 @@ fieldset {
   min-width: 0;
 }
 .fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 17px 18px;
   margin: 18px 0 22px;
 }
@@ -1216,16 +1162,8 @@ details {
   font-size: 13px;
   font-weight: 500;
 }
-.connection-heading,
-.address-offer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
 .connection-heading {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 18px;
 }
 .connection-heading h3 {
@@ -1238,7 +1176,7 @@ details {
   display: flex;
   align-items: center;
   gap: 5px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 450;
 }
@@ -1249,11 +1187,6 @@ details {
 .last-address {
   margin-top: 6px;
 }
-.address-offer {
-  padding: 14px;
-  border-radius: 12px;
-  background: var(--accent-soft);
-}
 .address-offer b {
   font-size: 14px;
   font-weight: 600;
@@ -1261,7 +1194,7 @@ details {
 .address-offer p,
 .address-note {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .address-offer button {
   margin-inline-start: auto;
@@ -1271,15 +1204,8 @@ details {
   grid-column: 1/-1;
 }
 .profile-hint {
-  background: var(--panel);
-  border-radius: 12px;
   padding: 10px 14px 13px;
-  display: grid;
   grid-template-columns: 1fr auto;
-  align-items: center;
-  gap: 4px 12px;
-  color: var(--sub);
-  font-size: 13px;
 }
 .locked details {
   grid-column: 1 / -1;
@@ -1288,15 +1214,15 @@ details {
 }
 .locked details div {
   padding: 6px 0;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 .locked details b {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
   margin-right: 5px;
 }
 .profile-hint span {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
 }
 .profile-hint button {
@@ -1314,7 +1240,7 @@ details {
 }
 summary {
   cursor: pointer;
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 4px 0;
 }
 details label {
@@ -1330,45 +1256,12 @@ select {
   height: 42px;
   font-size: 14px;
 }
-.bed-setting {
-  border-top: 1px solid var(--line);
-  margin-bottom: 18px;
-  padding-top: 12px;
-}
 .bed-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
   flex-wrap: wrap;
-}
-.bed-row [role="switch"] {
-  color: var(--ink);
-  font-weight: 600;
-  gap: 9px;
-}
-.toggle {
-  display: flex;
-  align-items: center;
-  width: 36px;
-  height: 22px;
-  padding: 3px;
-  border-radius: 20px;
-  background: var(--sub);
-}
-.toggle::after {
-  content: "";
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--card);
-}
-[aria-checked="true"] .toggle {
-  background: var(--button);
-}
-[aria-checked="true"] .toggle::after {
-  transform: translateX(14px);
-  background: var(--button-ink);
 }
 .bed-row .inspect {
   gap: 2px;
@@ -1378,27 +1271,17 @@ select {
   width: 15px;
 }
 .bed-setting p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   line-height: 1.6;
   margin: 4px 0 0;
 }
 .bed-setting .pending {
-  color: var(--accent);
-}
-.actions {
-  justify-content: flex-end;
-}
-.test,
-.primary {
-  border-radius: var(--control-radius);
-  padding: 9px 15px;
-  border: 1px solid var(--field-line);
-  justify-content: center;
+  color: var(--accent-foreground);
 }
 .bottom {
   margin-top: 24px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 10px;
   font-size: 13px;
 }
@@ -1407,20 +1290,14 @@ select {
   width: 15px;
 }
 .remove {
-  color: var(--danger);
+  color: var(--destructive);
 }
 .error {
-  color: var(--alert);
+  color: var(--warning);
 }
 .cert-review {
-  display: grid;
-  gap: 8px;
-  padding: 16px;
-  border-radius: 12px;
-  background: var(--accent-soft);
   font-size: 14px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
 }
 .cert-review p {
   margin: 0;
@@ -1438,12 +1315,12 @@ select {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 16px;
-  background: var(--positive-soft);
+  background: var(--success-soft);
   padding: 12px;
   border-radius: 8px;
   margin-bottom: 16px;
   font-size: 13px;
-  color: var(--positive);
+  color: var(--success);
 }
 
 @container (max-width:390px) {
@@ -1456,37 +1333,13 @@ select {
     font-size: 16px;
   }
 }
-@media (min-width: 560px) {
-  .tabs {
-    --tab-gap: 6px;
-  }
-}
-@media (min-width: 700px) and (max-width: 740px), (min-width: 960px) {
-  .tabs {
-    --tab-gap: 24px;
-  }
-}
-@media (max-width: 559px) {
-  .tabs button {
-    font-size: 13px;
-    gap: 3px;
-  }
-  .tabs svg {
-    display: none;
-  }
-}
-@media (max-width: 359px) {
-  .tabs button {
-    font-size: 12px;
-  }
-}
 @media (max-width: 740px) {
   .configuration.split {
     display: block;
   }
   .nearby {
     border-right: 0;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--border);
     padding: 0 4px;
   }
   .editor {
@@ -1495,27 +1348,12 @@ select {
   .template-page {
     padding: 10px;
   }
-  .tabs {
-    margin: 6px 0 14px;
-  }
   .test,
   .primary {
     padding: 10px;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .tabs::after {
-    transition: transform 0.24s cubic-bezier(0.2, 0.75, 0.2, 1);
-  }
-  .tabs button:hover {
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
-
-  .test:hover,
-  .bottom button:hover {
-    background: var(--bg);
-  }
   [role="tabpanel"],
   .editor form {
     animation: reveal-panel 0.23s ease-out;

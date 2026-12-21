@@ -1,4 +1,4 @@
-import { Box, Factory, Images, Activity } from "lucide-vue-next";
+import { Box, Factory, Images, Activity } from "@lucide/vue";
 
 export type OptionValue = string | number | boolean;
 export type OptionField = {

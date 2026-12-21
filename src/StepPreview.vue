@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import script from "occt-import-js/dist/occt-import-js.js?url";
 import wasm from "occt-import-js/dist/occt-import-js.wasm?url";
@@ -67,25 +68,25 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="step">
+  <div class="step relative mt-3 overflow-hidden text-xs">
     <canvas ref="canvas" aria-label="STEP 三维预览" />
     <div v-if="status" role="status">{{ status }}</div>
     <footer v-else>
-      <span>{{ dimensions }}</span
-      ><button @click="viewer?.reset()">复位</button>
+      <span>{{ dimensions }}</span><Button
+        variant="link"
+        size="inline"
+        @click="viewer?.reset()"
+        >复位</Button
+      >
     </footer>
   </div>
   <p v-if="dimensions">拖动旋转 · 滚轮或双指缩放 · 尺寸为模型包围盒估算</p>
 </template>
 <style scoped>
 .step {
-  position: relative;
-  margin-top: 12px;
   border-radius: 16px;
-  overflow: hidden;
   background: radial-gradient(ellipse at center, #314864, #121c30);
   color: white;
-  font-size: 13px;
 }
 canvas {
   display: block;
@@ -121,7 +122,7 @@ button {
   color: white;
 }
 p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 </style>

@@ -1,3 +1,3 @@
-import { createApp } from "vue";
+import { mountDashboard } from "@/lib/dashboard";
 import App from "./App.vue";
-createApp(App).mount("#app");
+mountDashboard(App);

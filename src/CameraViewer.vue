@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { onBeforeUnmount, ref } from "vue";
-import { X, ZoomIn, ZoomOut } from "lucide-vue-next";
+import { X, ZoomIn, ZoomOut } from "@lucide/vue";
 import { Spring, useMotionFrame, reducedMotion } from "./spring";
 
 defineProps<{ message: string }>();
@@ -214,7 +215,7 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
     @keydown="keyZoom"
   >
     <div
-      class="viewport"
+      class="viewport w-full h-full overflow-hidden"
       :class="{ zoomed: zoom > 1 }"
       @wheel.prevent="wheel"
       @pointerdown="grab"
@@ -223,37 +224,55 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
       @pointercancel="release"
       @lostpointercapture="release"
     >
-      <div ref="media" class="picture"><slot /></div>
+      <div
+        ref="media"
+        class="picture w-full h-full overflow-hidden pointer-events-none"
+      >
+        <slot />
+      </div>
     </div>
     <span class="viewer-status" v-if="message">{{ message }}</span>
-    <button autofocus class="icon close glass" aria-label="关闭" @click="close">
+    <Button
+      variant="ghost"
+      size="icon"
+      autofocus
+      class="icon close glass"
+      aria-label="关闭"
+      @click="close"
+    >
       <X />
-    </button>
+    </Button>
     <div class="controls glass">
-      <button
+      <Button
+        variant="ghost"
+        size="icon"
         class="icon"
         aria-label="缩小"
         :disabled="zoom <= 1"
         @click="magnify(target.scale - 0.5)"
       >
         <ZoomOut />
-      </button>
-      <button
+      </Button>
+      <Button
+        variant="ghost"
+        size="inline"
         class="reset"
         aria-label="还原画面"
         title="还原画面"
         @click="magnify(1)"
       >
         {{ Math.round(zoom * 100) }}%
-      </button>
-      <button
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
         class="icon"
         aria-label="放大"
         :disabled="zoom >= 5"
         @click="magnify(target.scale + 0.5)"
       >
         <ZoomIn />
-      </button>
+      </Button>
     </div>
   </dialog>
 </template>
@@ -273,12 +292,6 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
 .viewer::backdrop {
   background: #0006;
 }
-.viewport,
-.picture {
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-}
 .viewport {
   touch-action: none;
   user-select: none;
@@ -289,9 +302,6 @@ defineExpose({ show, isOpen: () => dialog.value?.open });
 }
 .zoomed:active {
   cursor: grabbing;
-}
-.picture {
-  pointer-events: none;
 }
 .picture :deep(:is(canvas, svg, img)) {
   display: block;

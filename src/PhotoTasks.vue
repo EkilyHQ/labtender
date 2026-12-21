@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { FileImage } from "lucide-vue-next";
+import { Badge } from "@/components/ui/badge";
+import { FileImage } from "@lucide/vue";
 import PrintHistory from "./PrintHistory.vue";
 defineProps<{
   device: string;
@@ -29,10 +30,11 @@ const labels: Record<string, string> = {
           <b>{{ job.task || "未命名任务" }}</b>
           <div class="muted">{{ job.format || "格式未上报" }}</div>
         </div>
-        <span
+        <Badge
+          variant="status"
           :data-tone="job.state === 'RUNNING' ? 'printing' : 'neutral'"
           class="badge push"
-          ><i />{{ labels[job.state] }}</span
+          ><i />{{ labels[job.state] }}</Badge
         >
       </li>
       <PrintHistory
@@ -49,11 +51,11 @@ const labels: Record<string, string> = {
 <style scoped>
 p {
   margin: 0 0 0.75rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 footer {
   margin: 0.8rem 0.35rem 0;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -68,7 +70,7 @@ footer {
   min-width: 0;
 }
 .now svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .now span {
   flex: none;

@@ -417,7 +417,7 @@ class BackupCounts(unittest.TestCase):
         lib = object.__new__(Library)
         lib.room = SimpleNamespace(links=links,identity=dict(locationName="上海"),
             details={i:dict(locationName="上海" if i==1 else "南宁") for i in links},
-            connected=lambda i:i!=3,replication=SimpleNamespace(store=store))
+            connected=lambda i:i!=3,can_snapshot=lambda i:True,replication=SimpleNamespace(store=store))
         for i in range(2):
             key=identity(links[i])
             store.copies[key]=dict(recoverable=True,damaged=bool(i))

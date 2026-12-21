@@ -3,9 +3,9 @@ dialog {
   padding: 0;
   max-width: none;
   max-height: none;
-  color: var(--ink);
+  color: var(--foreground);
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: var(--panel-radius);
   box-shadow: 0 16px 60px #081b4233;
   overflow: hidden;
@@ -36,7 +36,7 @@ header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
   padding: 12px var(--pad);
 }
 h2 {
@@ -45,7 +45,7 @@ h2 {
 }
 p {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 10px 0;
 }
 .body > p:first-child {
@@ -59,8 +59,8 @@ input:not([type="file"]) {
   padding: 9px;
   border-radius: 9px;
   background: var(--card);
-  color: var(--ink);
-  border: 1px solid var(--field-line);
+  color: var(--foreground);
+  border: 1px solid var(--input);
 }
 label {
   display: block;
@@ -75,18 +75,11 @@ label input {
 .body > label {
   margin-top: 12px;
 }
-.primary {
-  padding: 9px 14px;
-  border-radius: 10px;
-  background: var(--button);
-  color: var(--button-ink);
-  font-weight: 600;
-}
 .success {
-  color: var(--positive);
+  color: var(--success);
 }
 [role="alert"] {
-  color: var(--alert);
+  color: var(--warning);
 }
 @media (max-width: 640px) {
   select,

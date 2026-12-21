@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Card } from "@/components/ui/card";
 import { lastSnapshot, time } from "./devices";
 import DeviceConnections from "./DeviceConnections.vue";
 import { computed } from "vue";
@@ -9,10 +13,10 @@ import {
   Heater,
   Thermometer,
   Spool,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import NewJobButton from "./NewJobButton.vue";
-import { BellRing } from "lucide-vue-next";
+import { BellRing } from "@lucide/vue";
 import { enabled, blocked, toggle } from "./browserAlerts";
 import PrinterSwitch from "./PrinterSwitch.vue";
 import PrinterSpeed from "./PrinterSpeed.vue";
@@ -78,26 +82,44 @@ const temperatureRows = computed(() => {
 });
 </script>
 <template>
-  <main class="printer-page">
+  <main class="printer-page min-w-0">
     <header class="printer-head">
-      <div class="head-inner">
-        <button
+      <div class="head-inner flex items-center min-h-21">
+        <Button
+          variant="ghost"
+          size="icon"
           class="icon menu"
           aria-label="设备导航"
           popovertarget="navigation"
         >
           <Menu />
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
           class="icon back"
           :aria-label="backLabel"
           @click="$emit('back')"
         >
           <ChevronLeft />
-        </button>
-        <div class="identity">
+        </Button>
+        <div
+          class="identity flex items-center flex-1 min-w-0 flex-wrap gap-y-1"
+        >
           <h1>{{ device.name }}</h1>
-          <DeviceBadge :device="device" />
+          <button v-if="deviceMessages(device).length" type="button"
+            class="status-trigger" popovertarget="printer-alerts"
+            :aria-label="status(device) + '，查看设备提醒'">
+            <DeviceBadge :device="device" />
+          </button>
+          <DeviceBadge v-else :device="device" />
+          <SyncBadge v-if="device.meshNode || device.meshQuality" :key="device.id" scope="设备"
+            :label="device.meshOnline === false ? '已断开' : device.meshQuality?.slow ? '较慢' : device.meshQuality ? '同步正常' : '待更新'"
+            :warning="device.meshOnline === false || device.meshQuality?.slow"
+            :note="device.meshOnline === false ? '远程主机已断开' : device.meshQuality
+              ? [(device.meshQuality.slow ? '网络较慢' : '远程同步'), device.meshQuality.age + ' 秒前更新', '最近传输约 ' + device.meshQuality.delay + ' 秒', '同步间隔超过 12 秒 ' + device.meshQuality.gaps + ' 次'].join(' · ')
+              : '等待远程主机上报'" />
+          <span id="history-status" class="contents" />
           <small v-if="demo">模拟数据</small>
         </div>
         <NewJobButton
@@ -109,14 +131,14 @@ const temperatureRows = computed(() => {
       </div>
     </header>
     <div class="content" :key="device.id">
-      <p v-if="device.meshQuality && device.meshOnline" class="mesh-health">
-        {{ device.meshQuality.slow ? "网络较慢" : "远程同步" }} ·
-        {{ device.meshQuality.age }} 秒前更新 · 最近传输约
-        {{ device.meshQuality.delay }} 秒 · 同步间隔超过 12 秒
-        {{ device.meshQuality.gaps }} 次
-      </p>
       <DeviceConnections :device="device" @connect="$emit('connect', $event)" />
-      <p
+      <div id="printer-alerts" popover="auto" role="dialog" aria-label="设备提醒">
+        <div class="flex items-center justify-between mb-3">
+          <strong>设备提醒</strong>
+          <Button variant="ghost" size="sm" popovertarget="printer-alerts" popovertargetaction="hide">关闭</Button>
+        </div>
+        <p v-if="!deviceMessages(device).length">当前没有设备提醒</p>
+        <p
         v-for="err in deviceMessages(device)"
         :key="err"
         class="error device-alert"
@@ -124,7 +146,8 @@ const temperatureRows = computed(() => {
         role="alert"
       >
         {{ err }}
-      </p>
+        </p>
+      </div>
       <p v-if="disconnected" class="error device-alert" role="alert">
         看板正在重连 · 上次同步 {{ time(now)
         }}<template
@@ -168,7 +191,10 @@ const temperatureRows = computed(() => {
             :demo="demo"
             :resolution="device.readings?.resolution"
           />
-          <div v-if="device.kind === '3d'" class="printer-controls">
+          <div
+            v-if="device.kind === '3d'"
+            class="printer-controls @container grid grid-cols-2 gap-3"
+          >
             <PrinterSwitch
               v-if="manage && light"
               control="light"
@@ -195,12 +221,8 @@ const temperatureRows = computed(() => {
               :mode="speedMode"
               :demo="demo"
             />
-            <button
-              class="browser-alert"
-              role="switch"
-              aria-label="浏览器提醒"
-              :aria-checked="enabled.has(device.id)"
-              @click="toggle(device.id)"
+            <label
+              class="browser-alert col-span-full flex cursor-pointer items-center gap-3 rounded-xl border bg-card px-4 py-2.5 text-sm font-semibold"
             >
               <BellRing :size="18" />
               <span
@@ -210,10 +232,17 @@ const temperatureRows = computed(() => {
                     : "暂停或打印完成时响铃"
                 }}</small></span
               >
-              <i aria-hidden="true"></i>
-            </button>
+              <Switch
+                aria-label="浏览器提醒"
+                class="ms-auto"
+                :model-value="enabled.has(device.id)"
+                @update:model-value="toggle(device.id)"
+              />
+            </label>
           </div>
-          <section
+          <Card
+            as="section"
+            size="panel"
             v-if="device.panels.includes('temperature')"
             class="temperature-card"
             aria-label="当前 / 目标温度"
@@ -249,8 +278,13 @@ const temperatureRows = computed(() => {
               :camera="device.camera"
               :status="status(device)"
             />
-          </section>
-          <section v-if="device.panels.includes('materials')" class="filament">
+          </Card>
+          <Card
+            as="section"
+            size="panel"
+            v-if="device.panels.includes('materials')"
+            class="filament"
+          >
             <h3><Spool />耗材与槽位</h3>
             <p v-if="!device.materials.length" class="muted">暂无槽位信息</p>
             <div class="tray" v-for="t in device.materials" :key="t.label">
@@ -259,7 +293,7 @@ const temperatureRows = computed(() => {
                 :style="{ '--filament': t.color ? '#' + t.color : undefined }"
                 aria-hidden="true"
               />
-              <div class="material">
+              <div class="material min-w-0 wrap-anywhere">
                 <template v-if="t.type && (t.colorName || t.color)">
                   <b>{{ t.colorName || "#" + t.color?.slice(0, 6) }}</b>
                   <span class="kind"> · {{ t.materialName || t.type }}</span>
@@ -291,7 +325,7 @@ const temperatureRows = computed(() => {
                 <template v-else>未知</template>
               </em>
             </div>
-          </section>
+          </Card>
         </div>
         <PrintTask
           :key="device.id"
@@ -307,16 +341,10 @@ const temperatureRows = computed(() => {
   </main>
 </template>
 <style scoped>
-.mesh-health {
-  font-size: 13px;
-  color: #526583;
-  margin: 0 0 12px;
-}
 .printer-page {
-  min-width: 0;
   --gap: clamp(0.875rem, 1.5vw, 1.375rem);
   --inset: clamp(1rem, 1.55vw, 1.5rem);
-  --canvas: var(--bg);
+  --canvas: var(--background);
 }
 .printer-page .content,
 .head-inner {
@@ -343,19 +371,10 @@ const temperatureRows = computed(() => {
 }
 .head-inner,
 .identity {
-  display: flex;
-  align-items: center;
   gap: 0.8rem;
 }
 .head-inner {
-  min-height: 5.25rem;
   padding-block: 1.125rem;
-}
-.identity {
-  flex: 1;
-  min-width: 0;
-  flex-wrap: wrap;
-  row-gap: 0.25rem;
 }
 .printer-page:has(.job.large) .printer-head {
   z-index: 0;
@@ -366,7 +385,7 @@ const temperatureRows = computed(() => {
 .printer-head .icon {
   border-radius: 50%;
   background: var(--card);
-  color: var(--ink);
+  color: var(--foreground);
   width: 2.25rem;
   height: 2.25rem;
   box-shadow:
@@ -377,8 +396,8 @@ const temperatureRows = computed(() => {
   display: none;
 }
 .printer-head .icon:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .printer-head .icon:hover svg {
   transform: none;
@@ -402,63 +421,42 @@ const temperatureRows = computed(() => {
 }
 .identity small {
   padding: 0;
-  color: var(--sub);
+  color: var(--muted-foreground);
   background: none;
   font-weight: 450;
 }
+.status-trigger {
+  display: inline-flex;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 2rem;
+  cursor: pointer;
+}
+.status-trigger .badge::after { content: "⌄"; }
+#printer-alerts {
+  margin: auto;
+  width: min(26rem, 92vw);
+  max-height: 80dvh;
+  padding: 1rem;
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+}
+#printer-alerts::backdrop { background: #10204455; }
+#printer-alerts p:last-child { margin-bottom: 0; }
 .device-alert {
   margin: 0 0 var(--gap);
   overflow-wrap: anywhere;
 }
-.browser-alert {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  grid-column: 1/-1;
-  padding: 10px 15px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  text-align: left;
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 600;
-}
 .browser-alert small {
   display: block;
-  color: var(--sub);
+  color: var(--muted-foreground);
   background: none;
   padding: 0;
   font-size: 12px;
   font-weight: 400;
-}
-.browser-alert i {
-  margin-left: auto;
-  width: 38px;
-  height: 22px;
-  background: #8794ab;
-  border-radius: 12px;
-  padding: 3px;
-}
-.browser-alert i:before {
-  content: "";
-  display: block;
-  width: 16px;
-  height: 16px;
-  background: white;
-  border-radius: 50%;
-}
-.browser-alert[aria-checked="true"] i {
-  background: var(--accent);
-}
-.browser-alert[aria-checked="true"] i:before {
-  transform: translateX(16px);
-}
-.printer-controls {
-  container-type: inline-size;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.75rem;
 }
 .printer-controls > .switch-tile:only-child {
   grid-column: 1 / -1;
@@ -475,7 +473,7 @@ const temperatureRows = computed(() => {
   border-radius: var(--panel-radius);
   box-shadow:
     var(--elevation),
-    0 0 0 1px var(--line);
+    0 0 0 1px var(--border);
 }
 .temperature-card,
 .filament {
@@ -488,18 +486,18 @@ const temperatureRows = computed(() => {
   font-size: 0.815rem;
   font-weight: 550;
   line-height: 1.55;
-  color: var(--ink);
+  color: var(--foreground);
   align-items: center;
   letter-spacing: 0.005em;
 }
 .temp-label svg {
   width: 1rem;
   height: 1rem;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .temp-label span {
   font-size: 0.71rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 450;
 }
 .temps strong {
@@ -527,7 +525,7 @@ const temperatureRows = computed(() => {
   margin-bottom: 0.4rem;
 }
 .filament h3 svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 1.15rem;
   height: 1.15rem;
 }
@@ -578,13 +576,9 @@ const temperatureRows = computed(() => {
   font-size: 0.72rem;
 }
 .tray small.standby {
-  background: var(--bg);
-  color: var(--sub);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-.material {
-  min-width: 0;
-  overflow-wrap: anywhere;
+  background: var(--background);
+  color: var(--muted-foreground);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 .material b {
   font-weight: 600;
@@ -594,7 +588,7 @@ const temperatureRows = computed(() => {
 .material div,
 .tray em {
   font-size: 0.775rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .material div {
   display: flex;
@@ -691,11 +685,11 @@ const temperatureRows = computed(() => {
 }
 @media (prefers-contrast: more) {
   .printer-page {
-    --sub: var(--ink);
-    --hairline: var(--sub);
+    --muted-foreground: var(--foreground);
+    --hairline: var(--muted-foreground);
   }
   .printer-workspace section {
-    outline: 1px solid var(--ink);
+    outline: 1px solid var(--foreground);
   }
 }
 </style>

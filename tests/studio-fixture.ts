@@ -11,6 +11,7 @@ const piDevices = [
   { id: "cnc", name: "一万六与陈三千", kind: "cnc", online: false },
 ];
 type Options = {
+  mesh?: {down:boolean};
   old?: boolean;
   extra?: boolean;
   deep?: boolean;
@@ -196,8 +197,15 @@ export async function studioFixture(page: Page, opt: Options = {}) {
           ...here,
           sharing: {
             ...sharing,
+            edges: opt.mesh ? [{from:pc,to:notebook,transport:"lan",online:true}] : [],
             peers: sharing.peers.map((p) =>
-              p.node === pi ? { ...p, detail: details } : p,
+              p.node === pi ? { ...p, detail: details } : opt.mesh ? {
+                ...p,
+                detail: {...details, nodeId:p.node, name:p.name, hardware:{
+                  model:p.node===notebook?"ThinkPad":"Desktop", os:"Windows", arch:"x64"
+                }},
+                devices:p.node===notebook?[{...remote, duplicate:true, sameAs:{node:pi,id:"a1"}, online:!opt.mesh.down}]:p.devices
+              } : p,
             ),
           },
         },

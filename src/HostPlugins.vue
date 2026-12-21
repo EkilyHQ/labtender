@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import {
   Boxes,
@@ -7,7 +10,7 @@ import {
   BrainCircuit,
   ChartNoAxesCombined,
   ScanEye,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import type { HostPlugin, SharedHost } from "./topology";
 
 const props = defineProps<{
@@ -81,14 +84,18 @@ async function change(id?: string, action?: string) {
 }
 </script>
 <template>
-  <section
-    class="extensions"
+  <Card
+    as="section"
+    size="panel"
+    class="extensions rounded-lg"
     :class="{ remote: !!target }"
     :aria-label="plugins || target ? '主机插件' : '共享能力'"
   >
     <h3 class="row">
       <Boxes />{{ plugins || target ? "主机插件" : "共享能力" }}
-      <button
+      <Button
+        variant="link"
+        size="action"
         v-if="target"
         class="push"
         :disabled="busy"
@@ -96,7 +103,7 @@ async function change(id?: string, action?: string) {
         aria-label="刷新插件列表"
       >
         <RefreshCw />刷新
-      </button>
+      </Button>
     </h3>
     <p v-if="target && !plugins && busy" role="status">正在读取插件…</p>
     <p v-else-if="target && plugins?.length === 0">此主机没有可管理的插件。</p>
@@ -106,19 +113,22 @@ async function change(id?: string, action?: string) {
     <div v-for="c in capabilities" :key="c.id" class="row capability">
       <component :is="icon(c.capability)" />{{ c.name
       }}{{ c.capability === "slice" ? " · 切片" : "" }}
-      <span class="push badge" :data-tone="c.busy ? 'printing' : 'ready'">{{
-        c.busy ? "忙碌" : "可用"
-      }}</span>
+      <Badge
+        variant="status"
+        class="push badge"
+        :data-tone="c.busy ? 'printing' : 'ready'"
+        >{{ c.busy ? "忙碌" : "可用" }}</Badge
+      >
     </div>
     <article v-for="plugin in plugins" :key="plugin.id">
-      <div class="row plug">
+      <div class="row plug flex-wrap gap-2.5">
         <span class="mark"><component :is="icon(plugin.capability)" /></span>
         <div>
           <b
             >{{ plugin.name
             }}{{ plugin.capability === "slice" ? " 切片" : "" }}</b
           >
-          <div class="state">
+          <div class="state text-2xs text-muted-foreground mt-0.5">
             v{{ plugin.version }} ·
             {{
               plugin.error
@@ -139,14 +149,14 @@ async function change(id?: string, action?: string) {
             }}
           </div>
         </div>
-        <button
-          class="push"
-          :class="{ primary: !plugin.enabled }"
+        <Button
+          :variant="plugin.enabled ? 'soft' : 'default'"
+          class="ms-auto text-xs"
           :disabled="busy || plugin.busy || plugin.error"
           @click="change(plugin.id, plugin.enabled ? 'disable' : 'enable')"
         >
           {{ plugin.enabled ? "停用" : plugin.installed ? "启用" : "启用插件" }}
-        </button>
+        </Button>
       </div>
       <p v-if="plugin.capability === 'bed-train'">
         空闲时为工作室训练模型，接收缩小的画面特征和标注。可在数据集页发起训练。
@@ -169,42 +179,46 @@ async function change(id?: string, action?: string) {
         在{{ target?.name || "本机" }}用已安装的 Bambu Studio 处理 3MF 工程和
         STL 模型。配对主机可以提交切片，完成后由你核对结果。
       </p>
-      <div v-if="plugin.installed || plugin.localOnly" class="row actions">
-        <button
+      <div v-if="plugin.installed || plugin.localOnly" class="row actions mt-1">
+        <Button
+          variant="soft"
           v-if="plugin.localOnly"
           :disabled="busy || plugin.busy || plugin.error"
           @click="change(plugin.id, 'disable')"
         >
           {{ target ? "停用该主机分析" : "停用本机分析" }}
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="link"
+          size="action"
           v-else-if="plugin.enabled && plugin.capability === 'slice'"
           :disabled="busy || plugin.busy || plugin.error"
           @click="change(plugin.id, 'refresh')"
         >
           <RefreshCw />重新检测
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="link"
+          size="action"
           v-else-if="!plugin.enabled"
           :disabled="busy || plugin.busy || plugin.error"
           @click="change(plugin.id, 'remove')"
         >
           移除插件配置
-        </button>
+        </Button>
       </div>
     </article>
     <p v-if="issue" role="alert">{{ issue }}</p>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .extensions {
   margin: 0 0 var(--gap);
   padding: 15px 16px;
   box-shadow: none;
-  border-radius: 12px;
 }
 .extensions.remote article + article {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 12px;
 }
 h3 {
@@ -213,16 +227,12 @@ h3 {
 h3 svg,
 .mark,
 .capability svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 article,
 .capability {
   margin-top: 12px;
   font-size: 14px;
-}
-.plug {
-  flex-wrap: wrap;
-  gap: 10px;
 }
 .mark {
   display: grid;
@@ -230,41 +240,15 @@ article,
   width: 36px;
   height: 36px;
   border-radius: 10px;
-  background: var(--accent-soft);
-}
-.state {
-  font-size: 12px;
-  color: var(--sub);
-  margin-top: 2px;
+  background: var(--accent);
 }
 p {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   line-height: 1.65;
   margin: 9px 0 0;
 }
 p[role="alert"] {
-  color: var(--alert);
-}
-button {
-  font-size: 13px;
-  font-weight: 600;
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-button svg {
-  width: 15px;
-  height: 15px;
-}
-button:not(.primary) {
-  color: var(--accent);
-}
-button.primary {
-  padding: 7px 14px;
-}
-.actions {
-  margin-top: 4px;
+  color: var(--warning);
 }
 </style>

@@ -6,7 +6,7 @@ import {
   CircleCheck,
   TriangleAlert,
   CircleDashed,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import type { Receipt, SyncStatus } from "./topology";
 const props = defineProps<{
   local: boolean;
@@ -61,7 +61,11 @@ const date = new Intl.DateTimeFormat("zh-CN", {
 });
 </script>
 <template>
-  <div role="region" class="replicas" aria-label="数据同步">
+  <div
+    role="region"
+    class="replicas mt-5 text-xs text-muted-foreground tabular-nums"
+    aria-label="数据同步"
+  >
     <div class="sync-head">
       <h3><DatabaseBackup />数据同步</h3>
       <span v-if="data?.size != null"
@@ -72,7 +76,7 @@ const date = new Intl.DateTimeFormat("zh-CN", {
       >
       <span v-else>尚未收到备份清单</span>
     </div>
-    <div class="copies">
+    <div class="copies bg-muted">
       <div class="copy" v-for="c in copies" :key="c.node">
         <div class="line">
           <b
@@ -112,7 +116,7 @@ const date = new Intl.DateTimeFormat("zh-CN", {
             c.available != null &&
             c.required != null
           "
-          class="capacity"
+          class="capacity mt-1.5 text-2xs"
         >
           本次需 {{ bytes(c.required) }}，可用于副本 {{ bytes(c.available) }}。
         </div>
@@ -153,12 +157,6 @@ const date = new Intl.DateTimeFormat("zh-CN", {
   </div>
 </template>
 <style scoped>
-.replicas {
-  margin-top: 20px;
-  font-size: 13px;
-  color: var(--sub);
-  font-variant-numeric: tabular-nums;
-}
 .sync-head,
 h3,
 .line,
@@ -178,7 +176,7 @@ footer {
 }
 h3,
 b {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 620;
   gap: 8px;
   margin: 0;
@@ -194,7 +192,7 @@ svg {
 h3 svg {
   width: 18px;
   height: 18px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 b {
   font-size: 14px;
@@ -202,12 +200,11 @@ b {
   overflow-wrap: anywhere;
 }
 b svg {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .copies {
   margin: 11px 0 8px;
   border-radius: 13px;
-  background: var(--panel);
   padding: 0 15px;
 }
 .copy,
@@ -216,22 +213,18 @@ p {
   padding: 13px 0;
 }
 .copy + .copy {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 .phase {
   gap: 5px;
   font-weight: 600;
 }
 .good {
-  color: var(--positive);
-}
-.capacity {
-  margin-top: 6px;
-  font-size: 12px;
+  color: var(--success);
 }
 .capacity,
 .problem {
-  color: var(--alert);
+  color: var(--warning);
 }
 .secondary,
 footer {
@@ -248,18 +241,18 @@ progress {
   display: block;
   width: 100%;
   height: 6px;
-  accent-color: var(--accent);
-  background: var(--line);
+  accent-color: var(--accent-foreground);
+  background: var(--border);
   border: none;
   border-radius: 99px;
   overflow: hidden;
   margin: 10px 0;
 }
 progress::-webkit-progress-bar {
-  background: var(--line);
+  background: var(--border);
 }
 progress::-webkit-progress-value {
-  background: var(--accent);
+  background: var(--accent-foreground);
   border-radius: 99px;
 }
 @container (max-width:440px) {

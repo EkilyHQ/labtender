@@ -84,6 +84,10 @@ test("prompt sound is separate from light, follows confirmed telemetry and hides
   });
   await page.route("**/api/v1/devices/*/live", (r) => r.abort());
   await page.route("**/manage/**", async (r) => {
+    if (new URL(r.request().url()).pathname === "/manage/chat") {
+      expect(r.request().method()).toBe("GET");
+      return r.fulfill({ json: { enabled: false } });
+    }
     if (new URL(r.request().url()).pathname === "/manage/history-links/costs") {
       expect(r.request().method()).toBe("GET");
       return r.fulfill({ json: {} });

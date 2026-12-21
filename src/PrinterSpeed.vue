@@ -2,7 +2,7 @@
 import { address, route } from "./mesh";
 
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { Feather, Gauge, LoaderCircle, Rabbit, Rocket } from "lucide-vue-next";
+import { Feather, Gauge, LoaderCircle, Rabbit, Rocket } from "@lucide/vue";
 const props = defineProps<{
   id: string;
   jobId: string;
@@ -104,9 +104,9 @@ function key(e: KeyboardEvent) {
 }
 </script>
 <template>
-  <div v-if="current >= 0" class="speed-control">
+  <div v-if="current >= 0" class="speed-control min-w-0">
     <div
-      class="speed-selector"
+      class="speed-selector relative grid grid-cols-4 cursor-pointer select-none"
       role="slider"
       aria-label="打印速度"
       :tabindex="demo ? -1 : 0"
@@ -123,23 +123,26 @@ function key(e: KeyboardEvent) {
       @lostpointercapture="end"
       @keydown="key"
     >
-      <span class="speed-track"
+      <span
+        class="speed-track absolute h-11.5 flex items-center pointer-events-none"
         ><span
-          class="thumb"
+          class="thumb h-9.5"
           :style="{ transform: 'translateX(' + selected * 100 + '%)' }"
       /></span>
       <span
         v-for="(item, i) in modes"
         :key="item.name"
-        class="stop"
+        class="stop grid relative justify-items-center text-muted-foreground pointer-events-none"
         :class="{ chosen: i === selected }"
         :title="item.name + ' ' + item.value + '%'"
       >
-        <span class="symbol" aria-hidden="true">
+        <span class="symbol grid place-items-center h-11.5" aria-hidden="true">
           <LoaderCircle v-if="target === i" class="spin" :size="21" />
           <component v-else :is="item.icon" :size="21" />
         </span>
-        <span class="caption">{{ item.name }} {{ item.value }}%</span>
+        <span class="caption whitespace-nowrap"
+          >{{ item.name }} {{ item.value }}%</span
+        >
       </span>
     </div>
     <div role="status">{{ error }}</div>
@@ -148,14 +151,8 @@ function key(e: KeyboardEvent) {
 <style scoped>
 .speed-control {
   grid-column: 1/-1;
-  min-width: 0;
 }
 .speed-selector {
-  position: relative;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  cursor: pointer;
-  user-select: none;
   -webkit-user-select: none;
   touch-action: pan-y;
   outline: none;
@@ -168,22 +165,20 @@ function key(e: KeyboardEvent) {
   cursor: wait;
 }
 .speed-selector:focus-visible .speed-track {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 2px;
 }
 .speed-track {
-  position: absolute;
   inset: 0 0 auto;
-  height: 46px;
   border-radius: 24px;
-  background: color-mix(in srgb, var(--sub) 13%, var(--bg));
-  display: flex;
-  align-items: center;
-  pointer-events: none;
+  background: color-mix(
+    in srgb,
+    var(--muted-foreground) 13%,
+    var(--background)
+  );
 }
 .thumb {
   width: 25%;
-  height: 38px;
   transition: transform 0.24s cubic-bezier(0.2, 0.8, 0.22, 1);
 }
 .thumb::after {
@@ -201,36 +196,27 @@ function key(e: KeyboardEvent) {
   background: #e7ebf2;
 }
 .stop {
-  display: grid;
-  position: relative;
-  justify-items: center;
-  color: var(--sub);
   gap: 5px;
-  pointer-events: none;
 }
 .symbol {
-  display: grid;
-  place-items: center;
-  height: 46px;
   transition: color 0.18s;
 }
 .chosen .symbol {
   color: #194caf;
 }
 .chosen .caption {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
 }
 .caption {
   font-size: 12px;
   line-height: 1.3;
-  white-space: nowrap;
 }
 [role="status"]:not(:empty) {
   text-align: center;
   margin-top: 6px;
   font-size: 12px;
-  color: var(--danger);
+  color: var(--destructive);
 }
 @container (max-width:295px) {
   .caption {

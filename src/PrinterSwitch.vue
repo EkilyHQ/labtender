@@ -8,7 +8,7 @@ import {
   LoaderCircle,
   Volume2,
   VolumeX,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 const props = defineProps<{
   control: "light" | "sound";
   id: string;
@@ -95,13 +95,15 @@ async function toggle() {
     :disabled="disabled"
     @click="toggle"
   >
-    <span aria-hidden="true" class="lamp"
+    <span
+      aria-hidden="true"
+      class="lamp grid place-items-center flex-none w-9 h-9 rounded-full text-muted-foreground"
       ><LoaderCircle v-if="target !== null" class="spin" /><component
         :is="icon"
         v-else
     /></span>
-    <span class="copy"
-      ><span class="device-name" :title="name">{{ name }}</span
+    <span class="copy grid min-w-0 gap-px"
+      ><span class="device-name truncate" :title="name">{{ name }}</span
       ><strong>{{ label }}</strong
       ><span class="state" aria-live="polite" :class="{ failed: !!error }">{{
         error ||
@@ -126,10 +128,14 @@ async function toggle() {
   min-height: 70px;
   text-align: left;
   padding: 9px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 21px;
-  background: color-mix(in srgb, var(--sub) 10%, var(--bg));
-  color: var(--ink);
+  background: color-mix(
+    in srgb,
+    var(--muted-foreground) 10%,
+    var(--background)
+  );
+  color: var(--foreground);
   font-size: 14px;
   line-height: 1.2;
 }
@@ -140,8 +146,8 @@ async function toggle() {
 .dark .switch-tile[aria-checked="true"] {
   background: #f5f6fa;
   color: #172036;
-  --sub: #596070;
-  --danger: #ae2637;
+  --muted-foreground: #596070;
+  --destructive: #ae2637;
 }
 .switch-tile:disabled {
   opacity: 1;
@@ -149,17 +155,10 @@ async function toggle() {
 }
 .switch-tile:enabled:hover {
   box-shadow: var(--hover-elevation);
-  border-color: var(--field-focus);
+  border-color: var(--ring);
 }
 .lamp {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--sub) 18%, transparent);
-  color: var(--sub);
+  background: color-mix(in srgb, var(--muted-foreground) 18%, transparent);
 }
 .lamp svg {
   width: 22px;
@@ -191,21 +190,11 @@ async function toggle() {
     height: 19px;
   }
 }
-.copy {
-  display: grid;
-  min-width: 0;
-  gap: 1px;
-}
 .device-name,
 .state {
   font-size: 12px;
   font-weight: 450;
-  color: var(--sub);
-}
-.device-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--muted-foreground);
 }
 strong {
   color: inherit;
@@ -213,7 +202,7 @@ strong {
   font-weight: 620;
 }
 .failed {
-  color: var(--danger);
+  color: var(--destructive);
 }
 @media (prefers-reduced-motion: no-preference) {
   .switch-tile,

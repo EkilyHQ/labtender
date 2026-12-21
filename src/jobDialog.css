@@ -4,12 +4,12 @@ dialog {
   max-height: none;
   padding: 0;
   border: none;
-  color: var(--ink);
+  color: var(--foreground);
   background: var(--card);
   border-radius: 22px;
   box-shadow:
     0 18px 70px #050f2840,
-    0 0 0 1px var(--line);
+    0 0 0 1px var(--border);
 }
 dialog::backdrop {
   background: #09142a66;
@@ -37,7 +37,7 @@ h2 {
   margin: 0;
   font-size: 20px;
 }
-button {
+button:where(:not([data-variant="segment"])) {
   justify-content: center;
   gap: 7px;
   font-weight: 600;
@@ -49,8 +49,8 @@ button {
   width: 34px;
   min-height: 34px;
   padding: 0;
-  color: var(--sub);
-  background: var(--bg);
+  color: var(--muted-foreground);
+  background: var(--background);
   border-radius: 50%;
 }
 .body {
@@ -68,8 +68,8 @@ p + p {
 .warning {
   align-items: start;
   gap: 9px;
-  color: var(--alert);
-  background: var(--amber);
+  color: var(--warning);
+  background: var(--warning-soft);
   padding: 12px;
   border-radius: 12px;
   margin: 16px 0 2px;
@@ -83,49 +83,30 @@ footer {
   gap: 10px;
   padding: 18px var(--pad) 20px;
 }
-.primary {
-  background: var(--button);
-  color: var(--button-ink);
-}
-.primary:disabled {
-  opacity: 0.48;
-}
-.primary:enabled:hover {
-  background: var(--button-hover);
-}
-.secondary {
-  color: var(--sub);
-  background: var(--bg);
-}
-.secondary:hover,
-.top button:hover {
-  color: var(--ink);
-  background: var(--line);
-}
 .feedback {
   display: grid;
   place-items: center;
   text-align: center;
   gap: 10px;
   padding: 32px var(--pad);
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .feedback strong {
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 17px;
 }
 .feedback svg {
   width: 32px;
   height: 32px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .started svg,
 .accepted svg {
-  color: var(--positive);
+  color: var(--success);
 }
 .uncertain svg,
 .rejected svg {
-  color: var(--alert);
+  color: var(--warning);
 }
 
 .file-target,
@@ -137,7 +118,7 @@ footer {
 .file-target {
   justify-content: space-between;
   font-size: 14px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding-block: 2px 14px;
 }
 .file-target svg {
@@ -147,6 +128,6 @@ footer {
 }
 .help {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin-top: 12px;
 }

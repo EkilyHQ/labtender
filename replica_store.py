@@ -1,5 +1,8 @@
 """Durable, content-addressed replica storage. Only complete snapshots are recoverable."""
 import errno
+import logging
+import sqlite3
+from contextlib import closing
 import studio_data
 import supply_backup
 import hashlib
@@ -11,9 +14,11 @@ import shutil
 import tempfile
 import time
 
-from replica_data import (CHUNK, MAX_INDEX, MIB, NODE, SHA, catalog, check_materials,
+from replica_data import (CHUNK, MAX_DOCUMENT, MAX_INDEX, MIB, NODE, SHA, catalog, check_materials,
                           check_tables, check_templates, encode, is_digest, require, sha, stats, validate)
 
+INDEX_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError, IndexError)
+log = logging.getLogger("uvicorn.error")
 RESERVE = 512 * MIB
 DEFAULT_LIMIT = 2048 * MIB
 DAY = 86400
@@ -95,6 +100,9 @@ class Store:
         self.verified = {}
         self.checked_images = {}
         self.library = {}
+        self.pending_catalog = {}
+        self.authorized = None
+        self.catalog_path = self.root / "catalog.sqlite3"
         self.copies = {}
         self.datasets = {}
 
@@ -373,11 +381,88 @@ class Store:
         return dict(**stats(spec), **details, version=SNAP.fullmatch(path.name)[3],
                     lastSync=path.stat().st_mtime, versions=count, recoverable=True, damaged=damaged)
 
+    def _save_catalog(self):
+        """Publish a complete generation only. A failed write cannot damage backups."""
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root, prefix=".catalog-") as tmp:
+                path = Path(tmp) / "catalog.sqlite3"
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE catalog(manifest TEXT PRIMARY KEY, body BLOB, checksum TEXT)")
+                    for (node, owner), items in self.library.items():
+                        version = self.copies[node, owner]["version"]
+                        name = f"{node}.{owner}.{version}.json"
+                        body = encode(items)
+                        db.execute("INSERT INTO catalog VALUES(?,?,?)",
+                                   (name, body, sha(name.encode() + body)))
+                path.chmod(0o600)
+                os.replace(path, self.catalog_path)
+                flush_directory(self.root)
+        except INDEX_ERRORS:
+            log.warning("Could not checkpoint replica metadata, will rebuild from manifests")
+
+    def restore_catalog(self):
+        """Bootstrap display metadata without reading any model or issuing receipts."""
+        if self.root.is_symlink() or self.versions.is_symlink() or self.objects.is_symlink():
+            return
+        cached = {}
+        if self.catalog_path.is_file() and not self.catalog_path.is_symlink():
+            try:
+                with closing(sqlite3.connect(self.catalog_path.resolve().as_uri()+"?mode=ro",
+                                             uri=True, timeout=0.2)) as db:
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    for name, body, digest in db.execute(
+                            "SELECT manifest,body,checksum FROM catalog WHERE length(body)<=?", (MAX_DOCUMENT,)):
+                        if sha(name.encode() + body) == digest:
+                            cached[name] = body
+            except INDEX_ERRORS:
+                log.warning("Replica metadata index unreadable, rebuilding display from manifests")
+        restored = {}
+        for path in self.manifest_paths():
+            key = SNAP.fullmatch(path.name).groups()[:2]
+            if key in restored:
+                continue
+            try:
+                spec = stored_spec(path)
+                items = None
+                if path.name in cached:
+                    try:
+                        items = json.loads(cached[path.name])
+                        require(isinstance(items, list) and len(items) == len(spec["slices"]))
+                        require({item["sha256"] for item in items} == set(spec["slices"]))
+                        for item in items:
+                            require(item["size"] == spec["sizes"][item["sha256"]] and item["uses"])
+                            for use in item["uses"]:
+                                require(set(use) == {"kind","device","printer","at","filename","plate"}
+                                        and use["kind"] == "cached" and use["device"].startswith("@"+key[0]+":")
+                                        and isinstance(use["printer"], str)
+                                        and isinstance(use["filename"], str)
+                                        and use["filename"].lower().endswith(".3mf")
+                                        and type(use["plate"]) is int and 1 <= use["plate"] <= 9999
+                                        and type(use["at"]) in (int, float) and abs(use["at"]) < float("inf"))
+                    except INDEX_ERRORS:
+                        items = None
+                if items is None:
+                    # Upgrade, interrupted commit, or invalid SQLite. Only parse the
+                    # digest-checked history document. Full blob validation runs later.
+                    raw = self.read(spec, spec["documents"]["history"])
+                    items = catalog(check_tables(json.loads(raw), spec), spec)
+                restored[key] = (path.stat().st_mtime, items)
+            except INDEX_ERRORS:
+                continue
+        self.pending_catalog = restored
+
+    def pending_index(self):
+        for key, (stamp, items) in self.pending_catalog.items():
+            if key not in self.library and (self.authorized is None or self.authorized(key)):
+                for item in items:
+                    yield item, stamp
+
     def index(self):
         result = {}
-        for items in self.library.values():
-            for item in items:
-                result.setdefault(item["sha256"], item)
+        for key, items in self.library.items():
+            if self.authorized is None or self.authorized(key):
+                for item in items:
+                    result.setdefault(item["sha256"], item)
         return result
 
     def original(self, key):
@@ -385,7 +470,8 @@ class Store:
         if item:
             try:
                 data = self.read({"sizes": {key: item["size"]}}, key)
-                return data, item["uses"][0]["filename"]
+                if self.index().get(key) is item:
+                    return data, item["uses"][0]["filename"]
             except (ValueError, OSError):
                 return None
 
@@ -418,6 +504,8 @@ class Store:
                 copies[key] = dict(recoverable=False, damaged=True, versions=len(paths))
         # Readers keep the previous catalog throughout a potentially long disk scan.
         self.library, self.copies, self.datasets = library, copies, datasets
+        self.pending_catalog = {}
+        self._save_catalog()
 
     def commit(self, spec, owner):
         items = self.inspect(spec)
@@ -459,4 +547,5 @@ class Store:
         else:
             self.datasets.pop(key, None)
         self.copies[key] = self._receipt(path, spec, len(self.manifest_paths(*key)))
+        self._save_catalog()
         self.collect()

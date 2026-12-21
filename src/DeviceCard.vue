@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Progress } from "@/components/ui/progress";
+import { Card } from "@/components/ui/card";
 import { computed } from "vue";
 import {
   Activity,
@@ -8,7 +10,7 @@ import {
   Layers3,
   Timer,
   Unplug,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import CncArt from "./CncArt.vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import JobThumbnail from "./JobThumbnail.vue";
@@ -69,21 +71,23 @@ const subtitle = computed(() => {
 </script>
 
 <template>
-  <button
-    class="device"
+  <Card
+    as="button"
+    size="panel"
+    class="device @container flex w-full flex-col items-stretch gap-4 p-[var(--pad)]"
     :class="{
       'printer-card': device.kind === '3d',
       'generic-card': device.kind === 'generic',
     }"
     :data-tone="deviceTone(device)"
   >
-    <div class="top">
-      <div class="identity">
+    <div class="top grid grid-cols-[minmax(0,1fr)_32%] items-start gap-2">
+      <div class="identity min-w-0">
         <div class="row">
           <DeviceBadge :device="device" />
           <span
             v-if="warning"
-            class="camera-warning"
+            class="camera-warning inline-flex flex-none items-center gap-1 bg-warning-soft text-warning rounded-xl px-2 py-1 text-2xs"
             :title="warning"
             role="img"
             :aria-label="warning"
@@ -92,7 +96,11 @@ const subtitle = computed(() => {
             ></span
           >
           <span class="kind">{{ category }}</span>
-          <span v-if="device.meshHost" class="host" :title="device.meshHost">
+          <span
+            v-if="device.meshHost"
+            class="host flex items-center min-w-0 gap-1 text-muted-foreground text-2xs"
+            :title="device.meshHost"
+          >
             <Network :size="13" aria-hidden="true" />
             <span>{{ device.meshHost }}</span>
           </span>
@@ -100,7 +108,7 @@ const subtitle = computed(() => {
         <h2 :title="device.name">{{ device.nativeName ?? device.name }}</h2>
         <div class="sub" v-if="subtitle" :title="subtitle">{{ subtitle }}</div>
       </div>
-      <div class="art">
+      <div class="art grid place-items-center w-full relative">
         <Activity
           v-if="device.kind === 'generic'"
           aria-hidden="true"
@@ -125,7 +133,10 @@ const subtitle = computed(() => {
       :items="device.metrics?.slice(0, 3) ?? []"
       compact
     />
-    <div v-else-if="device.kind === 'cnc'" class="facts">
+    <div
+      v-else-if="device.kind === 'cnc'"
+      class="facts mt-auto border-t border-t-border grid gap-2 text-muted-foreground text-xs"
+    >
       <div>
         设备上报<strong>{{ device.online ? device.state : "—" }}</strong>
       </div>
@@ -134,7 +145,10 @@ const subtitle = computed(() => {
       </div>
       <div>连接方式<strong>UDP</strong></div>
     </div>
-    <div v-else-if="device.kind === 'photo'" class="facts">
+    <div
+      v-else-if="device.kind === 'photo'"
+      class="facts mt-auto border-t border-t-border grid gap-2 text-muted-foreground text-xs"
+    >
       <div>
         队列<strong>{{ device.queue ?? "—" }}</strong>
       </div>
@@ -147,7 +161,7 @@ const subtitle = computed(() => {
     </div>
     <div
       v-else-if="device.online && (active(device) || device.state === 'FINISH')"
-      class="progress"
+      class="progress mt-auto border-t border-t-border flex flex-col justify-between gap-2.5"
     >
       <div class="row">
         <b>{{ device.progress == null ? "—" : device.progress + "%" }}</b>
@@ -157,24 +171,28 @@ const subtitle = computed(() => {
           title="打印速度模式与倍率"
           >{{ speed(device) }}</span
         >
-        <span v-if="!device.calibration" class="layers"
+        <span
+          v-if="!device.calibration"
+          class="layers flex items-center whitespace-nowrap"
           ><Layers3 aria-hidden="true" />{{ device.layer ?? "—" }} /
           {{ device.layers ?? "—" }} 层</span
         >
-        <span class="finish push" v-if="eta"
+        <span class="finish push flex items-center whitespace-nowrap" v-if="eta"
           ><Clock3 aria-hidden="true" />预计 {{ eta }} 完成</span
         >
       </div>
-      <div class="track">
-        <div :style="{ width: (device.progress ?? 0) + '%' }" />
-      </div>
+      <Progress
+        class="h-[7px]"
+        aria-hidden="true"
+        :model-value="device.progress ?? 0"
+      />
       <div v-if="pauseEta(device)" class="pause-eta">
         {{ pauseEta(device) }}
       </div>
     </div>
     <div
       v-else-if="!device.online || device.state === 'IDLE'"
-      class="placeholder"
+      class="placeholder mt-auto border-t border-t-border flex items-center whitespace-nowrap gap-2 text-muted-foreground"
     >
       <template v-if="!device.online"
         ><Unplug aria-hidden="true" />{{
@@ -183,33 +201,11 @@ const subtitle = computed(() => {
       >
       <template v-else><Timer aria-hidden="true" />等待下一次打印</template>
     </div>
-  </button>
+  </Card>
 </template>
 <style scoped>
 .device {
   --pad: clamp(16px, 1.55vw, 24px);
-  container-type: inline-size;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  width: 100%;
-  gap: 17px;
-  min-width: 0;
-  padding: var(--pad);
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--ink);
-  border-radius: var(--panel-radius);
-  box-shadow: var(--elevation);
-}
-.top {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 32%;
-  align-items: start;
-  gap: 8px;
-}
-.identity {
-  min-width: 0;
 }
 .identity .row {
   gap: 10px;
@@ -220,15 +216,6 @@ const subtitle = computed(() => {
   flex-wrap: nowrap;
 }
 .camera-warning {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  background: var(--amber);
-  color: var(--alert);
-  border-radius: var(--panel-radius);
-  padding: 4px 8px;
-  font-size: 12px;
   font-weight: 570;
 }
 @container (max-width: 355px) {
@@ -239,14 +226,6 @@ const subtitle = computed(() => {
     align-self: stretch;
     padding: 0 6px;
   }
-}
-.host {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: 4px;
-  color: var(--sub);
-  font-size: 12px;
 }
 .host svg {
   flex-shrink: 0;
@@ -262,7 +241,7 @@ const subtitle = computed(() => {
   }
 }
 .kind {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
@@ -278,18 +257,14 @@ h2 {
 }
 .sub {
   font-size: 14px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
 }
 .art {
-  display: grid;
-  place-items: center;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  width: 100%;
   height: clamp(96px, 24cqi, 125px);
-  position: relative;
   isolation: isolate;
 }
 .art::before {
@@ -312,23 +287,17 @@ h2 {
 }
 .art > .sensor {
   width: 45%;
-  color: var(--accent);
+  color: var(--accent-foreground);
   stroke-width: 1.5;
 }
 .facts,
 .placeholder,
 .progress {
-  margin-top: auto;
   min-height: max(64px, 4rem);
-  border-top: 1px solid var(--line);
   padding-top: 13px;
 }
 .facts {
-  display: grid;
   grid-template-columns: 1fr 1.25fr 0.9fr;
-  gap: 8px;
-  color: var(--sub);
-  font-size: 13px;
 }
 .facts > div {
   min-width: 0;
@@ -341,31 +310,22 @@ h2 {
   overflow-wrap: anywhere;
   line-height: 1.3;
 }
-.progress {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 10px;
-}
 .progress .row {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   column-gap: clamp(8px, 2.5cqi, 16px);
 }
 .progress b {
   font-size: clamp(22px, 5.5cqi, 28px);
   font-weight: 680;
   letter-spacing: -0.035em;
-  color: var(--ink);
+  color: var(--foreground);
   line-height: 1.2;
 }
 .layers,
 .finish,
 .placeholder {
-  display: flex;
-  align-items: center;
   gap: 5px;
-  white-space: nowrap;
 }
 .progress .speed-mode {
   margin: 0;
@@ -373,14 +333,6 @@ h2 {
 .progress svg {
   width: 15px;
   height: 15px;
-}
-.progress .track {
-  margin: 0;
-  height: 7px;
-}
-.placeholder {
-  gap: 8px;
-  color: var(--sub);
 }
 .error {
   overflow-wrap: anywhere;
@@ -438,7 +390,7 @@ h2 {
 }
 @media (hover: hover) {
   .device:hover {
-    border-color: var(--field-focus);
+    border-color: var(--ring);
     box-shadow: var(--hover-elevation);
   }
 }

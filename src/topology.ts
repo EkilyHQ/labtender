@@ -11,6 +11,7 @@ export type MappedDevice = {
   confirmAddress?: boolean;
   displayOnly?: boolean;
   alsoLocal?: string;
+  sameAs?: { node: string; id: string };
   duplicate?: boolean;
 };
 
@@ -130,6 +131,7 @@ export function transportName(value?: Transport) {
 export type SharedHost = {
   managedMember?: boolean;
   syncAge?: number;
+
   automatic?: boolean;
   via?: string;
   path?: string[];
@@ -143,6 +145,7 @@ export type SharedHost = {
   }[];
   support?: "available" | "unsupported" | "unavailable";
   detail?: NodeInfo;
+  lastHost?: Pick<NodeInfo, "nodeId" | "hardware" | "locationName" | "name">;
   copy?: Receipt;
   name: string;
   node: string;
@@ -160,9 +163,11 @@ export type Sharing = {
   enabled: boolean;
   ready: boolean;
   mismatch: boolean;
+  edges?: Link[];
   peers: SharedHost[];
 };
 export type Host = {
+  observed?: boolean;
   tailHint?: string;
   automatic?: boolean;
   via?: string;
@@ -201,12 +206,15 @@ type Point = { x: number; y: number };
 export type Vertex = Point & {
   id: string;
   host: Host;
+  connections?: Observation[];
   device?: MappedDevice;
-  type: "host" | "relay" | "leaf";
+  type: "host" | "leaf";
   side?: "left" | "right";
   width: number;
 };
 export type Wire = {
+  id: string;
+  relay: boolean;
   path: string;
   from: string;
   to: string;
@@ -215,260 +223,216 @@ export type Wire = {
   direct: boolean;
 };
 
-// The map shows the selected device path. Network availability is separate.
+export type Observation = { host: Host; device: MappedDevice };
+export type Link = {
+  from: string;
+  to: string;
+  online: boolean;
+  transport: Transport;
+};
+export function groups(hosts: Host[]) {
+  const local = hosts.find((h) => h.local);
+  const result = new Map<string, Observation[]>();
+  for (const host of hosts)
+    for (const device of host.devices) {
+      const ref = device.sameAs;
+      const key =
+        device.alsoLocal &&
+        local?.devices.some(
+          (d) =>
+            d.id === device.alsoLocal && (!d.kind || d.kind === device.kind),
+        )
+          ? [local.id, device.alsoLocal]
+          : ref
+            ? [ref.node, ref.id]
+            : [host.id, device.id];
+      const id = JSON.stringify(key);
+      if (!result.has(id)) result.set(id, []);
+      result.get(id)!.push({ host, device });
+    }
+  return result;
+}
+export function available(o: Observation) {
+  return (
+    o.host.online &&
+    o.device.online &&
+    o.device.enabled !== false &&
+    !o.device.confirmAddress
+  );
+}
+export function pair(a: string, b: string) {
+  return JSON.stringify([a, b].sort());
+}
 export function layout(
   hosts: Host[],
   width: number,
   height: number,
-  tail: boolean,
-  ready: boolean,
+  edges: Link[],
 ) {
-  const vertices: Vertex[] = [];
-  const wires: Wire[] = [];
   const compact = width < 710;
-  // A studio connected through one common hub has the same shape when
-  // viewed from a leaf. Move the hub, never the local badge or ownership.
-  const bridges = hosts.filter((h) => h.via);
-  const viewer = hosts[0];
-  const hub = hosts.find((h) => h.id === bridges[0]?.via);
-  const star =
-    hub &&
-    !hub.via &&
-    hosts.every((h) => h === viewer || h === hub || h.via === hub.id);
-  if (star && !compact) {
-    hosts = [
-      hub,
-      { ...viewer, transport: hub.transport },
-      ...hosts.filter((h) => h !== hub && h !== viewer),
-    ];
+  const vertices: Vertex[] = [],
+    wires: Wire[] = [];
+  const local = hosts.find((h) => h.local);
+  const ordered = [...hosts].sort((a, b) => a.id.localeCompare(b.id));
+  const entries = [...groups(hosts)].sort(([a], [b]) => a.localeCompare(b));
+  // Seed positions and springs depend on ownership only. A route change,
+  // hover or heartbeat must not rearrange the workspace.
+  const count = ordered.length + entries.length;
+  const area = Math.sqrt(count);
+  if (!compact) width = Math.max(width, area * 307);
+  height = compact ? count * 86 + 20 : Math.max(height, area * 211);
+  const cx = width / 2,
+    cy = height / 2 - 26;
+  const owners = new Map<string, Vertex>();
+  for (const [i, host] of ordered.entries()) {
+    const theta = (2 * Math.PI * i) / ordered.length - 0.45;
+    const v: Vertex = {
+      id: host.id,
+      host,
+      type: "host",
+      width: compact ? width - 86 : 184,
+      x: cx + Math.cos(theta) * width * 0.22,
+      y: cy + Math.sin(theta) * height * 0.22,
+    };
+    owners.set(host.id, v);
+    vertices.push(v);
   }
-  const local = hosts[0];
-  const nearby = hosts
-    .slice(1)
-    .filter((h) => h.transport === "lan" || h.transport === null);
-  const overlay = hosts
-    .slice(1)
-    .filter((h) => h.transport !== "lan" && h.transport !== null);
-  const others = [...nearby, ...overlay];
-  const paired = others.length > 0;
-  const vertex = (
-    host: Host,
-    x: number,
-    y: number,
-    size: number,
-    device?: MappedDevice,
-    side?: Vertex["side"],
-  ): Vertex => ({
-    host,
-    device,
-    x,
-    y,
-    side,
-    width: size,
-    type: device ? "leaf" : "host",
-    id: device ? JSON.stringify([host.id, device.id]) : host.id,
-  });
-  const lastBranch = new Map<string, number>();
-  function connect(start: Vertex, end: Vertex, down: boolean, vpn = false) {
-    const offset = (end.x - start.x) * 0.53;
-    // Branches share a single trunk on narrow screens. Never paint a dashed
-    // disconnected link on top of an earlier solid one.
-    const branchY = lastBranch.get(start.id) ?? start.y;
-    if (compact) lastBranch.set(start.id, end.y - 12);
-    const path = compact
-      ? `M ${start.x} ${branchY} V ${end.y - 12} q 0 12 12 12 H ${end.x}`
-      : `M ${start.x} ${start.y} C ${start.x + offset} ${start.y} ${end.x - offset} ${end.y} ${end.x} ${end.y}`;
-    wires.push({
-      path,
-      from: start.id,
-      to: end.id,
-      down,
-      vpn,
-      direct: !vpn && end.type === "host" && end.host.transport === "lan",
-    });
+  const springs: [Vertex, Vertex][] = [];
+  for (const [i, [id, connections]] of entries.entries()) {
+    const { host, device } = connections.find(available) ?? connections[0];
+    const parents = connections.map((o) => owners.get(o.host.id)!);
+    const theta = i * 2.39996;
+    const v: Vertex = {
+      id,
+      host,
+      device,
+      connections,
+      type: "leaf",
+      width: compact ? width - 91 : 184,
+      x:
+        parents.reduce((x, p) => x + p.x, 0) / parents.length +
+        Math.cos(theta) * 125,
+      y:
+        parents.reduce((y, p) => y + p.y, 0) / parents.length +
+        Math.sin(theta) * 115,
+    };
+    vertices.push(v);
+    for (const p of parents) springs.push([p, v]);
   }
-  const relay = (x: number, y: number): Vertex => ({
-    id: "tailscale",
-    host: local,
-    x,
-    y,
-    width: compact ? width - x - 12 : 118,
-    type: "relay",
-  });
-  // Keep the actual parent at each hop. A segment's colour describes that
-  // pair's transport, even when the viewer itself has no Tailscale interface.
-  if (bridges.length && (compact || !star)) {
-    const children = new Map<string, Host[]>();
-    for (const h of hosts.slice(1)) {
-      const owner = h.via || local.id;
-      if (!children.has(owner)) children.set(owner, []);
-      children.get(owner)!.push(h);
-    }
-    const spans = new Map<string, number>();
-    let maxDepth = 1;
-    function measure(h: Host, depth: number): number {
-      maxDepth = Math.max(maxDepth, depth + (h.devices.length ? 1 : 0));
-      let size = h.devices.length * 117;
-      for (const child of children.get(h.id) ?? [])
-        size += measure(child, depth + 1);
-      size = Math.max(size, 160);
-      spans.set(h.id, size);
-      return size;
-    }
-    const heightNeeded = Math.max(height, measure(local, 0) + 24);
-    if (compact) {
-      let cy = 43;
-      const indent = Math.max(9, Math.min(28, (width - 192) / maxDepth));
-      const visit = (h: Host, x: number, parent?: Vertex) => {
-        const root = vertex(h, x, cy, width - x + 12);
-        vertices.push(root);
-        if (parent)
-          connect(parent, root, !h.online, h.transport === "tailscale");
-        for (const d of h.devices) {
-          cy += 71;
-          const leaf = vertex(h, x + 28, cy, width - x - 18, d, "right");
-          vertices.push(leaf);
-          connect(root, leaf, !h.online || !d.online || d.enabled === false);
-        }
-        cy += 85;
-        // Keep labels legible even in the longest supported chain.
-        for (const child of children.get(h.id) ?? [])
-          visit(child, x + indent, root);
-      };
-      visit(local, 34);
-      return { vertices, wires, height: cy - 39, compact, width };
-    }
-    const canvas = Math.max(width, (maxDepth + 1) * 186);
-    const step = canvas / (maxDepth + 1);
-    function placeTree(h: Host, depth: number, top: number, parent?: Vertex) {
-      const span = spans.get(h.id)!;
-      const x = (depth + 0.5) * step;
-      const root = vertex(h, x, top + span / 2 - 22, Math.min(196, step - 14));
-      vertices.push(root);
-      if (parent) connect(parent, root, !h.online, h.transport === "tailscale");
-      const links = children.get(h.id) ?? [];
-      let cursor = links.length
-        ? top
-        : top + (span - 117 * h.devices.length) / 2;
-      for (const d of h.devices) {
-        const leaf = vertex(
-          h,
-          x + step,
-          cursor + 36.5,
-          Math.min(200, step - 10),
-          d,
-        );
-        vertices.push(leaf);
-        connect(root, leaf, !h.online || !d.online || d.enabled === false);
-        cursor += 117;
-      }
-      for (const child of links) {
-        placeTree(child, depth + 1, cursor, root);
-        cursor += spans.get(child.id)!;
-      }
-    }
-    placeTree(local, 0, (heightNeeded - spans.get(local.id)!) / 2);
-    return { vertices, wires, height: heightNeeded, compact, width: canvas };
-  }
-  if (compact) {
-    let cy = 43;
-    function branch(h: Host, x: number, parent?: Vertex) {
-      const root = vertex(h, x, cy, width - x - 8);
-      vertices.push(root);
-      if (parent) {
-        const vpn = parent.type === "relay";
-        connect(parent, root, (vpn && !ready) || !h.online, vpn);
-      }
-      for (const d of h.devices) {
-        cy += 71;
-        const leaf = vertex(h, x + 36, cy, width - x - 44, d, "right");
-        vertices.push(leaf);
-        connect(root, leaf, !h.online || !d.online || d.enabled === false);
-      }
-      cy += 88;
-      return root;
-    }
-    if (nearby.length) {
-      const origin = branch(local, 34);
-      for (const h of nearby) branch(h, 68, origin);
-      if (tail && overlay.length) {
-        const via = relay(68, cy);
-        vertices.push(via);
-        connect(origin, via, !ready, true);
-        cy += 78;
-        for (const h of overlay) branch(h, 102, via);
-      }
-    } else {
-      const via = tail ? relay(34, cy) : undefined;
-      if (via) {
-        vertices.push(via);
-        cy += 78;
-      }
-      for (const h of hosts) branch(h, via ? 68 : 38, via);
-    }
-    return { vertices, wires, height: cy - 44, compact, width };
-  }
-  // Leave a clear lane for each group, even for asymmetric studios.
-  const step = paired ? 112 : 99;
-  const span = (h: Host) => Math.max(155, h.devices.length * step + 12);
-  const gap = nearby.length && overlay.length ? 62 : 0;
-  const othersHeight = others.reduce((n, h) => n + span(h), gap);
-  const contentHeight = Math.max(height, span(local) + 18, othersHeight + 18);
-  const mid = contentHeight / 2;
-  const labelOffset = paired || !local.devices.length ? 21 : 0;
-  const relayY = nearby.length
-    ? mid + (nearby.reduce((n, h) => n + span(h), 0) + gap) / 2
-    : mid;
-  const via =
-    tail && (!nearby.length || overlay.length)
-      ? relay(paired ? width * 0.5 : width * 0.15, relayY - labelOffset)
-      : null;
-  if (via) vertices.push(via);
-  function place(h: Host, center: number): Vertex {
-    const edge = h === local ? 1 : -1;
-    const x = paired
-      ? width * (0.5 + edge * 0.178)
-      : width *
-        (tail
-          ? h.devices.length
-            ? 0.41
-            : 0.68
-          : h.devices.length
-            ? 0.265
-            : 0.5);
-    const root = vertex(
-      h,
-      x,
-      center - labelOffset,
-      paired ? Math.min(width * 0.206, 175) : 202,
+  if (compact || count > 50) {
+    const owner = (v: Vertex) =>
+      v.connections?.map((o) => o.host.id).sort()[0] ?? v.id;
+    vertices.sort(
+      (a, b) =>
+        owner(a).localeCompare(owner(b)) ||
+        Number(!!a.device) - Number(!!b.device),
     );
-    vertices.push(root);
-    if (h !== local && nearby.includes(h))
-      connect(origin, root, !h.online || !local.online);
-    else if (via) connect(via, root, !ready || !h.online, true);
-    const limit = paired
-      ? Math.min(width * 0.209, 197)
-      : Math.min(width * 0.32, 292);
-    const xLeaf = paired
-      ? h === local
-        ? width - limit / 2 - 10
-        : limit / 2 + 10
-      : width * 0.675;
-    h.devices.forEach((d, i) => {
-      const y =
-        center + (i - (h.devices.length - 1) / 2) * step - (paired ? 21 : 0);
-      const leaf = vertex(h, xLeaf, y, limit, d, paired ? undefined : "right");
-      vertices.push(leaf);
-      connect(root, leaf, !h.online || !d.online || d.enabled === false);
+    const columns = compact ? 1 : Math.max(1, Math.floor(width / 224));
+    height = Math.max(
+      height,
+      Math.ceil(count / columns) * (compact ? 86 : 186) + 20,
+    );
+    vertices.forEach((v, i) => {
+      v.x = compact ? 66 : (((i % columns) + 0.5) * width) / columns;
+      v.y = compact ? 52 + i * 86 : 86 + Math.floor(i / columns) * 186;
     });
-    return root;
+  } else {
+    // Elliptical spacing reserves room beneath each icon for both labels.
+    const separate = (a: Vertex, b: Vertex, amount: number) => {
+      const x = (b.x - a.x) / 221,
+        y = (b.y - a.y) / 165;
+      const r = Math.max(0.001, Math.hypot(x, y));
+      const force =
+        amount > 0
+          ? (amount * Math.max(0, 1.24 - r)) / r
+          : (amount * (r - 1.16)) / r;
+      a.x -= x * 221 * force;
+      b.x += x * 221 * force;
+      a.y -= y * 165 * force;
+      b.y += y * 165 * force;
+    };
+    // Keep device icons clear of potential host links even when a route
+    // changes. These pairs are layout constraints only.
+    const corridors = [...springs];
+    const computers = [...owners.values()];
+    computers.forEach((a, i) => {
+      for (const b of computers.slice(0, i)) corridors.push([a, b]);
+    });
+    for (let step = 0; step < 100; step++) {
+      const cool = 1 - step / 100;
+      for (const v of vertices) {
+        const pull = (v.device ? 0.009 : 0.034) * cool;
+        v.x += (cx - v.x) * pull;
+        v.y += (cy - v.y) * pull;
+      }
+      for (const [p, v] of springs) separate(p, v, -0.12 * cool);
+      if (step >= 60 && count <= 24)
+        for (const [a, b] of corridors) {
+          const dx = b.x - a.x,
+            dy = b.y - a.y,
+            len = Math.hypot(dx, dy);
+          if (len < 180) continue;
+          for (const v of vertices) {
+            if (v === a || v === b) continue;
+            const x = v.x - a.x,
+              y = v.y + 20 - a.y;
+            const along = (x * dx + y * dy) / len;
+            if (along < 60 || along > len - 60) continue;
+            const offset = (y * dx - x * dy) / len;
+            const push =
+              Math.sign(offset || 1) *
+              Math.max(0, 78 - Math.abs(offset)) *
+              0.32;
+            v.x -= (dy / len) * push;
+            v.y += (dx / len) * push;
+          }
+        }
+      vertices.forEach((v, i) => {
+        for (let j = 0; j < i; j++) separate(v, vertices[j], 0.39);
+        v.x = Math.max(104, Math.min(width - 104, v.x));
+        v.y = Math.max(66, Math.min(height - 123, v.y));
+      });
+    }
   }
-  const origin = place(local, mid);
-  let top = (contentHeight - othersHeight) / 2;
-  for (const h of others) {
-    if (h === overlay[0]) top += gap;
-    place(h, top + span(h) / 2);
-    top += span(h);
+  const points = new Map(vertices.map((v) => [v.id, v]));
+  const used = new Set<string>();
+  function connect(
+    from: string,
+    to: string,
+    down: boolean,
+    transport?: Transport,
+    relay = false,
+  ) {
+    const a = points.get(from),
+      b = points.get(to),
+      id = pair(from, to);
+    if (!a || !b || from === to || used.has(id)) return;
+    used.add(id);
+
+    const lane = 5 + (wires.length % 8) * 4;
+
+    const path = compact
+      ? `M${a.x} ${a.y} H${lane} V${b.y} H${b.x}`
+      : `M${a.x} ${a.y} L${b.x} ${b.y}`;
+    wires.push({
+      id,
+      path,
+      from,
+      to,
+      down,
+      vpn: transport === "tailscale",
+      direct: transport === "lan",
+      relay,
+    });
   }
-  return { vertices, wires, height: contentHeight, compact, width };
+  for (const h of ordered) {
+    if (h.local || !local) continue;
+    if (h.via) connect(h.via, h.id, !h.online, h.transport, true);
+    else if (h.observed || h.transport || h.path?.length === 2)
+      connect(local.id, h.id, !h.online || !h.transport, h.transport);
+  }
+  for (const e of edges) connect(e.from, e.to, !e.online, e.transport);
+  for (const [id, obs] of entries)
+    for (const o of obs) connect(o.host.id, id, !available(o));
+  return { vertices, wires, width, height, compact };
 }

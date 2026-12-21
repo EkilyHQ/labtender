@@ -1,4 +1,12 @@
 <script setup lang="ts">
+import ChatBoard from "./ChatBoard.vue";
+import { useChat } from "./chat";
+import { MessageCircle } from "@lucide/vue";
+import { Progress } from "@/components/ui/progress";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import { lastSnapshot } from "./devices";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, ref, watch, watchEffect } from "vue";
@@ -19,8 +27,8 @@ import {
   WifiOff,
   ListChecks,
   Image as PhotoIcon,
-} from "lucide-vue-next";
-import { Spool } from "lucide-vue-next";
+} from "@lucide/vue";
+import { Spool } from "@lucide/vue";
 import MetricList from "./MetricList.vue";
 import { formatReading, kindIcon } from "./templates";
 import PendingPhotos from "./PendingPhotos.vue";
@@ -30,6 +38,7 @@ import FileTabs from "./FileTabs.vue";
 import Files from "./Files.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import NodePanel from "./NodePanel.vue";
+import AboutPanel from "./AboutPanel.vue";
 import Admin from "./Admin.vue";
 import { dark } from "./theme";
 import ThemePicker from "./ThemePicker.vue";
@@ -57,7 +66,7 @@ import {
   neutral,
   time,
 } from "./devices";
-import { LayoutDashboard, ArrowLeft } from "lucide-vue-next";
+import { LayoutDashboard, ArrowLeft } from "@lucide/vue";
 import "./style.css";
 import "./sidebar.css";
 import { observeAlerts } from "./browserAlerts";
@@ -303,9 +312,21 @@ function showDataset(key?: string) {
   requestedPhoto.value = key;
   show("dataset");
 }
+const chat = useChat(manage);
+const chatting = computed(
+  () =>
+    (selected.value === "chat" ||
+      /^(task|device|file|material)\//.test(selected.value)) &&
+    manage.value === true,
+);
+const requestedFile = ref<string>();
+watch(selected, (value) => {
+  if (value !== "files") requestedFile.value = undefined;
+});
 const initialTrash = ref(false);
 const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
+const readonlyNetwork = ref<InstanceType<typeof NodePanel>>();
 const settings = computed(() => selected.value === "settings");
 async function permissions() {
   try {
@@ -353,7 +374,7 @@ window.addEventListener("hashchange", restore);
 window.addEventListener("keydown", (e) => {
   if (
     e.key === "Escape" &&
-    !document.querySelector("dialog[open]") &&
+    !document.querySelector("dialog[open], #printer-alerts:popover-open") &&
     !(mobile.value && sidebar.value?.matches(":popover-open")) &&
     selected.value
   )
@@ -424,15 +445,17 @@ const overviewTitle = computed(() =>
   category.value ? category.value.label + "总览" : "总览",
 );
 watchEffect(() => {
-  const page = settings.value
-    ? "选项"
-    : dataset.value
-      ? "数据集"
-      : files.value
-        ? "文件"
-        : library.value
-          ? "耗材库"
-          : (current.value?.name ?? overviewTitle.value);
+  const page = chatting.value
+    ? "聊天"
+    : settings.value
+      ? "选项"
+      : dataset.value
+        ? "数据集"
+        : files.value
+          ? "文件"
+          : library.value
+            ? "耗材库"
+            : (current.value?.name ?? overviewTitle.value);
   const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (icon) icon.href = brand.value.logo || "/mark.svg";
   document.title = brand.value.revision
@@ -483,6 +506,7 @@ const overview = computed(
   () =>
     !category.value &&
     !current.value &&
+    !chatting.value &&
     !settings.value &&
     !library.value &&
     !files.value &&
@@ -576,6 +600,20 @@ function hint(p: Device) {
           @click="show('files')"
         >
           <FolderOpen />文件
+        </button>
+        <button
+          v-if="manage"
+          class="navlink"
+          :class="{ chosen: chatting }"
+          :aria-current="chatting ? 'page' : undefined"
+          @click="show('chat')"
+        >
+          <MessageCircle />聊天
+          <b
+            v-if="chat.unread.value"
+            class="ml-auto rounded-full bg-red-500 px-2 text-xs text-white"
+            >{{ chat.unread.value > 99 ? "99+" : chat.unread.value }}</b
+          >
         </button>
       </nav>
       <div v-if="data && groups.length" class="device-heading">
@@ -680,12 +718,12 @@ function hint(p: Device) {
                   </span>
                   <span class="entry-hint">{{ hint(p) }}</span>
                 </span>
-                <div
+                <Progress
                   v-if="p.kind === '3d' && p.online && active(p) && !failure"
                   class="track"
-                >
-                  <div :style="{ width: (p.progress ?? 0) + '%' }" />
-                </div>
+                  aria-hidden="true"
+                  :model-value="p.progress ?? 0"
+                />
               </button>
             </div>
           </div>
@@ -748,8 +786,22 @@ function hint(p: Device) {
         :key="selected + '/' + (settings ? 0 : accessEpoch)"
         :class="{ overview: !selected }"
       >
+        <ChatBoard
+          v-if="chatting"
+          :chat="chat"
+          :link="selected" :nodes="readable" :connections="catalogKey" :offline="failure" :catalog-devices="distinct" :eta="eta"
+          :devices="data?.devices ?? []"
+          @task="task = $event"
+          @show="show"
+          @file="
+            (sha) => {
+              requestedFile = sha;
+              show('files');
+            }
+          "
+        />
         <Materials
-          v-if="library"
+          v-else-if="library"
           :manage="manage === true"
           :nodes="readable"
           :connections="catalogKey"
@@ -776,16 +828,17 @@ function hint(p: Device) {
               :connections="catalogKey"
             />
           </template>
-          <section v-else>
+          <Card as="section" size="panel" v-else>
             {{
               manage === null
                 ? "正在检查管理权限…"
                 : "此连接无法访问工作室数据集"
             }}
-          </section>
+          </Card>
         </template>
         <Files
           v-else-if="files"
+          :requested-file="requestedFile"
           :initial-trash="initialTrash"
           @dataset="showDataset()"
           :manage="manage === true && !!data && !data.demo"
@@ -797,7 +850,9 @@ function hint(p: Device) {
         />
         <template v-else-if="settings">
           <Admin v-if="manage" embedded :live="data?.devices" @inspect="show" />
-          <section v-else-if="manage === null">正在检查管理权限…</section>
+          <Card as="section" size="panel" v-else-if="manage === null"
+            >正在检查管理权限…</Card
+          >
           <template v-else
             ><div class="row title">
               <h1>选项</h1>
@@ -805,34 +860,52 @@ function hint(p: Device) {
             </div>
             <ThemePicker />
             <NodePanel
+              ref="readonlyNetwork"
               active
               :devices="data?.devices.filter((d) => !d.meshNode)"
               @inspect="show"
             />
+            <AboutPanel
+              class="mt-gutter"
+              :host="readonlyNetwork?.localHost"
+              :cached="readonlyNetwork?.usingSnapshot"
+              :demo="data?.demo"
+            />
           </template>
         </template>
-        <section v-else-if="failure && !data" class="device-note" role="alert">
+        <Alert v-else-if="failure && !data" class="device-note border-border">
           <WifiOff aria-hidden="true" />
-          看板连接中断，正在尝试重新连接…
-        </section>
-        <section v-else-if="!data" class="device-note" role="status">
-          <LoaderCircle class="spin" aria-hidden="true" />正在获取设备状态…
-        </section>
+          <AlertDescription>看板连接中断，正在尝试重新连接…</AlertDescription>
+        </Alert>
+        <Card as="section" size="panel" v-else-if="!data" role="status">
+          <div class="device-note">
+            <LoaderCircle class="spin" aria-hidden="true" />正在获取设备状态…
+          </div>
+          <div aria-hidden="true" class="mt-5 grid gap-3">
+            <Skeleton class="h-4 w-1/3" />
+            <Skeleton class="h-3 w-2/3" />
+          </div>
+        </Card>
         <template v-else>
-          <section v-if="failure" class="device-note" role="alert">
-            <WifiOff aria-hidden="true" /> 看板正在重连 · 上次同步
-            {{ time(data.timestamp) }} · 暂不可操作
-          </section>
+          <Alert v-if="failure" class="device-note border-border">
+            <WifiOff aria-hidden="true" />
+            <AlertDescription
+              >看板正在重连 · 上次同步 {{ time(data.timestamp) }} ·
+              暂不可操作</AlertDescription
+            >
+          </Alert>
           <template v-if="!current">
             <div class="row title">
-              <button
+              <Button
+                variant="ghost"
+                size="icon"
                 v-if="category"
                 class="icon"
                 aria-label="返回总览"
                 @click="show()"
               >
                 <ArrowLeft />
-              </button>
+              </Button>
               <h1>{{ overviewTitle }}</h1>
               <div v-if="visibleDevices.length && !failure" class="summary">
                 <span data-tone="ready"
@@ -861,16 +934,18 @@ function hint(p: Device) {
                 >
               </div>
             </div>
-            <section
+            <Card
+              as="section"
+              size="panel"
               v-if="!visibleDevices.length"
               class="device-note empty-devices"
             >
               <LayoutGrid aria-hidden="true" />
               <span>{{ category ? "该类型暂无设备" : "还没有配置设备" }}</span>
-              <button v-if="manage" @click="show('settings')">
+              <Button variant="soft" v-if="manage" @click="show('settings')">
                 前往网络拓扑
-              </button>
-            </section>
+              </Button>
+            </Card>
             <SoftwareUpdate v-if="overview && manage && !failure" summary />
             <TaskGantt
               v-if="overview"
@@ -899,7 +974,7 @@ function hint(p: Device) {
                   collapsedSections[section.id] = !collapsedSections[section.id]
                 "
               >
-                <div class="grid">
+                <div class="device-grid">
                   <DeviceCard
                     v-for="p in section.items"
                     :key="p.id"
@@ -914,7 +989,7 @@ function hint(p: Device) {
                 :devices="visibleDevices"
               />
             </template>
-            <div v-else class="grid">
+            <div v-else class="device-grid">
               <DeviceCard
                 v-for="p in visibleDevices"
                 :key="p.id"
@@ -926,7 +1001,9 @@ function hint(p: Device) {
           </template>
           <template v-else>
             <div class="row title">
-              <button
+              <Button
+                variant="ghost"
+                size="icon"
                 class="icon"
                 :aria-label="
                   category ? '返回' + category.label + '总览' : '返回总览'
@@ -934,10 +1011,11 @@ function hint(p: Device) {
                 @click="back()"
               >
                 <ArrowLeft />
-              </button>
+              </Button>
               <div v-if="current.kind === 'photo'" class="row photo-identity">
                 <h1>{{ current.name }}</h1>
                 <DeviceBadge :device="current" />
+                <span id="history-status" class="contents" />
               </div>
               <template v-else>
                 <h1>{{ current.name }}</h1>
@@ -959,7 +1037,12 @@ function hint(p: Device) {
               >
             </div>
             <DeviceConnections :device="current" @connect="connectDevice" />
-            <section v-if="current.kind === 'generic'" class="generic-detail">
+            <Card
+              as="section"
+              size="panel"
+              v-if="current.kind === 'generic'"
+              class="generic-detail"
+            >
               <h3 class="row"><Activity />{{ current.templateName }}</h3>
               <p class="muted">
                 {{ current.categoryLabel }} · 每
@@ -969,8 +1052,13 @@ function hint(p: Device) {
                 {{ current.errors[0] ?? "未收到有效读数，正在等待下次上报" }}
               </p>
               <MetricList :items="current.metrics ?? []" />
-            </section>
-            <section v-else-if="current.kind === 'cnc'" class="cnc-detail">
+            </Card>
+            <Card
+              as="section"
+              size="panel"
+              v-else-if="current.kind === 'cnc'"
+              class="cnc-detail"
+            >
               <div>
                 <div>
                   <h3 class="row"><Radio aria-hidden="true" />设备广播</h3>
@@ -994,7 +1082,7 @@ function hint(p: Device) {
                 </dl>
               </div>
               <CncArt />
-            </section>
+            </Card>
             <div
               v-else-if="current.kind === 'photo'"
               class="workspace printer-workspace photo-details"
@@ -1010,7 +1098,11 @@ function hint(p: Device) {
                 :printing="current.state === 'RUNNING'"
               />
               <div v-if="current.panels.length" class="stack">
-                <section v-if="current.panels.includes('queue')">
+                <Card
+                  as="section"
+                  size="panel"
+                  v-if="current.panels.includes('queue')"
+                >
                   <h3 class="row"><ListChecks aria-hidden="true" />打印队列</h3>
                   <p v-if="!current.online" class="error">设备未连接</p>
                   <p
@@ -1037,8 +1129,12 @@ function hint(p: Device) {
                   <div class="tray">
                     排队数量<b class="push">{{ current.queue ?? "—" }}</b>
                   </div>
-                </section>
-                <section v-if="current.panels.includes('media')">
+                </Card>
+                <Card
+                  as="section"
+                  size="panel"
+                  v-if="current.panels.includes('media')"
+                >
                   <h3 class="row">
                     <PhotoIcon aria-hidden="true" />介质与耗材
                   </h3>
@@ -1053,7 +1149,7 @@ function hint(p: Device) {
                   <div class="tray">
                     色带<b class="push">{{ ribbon(current) }}</b>
                   </div>
-                </section>
+                </Card>
               </div>
             </div>
           </template>

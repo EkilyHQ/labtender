@@ -8,7 +8,7 @@ test("a Mac sees two hosts through its paired Pi, including a host with no print
   await expect(map.locator(".scope")).toHaveText("4 台主机 4 台设备");
   await expect(map.locator(".map-host")).toHaveCount(4);
   await expect(map.locator(".map-leaf")).toHaveCount(4);
-  await expect(map.locator("path.vpn:not(.down)")).toHaveCount(2);
+  await expect(map.locator("path.vpn:not(.down)")).toHaveCount(1);
   await expect(map.locator("path.direct:not(.down)")).toHaveCount(2);
   await expect(page.locator(".empty-hint")).toHaveCount(0);
   await expect(
@@ -50,7 +50,7 @@ test("a verified direct Surge path is distinct from detection", async ({page}) =
   const {map} = await studioFixture(page, {lanOnly:true, surgeRoute:true});
   await expect(map.locator(".tail-status")).toHaveText("Surge 已连接");
   await expect(map.locator("path.vpn").first()).toHaveCSS("stroke-width", /.+/);
-  await expect(map.locator(".map-relay")).toBeVisible();
+  await expect(map.locator("path.vpn")).toHaveCount(1);
   if (process.env.PHASE) await map.screenshot({path:"artifacts/local-qa/surge/connected.png"});
 });
 test("Tailscale status stays separate from the path on a LAN", async ({
@@ -180,3 +180,48 @@ test("automatic peer and relayed peer keep separate routes without pairing contr
   await expect(rows.filter({hasText:"ThinkPad"})).toContainText("经 树莓派 3");
   await expect(rows.locator("button")).toHaveCount(0);
 });
+
+test("shared printer retains each route through disconnect and reconnect", async ({page})=>{
+ const mesh={down:false}
+ const writes:string[]=[]
+ page.on("request",r=>{if(r.method()!=="GET" && !r.url().endsWith("/manage/discover"))writes.push(r.url())})
+ const {map}=await studioFixture(page,{mesh,extra:true})
+ const printer=map.locator(".map-leaf").filter({hasText:"Bambu Lab A1"})
+ await expect(map.locator(".map-leaf")).toHaveCount(4)
+ await expect(printer).toContainText("2 / 2")
+ await expect(map.locator(".wires path")).toHaveCount(9)
+ await map.getByText("本机路径",{exact:true}).click()
+ await expect(map.locator(".wires path")).toHaveCount(8)
+ await map.getByText("全貌",{exact:true}).click()
+ await printer.hover()
+ await expect(map.locator(".wires path.hot")).toHaveCount(4)
+ const position=await printer.getAttribute("style")
+ await printer.click()
+ const alt=page.getByRole("button",{name:"经ThinkPad查看设备"})
+ await expect(alt).toBeEnabled()
+ mesh.down=true
+ await expect(alt).toBeDisabled({timeout:8500})
+ await expect(printer).toContainText("1 / 2")
+ await expect(page.getByRole("button",{name:"经树莓派 3查看设备"})).toBeEnabled()
+ mesh.down=false
+ await expect(alt).toBeEnabled({timeout:8500})
+ expect(await printer.getAttribute("style")).toBe(position)
+ await alt.click()
+ await expect(page).toHaveURL(new RegExp(notebook))
+ expect(writes).toEqual([])
+})
+
+test("line hover describes the actual hop and clears on exit",async({page})=>{
+ const {map}=await studioFixture(page,{extra:true,mesh:{down:false}})
+ for(const [selector,text] of [[".vpn","Tailscale · 中转段"],[".direct:not(.relay)","局域网直连"],[".down","未连接"]]){
+ const target=map.locator(".wires path"+selector).first()
+ const point=await target.evaluate((node:SVGPathElement)=>{
+ const p=node.getPointAtLength(node.getTotalLength()*.38).matrixTransform(node.getScreenCTM()!)
+ return [p.x,p.y]
+ })
+ await page.mouse.move(point[0],point[1])
+ await expect(page.locator(".link-tip")).toContainText(text)
+ await page.mouse.move(0,0)
+ await expect(page.locator(".link-tip")).toHaveCount(0)
+ }
+})

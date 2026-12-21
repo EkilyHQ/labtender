@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { computed, ref, watch, onUnmounted } from "vue";
-import { ImagePlus, RotateCcw } from "lucide-vue-next";
+import { ImagePlus, RotateCcw } from "@lucide/vue";
 type Brand = { name: string; logo: string | null; revision: string };
 const saved = ref<Brand>(),
   name = ref(""),
@@ -41,7 +44,8 @@ async function load() {
     const r = await fetch("/manage/branding");
     if (!r.ok) throw Error();
     const brand = await r.json();
-    if (!dirty.value && !busy.value && brand.revision !== saved.value?.revision) apply(brand);
+    if (!dirty.value && !busy.value && brand.revision !== saved.value?.revision)
+      apply(brand);
   } catch {
     error.value = "无法读取看板外观";
   }
@@ -128,16 +132,27 @@ async function save() {
 }
 </script>
 <template>
-  <section class="appearance">
+  <Card as="section" size="panel" class="appearance">
     <div class="row">
       <h3>看板外观</h3>
-      <button class="push reset" :disabled="busy || !saved" @click="reset">
+      <Button
+        variant="link"
+        size="action"
+        class="ml-auto text-muted-foreground"
+        :disabled="busy || !saved"
+        @click="reset"
+      >
         <RotateCcw />恢复默认
-      </button>
+      </Button>
     </div>
-    <p>名称和 Logo 会自动同步到工作室内已配对的主机。离线主机重连后更新，主机名和地点保持不变。</p>
+    <p>
+      名称和 Logo
+      会自动同步到工作室内已配对的主机。离线主机重连后更新，主机名和地点保持不变。
+    </p>
     <form @submit.prevent="save">
-      <div class="preview">
+      <div
+        class="preview bg-sidebar flex items-center justify-center gap-3 p-5.5"
+      >
         <img :src="logo || '/mark.svg'" alt="Logo 预览" /><b>{{
           name.trim() || "看板名称"
         }}</b>
@@ -149,34 +164,43 @@ async function save() {
         hidden
         @change="upload"
       />
-      <div class="logo-controls">
-        <button
+      <div
+        class="logo-controls flex items-center flex-wrap gap-2.5 text-muted-foreground text-2xs"
+      >
+        <Button
+          variant="outline"
           type="button"
           :disabled="busy || !saved"
-          class="pick"
           @click="file?.click()"
         >
           <ImagePlus />更换 Logo
-        </button>
+        </Button>
         <span>PNG、JPG、WebP 或 SVG，最大 5 MB</span>
       </div>
       <label
-        >看板名称<input
+        >看板名称<Input
           v-model="name"
           maxlength="32"
           placeholder="Labtender"
           required
           :disabled="busy || !saved"
       /></label>
-      <button class="save" :disabled="busy || !dirty || !name.trim()">
+      <Button
+        type="submit"
+        class="justify-self-end"
+        :disabled="busy || !dirty || !name.trim()"
+      >
         {{ busy ? "处理中…" : "保存外观" }}
-      </button>
+      </Button>
     </form>
     <p role="alert" class="error" v-if="error">
-      {{ error }} <button v-if="!saved" @click="load">重试</button>
+      {{ error }}
+      <Button variant="link" size="inline" v-if="!saved" @click="load"
+        >重试</Button
+      >
     </p>
     <p v-if="message" role="status">{{ message }}</p>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .appearance {
@@ -184,22 +208,6 @@ async function save() {
 }
 h3 {
   font-size: 17px;
-}
-button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  justify-content: center;
-  font-weight: 550;
-  color: var(--accent);
-  min-height: 38px;
-}
-.reset {
-  font-size: 13px;
-  color: var(--sub);
-}
-.reset svg {
-  width: 14px;
 }
 form {
   display: grid;
@@ -209,14 +217,8 @@ form {
 }
 .preview {
   grid-row: 1/4;
-  background: var(--rail-bg);
   color: white;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
   min-height: 140px;
-  padding: 22px;
   border-radius: 13px;
   font-size: 22px;
   letter-spacing: -0.6px;
@@ -238,49 +240,16 @@ label {
   gap: 7px;
   font-size: 13px;
 }
-input {
-  width: 100%;
-  min-width: 0;
-
-  padding: 9px 11px;
-  font-size: 16px;
-}
-.pick,
-.save {
-  padding: 8px 14px;
-  border-radius: var(--control-radius);
-  justify-self: start;
-}
-.pick {
-  border: 1px solid var(--field-line);
-}
-.pick:hover {
-  background: var(--accent-soft);
-}
-.save {
-  justify-self: end;
-}
-.logo-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  color: var(--sub);
-  font-size: 12px;
-}
-.logo-controls button {
-  font-size: 14px;
-}
 p {
   margin: 4px 0 0;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 [role="status"] {
-  color: var(--positive);
+  color: var(--success);
 }
 .error {
-  color: var(--alert);
+  color: var(--warning);
 }
 @media (max-width: 740px) {
   form {

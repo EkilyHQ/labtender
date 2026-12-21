@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Activity } from "lucide-vue-next";
+import { Activity } from "@lucide/vue";
 import PrinterArt from "./PrinterArt.vue";
 import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";

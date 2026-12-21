@@ -51,6 +51,12 @@ npx playwright install chromium
 npm test
 ```
 
+### 看板前端维护
+
+看板和独立管理页共用 Vue 3、shadcn-vue 和 Tailwind CSS 4。优先复用 [界面组件](src/components/ui) 和已有变体，在 [主题入口](src/style.css) 统一修改浅色、深色和设备状态色。原生表单、弹窗和图形沿用项目的基础样式。时间线、拓扑图与切片预览的专用布局留在各自的组件内。
+
+新增基础组件时，在仓库根目录按 [components.json](components.json) 的配置运行 `npx shadcn-vue@2.9.0 add 组件名`，保留本地变体并检查依赖变更。随应用分发的新增依赖一并更新 [第三方声明](THIRD_PARTY_NOTICES.txt)，每组以 `## 组件名` 独占一行。重新构建后运行 `npm test`，覆盖两个入口、深浅色、小屏和键盘操作。
+
 ## Raspberry Pi 手动部署（从源码构建）
 
 在开发机构建前端，将 `dist/`、`templates/`、`agent_mcp/`、下文生成的 `hms/`、根目录所有 Python 模块、`requirements.txt`、`deploy/` 复制到 Pi 的 `~/.local/share/labtender/`。在 Pi 上执行以下步骤。首次接入时填写设备当前地址，后续跟随方式取决于协议。接入 Bambu 打印机时，确认其支持局域网 MQTT。
@@ -175,6 +181,8 @@ Bambu LAN 的「打印数据映射」从 MQTT 上报的 `print` 对象读取一�
 管理接口 `GET /manage/devices` 返回 `profiles`、`templates`、`templateUpdates`、设备摘要和共享配置版本。本机管理端使用 `POST /manage/discover`（空对象或 `{"refresh":true}`）读取候选设备与查找状态，使用 `POST /manage/template-updates` 管理订阅和发布。模板操作使用 `POST /manage/templates/preview`、`save` 和 `remove`，与设备管理使用相同的源、管理头和 `version` 校验。预览与保存提交 `definition`，预览时可附上 `sample` JSON 文本。更新与删除指定本地 `id`，新增时省略 ID。版本冲突返回 409。
 
 ## 看板外观与主机状态
+
+在「选项 → 关于」查看当前主机、系统、前端与服务版本。前端版本来自构建时的 `package.json`，服务版本来自当前连接的看板主机，两者不一致时请先保存编辑内容再刷新。MIT 许可和第三方开源声明随看板提供，页面加载后可离线阅读。项目源码、版本发布、使用文档和问题反馈在 GitHub 打开。
 
 「选项 → 看板外观」里的显示模式可选跟随系统、深色或浅色，默认为跟随系统。选择前可对照小图预览。偏好仅保存在当前浏览器。
 

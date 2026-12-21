@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import { address, route as nodeRoute } from "./mesh";
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -16,7 +18,7 @@ import {
   Printer,
   RefreshCw,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import JobPreview from "./JobPreview.vue";
 import { libraryUrl, type PreviewInfo, type SlicedFile } from "./fileLibrary";
 import { archiveUrl, queueDownload } from "./taskDetails";
@@ -567,9 +569,15 @@ onBeforeUnmount(() => {
                   : "重新打印"
           }}
         </h2>
-        <button aria-label="关闭" :disabled="locked || saving" @click="close">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="关闭"
+          :disabled="locked || saving"
+          @click="close"
+        >
           <X />
-        </button>
+        </Button>
       </div>
       <div
         v-if="phase === 'uploading' || phase === 'checking'"
@@ -632,7 +640,10 @@ onBeforeUnmount(() => {
                 @file="choose"
               />
             </div>
-            <div v-if="modelInput && !inProgress" class="project-summary">
+            <div
+              v-if="modelInput && !inProgress"
+              class="project-summary flex items-center gap-3 flex-wrap p-4 border border-border rounded-lg bg-muted mx-0 my-3"
+            >
               <FileBox aria-hidden="true" />
               <div>
                 <b>{{ modelInput.name }}</b><span class="model-type"
@@ -642,14 +653,16 @@ onBeforeUnmount(() => {
               <span v-if="saved" role="status"
                 ><CheckCircle2 />{{ saved }}</span
               >
-              <button
+              <Button
+                variant="link"
+                size="inline"
                 v-else
                 type="button"
                 :disabled="saving"
                 @click="saveModel"
               >
                 {{ saving ? "保存中…" : "保存到文件库" }}
-              </button>
+              </Button>
             </div>
             <HostSlice
               v-if="modelInput && !wrongModel"
@@ -668,13 +681,13 @@ onBeforeUnmount(() => {
             <JobFile v-else-if="!file" unified @file="choose" />
             <label class="plates" v-else-if="file.plates.length > 1">
               选择打印盘
-              <span class="picker">
-                <select v-model="plate" @change="check">
+              <span class="picker relative min-w-0">
+                <NativeSelect v-model="plate" @change="check">
                   <option disabled :value="undefined">请选择打印盘</option>
                   <option v-for="n in file.plates" :key="n" :value="n">
                     第 {{ n }} 盘
                   </option>
-                </select>
+                </NativeSelect>
                 <ChevronDown />
               </span>
             </label>
@@ -683,7 +696,7 @@ onBeforeUnmount(() => {
             </p>
           </template>
           <template v-if="preview">
-            <div class="file-info">
+            <div class="file-info gap-3.5">
               <JobPreview
                 v-if="uploadedPreview"
                 :key="uploadedPreview.upload + ':' + uploadedPreview.info.plate"
@@ -691,7 +704,10 @@ onBeforeUnmount(() => {
                 :layer="null"
                 hide-meta
               />
-              <div v-else class="thumb">
+              <div
+                v-else
+                class="thumb grid place-items-center flex-none w-16 rounded-lg bg-muted text-accent-foreground border border-border"
+              >
                 <img
                   v-if="preview.cover && (preview.image || record != null)"
                   :src="
@@ -713,7 +729,7 @@ onBeforeUnmount(() => {
                     ? preview.filename.replace(/-[0-9a-f]{8}\.gcode\.3mf$/i, "")
                     : preview.filename.replace(/\.gcode\.3mf$/i, "")
                 }}</strong>
-                <div class="facts">
+                <div class="facts flex-wrap text-muted-foreground text-xs">
                   <span>第 {{ preview.plate }} 盘</span>
                   <span v-if="preview.grams"
                     >{{ +preview.grams.toFixed(2) }} g</span
@@ -810,15 +826,15 @@ onBeforeUnmount(() => {
               </template>
               要保留原色，请调整装料后重新检查，或按当前装料重新切片。
             </div>
-            <div class="headings">
+            <div class="headings grid items-center gap-2.5 text-xs">
               <b>切片耗材</b><b>{{ blocked ? "当前匹配" : "打印槽位" }}</b>
             </div>
             <div
               v-for="(row, index) in preview.filaments"
               :key="row.index"
-              class="mapping"
+              class="mapping grid items-center gap-2.5 px-0 py-1.5 text-xs"
             >
-              <div class="original">
+              <div class="original gap-2">
                 <i
                   :style="{
                     backgroundColor: row.color ? '#' + row.color : undefined,
@@ -837,7 +853,10 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <ArrowRight />
-              <div v-if="blocked" class="match">
+              <div
+                v-if="blocked"
+                class="match flex items-center gap-2 min-h-9 px-2.5 py-1.5 text-muted-foreground bg-muted rounded-md"
+              >
                 <template v-if="selected(row, index)">
                   <i
                     :style="{
@@ -852,7 +871,7 @@ onBeforeUnmount(() => {
                 >
                 <span v-else>暂无可用槽位</span>
               </div>
-              <div v-else class="picker">
+              <div v-else class="picker relative min-w-0">
                 <i
                   v-if="selected(row, index)"
                   :style="{
@@ -861,7 +880,7 @@ onBeforeUnmount(() => {
                       : undefined,
                   }"
                 />
-                <select
+                <NativeSelect
                   v-model="choices[index]"
                   :aria-label="row.type + ' ' + colorName(row) + ' 的打印槽位'"
                 >
@@ -875,7 +894,7 @@ onBeforeUnmount(() => {
                   >
                     {{ slot.label }} · {{ colorName(slot) }}
                   </option>
-                </select>
+                </NativeSelect>
                 <ChevronDown />
               </div>
             </div>
@@ -904,63 +923,64 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <footer v-if="phase === 'pick' && (!slicing || wrongModel)">
-        <button class="secondary" :disabled="saving" @click="close">
+        <Button
+          variant="secondary"
+          class="secondary"
+          :disabled="saving"
+          @click="close"
+        >
           {{ saved ? "完成" : "取消" }}
-        </button>
+        </Button>
       </footer>
-      <div v-if="phase === 'ready' && !reviewing && canAdd" class="queue-note">
+      <div
+        v-if="phase === 'ready' && !reviewing && canAdd"
+        class="queue-note text-2xs text-muted-foreground"
+      >
         加入队列后，需手动确认清板和耗材才会开印。
       </div>
       <footer
         v-if="phase === 'ready' && !reviewing"
         :class="{ queueable: canAdd }"
       >
-        <button class="secondary" @click="close">取消</button>
-        <button
+        <Button variant="secondary" class="secondary" @click="close"
+          >取消</Button
+        >
+        <Button
+          :variant="blocked ? 'default' : 'soft'"
           v-if="canAdd"
           class="add"
           :class="{ primary: blocked }"
           @click="enqueue"
         >
           <ListPlus />加入队列
-        </button>
-        <button
+        </Button>
+        <Button
+          :variant="canAdd ? 'secondary' : 'default'"
           v-if="blocked"
-          :class="canAdd ? 'secondary retry' : 'primary'"
+          :class="{ retry: canAdd }"
           @click="check"
         >
           <RefreshCw />重新检查
-        </button>
-        <button
+        </Button>
+        <Button
           v-else
           class="primary"
           :disabled="!ready"
           @click="reviewing = true"
         >
           <ScanLine />核对打印板
-        </button>
+        </Button>
       </footer>
       <footer v-if="phase === 'done'">
-        <button class="primary" @click="close">知道了</button>
+        <Button class="primary" @click="close">知道了</Button>
       </footer>
     </div>
   </dialog>
 </template>
 <style scoped src="./jobDialog.css"></style>
 <style scoped>
-.project-summary {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--panel);
-  margin: 12px 0;
-}
 .project-summary > svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 24px;
 }
 .project-summary div {
@@ -970,7 +990,7 @@ onBeforeUnmount(() => {
 }
 .project-summary .model-type {
   display: block;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin-top: 5px;
 }
 .project-summary button,
@@ -978,7 +998,7 @@ onBeforeUnmount(() => {
   display: flex;
   gap: 5px;
   align-items: center;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-size: 14px;
   font-weight: 600;
 }
@@ -1018,7 +1038,7 @@ dialog.split:has(.job.large) {
   margin-bottom: 0;
 }
 .split .file-target b {
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 15px;
   white-space: nowrap;
 }
@@ -1041,9 +1061,9 @@ dialog.split:has(.job.large) {
   justify-content: center;
   gap: 8px;
   background:
-    radial-gradient(var(--line) 0.8px, transparent 1px) center / 14px 14px,
-    var(--panel);
-  color: var(--sub);
+    radial-gradient(var(--border) 0.8px, transparent 1px) center / 14px 14px,
+    var(--muted);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 .split .thumb img {
@@ -1060,13 +1080,13 @@ dialog.split:has(.job.large) {
   padding: 9px 14px;
   font-size: 14px;
   font-weight: 600;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
   border-radius: 10px;
   text-decoration: none;
 }
 .download:hover {
-  background: var(--line);
+  background: var(--border);
 }
 .split .config-pane {
   border-top: 1px solid var(--hairline);
@@ -1134,10 +1154,9 @@ dialog.split:has(.job.large) {
 .plates svg {
   width: 16px;
   height: 16px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .file-info {
-  gap: 14px;
   padding: 4px 0 14px;
 }
 .file-info > div:last-child {
@@ -1151,15 +1170,7 @@ dialog.split:has(.job.large) {
   font-size: 16px;
 }
 .thumb {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 64px;
   aspect-ratio: 1;
-  border-radius: 14px;
-  background: var(--panel);
-  color: var(--accent);
-  border: 1px solid var(--line);
 }
 .thumb img {
   width: 100%;
@@ -1171,11 +1182,8 @@ dialog.split:has(.job.large) {
   height: 25px;
 }
 .facts {
-  flex-wrap: wrap;
   gap: 3px 12px;
   margin-top: 3px;
-  color: var(--sub);
-  font-size: 13px;
 }
 .facts span {
   gap: 4px;
@@ -1198,7 +1206,7 @@ dl div {
 }
 dt,
 small {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 dd {
   margin: 0;
@@ -1207,48 +1215,27 @@ dd {
 }
 .headings,
 .mapping {
-  display: grid;
   grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1.48fr);
-  align-items: center;
-  gap: 10px;
 }
 div.feed-notice {
   margin-top: 12px;
-  color: var(--alert);
+  color: var(--warning);
   font-size: 13px;
   line-height: 1.6;
 }
 .headings {
   margin: 16px 0 3px;
-  font-size: 13px;
 }
 .headings b:last-child {
   grid-column: 3;
 }
-.mapping {
-  padding: 6px 0;
-  font-size: 13px;
-}
 .mapping svg {
   width: 16px;
   height: 16px;
-  color: var(--sub);
-}
-.match {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 6px 10px;
-  color: var(--sub);
-  background: var(--panel);
-  border-radius: 9px;
+  color: var(--muted-foreground);
 }
 .match span {
-  color: var(--alert);
-}
-.original {
-  gap: 8px;
+  color: var(--warning);
 }
 .original b {
   font-weight: 550;
@@ -1262,11 +1249,7 @@ i {
   width: 17px;
   height: 17px;
   border: 1px solid #7083a66b;
-  background: var(--bg);
-}
-.picker {
-  position: relative;
-  min-width: 0;
+  background: var(--background);
 }
 .picker svg,
 .picker i {
@@ -1286,9 +1269,9 @@ select {
   min-height: 42px;
   appearance: none;
   cursor: pointer;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 11px;
-  background: var(--panel);
+  background: var(--muted);
   padding: 5px 30px 5px 12px;
   text-overflow: ellipsis;
 }
@@ -1296,16 +1279,16 @@ i + select {
   padding-left: 37px;
 }
 select:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 1px;
 }
 .note {
   margin: 6px 0 0;
-  color: var(--alert);
+  color: var(--warning);
   font-size: 13px;
 }
 .before-check {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   padding-top: 12px;
   margin-top: 12px;
@@ -1313,8 +1296,6 @@ select:focus-visible {
 }
 .queue-note {
   padding: 14px var(--pad) 0;
-  font-size: 12px;
-  color: var(--sub);
 }
 .add:not(.primary) {
   background: var(--queue-soft);

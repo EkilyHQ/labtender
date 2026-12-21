@@ -74,6 +74,28 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         row = next(p for p in room.status(False)["peers"] if p["id"] == edge[1])
         room.change(choice(row, "remove"))
 
+    async def test_secondary_adjacency_and_physical_alias(self):
+        await self.pair("cd")
+        room = self.mac.room
+        ends = {self.desk.local["nodeId"], self.laptop.local["nodeId"]}
+        def linked():
+            return any({e["from"], e["to"]} == ends and e["online"]
+                       for e in room.topology()["edges"])
+        self.assertTrue(linked())
+        for node in ends:
+            room.studio.learned["b"][node].rows[0]["physical"] = "7" * 64
+        rows = [p["devices"][0] for p in room.topology()["peers"] if p["node"] in ends]
+        self.assertEqual(sum("sameAs" in d for d in rows), 1)
+        self.assertNotIn("7" * 64, str(rows))
+        for node in ends:
+            for edge in room.studio.learned["b"][node].neighbors:
+                edge["seal"] = "8" * 64
+        self.assertFalse(linked())
+        await self.poll()
+        self.assertTrue(linked())
+        room.studio.receive("b", {})
+        self.assertFalse(linked())
+
     async def shortcuts(self):
         import lan_mesh, hashlib
         for h in (self.mac, self.desk):

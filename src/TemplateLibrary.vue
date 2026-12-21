@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { computed, nextTick, ref, watch } from "vue";
 import {
   ArrowLeft,
@@ -15,7 +18,7 @@ import {
   ArrowDown,
   LoaderCircle,
   CodeXml,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   type Definition,
   type UpdateState,
@@ -75,7 +78,7 @@ const imported = ref(false);
 const shown = computed(() => draft.value ?? selected.value?.definition);
 const profile = computed(() => profileFor(shown.value?.driver ?? ""));
 const filePicker = ref<HTMLInputElement>();
-const first = ref<HTMLInputElement>();
+const first = ref<InstanceType<typeof Input>>();
 const back = ref<HTMLButtonElement>();
 const directory = ref<HTMLElement>();
 const error = ref("");
@@ -354,22 +357,24 @@ async function upload() {
 </script>
 <template>
   <div ref="directory" class="library" :class="{ opened }">
-    <div class="layout">
-      <div class="catalog">
-        <div class="tools">
-          <button
+    <div class="layout grid">
+      <div class="catalog min-w-0 px-2.5 py-4 border-r border-r-border">
+        <div class="tools gap-x-3 gap-y-2 flex-wrap border-b border-b-border">
+          <Button
             class="primary"
             :disabled="busy || !profiles.length"
             @click="begin()"
           >
             <Plus />新建模板
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="link"
+            size="action"
             :disabled="busy || !profiles.length"
             @click="filePicker?.click()"
           >
             <FileUp />导入模板
-          </button>
+          </Button>
           <input
             ref="filePicker"
             type="file"
@@ -395,11 +400,11 @@ async function upload() {
               class="record-symbol"
               :is="kindIcon(profileFor(item.definition.driver)?.kind)"
             />
-            <span class="item-text"
+            <span class="item-text grid whitespace-normal wrap-anywhere min-w-0"
               ><b>{{ item.definition.name }}</b
               ><span>{{ profileFor(item.definition.driver)?.name }}</span></span
             >
-            <span class="usage">{{ used(item.id) }} 台</span
+            <span class="usage ml-auto">{{ used(item.id) }} 台</span
             ><ChevronRight class="chevron" />
           </button>
         </template>
@@ -412,22 +417,24 @@ async function upload() {
           :request="updateLibrary"
         />
       </div>
-      <div class="detail">
+      <div class="detail min-w-0 @container">
         <button class="back" ref="back" :disabled="busy" @click="close">
           <ArrowLeft />模板列表
         </button>
         <template v-if="shown && profile && selected">
           <template v-if="!draft">
-            <div class="line heading">
+            <div
+              class="line heading min-h-10 justify-between flex-wrap gap-x-3 gap-y-1.5"
+            >
               <h2>{{ shown.name }}</h2>
-              <button
+              <Button
                 class="primary"
                 :disabled="busy"
                 v-if="!selected.retired"
                 @click="$emit('use', selected.id)"
               >
                 <Plus />用此模板添加设备
-              </button>
+              </Button>
             </div>
             <div class="caption">
               <span>{{
@@ -444,30 +451,47 @@ async function upload() {
               }}</span
               ><span>关联 {{ count }} 台</span>
             </div>
-            <div class="row actions">
-              <button
+            <div
+              class="row actions flex-wrap gap-x-4 gap-y-1.5 border-b border-b-border"
+            >
+              <Button
+                variant="link"
+                size="action"
                 type="button"
                 :disabled="busy"
                 v-if="!selected.builtin"
                 @click="begin(shown, selected.id)"
               >
                 <Pencil />编辑模板
-              </button>
-              <button :disabled="busy" @click="begin(shown)">
+              </Button>
+              <Button
+                variant="link"
+                size="action"
+                :disabled="busy"
+                @click="begin(shown)"
+              >
                 <Copy />复制模板
-              </button>
-              <button :disabled="busy" @click="download(selected)">
+              </Button>
+              <Button
+                variant="link"
+                size="action"
+                :disabled="busy"
+                @click="download(selected)"
+              >
                 <Download />导出模板
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="link"
+                size="action"
                 type="button"
                 :aria-expanded="sourceVisible"
                 :disabled="busy"
                 @click="sourceVisible = !sourceVisible"
               >
                 <CodeXml />{{ sourceVisible ? "收起 JSON" : "查看 JSON" }}
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="destructive"
                 type="button"
                 :disabled="busy || !!count"
                 v-if="!selected.builtin"
@@ -475,7 +499,7 @@ async function upload() {
                 @click="remove"
               >
                 <Trash2 />删除模板
-              </button>
+              </Button>
             </div>
 
             <p v-if="selected.retired" class="small">
@@ -500,7 +524,9 @@ async function upload() {
           <form @submit.prevent="save">
             <fieldset :disabled="busy">
               <template v-if="draft">
-                <div class="line heading">
+                <div
+                  class="line heading min-h-10 justify-between flex-wrap gap-x-3 gap-y-1.5"
+                >
                   <h2>
                     {{
                       editingId
@@ -510,9 +536,15 @@ async function upload() {
                           : "新建模板"
                     }}
                   </h2>
-                  <button type="button" class="muted" @click="clear">
+                  <Button
+                    variant="link"
+                    size="action"
+                    type="button"
+                    class="muted"
+                    @click="clear"
+                  >
                     取消
-                  </button>
+                  </Button>
                 </div>
                 <p v-if="imported" class="notice">
                   已读取模板，确认内容并保存后才会加入模板库。不会自动连接设备。
@@ -521,7 +553,7 @@ async function upload() {
                   role="radiogroup"
                   aria-label="连接方式"
                   :aria-disabled="locked || busy"
-                  class="protocols"
+                  class="protocols grid grid-cols-4 gap-1 bg-background p-1 rounded-md"
                 >
                   <label
                     v-for="p in profiles"
@@ -551,11 +583,11 @@ async function upload() {
                   </button>
                 </div>
                 <div
-                  class="cols id-fields"
+                  class="cols id-fields grid grid-cols-2 gap-3"
                   :class="{ solo: draft.model === undefined }"
                 >
                   <label
-                    >模板名称<input
+                    >模板名称<Input
                       v-model="draft.name"
                       ref="first"
                       required
@@ -564,7 +596,7 @@ async function upload() {
                   /></label>
                   <label v-if="draft.model !== undefined"
                     >{{ draft.driver === "ipp" ? "设备型号（MDL）" : "设备型号"
-                    }}<input
+                    }}<Input
                       v-model.trim="draft.model"
                       :disabled="locked"
                       required
@@ -579,15 +611,15 @@ async function upload() {
                 />
                 <p v-if="draft.metrics">{{ profile.help }}</p>
                 <template v-if="draft.metrics">
-                  <div class="cols">
+                  <div class="cols grid grid-cols-2 gap-3">
                     <label
-                      >设备分类<input
+                      >设备分类<Input
                         v-model="draft.category"
                         maxlength="14"
                         required
                     /></label>
                     <label
-                      >读取间隔（秒）<input
+                      >读取间隔（秒）<Input
                         v-model.number="draft.interval"
                         type="number"
                         min="5"
@@ -595,9 +627,13 @@ async function upload() {
                         required
                     /></label>
                   </div>
-                  <div class="line divider">
+                  <div
+                    class="line divider min-h-10 justify-between flex-wrap gap-x-3 gap-y-1.5 mt-5 border-t border-t-border"
+                  >
                     <h3>显示字段</h3>
-                    <button
+                    <Button
+                      variant="link"
+                      size="action"
                       type="button"
                       :disabled="draft.metrics.length >= 12"
                       @click="
@@ -605,38 +641,41 @@ async function upload() {
                       "
                     >
                       <Plus />添加字段
-                    </button>
+                    </Button>
                   </div>
                   <p>
                     总览显示前三项。嵌套字段用点分隔，例如 data.temperature 或
                     sensors.0.value。
                   </p>
                   <div class="fields">
-                    <div class="field-titles" aria-hidden="true">
+                    <div
+                      class="field-titles grid items-center gap-2 mx-0 my-2 text-muted-foreground font-normal"
+                      aria-hidden="true"
+                    >
                       <span>显示名称</span><span>JSON 路径</span
                       ><span>单位</span>
                     </div>
                     <div
-                      class="field-row"
+                      class="field-row grid items-center gap-2 mx-0 my-2"
                       :data-index="index + 1"
                       v-for="(m, index) in draft.metrics"
                       :key="index"
                     >
-                      <input
+                      <Input
                         :aria-label="'字段 ' + (index + 1) + ' 名称'"
                         v-model="m.label"
                         placeholder="名称"
                         maxlength="20"
                         required
                       />
-                      <input
+                      <Input
                         :aria-label="'字段 ' + (index + 1) + ' 路径'"
                         v-model="m.path"
                         placeholder="JSON 路径"
                         maxlength="128"
                         required
                       />
-                      <input
+                      <Input
                         :aria-label="'字段 ' + (index + 1) + ' 单位'"
                         v-model="m.unit"
                         placeholder="单位"
@@ -674,7 +713,7 @@ async function upload() {
                   <details>
                     <summary>用示例 JSON 预览</summary>
                     <p>只在本节点解析，不保存示例。请移除敏感信息。</p>
-                    <textarea
+                    <Textarea
                       v-model="sample"
                       aria-label="示例 JSON"
                       placeholder="粘贴设备返回的 JSON"
@@ -682,20 +721,28 @@ async function upload() {
                       maxlength="32768"
                       spellcheck="false"
                     />
-                    <div class="line">
-                      <button type="button" @click="sample = sampleText">
+                    <div
+                      class="line min-h-10 justify-between flex-wrap gap-x-3 gap-y-1.5"
+                    >
+                      <Button
+                        variant="link"
+                        size="action"
+                        type="button"
+                        @click="sample = sampleText"
+                      >
                         填入示例
-                      </button>
-                      <button
+                      </Button>
+                      <Button
+                        variant="soft"
                         type="button"
                         class="outlined"
                         :disabled="!sample.trim()"
                         @click="previewFields"
                       >
                         预览字段
-                      </button>
+                      </Button>
                     </div>
-                    <div v-if="preview" class="preview" role="status">
+                    <div v-if="preview" class="preview mt-3" role="status">
                       <MetricList :items="preview" />
                       <p v-if="!anyMatch" class="danger">
                         未匹配到有效字段，请检查示例和字段路径。
@@ -759,18 +806,23 @@ async function upload() {
                 :key="(draft ? 'edit' : 'view') + profile.id + selection"
               />
 
-              <div v-if="draft" class="line bottom">
-                <button
+              <div
+                v-if="draft"
+                class="line bottom min-h-10 justify-between flex-wrap gap-x-3 gap-y-1.5 mt-5 border-t border-t-border"
+              >
+                <Button
+                  variant="link"
+                  size="action"
                   type="button"
                   class="muted"
                   :aria-expanded="sourceVisible"
                   @click="sourceVisible = !sourceVisible"
                 >
                   <CodeXml />{{ sourceVisible ? "收起 JSON" : "查看 JSON" }}
-                </button>
-                <button class="primary" type="submit">
+                </Button>
+                <Button class="primary" type="submit">
                   <LoaderCircle v-if="busy" class="spin" />保存模板
-                </button>
+                </Button>
               </div>
               <pre
                 v-if="draft && sourceVisible"
@@ -791,52 +843,35 @@ async function upload() {
 </template>
 <style scoped>
 .layout {
-  display: grid;
   grid-template-columns: minmax(240px, 30%) minmax(0, 1fr);
-}
-.catalog {
-  min-width: 0;
-  padding: 16px 10px;
-  border-right: 1px solid var(--line);
 }
 .tools,
 .line,
 .ordering,
 .notice,
-button {
+button:not([data-slot]) {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-button {
+button:not([data-slot]) {
   min-height: 36px;
   font-weight: 550;
-  color: var(--accent);
+  color: var(--accent-foreground);
   border-radius: 8px;
   justify-content: center;
   white-space: nowrap;
 }
-button:not(:disabled):hover {
-  background: var(--bg);
-}
-button:disabled {
-  opacity: 0.5;
+button:not([data-slot], :disabled):hover {
+  background: var(--background);
 }
 .tools {
-  gap: 8px 12px;
-  flex-wrap: wrap;
   padding: 0 4px 16px;
-  border-bottom: 1px solid var(--line);
-}
-.primary,
-.outlined {
-  padding: 8px 13px;
-  border: 1px solid var(--line);
 }
 .group-label {
   overflow-wrap: anywhere;
   margin: 20px 10px 6px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 550;
   font-size: 13px;
   letter-spacing: 0;
@@ -847,33 +882,29 @@ button:disabled {
 .item {
   width: 100%;
   justify-content: start;
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 13px 10px;
   gap: 10px;
   border-radius: 12px;
 }
 .item[aria-pressed="true"],
 .item[aria-pressed="true"]:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .item-text {
-  display: grid;
   gap: 3px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  min-width: 0;
 }
 .item-text b {
   font-size: 15px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 600;
 }
 .item-text span,
 .usage,
 .muted,
 p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   font-weight: 400;
   line-height: 1.6;
@@ -882,29 +913,18 @@ p {
 .usage {
   font-size: 12px;
 }
-.usage {
-  margin-left: auto;
-}
 .chevron,
 .back {
   display: none;
 }
 .detail {
   padding: 22px clamp(18px, 2.3vw, 38px);
-  min-width: 0;
-  container-type: inline-size;
 }
 fieldset {
   min-width: 0;
   border: 0;
   margin: 0;
   padding: 0;
-}
-.line {
-  min-height: 40px;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 12px;
 }
 h2 {
   font-size: 18px;
@@ -920,9 +940,6 @@ p {
   margin: 8px 0 15px;
 }
 .cols {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
   margin: 14px 0 8px;
 }
 label,
@@ -945,17 +962,9 @@ select {
 }
 .field-row,
 .field-titles {
-  display: grid;
   grid-template-columns:
     minmax(0, 1fr) minmax(0, 1.6fr) minmax(58px, 0.7fr)
     96px;
-  align-items: center;
-  gap: 8px;
-  margin: 8px 0;
-}
-.field-titles {
-  color: var(--sub);
-  font-weight: 400;
 }
 .ordering {
   gap: 0;
@@ -968,17 +977,11 @@ select {
   width: 16px;
 }
 .danger {
-  color: var(--danger);
+  color: var(--destructive);
 }
 .divider,
 .bottom {
-  margin-top: 20px;
   padding-top: 15px;
-  border-top: 1px solid var(--line);
-}
-.actions {
-  flex-wrap: wrap;
-  gap: 6px 16px;
 }
 .actions .danger {
   margin-left: auto;
@@ -986,7 +989,7 @@ select {
 .summary-list {
   margin: 16px 0;
   padding: 8px 0;
-  border-block: 1px solid var(--line);
+  border-block: 1px solid var(--border);
 }
 .summary-list > div {
   display: flex;
@@ -996,7 +999,7 @@ select {
   overflow-wrap: anywhere;
 }
 dt {
-  color: var(--sub);
+  color: var(--muted-foreground);
   flex-shrink: 0;
   max-width: 42%;
 }
@@ -1009,7 +1012,7 @@ details {
   margin: 16px 0 0;
 }
 summary {
-  color: var(--accent);
+  color: var(--accent-foreground);
   padding: 6px 0;
   cursor: pointer;
   font-weight: 500;
@@ -1023,9 +1026,6 @@ textarea {
   resize: vertical;
   margin: 10px 0;
 }
-.preview {
-  margin-top: 12px;
-}
 .error,
 .notice {
   margin-top: 12px;
@@ -1033,9 +1033,9 @@ textarea {
   overflow-wrap: anywhere;
 }
 .notice {
-  color: var(--positive);
+  color: var(--success);
   padding: 10px 12px;
-  background: var(--positive-soft);
+  background: var(--success-soft);
   border-radius: 8px;
 }
 @container (max-width:480px) {
@@ -1087,14 +1087,14 @@ textarea {
   .field-row {
     grid-template-columns: minmax(0, 1fr) 82px;
     padding-block: 6px 9px;
-    border-top: 1px solid var(--line);
+    border-top: 1px solid var(--border);
     gap: 7px;
   }
   .field-row::before {
     content: "字段 " attr(data-index);
     grid-column: 1;
     grid-row: 1;
-    color: var(--sub);
+    color: var(--muted-foreground);
     font-size: 13px;
   }
   .field-row input:first-child {
@@ -1127,7 +1127,7 @@ textarea {
   .item[aria-pressed="true"] {
     background: transparent;
     box-shadow: none;
-    color: var(--sub);
+    color: var(--muted-foreground);
   }
   .back,
   .chevron {
@@ -1157,17 +1157,16 @@ textarea {
   align-items: center;
   flex-wrap: wrap;
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 5px 0 9px;
   overflow-wrap: anywhere;
 }
 .caption span + span {
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--border);
   padding-left: 12px;
 }
 .actions {
   padding: 4px 0 9px;
-  border-bottom: 1px solid var(--line);
 }
 .actions button {
   font-size: 14px;
@@ -1181,18 +1180,12 @@ textarea {
 }
 .matches {
   margin: 16px 0 0;
-  color: var(--positive);
+  color: var(--success);
 }
 .matches svg {
   width: 16px;
 }
 .protocols {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
-  background: var(--bg);
-  padding: 4px;
-  border-radius: 10px;
   margin-top: 13px;
 }
 .protocols label {
@@ -1201,7 +1194,7 @@ textarea {
   justify-content: center;
   position: relative;
   gap: 6px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   min-height: 38px;
   cursor: pointer;
   border-radius: 7px;
@@ -1222,13 +1215,13 @@ textarea {
   height: 16px;
 }
 .protocols label.picked {
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--card);
   box-shadow: var(--selection-shadow);
   font-weight: 600;
 }
 .protocols label:has(input:focus-visible) {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 1px;
 }
 .protocols label:has(:disabled):not(.picked) {
@@ -1247,7 +1240,7 @@ textarea {
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  background: var(--bg);
+  background: var(--background);
   padding: 14px;
   border-radius: 9px;
   font:
@@ -1306,11 +1299,11 @@ pre {
   padding: 8px 6px 8px 0;
   font-weight: 400;
   overflow-wrap: anywhere;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
 .changes th {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .changes td:nth-child(2) {
   font-weight: 550;

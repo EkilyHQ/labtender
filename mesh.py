@@ -31,6 +31,7 @@ import lan_mesh
 import view_cache
 import studio_mesh as studio
 import studio_members
+import studio_chat
 from shared_devices import START_LOCK
 import peer_details
 from new_jobs import read_upload
@@ -110,6 +111,10 @@ def host_operation(method, path):
     return bool(match and match[2] in {"GET": HOST_READ, "POST": HOST_WRITE}.get(method, ()))
 
 
+# Only signed member-to-member metadata replication may use these extra reads.
+REPLICA_GET = {REPORT, "/api/v1/files", "/api/v1/materials", "/api/v1/print-timeline", "/api/v1/print-history"}
+
+
 def device_operation(method, path):
     if host_operation(method, path):
         return True
@@ -146,7 +151,7 @@ def permitted(method, path):
     if method == "GET":
         return bool(path in (REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
                     or STAGED_PREVIEW.fullmatch(path) or path == TEMPLATES or replica_path(path))
-    return bool(method == "POST" and (WRITE.fullmatch(path) or path in (LOCAL_STAGE, START_LOCK, DATASET)))
+    return bool(method == "POST" and (WRITE.fullmatch(path) or path in (studio_chat.SYNC, LOCAL_STAGE, START_LOCK, DATASET)))
 
 
 def cached_status(path):
@@ -392,6 +397,7 @@ class Mesh:
         self.pending = asyncio.Semaphore(6)
         self.prices = self.weights = None
         self.branding = None
+        self.chat = studio_chat.Board(self)
         self.studio = studio.Directory(self)
         self.workspace = studio_members.Membership(self)
         self.surge_until = 0
@@ -849,7 +855,7 @@ class Mesh:
         state = self.status(search=False)
         peers = []
         own = {v: k for k, v in self.shared.identities().items()} if self.shared else {}
-        seen = set()
+        seen = {}
 
         def add(summary, rows):
             # Don't expose pairing keys, addresses or job data. A missing snapshot
@@ -867,9 +873,11 @@ class Mesh:
                     if isinstance(value, str) and KEY.fullmatch(value):
                         if value in own:
                             item["alsoLocal"] = own[value]
-                        elif value in seen:
+                        key = (item["kind"], value)
+                        if key in seen:
+                            item["sameAs"] = seen[key]
                             item["duplicate"] = True
-                        seen.add(value)
+                        seen.setdefault(key, dict(node=summary["node"], id=item["id"]))
             if any(link.get("group") and link["node"] == summary["node"] for link in self.links.values()):
                 summary["managedMember"] = True
             peers.append(summary)
@@ -889,20 +897,26 @@ class Mesh:
                 summary["name"] = studio.display_name(peer["name"], self.details.get(peer["id"]))
             if peer["connected"] and peer["id"] in self.capabilities:
                 summary["capabilities"] = self.capabilities[peer["id"]]
-            if self.replication and not peer["changed"] and not state["mismatch"]:
-                detail = self.details.get(peer["id"])
-                if detail:
-                    summary["detail"] = detail
-                if peer["id"] in self.details:
-                    summary["support"] = "available" if detail else (
-                        "unsupported" if detail is None else "unavailable")
-                summary["copy"] = self.replication.receipt(peer["id"])
             pk = peer["id"]
             rows = self.snapshots.get(pk)
-            if rows is None and not summary["connected"] and not summary["changed"] and not state["mismatch"]:
-                stamp, rows = self.views.devices(pk)
-                if rows is not None:
-                    summary["syncAge"] = int(time.time()-stamp)
+            if not peer["changed"] and not state["mismatch"]:
+                offline = self.views.started and not summary["connected"]
+                if self.replication:
+                    summary["copy"] = self.replication.receipt(pk)
+                    if not offline and pk in self.details:
+                        detail = self.details[pk]
+                        if detail:
+                            summary["detail"] = detail
+                        summary["support"] = "available" if detail else (
+                            "unsupported" if detail is None else "unavailable")
+                if offline:
+                    cached = self.views.host(pk)
+                    if cached:
+                        summary["lastHost"] = cached
+                    summary["name"] = studio.display_name(peer["name"], cached)
+                    stamp, rows = self.views.devices(pk)
+                    if rows is not None:
+                        summary["syncAge"] = int(time.time()-stamp)
             add(summary, rows)
         for member in relayed.values():
             path = member.route.nodes
@@ -917,7 +931,12 @@ class Mesh:
             else:
                 summary["support"] = "unavailable"
             add(summary, member.rows)
-        return dict(ready=state["ready"], enabled=state["enabled"],
+        visible = {p["node"] for p in peers if not p["changed"]}
+        seals = {link["node"]: studio.seal(link) for link in self.links.values()
+                 if link["node"] in visible}
+        seals.update({m.node: m.route.seal for m in relayed.values()})
+        edges = self.studio.edges(seals) if state["ready"] and not state["mismatch"] else []
+        return dict(edges=edges, ready=state["ready"], enabled=state["enabled"],
                     lan=state["lan"], lanEnabled=state["lanEnabled"], tailscale=state["tailscale"],
                     tailscaleProxy=state["tailscaleProxy"], mismatch=state["mismatch"], peers=peers)
 
@@ -1124,7 +1143,7 @@ class Mesh:
     def verify(self, peer, req, path):
         wrapped = studio.parse(path)
         if (not peer or not self.inbound_valid(peer, req)
-                or not (device_operation(req.method, wrapped[1]) if wrapped else permitted(req.method, path))):
+                or not ((device_operation(req.method, wrapped[1]) or compute.permitted(req.method, wrapped[1]) or (req.method == "GET" and wrapped[1] in REPLICA_GET)) if wrapped else permitted(req.method, path))):
             return False
         link = self.links[peer.id]
         if req.headers.get("x-lab-key") != link["key"]:
@@ -1228,6 +1247,30 @@ class Mesh:
         envelope = studio.parse(path)
         route, operation = envelope or (None, path)
         final = route is None or route.nodes[-1] == self.identity["nodeId"]
+        work = route and compute.permitted(req.method, operation)
+        if route and (work or operation in (REPORT, "/api/v1/files")):
+            if (not self.workspace.log or link.get("group") != self.workspace.log.group
+                    or not set(route.nodes).issubset(c["node"] for c in self.workspace.log.active.values())):
+                return await Response(status_code=403)(scope, receive, send)
+        if work:
+            # The relay authenticates each hop. Bind the original caller to
+            # the operation separately, so jobs survive a change of gateway.
+            origin = self.compute_member(route.nodes[0])
+            if not origin or self.links[origin].get("group") != link.get("group"):
+                return await Response(status_code=403)(scope, receive, send)
+            origin_link = self.links[origin]
+            if final:
+                stamp = req.headers.get("x-lab-work-stamp", "")
+                tag = req.headers.get("x-lab-work-tag", "")
+                if (not re.fullmatch(r"[0-9]{10}\.[a-f0-9]{32}", stamp)
+                        or abs(time.time() - int(stamp[:10])) > 90 or not KEY.fullmatch(tag)
+                        or tag in self.seen or len(self.seen) >= 8192
+                        or not hmac.compare_digest(tag, proof(
+                            self.key, origin_link["key"], route.nodes[0], route.nodes[-1],
+                            "WORK:" + req.method + link["group"], path,
+                            req.scope["query_string"].decode("latin1"), "", stamp, req.headers["x-lab-digest"]))):
+                    return await Response(status_code=403)(scope, receive, send)
+                self.seen[tag] = time.time() + 181
         target = HOST_ROUTE.fullmatch(operation)
         if target:
             # A legacy pairing or shortcut never confers workspace administration.
@@ -1240,7 +1283,9 @@ class Mesh:
                 return False
             if not route:
                 return True
-            return (self.studio.accepts(route, peer.id)
+            if work and (self.links.get(origin) is not origin_link or not self.can_snapshot(origin)):
+                return False
+            return (self.studio.accepts(route, peer.id, work_origin=origin_link if work else None)
                     and (not final or route.seal == studio.seal({"key": public(self.key)})))
 
         if not valid():
@@ -1272,7 +1317,7 @@ class Mesh:
                     and any(m.ip == req.client.host for m in self.tail_peers.values())):
                 self.reverse_hints[peer.id] = (link, time.monotonic() + 90, req.client.host)
         inner[TUNNEL] = valid
-        inner[CALLER] = peer.id
+        inner[CALLER] = origin if work else peer.id
         if target:
             inner["labtender.operator"] = route.nodes[0] if route else link["node"]
         unread = True
@@ -1318,7 +1363,7 @@ class Mesh:
         return hmac.compare_digest(tag.encode(), response.headers.get("x-lab-reply", "").encode())
 
     def hop(self, route, path):
-        pk = self.studio.gateway(route)
+        pk = self.studio.gateway(route, management=bool(HOST_ROUTE.fullmatch(path)))
         if not pk:
             raise HTTPException(503, "工作室连接已变化，请刷新后重试")
         # An older paired leaf can receive the original one-hop device request.
@@ -1326,42 +1371,74 @@ class Mesh:
         legacy = self.links[pk]["node"] == route.nodes[-1] and pk not in self.studio.learned
         return pk, path if legacy else route.encode(path)
 
+    def compute_member(self, node):
+        return next((k for k, v in self.links.items() if v["node"] == node and v.get("group")
+                     and self.workspace.log and self.workspace.log.group == v["group"]
+                     and self.can_snapshot(k)), None)
+
+    def replica_target(self, pk):
+        if self.connected(pk):
+            return pk
+        link = self.links.get(pk)
+        if link and link.get("group") and self.can_snapshot(pk):
+            member = self.studio.indirect().get(link["node"])
+            if member and member.online and member.route.seal == studio.seal(link):
+                return member.route
+
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
                            compact=False, previous=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
+        work = compute.permitted(method, path)
+        if work and isinstance(pk, str) and not self.connected(pk):
+            pk = self.replica_target(pk) or pk
+        if compact and method == "GET" and path in REPLICA_GET and isinstance(pk, str):
+            pk = self.replica_target(pk) or pk
         route = pk if isinstance(pk, studio.Route) else None
         wire = path
         if (route and path in (START_LOCK, UPLOAD) and body is not None
                 and (channel := self.fast(route)) and await channel.check()):
             return await channel.file_request(channel.pk, path, limit, body=body, filename=filename, query=query)
         if route:
-            if path not in (START_LOCK, UPLOAD) or method != "POST":
+            if work:
+                worker = self.compute_member(route.nodes[-1])
+                if not worker or self.replica_target(worker) != route:
+                    raise HTTPException(503, "计算路径已变化")
+                worker_link = self.links[worker]
+            if not (work or (method == "GET" and path in REPLICA_GET) or (method == "POST" and path in (START_LOCK, UPLOAD))):
                 raise HTTPException(403)
             pk, wire = self.hop(route, path)
         if (not self.connected(pk) or not permitted(method, path)
                 or (body is not None and not 0 < len(body) <= (LIMIT if is_upload(path) else
-                    {LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
+                    {studio_chat.SYNC: studio_chat.LIMIT, LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
         link, peer, here = self.links[pk], self.visible[pk], self.here
 
         def valid():
             return (self.trusted(pk) and self.links.get(pk) is link
                     and self.visible.get(pk) == peer and self.here == here
-                    and (not route or self.studio.gateway(route) == pk))
+                    and (not route or self.studio.gateway(route) == pk)
+                    and (not route or not work or (self.links.get(worker) is worker_link
+                                                   and self.can_snapshot(worker))))
 
-        if body is not None and (not await self.pull(pk) or not valid()):
+        if body is not None and path != studio_chat.SYNC and (not await self.pull(pk) or not valid()):
             raise HTTPException(503, "无法核对目标节点，未发送文件")
         if route:
             # Re-evaluate old-leaf compatibility after the write preflight.
             _, wire = self.hop(route, path)
         url = httpx.URL(self.url(peer, wire), query=query.encode() or None)
         headers = self.sign(pk, method, wire, url.query.decode(), filename, body or b"")
+        if route and work:
+            headers["x-lab-work-stamp"] = headers["x-lab-stamp"]
+            headers["x-lab-work-tag"] = proof(
+                self.key, worker_link["key"], route.nodes[0], route.nodes[-1],
+                "WORK:" + method + worker_link["group"], wire, url.query.decode(), "",
+                headers["x-lab-stamp"], headers["x-lab-digest"])
         if compact and method == "GET":
             headers["accept"] = view_cache.PACKED
             if previous:
                 headers["x-lab-base"] = hashlib.sha256(previous).hexdigest()
-        timeout = 8 if path in ("/api/v1/files", DATASET, "/manage/studio-directories") else 65
+        timeout = 8 if path in (studio_chat.SYNC, "/api/v1/files", DATASET, "/manage/studio-directories") else 65
         if peer.overlay:
             timeout = max(timeout, 20)
         try:
@@ -1424,6 +1501,8 @@ class Mesh:
                 and scope.get(TUNNEL, lambda: False)()):
             result = {"studio": self.studio.advertise(scope[CALLER])}
             result.update(self.workspace.advertisement(scope[CALLER]))
+            if chat := self.chat.status(scope[CALLER]):
+                result["chat"] = chat
             if self.tls_enabled and self.direct.alive and self.direct.der:
                 result["contact"] = dict(key=public(self.key),
                     cert=base64.b64encode(self.direct.der).decode("ascii"),
@@ -1469,6 +1548,7 @@ class Mesh:
                 await self.prices.receive(self, pk, payload.get("priceVersion"))
         if self.weights:
             await self.weights.receive(self, pk, payload.get("weightVersion"))
+        await self.chat.sync(pk, link, payload.get("chat"))
 
     async def accept_status(self, pk, peer, here, link, buf, schedule):
         payload = json.loads(buf)
@@ -1531,9 +1611,18 @@ class Mesh:
                     pass
             self.remember_overlay(pk, peer.ip if peer.overlay and link.get("group") else payload.get("overlayIP"))
             self.studio.revoked.discard(link["node"])
-            self.views.observe(pk, rows, self.quality.get(pk, {}).get("stamp", time.time()))
+            stamp = min(time.time(), self.quality.get(pk, {}).get("stamp", time.time()))
+            self.views.observe(pk, rows, stamp, details)
             if "studio" in payload:
                 self.studio.receive(pk, payload["studio"])
+                # Only the selected, authenticated member path may refresh its
+                # own display cache. Never turn a relay into a direct snapshot.
+                if self.views.started and link.get("group") and self.studio.learned.get(pk):
+                    routes = self.studio.indirect()
+                    for owner, entry in self.links.items():
+                        item = routes.get(entry["node"])
+                        if item and item.online and item.route.nodes[1] == link["node"]:
+                            self.views.observe(owner, item.rows, stamp, item.detail)
             else:
                 self.studio.learned.pop(pk, None)
             previous = self.capabilities.get(pk, [])
@@ -1647,21 +1736,24 @@ class Mesh:
     def device_sources(self):
         relayed = self.members()
         for pk, link in self.links.items():
-            if link["node"] in relayed:
+            if link["node"] in relayed and relayed[link["node"]].online:
                 continue
             name = studio.display_name(link["name"], self.details.get(pk))
             yield link["node"], name, self.connected(pk), self.snapshots.get(pk, []), None
+        known = {link["node"] for link in self.links.values()}
         for member in relayed.values():
+            if member.node in known and not member.online:
+                continue
             yield member.node, member.name, member.online, member.rows, (None if self.fast(member.route) else member.route.nodes[-2])
 
     def shared_nodes(self):
         return [dict(nodeId=node, name=name) for node, name, online, _, _ in self.device_sources() if online]
 
     def snapshot_nodes(self):
-        relayed = self.members()
-        return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.details.get(pk)))
-                for pk, link in self.links.items() if link["node"] not in relayed and not self.connected(pk) and self.can_snapshot(pk)
-                and (pk in self.snapshots or self.views.devices(pk)[1] is not None)]
+        online = {m.node for m in self.members().values() if m.online}
+        return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.views.host(pk)))
+                for pk, link in self.links.items()
+                if link["node"] not in online and not self.connected(pk) and self.can_snapshot(pk)]
 
     def devices(self, dashboard=False):
         result = []
@@ -1678,10 +1770,9 @@ class Mesh:
                     rows = saved
                 elif self.views.started:
                     continue
-                if not q and stamp:
+                if stamp and (not q or stamp > q["stamp"]):
                     q = dict(stamp=stamp, delay=0, gaps=0)
-                if q and time.time()-q["stamp"] >= view_cache.MAX_AGE:
-                    continue
+                name = studio.display_name(self.links[pk]["name"], self.views.host(pk))
             for row in rows:
                 # Keep the owning installation's ID even when the path changes.
                 device = row | dict(id="@" + node + ":" + row["id"], name=row["name"] + " · " + name,
@@ -1759,6 +1850,7 @@ class Mesh:
         if self.direct:
             tasks["lan"] = asyncio.create_task(self.direct.run())
 
+        tasks['resident'] = asyncio.create_task(self.chat.bridge.run())
         next_proxy = 0
 
         def schedule(key, fn, *args):
@@ -1824,20 +1916,28 @@ class Mesh:
                 raise HTTPException(403, "仅可管理本工作室的有效成员")
         if path.startswith(AGENT) and not req.scope.get("labtender.mcp"):
             raise HTTPException(403)
-        if (path in (START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
+        if (path in (studio_chat.SYNC, START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
                 or (path == OVERVIEW and req.scope["query_string"])
                 or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)
         pk = next((k for k, v in self.links.items() if v["node"] == node), None)
-        if (pk and self.links[pk].get("group") and not self.connected(pk)
-                and device_operation(req.method, path)):
-            relay = self.studio.indirect().get(node)
-            if relay and relay.online:
-                return await self.send_device(relay.route, path, req)
         if pk:
             cached = await self.views.proxy(pk, path, req)
             if cached is not None:
                 return cached
+        if (pk and self.links[pk].get("group") and not self.connected(pk)
+                and device_operation(req.method, path)):
+            relay = self.studio.indirect(management=bool(target)).get(node)
+            if target and not relay:
+                ordinary = self.studio.indirect().get(node)
+                if ordinary and (reason := self.studio.management_blocker(ordinary.route.nodes)):
+                    raise HTTPException(503, reason)
+            if relay and relay.online:
+                return await self.send_device(relay.route, path, req)
+        if pk:
+            if target and self.connected(pk):
+                if reason := self.studio.management_blocker((self.identity["nodeId"], node)):
+                    raise HTTPException(503, reason)
             return await self.send_device(pk, path, req)
         if not device_operation(req.method, path):
             raise HTTPException(404)
@@ -1866,7 +1966,7 @@ class Mesh:
         def valid():
             return (self.trusted(pk) and self.links.get(pk) is link and self.visible.get(pk) == peer
                     and (not upstream or upstream())
-                    and (not route or self.studio.gateway(route) == pk))
+                    and (not route or self.studio.gateway(route, management=bool(HOST_ROUTE.fullmatch(path))) == pk))
 
         if body is None:
             body = await payload(req, path)
@@ -1885,6 +1985,15 @@ class Mesh:
         url = httpx.URL(self.url(peer, wire), query=req.scope["query_string"] or None)
         query = url.query.decode("ascii")
         headers = self.sign(pk, req.method, wire, query, req.headers.get("x-labtender-filename", ""), body)
+        if upstream and route and compute.permitted(req.method, path):
+            if wire == path:
+                raise HTTPException(503, "中转计算需要升级目标主机")
+            for key in ("x-lab-work-stamp", "x-lab-work-tag"):
+                headers[key] = req.headers.get(key, "")
+        if upstream and req.method == "GET" and path in REPLICA_GET and req.headers.get("accept") == view_cache.PACKED:
+            headers["accept"] = view_cache.PACKED
+            if KEY.fullmatch(req.headers.get("x-lab-base", "")):
+                headers["x-lab-base"] = req.headers["x-lab-base"]
         if path.endswith("/live"):
             headers["accept"] = "application/octet-stream"
             if peer.overlay and self.congested(pk):
@@ -1940,7 +2049,9 @@ class Mesh:
                 await client.aclose()
 
         mime = res.headers.get("content-type", "").split(";")[0]
-        if mime not in ("application/json", "application/octet-stream", "image/png",
+        if upstream and path in REPLICA_GET and mime in (view_cache.PACKED, view_cache.SAME):
+            pass
+        elif mime not in ("application/json", "application/octet-stream", "image/png",
                         "image/jpeg", "video/mp4", "application/gzip"):
             mime = "application/octet-stream"
         safe = {"Content-Type": mime, "X-Content-Type-Options": "nosniff"}
@@ -1953,6 +2064,7 @@ class Mesh:
         return StreamingResponse(stream(), status_code=res.status_code, headers=safe)
 
     def install(self, admin):
+        self.chat.install(admin)
         @admin.get("/manage/control")
         async def control(req: Request):
             return dict(nodeId=self.identity["nodeId"], name=self.identity.get("name"),
@@ -2026,7 +2138,7 @@ async def payload(req, path):
     upload = is_upload(path)
     if req.headers.get("content-type") != ("application/octet-stream" if upload else "application/json"):
         raise HTTPException(415)
-    return await read_upload(req, LIMIT if upload else 65536)
+    return await read_upload(req, LIMIT if upload else studio_chat.LIMIT if path == studio_chat.SYNC else 65536)
 
 class Shortcut(Mesh):
     """Ephemeral device-only channel. Never saved, advertised or used as a gateway."""

@@ -22,7 +22,7 @@ MIB = 1024 * 1024
 PROFILE_VERSION = 1
 MAX_SERIES = 384
 FIELDS = ("single", "multi", "ai")
-SERIES = re.compile(r"[0-9a-f]{32}/[a-z0-9-]{1,40}/(?:local|lan|tailscale)/[0-3]")
+SERIES = re.compile(r"[0-9a-f]{32}/[a-z0-9-]{1,40}/(?:local|lan|tailscale|relay)/[0-3]")
 
 
 @lru_cache(maxsize=1)
@@ -189,8 +189,8 @@ class Profile:
         route = row["transport"]
         sample = self.series.get(_series(row["node"], row["provider"], route, size))
         mib = size / MIB
-        base = {"local": 0, "lan": .08, "tailscale": .35}[route]
-        rate = {"local": math.inf, "lan": 30, "tailscale": 4}[route]
+        base = {"local": 0, "lan": .08, "tailscale": .35, "relay": .35}[route]
+        rate = {"local": math.inf, "lan": 30, "tailscale": 4, "relay": 4}[route]
         upload = base + mib / rate
         download = base + (mib if row["capability"] == "slice" else .01) / rate
         # Even a tiny STL starts a full slicer process. Unlike plate parsing,
@@ -206,6 +206,10 @@ class Profile:
             seconds = seconds * (1 - weight) + sample["seconds"] * scale * weight
             upload = upload * (1 - weight) + sample["upload"] * scale * weight
             download = download * (1 - weight) + sample["download"] * weight
+        if route == "relay":
+            # A relay buffers the upload before forwarding it to the next hop.
+            upload += row["relays"] * (base + mib / rate)
+            download += row["relays"] * base
         return dict(queue=round(queue, 3), upload=round(upload, 3),
                     compute=round(seconds, 3), download=round(download, 3),
                     total=round(queue + upload + seconds + download, 3),

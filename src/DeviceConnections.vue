@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Network } from "lucide-vue-next";
+import { Network } from "@lucide/vue";
 import type { Device } from "./devices";
 defineProps<{ device: Device }>();
 defineEmits<{ connect: [id: string] }>();
@@ -7,7 +7,7 @@ defineEmits<{ connect: [id: string] }>();
 <template>
   <div
     v-if="device.connections"
-    class="connections"
+    class="connections flex-wrap gap-2 mb-gutter bg-card border border-border text-xs"
     role="group"
     :aria-label="
       device.kind === '3d' || device.kind === 'photo'
@@ -41,14 +41,8 @@ defineEmits<{ connect: [id: string] }>();
   gap: 7px;
 }
 .connections {
-  flex-wrap: wrap;
-  gap: 8px;
   padding: 11px 14px;
-  margin-bottom: var(--gap);
-  background: var(--card);
-  border: 1px solid var(--line);
   border-radius: 16px;
-  font-size: 13px;
 }
 .connections b {
   margin-right: 4px;
@@ -56,25 +50,25 @@ defineEmits<{ connect: [id: string] }>();
 .connections svg {
   width: 16px;
   height: 16px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .connections button {
   max-width: 100%;
   padding: 8px 11px;
   min-height: 36px;
-  background: var(--panel);
+  background: var(--muted);
   border-radius: 10px;
   overflow-wrap: anywhere;
   text-align: left;
 }
 .connections button[aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--accent-foreground);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-foreground);
 }
 .connections small,
 .connections > span {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   flex: none;
 }
@@ -85,7 +79,7 @@ defineEmits<{ connect: [id: string] }>();
   flex: none;
   width: 7px;
   height: 7px;
-  background: var(--sub);
+  background: var(--muted-foreground);
   border-radius: 50%;
 }
 .connections i.online {

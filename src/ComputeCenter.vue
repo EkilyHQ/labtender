@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@/components/ui/button";
 import { readModel, syncText } from "./viewCache";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
@@ -14,7 +18,7 @@ import {
   ScanEye,
   BrainCircuit,
   SlidersHorizontal,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { transportName, type Transport } from "./topology";
 
 const emit = defineEmits<{ host: [id: string] }>();
@@ -87,7 +91,7 @@ type Summary = {
 const states = {
   online: "在线",
   offline: "离线",
-  indirect: "间接连接，暂不调度",
+  indirect: "请升级发起主机以使用中转计算",
   unsupported: "尚未报告计算能力",
   unavailable: "暂时无法读取",
 };
@@ -95,6 +99,8 @@ type Host = {
   node: string;
   name: string;
   transport: "local" | Transport;
+  path?: string[];
+  via?: string | null;
   status: keyof typeof states;
   summary?: Summary;
 };
@@ -112,6 +118,17 @@ const data = ref<Model>(),
   status = ref(""),
   error = ref(false);
 const hosts = computed(() => data.value?.hosts || []);
+function connection(h: Host) {
+  if (h.transport === "local") return "本机";
+  if (h.status === "offline") return "未连接";
+  const via = h.path && h.path.length > 2 ? h.path.slice(1, -1) : h.via ? [h.via] : [];
+  if (via.length) {
+    const names = via.map(id => hosts.value.find(row => row.node === id)?.name || id.slice(0, 8));
+    return "经 " + names.join(" → ") + " 中转";
+  }
+  if (h.status === "indirect") return "中转连接";
+  return transportName(h.transport);
+}
 const active = computed(() =>
   hosts.value.flatMap((h) => (h.summary ? [h.summary] : [])),
 );
@@ -296,9 +313,13 @@ async function save() {
 }
 </script>
 <template>
-  <div class="center" aria-label="工作室计算中心">
-    <div class="head">
+  <div
+    class="center px-6 py-5 text-foreground text-sm wrap-anywhere"
+    aria-label="工作室计算中心"
+  >
+    <div class="head flex-wrap gap-x-3 gap-y-1.5">
       <h3>工作室计算中心</h3>
+      <SyncBadge scope="计算中心" :note="snapshotAt && !error ? syncText({ oldest: snapshotAt, refreshing: 1 }) : ''" />
       <span v-if="data" class="muted"
         >{{ active.length }} / {{ hosts.length }} 台主机已上报</span
       >
@@ -316,9 +337,9 @@ async function save() {
       </button>
     </div>
     <form v-if="draft" @submit.prevent="save">
-      <div class="fields">
+      <div class="fields grid grid-cols-3 gap-3 mb-3">
         <label
-          >CPU 负载上限 (%)<input
+          >CPU 负载上限 (%)<Input
             required
             type="number"
             min="5"
@@ -326,7 +347,7 @@ async function save() {
             v-model.number="draft.maxCpu"
         /></label>
         <label
-          >最低可用内存 (MiB)<input
+          >最低可用内存 (MiB)<Input
             required
             type="number"
             min="64"
@@ -334,7 +355,7 @@ async function save() {
             v-model.number="draft.minMemory"
         /></label>
         <label
-          >最低剩余磁盘 (MiB)<input
+          >最低剩余磁盘 (MiB)<Input
             required
             type="number"
             min="8"
@@ -343,8 +364,7 @@ async function save() {
         /></label>
       </div>
       <label class="along"
-        ><input
-          type="checkbox"
+        ><Checkbox
           v-model="draft.offload"
         />允许将本机归档切片交给配对主机分析</label
       >
@@ -352,53 +372,62 @@ async function save() {
         接收其他主机的任务需在主机详情启用插件。插件和本机限制中更严格的条件始终有效。清床训练至少需要
         4 GiB 可用内存和工作站级主机。
       </p>
-      <button class="save" :disabled="saving || error">
+      <Button type="submit" class="save" :disabled="saving || error">
         {{ saving ? "保存中" : "保存限制" }}
-      </button>
+      </Button>
     </form>
-    <p v-if="snapshotAt && !error" role="status">
-      {{ syncText({ oldest: snapshotAt, refreshing: 1 }) }}
-    </p>
     <p v-if="status" role="status">{{ status }}</p>
     <p role="alert" v-if="error">
-      无法读取计算状态{{ data ? "，下方为上次结果" : "" }}。<button
+      无法读取计算状态{{ data ? "，下方为上次结果" : "" }}。<Button
+        variant="link"
+        size="inline"
         class="link"
         @click="refresh"
       >
         重试
-      </button>
+      </Button>
     </p>
     <p v-else-if="!data" class="along" role="status">
       <LoaderCircle />正在读取工作室计算状态…
     </p>
     <template v-if="data">
-      <div class="metrics">
+      <div class="metrics grid grid-cols-4 bg-muted border border-hairline">
         <div v-for="m in totals" :key="m.name">
           <span class="along"><component :is="m.icon" />{{ m.name }}</span>
           <strong>{{ m.value }}</strong>
         </div>
       </div>
-      <div class="host headings" aria-hidden="true">
+      <div
+        class="host headings grid items-center gap-5 border-b border-b-hairline text-2xs px-1.5 py-2.5 text-muted-foreground"
+        aria-hidden="true"
+      >
         <span>计算主机</span><span>可用算力</span><span>主机负载</span
         ><span>当前状态</span>
       </div>
-      <div class="host" v-for="h in hosts" :key="h.node">
+      <div
+        class="host grid items-center gap-5 border-b border-b-hairline"
+        v-for="h in hosts"
+        :key="h.node"
+      >
         <div>
-          <button
+          <Button
+            variant="link"
+            size="inline"
             type="button"
             class="link along"
             @click="emit('host', h.node)"
           >
             {{ h.name }}<ChevronRight />
-          </button>
-          <small>{{
-            h.transport === "local" ? "本机" : transportName(h.transport)
-          }}</small>
+          </Button>
+          <small class="block whitespace-normal wrap-anywhere">{{ connection(h) }}</small>
         </div>
         <template v-if="h.summary">
           <div>
             <div class="along" v-if="h.summary.available != null">
-              <div class="meter" aria-hidden="true">
+              <div
+                class="meter h-2 overflow-hidden flex-1 bg-border"
+                aria-hidden="true"
+              >
                 <i :style="{ width: h.summary.available / 10 + '%' }" />
               </div>
               <b>{{ h.summary.available }}</b>
@@ -425,7 +454,8 @@ async function save() {
                   )
                 }}</small
               >
-              <button
+              <Button
+                variant="soft"
                 class="measure"
                 type="button"
                 :aria-label="h.name + ' 立即测量'"
@@ -441,7 +471,7 @@ async function save() {
                     ? "测量中…"
                     : "立即测量"
                 }}
-              </button>
+              </Button>
               <small
                 role="status"
                 v-if="
@@ -465,7 +495,7 @@ async function save() {
           </div>
           <div>
             <div
-              class="along line"
+              class="along line text-xs"
               :class="{
                 free: !h.summary.current && !h.summary.reason,
                 busy: h.summary.current,
@@ -483,25 +513,36 @@ async function save() {
             >
           </div>
         </template>
-        <div v-else class="absent">—</div>
-        <span v-if="!h.summary" class="along line">{{ states[h.status] }}</span>
+        <div v-else class="absent text-muted-foreground">—</div>
+        <span v-if="!h.summary" class="along line text-xs">{{
+          states[h.status]
+        }}</span>
       </div>
-      <div class="head jobs">
+      <div class="head jobs flex-wrap gap-x-3 gap-y-1.5 justify-between">
         <h3>任务动态</h3>
         <small
           >本次已复用
           {{ active.reduce((n, s) => n + s.reused, 0) }} 份分析结果</small
         >
       </div>
-      <div class="empty along" v-if="!tasks.length">
+      <div
+        class="empty along bg-muted rounded-md px-4 py-3.5 text-muted-foreground text-xs"
+        v-if="!tasks.length"
+      >
         <CheckCheck />已上报的主机暂无计算任务
       </div>
-      <div class="job" v-for="(t, i) in tasks" :key="t.node + i">
-        <span class="job-icon" :class="{ waiting: !t.running }"
+      <div
+        class="job bg-muted rounded-md px-4 py-3.5"
+        v-for="(t, i) in tasks"
+        :key="t.node + i"
+      >
+        <span
+          class="job-icon grid place-items-center w-8 h-8 rounded-sm"
+          :class="{ waiting: !t.running }"
           ><component :is="icons[t.capability]"
         /></span>
         <div>
-          <div class="head">
+          <div class="head flex-wrap gap-x-3 gap-y-1.5">
             <b
               >{{ kinds[t.capability]
               }}<template v-if="t.count > 1"> · {{ t.count }} 盘</template></b
@@ -512,7 +553,9 @@ async function save() {
                 → {{ t.worker }}</template
               ></span
             >
-            <span class="state" :class="{ pending: !t.running }"
+            <span
+              class="state ml-auto text-xs font-semibold"
+              :class="{ pending: !t.running }"
               >{{ phases[t.phase] || t.phase
               }}{{
                 t.running
@@ -574,21 +617,11 @@ async function save() {
   </div>
 </template>
 <style scoped>
-.center {
-  padding: 20px 24px;
-  color: var(--ink);
-  font-size: 14px;
-  overflow-wrap: anywhere;
-}
 .head,
 .along {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-.head {
-  flex-wrap: wrap;
-  gap: 6px 12px;
 }
 h3 {
   font-size: 17px;
@@ -598,7 +631,7 @@ p,
 details {
   font-size: 12px;
   line-height: 1.6;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 small {
   display: block;
@@ -623,8 +656,8 @@ p {
 .settings,
 .job-icon {
   margin-left: auto;
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  background: var(--accent);
 }
 .settings svg,
 .link svg,
@@ -633,26 +666,20 @@ p {
   height: 16px;
 }
 .save {
-  background: var(--button);
-  color: var(--button-ink);
+  background: var(--primary);
+  color: var(--primary-foreground);
 }
 form {
   padding: 16px;
   border-radius: 12px;
-  background: var(--panel);
+  background: var(--muted);
   margin: 14px 0;
   font-size: 13px;
-}
-.fields {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 12px;
 }
 input[type="number"] {
   width: 100%;
   margin-top: 5px;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   background: var(--card);
   padding: 7px 10px;
   border-radius: 8px;
@@ -664,39 +691,35 @@ input[type="checkbox"] {
 }
 [role="alert"],
 .problem {
-  color: var(--alert);
+  color: var(--warning);
 }
 .metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 17px 0;
   border-radius: 13px;
   margin: 18px 0 10px;
-  background: var(--panel);
-  border: 1px solid var(--hairline);
 }
 .metrics div {
   padding: 0 22px;
 }
 .metrics div + div {
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--border);
 }
 .metrics span {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .metrics svg,
 .metrics div:first-child strong,
 .state {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .metrics div:nth-child(2) svg,
 .free {
-  color: var(--positive);
+  color: var(--success);
 }
 .metrics div:nth-child(3) svg,
 .pending {
-  color: var(--alert);
+  color: var(--warning);
 }
 .metrics div:nth-child(4) svg {
   color: var(--queue-ink);
@@ -709,37 +732,24 @@ input[type="checkbox"] {
   line-height: 1.25;
 }
 .host {
-  display: grid;
   grid-template-columns:
     minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 0.76fr)
     minmax(0, 1.4fr);
-  align-items: center;
-  gap: 20px;
   padding: 13px 6px;
-  border-bottom: 1px solid var(--hairline);
-}
-.headings {
-  font-size: 12px;
-  padding: 10px 6px;
-  color: var(--sub);
 }
 .link {
   font-weight: 600;
-  color: var(--ink);
+  color: var(--foreground);
   text-align: left;
   gap: 2px;
 }
 .link svg,
 .link:hover,
 .line.busy {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .meter {
-  height: 8px;
   border-radius: 3px;
-  overflow: hidden;
-  flex: 1;
-  background: var(--line);
   mask: repeating-linear-gradient(
     to right,
     #000 0 calc(5% - 2px),
@@ -749,15 +759,12 @@ input[type="checkbox"] {
 .meter i {
   display: block;
   border-radius: 0;
-  background: var(--accent);
+  background: var(--accent-foreground);
   height: 100%;
 }
 .meter + b {
   text-align: right;
   min-width: 3ch;
-}
-.line {
-  font-size: 13px;
 }
 .line:before {
   content: "";
@@ -770,46 +777,25 @@ input[type="checkbox"] {
 }
 .absent {
   grid-column: span 2;
-  color: var(--sub);
 }
 .jobs {
   margin: 24px 0 12px;
-  justify-content: space-between;
 }
 .job,
 .empty {
-  background: var(--panel);
-  border-radius: 10px;
   margin-top: 9px;
-  padding: 14px 16px;
-}
-.empty {
-  color: var(--sub);
-  font-size: 13px;
 }
 .job {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 12px;
 }
-.job-icon {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-}
 .job-icon.waiting {
-  background: var(--amber);
-  color: var(--alert);
-}
-.state {
-  margin-left: auto;
-  font-size: 13px;
-  font-weight: 600;
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .job p {
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 13px;
 }
 progress {
@@ -817,24 +803,24 @@ progress {
   width: 100%;
   height: 7px;
   margin: 7px 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 progress[value] {
   appearance: none;
   border: 0;
-  background: var(--line);
+  background: var(--border);
   border-radius: 4px;
   overflow: hidden;
 }
 progress[value]::-webkit-progress-bar {
-  background: var(--line);
+  background: var(--border);
 }
 progress[value]::-webkit-progress-value {
-  background: var(--accent);
+  background: var(--accent-foreground);
   border-radius: 4px;
 }
 progress[value]::-moz-progress-bar {
-  background: var(--accent);
+  background: var(--accent-foreground);
   border-radius: 4px;
 }
 details {
@@ -849,8 +835,8 @@ details {
   border-radius: 8px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--button-ink);
-  background: var(--button);
+  color: var(--primary-foreground);
+  background: var(--primary);
 }
 .measure svg {
   width: 14px;

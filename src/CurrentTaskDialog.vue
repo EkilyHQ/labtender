@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { Progress } from "@/components/ui/progress";
 import { computed } from "vue";
-import { ScanLine } from "lucide-vue-next";
+import { ScanLine } from "@lucide/vue";
 import {
   pauseEta,
   type Device,
@@ -47,9 +48,12 @@ const facts = computed<[string, string][]>(() => {
     :facts="facts"
     @close="$emit('close')"
   >
-    <div v-if="device.progress != null" class="track detail-track">
-      <div :style="{ width: device.progress + '%' }" />
-    </div>
+    <Progress
+      v-if="device.progress != null"
+      aria-label="打印进度"
+      class="mt-4 h-2 bg-hairline"
+      :model-value="device.progress"
+    />
     <p class="error" v-for="message in deviceMessages(device)" :key="message">
       {{ message }}
     </p>
@@ -63,10 +67,3 @@ const facts = computed<[string, string][]>(() => {
     <p v-else-if="!device.calibration" class="muted">当前任务暂无可用切片</p>
   </TaskDialog>
 </template>
-<style scoped>
-.detail-track {
-  margin-top: 1rem;
-  height: 0.5rem;
-  background: var(--hairline);
-}
-</style>

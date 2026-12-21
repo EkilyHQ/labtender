@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import {
   CheckCircle2,
@@ -8,7 +11,7 @@ import {
   LoaderCircle,
   Monitor,
   RefreshCw,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type {
   ResliceSource,
@@ -514,11 +517,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="slicing">
+  <div class="slicing grid min-w-0 pb-5">
     <template v-if="phase === 'input'">
       <label class="plate" v-if="library"
         >目标打印机
-        <select v-model="choice" aria-label="重切目标打印机">
+        <NativeSelect v-model="choice" aria-label="重切目标打印机">
           <optgroup v-if="printers.length" label="工作室打印机">
             <option v-for="d in printers" :key="d.id" :value="d.id">
               {{ d.name }}{{ d.meshHost ? " · " + d.meshHost : "" }}
@@ -529,18 +532,31 @@ onBeforeUnmount(() => {
               Bambu Lab {{ m }} · 仅导出
             </option>
           </optgroup>
-        </select>
+        </NativeSelect>
       </label>
-      <div class="row host-label">
+      <div class="row host-label justify-between">
         <b>切片主机</b>
-        <button class="lookup" :disabled="loading" @click="load">
+        <Button
+          variant="link"
+          size="inline"
+          class="lookup"
+          :disabled="loading"
+          @click="load"
+        >
           <RefreshCw :class="{ spin: loading }" />重新查找
-        </button>
+        </Button>
       </div>
-      <div v-if="loading && !workers.length" role="status" class="empty">
+      <div
+        v-if="loading && !workers.length"
+        role="status"
+        class="empty grid gap-2 bg-muted rounded-lg px-4.5 py-6 justify-items-center text-center"
+      >
         正在查找可用的切片主机…
       </div>
-      <div v-else-if="!workers.length" class="empty">
+      <div
+        v-else-if="!workers.length"
+        class="empty grid gap-2 bg-muted rounded-lg px-4.5 py-6 justify-items-center text-center"
+      >
         <Monitor /><b>没有可为 {{ model || "此模型" }} 切片的主机</b>
         <p>
           <template v-if="!library && !saved"
@@ -552,9 +568,11 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <template v-else>
-        <div class="host-pick">
+        <div
+          class="host-pick relative text-accent-foreground flex items-center"
+        >
           <Monitor />
-          <select v-model="selected" aria-label="切片主机">
+          <NativeSelect v-model="selected" aria-label="切片主机">
             <option v-if="automatic" value="auto">
               自动选择 · 按空闲资源分配
             </option>
@@ -568,7 +586,7 @@ onBeforeUnmount(() => {
                     : ""
               }}
             </option>
-          </select>
+          </NativeSelect>
           <ChevronDown />
         </div>
         <p v-if="selected === 'auto'" class="hint">
@@ -578,9 +596,9 @@ onBeforeUnmount(() => {
           这台主机正在切片，请换一台或稍后重新查找。
         </p>
         <template v-if="library || (file && isStl)">
-          <div class="pair">
+          <div class="pair grid grid-cols-2 gap-3">
             <label
-              >喷嘴直径<select v-model="diameter" aria-label="喷嘴直径">
+              >喷嘴直径<NativeSelect v-model="diameter" aria-label="喷嘴直径">
                 <option
                   v-for="p in profiles"
                   :key="p.diameter"
@@ -588,21 +606,21 @@ onBeforeUnmount(() => {
                 >
                   {{ p.diameter }} mm
                 </option>
-              </select></label
+              </NativeSelect></label
             >
             <label
-              >打印板<select v-model="bed" aria-label="打印板">
+              >打印板<NativeSelect v-model="bed" aria-label="打印板">
                 <option value="textured">纹理 PEI</option>
                 <option value="smooth">光面 PEI</option>
-              </select></label
+              </NativeSelect></label
             >
           </div>
           <label v-if="library" class="plate"
             >耗材
-            <select v-model="material" aria-label="重切耗材">
+            <NativeSelect v-model="material" aria-label="重切耗材">
               <option value="source">保留耗材编号和颜色</option>
               <option value="basic">全部改为 PLA Basic，保留原色</option>
-            </select>
+            </NativeSelect>
           </label>
           <label v-else class="filament"
             ><span>耗材颜色</span
@@ -624,7 +642,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="file">
           <label class="plate"
-            >打印盘<input
+            >打印盘<Input
               type="number"
               min="1"
               max="9999"
@@ -637,7 +655,11 @@ onBeforeUnmount(() => {
         <p class="hint">仅提交可信模型。切片不会加入队列或开印。</p>
       </template>
     </template>
-    <div v-else class="processing" role="status">
+    <div
+      v-else
+      class="processing grid gap-2 bg-muted rounded-lg px-4.5 py-6 justify-items-center text-center min-w-0 wrap-anywhere"
+      role="status"
+    >
       <CheckCircle2 v-if="phase === 'ready'" /><Layers3
         v-else-if="phase === 'interrupted'"
       /><LoaderCircle v-else class="spin" />
@@ -665,13 +687,15 @@ onBeforeUnmount(() => {
       <span v-else-if="previewPhase === 'unavailable'" class="hint"
         >新切片暂时无法预览，可下载后在 Bambu Studio 查看。</span
       >
-      <button
+      <Button
+        variant="link"
+        size="inline"
         v-else-if="previewPhase === 'ready'"
         class="lookup view-result"
         @click="emit('compare')"
       >
         <Layers3 />查看新切片
-      </button>
+      </Button>
       <a v-if="output" :href="url" :download="output.name"
         ><Download />下载切片</a
       >
@@ -680,55 +704,52 @@ onBeforeUnmount(() => {
       </p>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
-    <div class="actions">
-      <button v-if="busy" @click="reset">取消切片</button>
-      <button v-else-if="output" @click="reset">重新切片</button>
-      <button v-else @click="emit('close')">
+    <div class="actions flex justify-end items-center gap-2.5 pt-1.5">
+      <Button variant="secondary" v-if="busy" @click="reset">取消切片</Button>
+      <Button variant="secondary" v-else-if="output" @click="reset"
+        >重新切片</Button
+      >
+      <Button variant="secondary" v-else @click="emit('close')">
         {{ saved ? "完成" : "取消" }}
-      </button>
-      <button
+      </Button>
+      <Button
         v-if="phase === 'input' && (library || workers.length)"
         class="primary"
         :disabled="!enabled"
         @click="start()"
       >
         <Layers3 />开始切片
-      </button>
-      <button
+      </Button>
+      <Button
         v-else-if="phase === 'interrupted'"
         class="primary"
         @click="start(true)"
       >
         重新查询
-      </button>
-      <button
+      </Button>
+      <Button
         v-else-if="output && info && targetDevice"
         :disabled="offline"
         class="primary"
         @click="review"
       >
         查看并核对
-      </button>
+      </Button>
     </div>
   </div>
 </template>
 <style scoped>
 .slicing {
-  display: grid;
   gap: 13px;
-  min-width: 0;
-  padding-bottom: 20px;
 }
 .slicing > * {
   min-width: 0;
 }
 .host-label {
-  justify-content: space-between;
   margin-bottom: -6px;
 }
-.lookup,
 .processing progress {
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   width: min(100%, 280px);
   height: 8px;
 }
@@ -739,9 +760,10 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 6px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .lookup {
+  flex: none;
   font-size: 13px;
   min-height: 32px;
 }
@@ -752,13 +774,6 @@ onBeforeUnmount(() => {
 }
 .empty,
 .processing {
-  display: grid;
-  gap: 8px;
-  background: var(--panel);
-  border-radius: 14px;
-  padding: 24px 18px;
-  justify-items: center;
-  text-align: center;
   line-height: 1.6;
 }
 @container (min-width: 906px) {
@@ -767,8 +782,6 @@ onBeforeUnmount(() => {
   }
 }
 .processing {
-  min-width: 0;
-  overflow-wrap: anywhere;
   min-height: 185px;
   align-content: center;
 }
@@ -776,21 +789,15 @@ onBeforeUnmount(() => {
 .empty > svg {
   width: 30px;
   height: 30px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .processing > span,
 .empty p,
 .hint {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 0;
   line-height: 1.55;
-}
-.host-pick {
-  position: relative;
-  color: var(--accent);
-  display: flex;
-  align-items: center;
 }
 .host-pick svg {
   width: 17px;
@@ -802,7 +809,7 @@ onBeforeUnmount(() => {
 .host-pick svg:last-child {
   left: auto;
   right: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 select,
 input[type="number"] {
@@ -810,8 +817,8 @@ input[type="number"] {
   min-width: 0;
   font: inherit;
   font-size: 14px;
-  color: var(--ink);
-  border: 1px solid var(--field-line);
+  color: var(--foreground);
+  border: 1px solid var(--input);
   border-radius: 11px;
   padding: 10px 12px;
   min-height: 42px;
@@ -822,11 +829,6 @@ input[type="number"] {
   padding-inline: 39px;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 .pair label,
 .plate {
@@ -842,11 +844,11 @@ input[type="number"] {
   flex-wrap: wrap;
 }
 .filament span:last-child {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 .filament input {
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   background: var(--card);
   padding: 2px;
   width: 32px;
@@ -862,27 +864,9 @@ input[type="number"] {
   border: none;
   border-radius: 50%;
 }
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 10px;
-  padding-top: 6px;
-}
 .actions button {
-  font-size: 14px;
   min-height: 42px;
-  padding: 0 15px;
-  border-radius: 12px;
-  background: var(--bg);
-  color: var(--sub);
-}
-.actions .primary {
-  background: var(--button);
-  color: var(--button-ink);
-}
-.actions .primary:disabled {
-  opacity: 0.48;
+  padding-inline: 15px;
 }
 .actions button svg {
   width: 17px;
@@ -892,8 +876,8 @@ input[type="number"] {
   font-size: 13px;
   padding: 10px 12px;
   border-radius: 10px;
-  color: var(--alert);
-  background: var(--amber);
+  color: var(--warning);
+  background: var(--warning-soft);
   margin: 0;
 }
 </style>

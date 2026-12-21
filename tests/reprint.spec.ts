@@ -910,17 +910,17 @@ test("bed photo consent follows the saved printer, capture and review respect th
   });
   await page.goto("/#settings");
   const choice = page.locator(".choice");
-  await choice.nth(0).click();
+  await choice.filter({hasText:"Test A1"}).click();
   const toggle = page.getByRole("switch", { name: "保存清床照片" });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   const back = page
     .locator("dialog.option-sheet[open] .bar")
     .getByRole("button", { name: "关闭", exact: true });
   await back.click();
-  await choice.nth(2).click();
+  await choice.filter({hasText:"Photo"}).click();
   await expect(toggle).toHaveCount(0);
   await back.click();
-  await choice.nth(1).click();
+  await choice.filter({hasText:"Test X2D"}).click();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await page.getByRole("button", { name: "查看标注" }).click();
   const samples = page.getByRole("dialog", { name: "清床标注" });

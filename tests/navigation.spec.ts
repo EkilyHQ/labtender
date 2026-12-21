@@ -21,6 +21,10 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
   await expect(page.getByLabel("设备名称")).toHaveValue("未保存的设备");
   await page.keyboard.press("Escape");
   await devices.press("End");
+  const about = page.getByRole("tab", { name: "关于" });
+  await expect(about).toBeFocused();
+  await expect(page.getByRole("tabpanel", { name: "关于" })).toBeVisible();
+  await about.press("ArrowLeft");
   const agent = page.getByRole("tab", { name: "智能体" });
   await expect(agent).toBeFocused();
   await expect(page.getByRole("tabpanel", { name: "智能体" })).toBeVisible();

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@/components/ui/button";
 import SliceRail from "./SliceRail.vue";
 
 import {
@@ -22,7 +24,7 @@ import {
   RotateCcw,
   Expand,
   Minimize,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import type { Plot } from "./toolpathCache";
 import {
   activeReader,
@@ -143,6 +145,8 @@ function togglePlayback() {
 let renderer: ReturnType<typeof extrusionRenderer>;
 let passes: ReturnType<typeof colorRuns> = [];
 const track = shallowRef<ReturnType<typeof layerTrack>>();
+// A native range can blur during pointerdown in WebKit. End the drag
+// on pointer release, cancellation or window blur, not the input's blur.
 const dragging = ref(false);
 function hideTip() {
   dragging.value = false;
@@ -392,15 +396,21 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="job" ref="box" :class="{ large, archived }">
-    <div class="visual">
+  <div
+    class="job overflow-hidden bg-card"
+    ref="box"
+    :class="{ large, archived }"
+  >
+    <div class="visual min-w-0 @container">
       <div class="tools">
         <FileDownload
           v-if="download && info && !large"
           :href="download"
           :name="info.filename"
         />
-        <button
+        <Button
+          variant="ghost"
+          size="icon"
           type="button"
           class="icon push"
           aria-label="俯视图"
@@ -410,31 +420,55 @@ onBeforeUnmount(() => {
           @click="reset(true)"
         >
           <ArrowDownToLine />
-        </button>
-        <button class="icon" aria-label="缩小预览" @click="resize(0.8)">
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          class="icon"
+          aria-label="缩小预览"
+          @click="resize(0.8)"
+        >
           <ZoomOut />
-        </button>
-        <button class="icon" aria-label="放大预览" @click="resize(1.25)">
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          class="icon"
+          aria-label="放大预览"
+          @click="resize(1.25)"
+        >
           <ZoomIn />
-        </button>
-        <button class="icon" aria-label="重置视角" @click="reset()">
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          class="icon"
+          aria-label="重置视角"
+          @click="reset()"
+        >
           <RotateCcw />
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
           class="icon"
           :aria-label="large ? '退出模型全屏' : '全屏预览'"
           @click="large = !large"
         >
           <Minimize v-if="large" /><Expand v-else />
-        </button>
+        </Button>
       </div>
-      <div class="stage" @wheel="wheel">
+      <div class="stage grid place-items-center relative" @wheel="wheel">
         <div v-if="error" role="alert">
           {{ error }}
-          <button @click="load">重试</button>
+          <Button variant="link" size="inline" @click="load">重试</Button>
         </div>
         <template v-else-if="info">
-          <canvas ref="bed" class="plate" aria-hidden="true"></canvas>
+          <canvas
+            ref="bed"
+            class="plate pointer-events-none"
+            aria-hidden="true"
+          ></canvas>
           <canvas
             ref="canvas"
             class="geometry"
@@ -451,7 +485,10 @@ onBeforeUnmount(() => {
             @keydown.up.prevent="orbit(0, 10)"
             @keydown.down.prevent="orbit(0, -10)"
           ></canvas>
-          <div class="picture" v-if="!total && picture && !imageFailed">
+          <div
+            class="picture overflow-auto flex"
+            v-if="!total && picture && !imageFailed"
+          >
             <img
               :src="picture"
               :style="{
@@ -462,9 +499,11 @@ onBeforeUnmount(() => {
               @error="imageFailed = true"
             />
           </div>
-          <div v-if="previewFailure" class="loading" role="status">
+          <div v-if="previewFailure" class="loading bottom-2" role="status">
             {{ previewFailure }}
-            <button
+            <Button
+              variant="link"
+              size="inline"
               v-if="
                 previewFailure &&
                 info.paths &&
@@ -473,18 +512,22 @@ onBeforeUnmount(() => {
               @click="readPlot"
             >
               重试
-            </button>
+            </Button>
           </div>
           <template v-else-if="rendered">
-            <span class="plate-name"
+            <span class="plate-name pointer-events-none left-2.5"
               >{{ plate }}{{ info.bedBounds ? "" : " · 尺寸示意" }}</span
             >
-            <span v-if="!dragging" class="hint">拖动旋转 · 挤出路径示意</span>
+            <span
+              v-if="!dragging"
+              class="hint pointer-events-none absolute bottom-1.5 left-3 text-2xs"
+              >拖动旋转 · 挤出路径示意</span
+            >
           </template>
         </template>
         <div
           v-if="!error && !previewFailure && !rendered"
-          class="loading load-progress"
+          class="loading load-progress bottom-2"
           role="status"
         >
           <span>{{ loadingLabel }}</span>
@@ -496,8 +539,8 @@ onBeforeUnmount(() => {
           ></progress>
         </div>
       </div>
-      <div class="layers" v-if="total">
-        <span class="layer-count"
+      <div class="layers border-b border-b-border" v-if="total">
+        <span class="layer-count whitespace-nowrap tabular-nums"
           ><span :style="{ width: String(total).length + 'ch' }">{{
             current
           }}</span>
@@ -509,9 +552,13 @@ onBeforeUnmount(() => {
           :selected="current"
           @select="current = $event"
         >
-          <div v-if="dragging" class="tip-rail" aria-hidden="true">
+          <div
+            v-if="dragging"
+            class="tip-rail pointer-events-none"
+            aria-hidden="true"
+          >
             <span
-              class="layer-tip"
+              class="layer-tip absolute bottom-0 flex flex-wrap wrap-anywhere rounded-md"
               :style="{
                 left: position * 100 + '%',
                 transform: 'translateX(-' + position * 100 + '%)',
@@ -534,13 +581,17 @@ onBeforeUnmount(() => {
               '第 ' + current + ' 层，' + tints.map((t) => t.name).join('、')
             "
             @pointerdown="dragging = true"
-            @blur="hideTip"
           />
         </SliceRail>
-        <button v-if="layer && layer <= total" @click="current = layer">
+        <Button
+          variant="soft"
+          size="sm"
+          v-if="layer && layer <= total"
+          @click="current = layer"
+        >
           {{ archived ? "最后层" : "当前层" }}
-        </button>
-        <label><input type="checkbox" v-model="single" />单层</label>
+        </Button>
+        <label><Checkbox v-model="single" />单层</label>
       </div>
       <div v-if="single && total" class="walk">
         <template v-if="segmentCount">
@@ -578,7 +629,7 @@ onBeforeUnmount(() => {
           >
             <StepForward />
           </button>
-          <span class="step-count"
+          <span class="step-count tabular-nums"
             ><span :style="{ width: String(segmentCount).length + 'ch' }">{{
               segment
             }}</span>
@@ -597,7 +648,7 @@ onBeforeUnmount(() => {
         >预计总时长 {{ Math.ceil(info.seconds / 60) }} 分钟</span
       >
       <span
-        class="used"
+        class="used flex flex-wrap ml-auto justify-end"
         v-if="used.length"
         role="list"
         aria-label="切片所用耗材"
@@ -620,12 +671,6 @@ onBeforeUnmount(() => {
 <style scoped>
 .job {
   border-radius: 0 0 13px 13px;
-  overflow: hidden;
-  background: var(--card);
-}
-.visual {
-  min-width: 0;
-  container-type: inline-size;
 }
 .tools,
 .layers,
@@ -636,22 +681,10 @@ onBeforeUnmount(() => {
   padding: 9px 14px;
   flex-wrap: wrap;
   font-size: 13px;
-  color: var(--sub);
-}
-.layers button {
-  padding: 7px 9px;
-  border-radius: 7px;
-}
-.layers button {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
+  color: var(--muted-foreground);
 }
 .stage {
   aspect-ratio: 16/10;
-  display: grid;
-  place-items: center;
-  position: relative;
   background: radial-gradient(ellipse at center, #2f415e, #101a2b);
   color: #edf3ff;
 }
@@ -666,10 +699,6 @@ canvas {
   width: 100%;
   height: 100%;
 }
-.picture {
-  overflow: auto;
-  display: flex;
-}
 .picture img {
   margin: auto;
   flex: none;
@@ -683,13 +712,8 @@ canvas:active {
   cursor: grabbing;
 }
 .tools .icon[aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.plate,
-.plate-name,
-.hint {
-  pointer-events: none;
+  color: var(--accent-foreground);
+  background: var(--accent);
 }
 .loading,
 .plate-name,
@@ -701,9 +725,6 @@ canvas:active {
   font-size: 12px;
   max-width: calc(100% - 20px);
   overflow-wrap: anywhere;
-}
-.loading {
-  bottom: 8px;
 }
 .load-progress {
   display: grid;
@@ -724,7 +745,6 @@ canvas:active {
 }
 .plate-name {
   top: 9px;
-  left: 10px;
 }
 @container (max-width:430px) {
   .stage .hint {
@@ -737,12 +757,7 @@ canvas:active {
   }
 }
 .hint {
-  position: absolute;
-  bottom: 6px;
-  left: 12px;
   color: #c7d6ec;
-  font-size: 12px;
-  pointer-events: none;
 }
 .meta {
   gap: 4px 15px;
@@ -750,7 +765,7 @@ canvas:active {
 }
 .meta b {
   width: 100%;
-  color: var(--ink);
+  color: var(--foreground);
   overflow-wrap: anywhere;
 }
 .layers:has(.pause-rail) {
@@ -761,17 +776,14 @@ canvas:active {
     padding-bottom: 30px;
   }
 }
-.layers {
-  border-bottom: 1px solid var(--line);
-}
 .walk {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 8px 14px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 .walk button {
   display: grid;
@@ -780,10 +792,10 @@ canvas:active {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .walk button:first-child {
-  background: var(--accent);
+  background: var(--accent-foreground);
   color: white;
 }
 .walk button:disabled {
@@ -798,11 +810,8 @@ canvas:active {
   flex: 1;
   margin: 0;
   height: 26px;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   cursor: pointer;
-}
-.step-count {
-  font-variant-numeric: tabular-nums;
 }
 .step-count span {
   display: inline-block;
@@ -838,10 +847,6 @@ canvas:active {
     width: 100%;
   }
 }
-.layer-count {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
 .layer-count span {
   display: inline-block;
   text-align: right;
@@ -849,22 +854,15 @@ canvas:active {
 .tip-rail {
   position: absolute;
   inset: auto -4px calc(100% + 4px);
-  pointer-events: none;
   z-index: 3;
 }
 .layer-tip {
-  position: absolute;
-  bottom: 0;
-  display: flex;
   gap: 5px 9px;
-  flex-wrap: wrap;
   width: max-content;
   max-width: max(100%, min(185px, 60cqw));
-  overflow-wrap: anywhere;
   background: #14213a;
   color: white;
   padding: 6px 9px;
-  border-radius: 9px;
   box-shadow: 0 2px 10px #00153540;
   font-size: 12px;
   line-height: 16px;
@@ -971,11 +969,7 @@ canvas:active {
   display: none;
 }
 .used {
-  display: flex;
-  flex-wrap: wrap;
   gap: 5px;
-  margin-left: auto;
-  justify-content: flex-end;
 }
 .used span {
   width: 14px;
@@ -983,7 +977,7 @@ canvas:active {
   border-radius: 50%;
   box-shadow:
     inset 0 0 0 1px #16243b33,
-    0 0 0 1px var(--line);
+    0 0 0 1px var(--border);
   text-align: center;
   font: 10px/14px system-ui;
   cursor: help;

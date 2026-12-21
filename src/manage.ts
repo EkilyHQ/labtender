@@ -1,3 +1,3 @@
-import { createApp } from "vue";
+import { mountDashboard } from "@/lib/dashboard";
 import Admin from "./Admin.vue";
-createApp(Admin).mount("#app");
+mountDashboard(Admin);

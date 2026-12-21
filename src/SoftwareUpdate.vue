@@ -1,17 +1,24 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
+import { Button } from "@/components/ui/button";
+import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue";
 import {
   ArrowDownToLine,
   ChevronRight,
   RefreshCw,
   PackageCheck,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 
 const props = defineProps<{
   summary?: boolean;
   base?: string;
   host?: string;
 }>();
+const labelId = useId();
+const sourceId = useId();
+const scopeId = useId();
 const label = props.host || "本机";
 const receiptKey = "labtender:update:" + props.base;
 const receipt = ref("");
@@ -191,17 +198,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section
+  <Card
+    as="section"
+    size="panel"
     v-if="status && (!summary || status.latest)"
-    class="software"
+    class="software border border-border min-w-0 bg-card p-4 mb-4.5 text-foreground text-sm"
     :class="{ banner: summary }"
     aria-label="程序更新"
   >
-    <div class="release">
-      <div class="mark">
+    <div class="release gap-3">
+      <div
+        class="mark bg-accent text-accent-foreground justify-center w-9.5 h-9.5 rounded-lg"
+      >
         <ArrowDownToLine v-if="status.latest" /><PackageCheck v-else />
       </div>
-      <div class="copy">
+      <div class="copy min-w-0 wrap-anywhere">
         <strong>{{
           status.latest
             ? "Labtender v" + status.latest.version + " 可更新"
@@ -209,37 +220,43 @@ onBeforeUnmount(() => {
         }}</strong>
         <p aria-live="polite">{{ detail }}</p>
       </div>
-      <div v-if="status.supported" class="buttons">
-        <button
+      <div v-if="status.supported" class="buttons gap-2 ml-auto flex-wrap">
+        <Button
+          variant="outline"
           v-if="!summary && !queued"
           class="secondary"
           :disabled="checking"
           @click="request('check')"
         >
           <RefreshCw :class="{ spin: checking }" />检查更新
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="outline"
           v-if="queued"
           class="secondary"
           :disabled="pending || status.phase === 'switching'"
           @click="request('cancel')"
         >
           {{ status.phase === "switching" ? "切换中" : "取消更新" }}
-        </button>
-        <button
+        </Button>
+        <Button
           v-else-if="status.latest"
           class="install"
           :disabled="checking || !!receipt"
           @click="request('install')"
         >
           {{ status.failed ? "重试更新" : "更新" + label }}
-        </button>
+        </Button>
       </div>
     </div>
     <p v-if="result" role="status">
       {{ result }}
-      <button v-if="receipt" @click="request()">重新核对</button>
-      <button
+      <Button variant="link" size="inline" v-if="receipt" @click="request()"
+        >重新核对</Button
+      >
+      <Button
+        variant="link"
+        size="inline"
         v-if="receipt"
         @click="
           record('');
@@ -247,7 +264,7 @@ onBeforeUnmount(() => {
         "
       >
         已人工核实
-      </button>
+      </Button>
     </p>
     <p v-if="error || status.error" class="problem" role="status">
       {{ error || status.error }}
@@ -256,9 +273,12 @@ onBeforeUnmount(() => {
       <summary><ChevronRight />更新内容</summary>
       <p class="notes">{{ status.latest.notes || "此版本未提供更新说明。" }}</p>
     </details>
-    <div v-if="!summary && status.supported" class="preference">
+    <div
+      v-if="!summary && status.supported"
+      class="preference gap-3 mt-3.5 pt-3.5 border-t border-t-border justify-between"
+    >
       <div>
-        <strong id="update-label">空闲时自动更新</strong>
+        <strong :id="labelId">空闲时自动更新</strong>
         <p>
           每天检查官方版本。{{
             status.auto
@@ -267,33 +287,31 @@ onBeforeUnmount(() => {
           }}
         </p>
       </div>
-      <button
-        class="toggle"
-        role="switch"
-        aria-labelledby="update-label"
-        :aria-checked="status.auto"
+      <Switch
+        :aria-labelledby="labelId"
+        :model-value="status.auto"
         :disabled="checking || status.phase === 'switching'"
-        @click="request('configure')"
-      ></button>
+        @update:model-value="request('configure')"
+      />
     </div>
     <div
       v-if="!summary && status.supported && status.source"
-      class="preference source"
+      class="preference source gap-3 mt-3.5 pt-3.5 border-t border-t-border justify-between"
     >
-      <label for="source"><strong>下载源</strong></label>
-      <select
-        id="source"
-        :value="status.source"
+      <label :for="sourceId"><strong>下载源</strong></label>
+      <NativeSelect
+        :id="sourceId"
+        :model-value="status.source"
         @change="changeSource"
         :disabled="checking || queued"
-        aria-describedby="scope"
+        :aria-describedby="scopeId"
       >
         <option value="auto">自动选择</option>
         <option value="github">官方直连</option>
         <option value="ghfast">国内加速 · GH Fast</option>
         <option value="ghproxy">国内加速 · GH-Proxy</option>
-      </select>
-      <p id="scope">
+      </NativeSelect>
+      <p :id="scopeId">
         <template v-if="status.source === 'auto'"
           >依次尝试 GH Fast、GH-Proxy 和 GitHub。</template
         >
@@ -313,23 +331,16 @@ onBeforeUnmount(() => {
         版本和安装包校验值始终从 GitHub 官方获取。
       </p>
     </div>
-  </section>
+  </Card>
   <p v-else-if="!summary && error" class="problem" role="status">{{ error }}</p>
 </template>
 
 <style scoped>
 .software {
-  border: 1px solid var(--line);
   border-radius: 16px;
-  min-width: 0;
-  background: var(--card);
-  padding: 16px;
-  margin-bottom: 18px;
-  color: var(--ink);
-  font-size: 14px;
 }
 .software.banner {
-  border-color: color-mix(in srgb, var(--accent) 20%, var(--line));
+  border-color: color-mix(in srgb, var(--accent-foreground) 20%, var(--border));
   box-shadow: var(--elevation);
   padding: 16px 20px;
 }
@@ -337,25 +348,12 @@ onBeforeUnmount(() => {
 .buttons,
 .preference,
 summary,
-.buttons button,
 .mark {
   display: flex;
   align-items: center;
 }
-.release,
-.preference {
-  gap: 12px;
-}
 .release {
   flex-wrap: wrap;
-}
-.mark {
-  background: var(--accent-soft);
-  color: var(--accent);
-  justify-content: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
 }
 .mark svg {
   width: 21px;
@@ -363,64 +361,30 @@ summary,
 }
 .copy {
   flex: 1 1 168px;
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 strong {
   font-weight: 650;
 }
 p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   margin: 4px 0 0;
   line-height: 1.55;
 }
 .problem {
-  color: var(--alert);
+  color: var(--warning);
   margin-top: 10px;
 }
-.buttons {
-  gap: 8px;
-  margin-left: auto;
-  flex-wrap: wrap;
-}
-.buttons button {
-  gap: 6px;
-  border-radius: 10px;
-  padding: 10px 13px;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-.buttons button:disabled,
-.toggle:disabled {
-  cursor: default;
-  opacity: 0.6;
-}
-.buttons svg,
 summary svg {
   width: 16px;
   height: 16px;
-}
-.secondary {
-  color: var(--accent);
-  background: var(--panel);
-  box-shadow: inset 0 0 0 1px var(--field-line);
-}
-.install {
-  color: var(--button-ink);
-  background: var(--button);
-}
-.install:hover {
-  background: var(--button-hover);
 }
 details {
   margin-top: 12px;
 }
 summary {
   gap: 5px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
   list-style: none;
   font-size: 13px;
@@ -438,16 +402,10 @@ details[open] svg {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  background: var(--panel);
+  background: var(--muted);
   border-radius: 10px;
   padding: 10px 14px;
   margin-top: 8px;
-}
-.preference {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-  justify-content: space-between;
 }
 .source {
   flex-wrap: wrap;
@@ -457,9 +415,9 @@ details[open] svg {
   max-width: 100%;
   min-width: 0;
   padding: 9px 12px;
-  color: var(--ink);
-  background: var(--panel);
-  border: 1px solid var(--field-line);
+  color: var(--foreground);
+  background: var(--muted);
+  border: 1px solid var(--input);
   border-radius: 9px;
   font: inherit;
   font-size: 13px;
@@ -472,31 +430,6 @@ details[open] svg {
 .source p {
   flex-basis: 100%;
   margin: 0;
-}
-.toggle {
-  position: relative;
-  flex: none;
-  width: 40px;
-  height: 24px;
-  border-radius: 18px;
-  background: var(--sub);
-}
-.toggle::after {
-  content: "";
-  display: block;
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 18px;
-  height: 18px;
-  background: var(--card);
-  border-radius: 50%;
-}
-.toggle[aria-checked="true"] {
-  background: var(--button);
-}
-.toggle[aria-checked="true"]::after {
-  left: 19px;
 }
 @media (max-width: 540px) {
   .software,

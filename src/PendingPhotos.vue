@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
-import { ChevronLeft, ChevronRight, ImageOff } from "lucide-vue-next";
+import { ChevronLeft, ChevronRight, ImageOff } from "@lucide/vue";
 import FoldGroup from "./FoldGroup.vue";
 import BedSamples from "./BedSamples.vue";
 import { bedRequest } from "./bedRequest";
@@ -8,7 +9,9 @@ import type { Device } from "./devices";
 
 const props = defineProps<{ devices: Device[] }>();
 type Shot = { id: string; captured: number; label: string; device: string };
-const printers = computed(() => props.devices.filter((p) => !p.meshNode && p.kind === "3d"));
+const printers = computed(() =>
+  props.devices.filter((p) => !p.meshNode && p.kind === "3d"),
+);
 const names = computed(
   () => new Map(printers.value.map((p) => [p.id, p.name])),
 );
@@ -107,7 +110,7 @@ function close() {
     :collapsed="folded"
     @toggle="folded = !folded"
   >
-    <div class="photos">
+    <div class="photos grid grid-cols-4 gap-3">
       <button
         v-for="shot in visible"
         :key="shot.id"
@@ -123,18 +126,29 @@ function close() {
         <small>{{ stamp.format(shot.captured * 1000) }}</small>
       </button>
     </div>
-    <div class="pages" v-if="shots.length > size">
-      <button :disabled="!page" aria-label="上一页照片" @click="page--">
+    <div
+      class="pages flex items-center justify-center gap-2.5 text-muted-foreground text-xs"
+      v-if="shots.length > size"
+    >
+      <Button
+        variant="ghost"
+        size="icon"
+        :disabled="!page"
+        aria-label="上一页照片"
+        @click="page--"
+      >
         <ChevronLeft />
-      </button>
+      </Button>
       {{ page + 1 }} / {{ Math.ceil(shots.length / size) }}
-      <button
+      <Button
+        variant="ghost"
+        size="icon"
         :disabled="(page + 1) * size >= shots.length"
         aria-label="下一页照片"
         @click="page++"
       >
         <ChevronRight />
-      </button>
+      </Button>
     </div>
   </FoldGroup>
   <BedSamples
@@ -148,30 +162,27 @@ function close() {
 </template>
 <style scoped>
 .photos {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
   padding: 4px 3px 12px;
 }
 .photos button {
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 16px;
   overflow: hidden;
-  color: var(--ink);
+  color: var(--foreground);
   padding: 0 0 11px;
   text-align: left;
   cursor: pointer;
 }
 .photos button:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .photos span {
   display: grid;
   place-items: center;
   aspect-ratio: 16/9;
-  background: var(--line);
-  color: var(--sub);
+  background: var(--border);
+  color: var(--muted-foreground);
 }
 .photos img {
   width: 100%;
@@ -192,22 +203,14 @@ function close() {
 .photos small {
   margin-top: 4px;
   font-size: 12px;
-  color: var(--sub);
-}
-.pages {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  color: var(--sub);
-  font-size: 13px;
+  color: var(--muted-foreground);
 }
 .pages button {
   display: grid;
   place-items: center;
   width: 34px;
   height: 34px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
 }
 .pages button:disabled {

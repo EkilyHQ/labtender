@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { Monitor, Moon, Sun } from "lucide-vue-next";
+import { Card } from "@/components/ui/card";
+import { Monitor, Moon, Sun } from "@lucide/vue";
 import { theme } from "./theme";
 const modes = [
   { id: "system", label: "跟随系统", icon: Monitor },
@@ -8,13 +9,17 @@ const modes = [
 ] as const;
 </script>
 <template>
-  <section class="theme-picker">
+  <Card
+    as="section"
+    size="panel"
+    class="theme-picker flex items-center justify-between flex-wrap gap-4 mb-4"
+  >
     <div>
       <h3 id="theme-label">显示模式</h3>
       <p id="theme-note">立即生效，仅保存在当前浏览器。</p>
     </div>
     <div
-      class="modes"
+      class="modes grid grid-cols-3 gap-3"
       role="radiogroup"
       aria-labelledby="theme-label"
       aria-describedby="theme-note"
@@ -25,45 +30,40 @@ const modes = [
         :class="{ chosen: theme === item.id }"
       >
         <input v-model="theme" type="radio" name="theme" :value="item.id" />
-        <span class="sample" aria-hidden="true">
-          <span v-if="item.id !== 'dark'" class="theme-sample"
+        <span class="sample h-15.5 relative overflow-hidden" aria-hidden="true">
+          <span
+            v-if="item.id !== 'dark'"
+            class="theme-sample absolute inset-0 bg-background grid gap-1"
             ><span /><span
           /></span>
-          <span v-if="item.id !== 'light'" class="theme-sample night"
+          <span
+            v-if="item.id !== 'light'"
+            class="theme-sample night absolute inset-0 bg-background grid gap-1"
             ><span /><span
           /></span>
         </span>
-        <span class="caption"
+        <span class="caption flex items-center gap-1.5 justify-center text-xs"
           ><component :is="item.icon" aria-hidden="true" />{{
             item.label
           }}</span
         >
       </label>
     </div>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .theme-picker {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 1rem;
   padding: clamp(16px, 2.2vw, 32px);
-  margin-bottom: 1rem;
 }
 h3 {
   font-size: 17px;
 }
 p {
   margin: 0.3rem 0 0;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 .modes {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
   width: min(100%, 25rem);
 }
 label {
@@ -71,24 +71,16 @@ label {
   display: grid;
   gap: 8px;
   border-radius: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 6px 6px 8px;
   white-space: nowrap;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
 }
 .sample {
-  height: 62px;
-  position: relative;
-  overflow: hidden;
   border-radius: 7px;
 }
 .theme-sample {
-  position: absolute;
-  inset: 0;
-  background: var(--bg);
-  border-left: 23px solid var(--rail-bg);
-  display: grid;
-  gap: 4px;
+  border-left: 23px solid var(--sidebar);
   padding: 7px;
 }
 .theme-sample + .night {
@@ -109,7 +101,7 @@ label {
 }
 .theme-sample span {
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 4px;
   padding: 4px;
 }
@@ -119,23 +111,16 @@ label {
   display: block;
   height: 3px;
   border-radius: 2px;
-  background: var(--accent);
+  background: var(--accent-foreground);
   width: 42%;
 }
 .theme-sample span::after {
   width: 76%;
-  background: var(--line);
+  background: var(--border);
   margin-top: 3px;
 }
 .theme-sample span + span::before {
-  background: var(--positive);
-}
-.caption {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  justify-content: center;
-  font-size: 13px;
+  background: var(--success);
 }
 input {
   position: absolute;
@@ -148,19 +133,19 @@ input {
   margin: 0;
 }
 label:has(:focus-visible) {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 3px;
 }
 label:hover {
-  color: var(--accent);
-  border-color: var(--field-focus);
+  color: var(--accent-foreground);
+  border-color: var(--ring);
 }
 .chosen {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  background: var(--accent);
   font-weight: 600;
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  border-color: var(--accent-foreground);
+  box-shadow: inset 0 0 0 1px var(--accent-foreground);
 }
 svg {
   width: 1rem;

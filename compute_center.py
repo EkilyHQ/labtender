@@ -153,30 +153,58 @@ class Center:
         info = {k: peer[k] for k in ("node", "name", "transport")}
         if not peer["connected"] or peer["changed"]:
             return dict(**info, status="offline")
-        if peer.get("via"):
-            return dict(**info, status="indirect")
+        if peer.get("path"):
+            info.update(path=peer["path"], via=peer.get("via"))
+        if peer.get("via") and not room.compute_member(peer["node"]):
+            return dict(**info, status="unsupported")
         pk = next((k for k, v in room.links.items() if v["node"] == peer["node"]), None)
-        if not pk or not room.connected(pk):
+        target = room.replica_target(pk) if pk else None
+        if not target:
             return dict(**info, status="offline")
-        if pk not in self.plugins.center_peers:
+        relay = not isinstance(target, str)
+        if relay:
+            info.update(path=list(target.nodes), via=target.nodes[-2])
+        if not relay and pk not in self.plugins.center_peers:
             return dict(**info, status="unsupported")
         link = room.links[pk]
         cache = self.cache.get(pk)
-        if cache and cache[0] is link and time.monotonic() - cache[1] < 3:
+        if cache and cache[0] is link and cache[3] == target and time.monotonic() - cache[1] < 3:
             return dict(**info, **cache[2])
         result = dict(status="unavailable")
         try:
-            async with asyncio.timeout(4), self.slots:
-                raw = await room.file_request(pk, compute.SUMMARY, 32768, query="measurement=1")
-                summary = Summary.model_validate_json(raw)
+            async with self.slots, asyncio.timeout(10 if relay else 4):
+                if relay:
+                    import host_plugins
+                    raw = await room.file_request(target, compute.SUMMARY, 262144, query="measurement=1&workers=1")
+                    payload = json.loads(raw)
+                    workers = host_plugins.public_capabilities(payload.pop("workers", []))
+                    summary = Summary.model_validate(payload)
+                else:
+                    raw = await room.file_request(pk, compute.SUMMARY, 32768, query="measurement=1")
+                    summary = Summary.model_validate_json(raw)
                 if summary.node == peer["node"]:
                     result = dict(status="online", summary=summary)
-        except (HTTPException, ValueError, TimeoutError, OSError, RecursionError):
-            pass
-        if room.links.get(pk) is not link or not room.connected(pk):
+        except (HTTPException, ValueError, TypeError, AttributeError, TimeoutError, OSError, RecursionError) as exc:
+            if isinstance(exc, HTTPException) and exc.status_code in (403, 404):
+                result = dict(status="unsupported")
+        if room.links.get(pk) is not link or room.replica_target(pk) != target:
             return dict(**info, status="offline")
-        self.cache[pk] = link, time.monotonic(), result
+        if relay:
+            if "summary" in result:
+                self.plugins.relay_workers[pk] = link, target, time.monotonic(), workers
+            else:
+                self.plugins.relay_workers.pop(pk, None)
+            self.plugins.scheduler.notify()
+        self.cache[pk] = link, time.monotonic(), result, target
         return dict(**info, **result)
+
+    async def refresh_workers(self):
+        room = self.plugins.room
+        members = room.studio.indirect()
+        rows = [dict(node=m.node, name=m.name, transport=m.transport, connected=True,
+                     changed=False, via=m.route.nodes[-2]) for m in members.values()
+                if m.online and room.compute_member(m.node)]
+        await asyncio.gather(*(self.peer(row) for row in rows))
 
     async def snapshot(self):
         p = self.plugins
@@ -187,7 +215,7 @@ class Center:
             peers = room.topology()["peers"]
             remote = await asyncio.gather(*(self.peer(row) for row in peers))
             # A pairing may have changed during another host's slow response.
-            valid = {v["node"] for k, v in room.links.items() if room.connected(k)}
+            valid = {v["node"] for k, v in room.links.items() if room.replica_target(k)}
             remote = [h for h in remote if "summary" not in h or h["node"] in valid]
             identity = room.identity
             hosts = [dict(node=identity["nodeId"], name=identity.get("name") or "本机",
@@ -198,7 +226,8 @@ class Center:
 def install(plugins, admin):
     import mesh
 
-    center = Center(plugins)
+    center = plugins.center = Center(plugins)
+    measuring = set()
 
     def caller(req):
         if mesh.TUNNEL not in req.scope or req.scope.get("labtender.mcp"):
@@ -214,6 +243,8 @@ def install(plugins, admin):
             return result.model_dump(exclude={"measuredAt", "measuring", "measureBlock"})
         if not plugins.limits["offload"]:
             result.measureBlock = "该主机未开放远程计算"
+        if req.query_params.get("workers") == "1":
+            return dict(result.model_dump(), workers=plugins.capabilities() if plugins.limits["offload"] else [])
         return result
 
     async def run_measurement():
@@ -247,12 +278,16 @@ def install(plugins, admin):
         if node == room.identity["nodeId"]:
             return await run_measurement()
         matches = [k for k, v in room.links.items() if v["node"] == node]
-        if len(matches) != 1 or matches[0] not in plugins.center_peers or not room.connected(matches[0]):
-            raise HTTPException(409, "需要直接配对且在线的计算主机")
+        target = room.replica_target(matches[0]) if len(matches) == 1 else None
+        if not target or (isinstance(target, str) and target not in plugins.center_peers):
+            raise HTTPException(409, "需要在线且支持测量的计算主机")
+        if node in measuring:
+            raise HTTPException(409, "正在测量")
+        measuring.add(node)
         pk = matches[0]
         try:
-            async with asyncio.timeout(10):
-                raw = await room.file_request(pk, compute.MEASURE, 512, body=json.dumps(body).encode())
+            async with asyncio.timeout(20):
+                raw = await room.file_request(target, compute.MEASURE, 512, body=json.dumps(body).encode())
             if raw and json.loads(raw) == {"node": node, "ok": True}:
                 return {"ok": True}
         except HTTPException as exc:
@@ -261,7 +296,9 @@ def install(plugins, admin):
         except (ValueError, TimeoutError, OSError):
             pass
         finally:
+            measuring.discard(node)
             center.cache.pop(pk, None)
+            plugins.relay_workers.pop(pk, None)
         raise HTTPException(502, "未确认测量结果，请查看上次测量时间")
 
     @admin.get(compute.WORK + "/plate/{digest}/{plate}/{version}")

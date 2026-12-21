@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { Expand } from "lucide-vue-next";
+import { Expand } from "@lucide/vue";
 import CameraViewer from "./CameraViewer.vue";
 
 defineProps<{ src: string; alt: string }>();

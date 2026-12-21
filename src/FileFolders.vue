@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import {
   Folder,
@@ -8,7 +11,7 @@ import {
   LoaderCircle,
   Trash2,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   folderPath,
   type EditMode,
@@ -79,7 +82,7 @@ const protection = computed(() => {
 const name = ref("");
 const parent = ref(0);
 const modal = ref<HTMLDialogElement>();
-const input = ref<HTMLInputElement>();
+const input = ref<InstanceType<typeof Input>>();
 const error = ref("");
 const busy = ref(false);
 const changedElsewhere = ref(false);
@@ -256,9 +259,11 @@ async function save() {
     @cancel="busy && $event.preventDefault()"
   >
     <form @submit.prevent="save">
-      <div class="heading">
+      <div class="heading justify-between">
         <h2 id="folder-title">{{ titles[mode] }}</h2>
-        <button
+        <Button
+          variant="ghost"
+          size="icon"
           type="button"
           class="icon"
           aria-label="关闭"
@@ -266,14 +271,14 @@ async function save() {
           @click="close"
         >
           <X />
-        </button>
+        </Button>
       </div>
       <p v-if="data.referenceError" role="alert">
         任务引用暂时无法核对，已暂停永久删除。
       </p>
       <div
         v-if="(mode === 'trash' || deleting) && protection"
-        class="protection"
+        class="protection flex items-start gap-2.5 px-3.5 py-3 rounded-lg border border-border"
         role="status"
       >
         <ShieldCheck aria-hidden="true" />
@@ -311,7 +316,7 @@ async function save() {
         项到原目录。原目录仍在回收站时，文件将回到工作室文件根目录。
       </p>
       <label v-else-if="mode === 'rename'"
-        >文件名称<input
+        >文件名称<Input
           v-model="name"
           ref="input"
           maxlength="180"
@@ -331,7 +336,7 @@ async function save() {
           {{ entries.length }} 项移至本机文件夹，打印队列不变。
         </p>
         <label v-else
-          >文件夹名称<input
+          >文件夹名称<Input
             ref="input"
             v-model="name"
             :disabled="busy"
@@ -341,7 +346,7 @@ async function save() {
         /></label>
         <label v-if="mode !== 'move'"
           >上级文件夹
-          <select v-model="parent" :disabled="busy">
+          <NativeSelect v-model="parent" :disabled="busy">
             <option :value="0">工作室文件</option>
             <option
               v-for="target in destinations"
@@ -350,11 +355,11 @@ async function save() {
             >
               {{ target.name }}
             </option>
-          </select>
+          </NativeSelect>
         </label>
         <div
           v-else
-          class="destinations"
+          class="destinations overflow-auto border border-border rounded-lg"
           role="radiogroup"
           aria-label="目标文件夹"
         >
@@ -382,7 +387,8 @@ async function save() {
         {{ error || "看板连接中断，正在重新连接…" }}
       </p>
       <footer>
-        <button
+        <Button
+          variant="soft"
           v-if="mode === 'move'"
           class="new-destination"
           type="button"
@@ -390,8 +396,9 @@ async function save() {
           @click="createDestination"
         >
           <FolderPlus />新建文件夹
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="destructive"
           v-if="mode === 'edit'"
           type="button"
           class="remove"
@@ -403,13 +410,19 @@ async function save() {
           "
         >
           <Trash2 />删除
-        </button>
-        <button type="button" class="cancel" @click="close" :disabled="busy">
+        </Button>
+        <Button
+          variant="secondary"
+          type="button"
+          class="cancel"
+          @click="close"
+          :disabled="busy"
+        >
           取消
-        </button>
-        <button
+        </Button>
+        <Button
           type="submit"
-          :class="mode === 'remove' || deleting ? 'danger' : 'move'"
+          :variant="mode === 'remove' || deleting ? 'confirm' : 'default'"
           :disabled="!canSave"
         >
           <LoaderCircle class="spin" v-if="busy" />{{
@@ -429,20 +442,14 @@ async function save() {
                         ? "创建"
                         : "保存"
           }}
-        </button>
+        </Button>
       </footer>
     </form>
   </dialog>
 </template>
 <style scoped>
 .protection {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 8%, var(--card));
-  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent-foreground) 8%, var(--card));
   line-height: 1.6;
   font-size: 14px;
 }
@@ -451,11 +458,11 @@ async function save() {
   width: 19px;
   height: 19px;
   margin-top: 2px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .protection span {
   display: block;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   margin-top: 3px;
 }
@@ -467,9 +474,6 @@ footer,
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.heading {
-  justify-content: space-between;
 }
 button {
   font-size: 14px;
@@ -483,13 +487,13 @@ dialog {
   width: min(calc(100vw - 28px), 420px);
   max-width: none;
   max-height: calc(100dvh - 36px);
-  color: var(--ink);
+  color: var(--foreground);
   padding: 0;
   border-radius: 20px;
   background: var(--card);
   box-shadow:
     0 18px 70px #050f2840,
-    0 0 0 1px var(--line);
+    0 0 0 1px var(--border);
 }
 dialog::backdrop {
   background: #09142a66;
@@ -509,7 +513,7 @@ h2 {
   font-size: 18px;
 }
 p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 14px;
   line-height: 1.6;
   overflow-wrap: anywhere;
@@ -525,17 +529,14 @@ select {
   min-width: 0;
   margin-top: 7px;
   background: var(--card);
-  color: var(--ink);
-  border: 1px solid var(--field-line);
+  color: var(--foreground);
+  border: 1px solid var(--input);
   border-radius: 10px;
   font-size: 14px;
   padding: 10px;
 }
 .destinations {
   max-height: min(42dvh, 320px);
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
 }
 .destinations label {
   font-weight: 500;
@@ -551,17 +552,17 @@ select {
 }
 .destinations input {
   margin-left: auto;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 .destinations svg {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .destinations label:hover {
-  background: var(--panel);
+  background: var(--muted);
 }
 .destinations .chosen {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  background: var(--accent);
 }
 .chosen svg {
   color: inherit;
@@ -576,7 +577,7 @@ footer button {
 }
 footer .remove,
 .failure {
-  color: var(--alert);
+  color: var(--warning);
 }
 footer .remove,
 footer .new-destination {
@@ -598,21 +599,5 @@ footer .new-destination {
   footer .new-destination {
     gap: 4px;
   }
-}
-button.cancel {
-  color: var(--sub);
-}
-button.move,
-button.danger {
-  color: var(--button-ink);
-  background: var(--button);
-  border-color: transparent;
-}
-button.move:hover:enabled {
-  background: var(--button-hover);
-}
-button.danger {
-  background: #b52831;
-  color: white;
 }
 </style>

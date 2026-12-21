@@ -157,28 +157,36 @@ test("every tab lines up with the active indicator on desktop, tablet and phone"
         client + " " + width,
       ).toBe(0);
     }
-    const layout = await page
-      .getByRole("tab", { name: "智能体" })
-      .evaluate((el) => {
-        const parent = el.parentElement!;
-        const line = getComputedStyle(parent, "::after");
-        const x = new DOMMatrix(line.transform).m41;
-        const target = el.getBoundingClientRect();
-        const delta = target.x - parent.getBoundingClientRect().x - x;
-        return {
-          overflow: document.documentElement.scrollWidth - innerWidth,
-          delta: Math.abs(delta),
-          size: Math.abs(parseFloat(line.width) - target.width),
-          clip: [...parent.querySelectorAll("button")].filter(
-            (b) =>
-              b.scrollWidth > b.clientWidth + 1 ||
-              b.scrollHeight > b.clientHeight + 1,
-          ).length,
-        };
-      });
+    // Reka positions the indicator after the tab strip has been resized.
+    const active = page.getByRole("tab", { selected: true });
+    await expect(active).toHaveAccessibleName("智能体");
+    await expect
+      .poll(
+        () =>
+          active.evaluate((el) => {
+            const line = el
+              .parentElement!.querySelector('[data-slot="tabs-indicator"]')
+              ?.getBoundingClientRect();
+            const tab = el.getBoundingClientRect();
+            if (!line || line.height === 0) return Infinity;
+            return Math.max(
+              Math.abs(line.x - tab.x),
+              Math.abs(line.width - tab.width),
+              Math.abs(line.bottom - tab.bottom),
+            );
+          }),
+        { message: "选中指示线未对齐 " + width },
+      )
+      .toBeLessThanOrEqual(1);
+    const layout = await active.evaluate((el) => ({
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      clip: [...el.parentElement!.querySelectorAll("button")].filter(
+        (b) =>
+          b.scrollWidth > b.clientWidth + 1 ||
+          b.scrollHeight > b.clientHeight + 1,
+      ).length,
+    }));
     expect(layout.overflow, String(width)).toBe(0);
-    expect(layout.delta, String(width)).toBeLessThan(1);
-    expect(layout.size, String(width)).toBeLessThan(1);
     expect(layout.clip, String(width)).toBe(0);
   }
 });

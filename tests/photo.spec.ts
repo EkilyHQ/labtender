@@ -8,12 +8,17 @@ for (const width of [320, 1268]) {
       await expect(page.locator(".past")).toHaveCount(3);
       await expect(page.locator(".workspace > section > svg")).toHaveCount(0);
       await expect(page.locator(".past").nth(1)).toContainText("URF");
-      const tags = await page
-        .locator(".past .name small")
-        .evaluateAll((nodes) =>
-          nodes.map((el) => el.getBoundingClientRect().left),
-        );
-      expect(new Set(tags).size).toBe(1);
+      const tags = page.locator(".past .name small");
+      await expect(tags).toHaveCount(3);
+      // WebKit may advance the panel's entrance animation between rect reads.
+      await expect
+        .poll(() =>
+          tags.evaluateAll((nodes) => {
+            const x = nodes.map((node) => node.getBoundingClientRect().left);
+            return Math.max(...x) - Math.min(...x);
+          }),
+        )
+        .toBe(0);
       for (const text of await page.locator(".past time").allTextContents())
         expect(text.trim()).toMatch(/\s\d\d:\d\d$/);
       await page.locator(".past .history-line").first().click();

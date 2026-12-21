@@ -309,7 +309,7 @@ test("unified file hashes retain each host’s record and open a content-address
   await hit;
 });
 
-test("materials with duplicate identifiers keep their host name in the combined inventory", async ({
+test("unidentified materials with duplicate local keys keep their host name", async ({
   page,
 }) => {
   await lab(page, "paired");
@@ -320,7 +320,13 @@ test("materials with duplicate identifiers keep their host name in the combined 
     r.fulfill({
       json: {
         nodeId: r.request().url().includes(root) ? node : "a".repeat(32),
-        items: [{ ...item, nodeId: r.request().url().includes(root) ? node : "a".repeat(32) }],
+        items: [
+          {
+            ...item,
+            identified: false,
+            nodeId: r.request().url().includes(root) ? node : "a".repeat(32),
+          },
+        ],
         ribbons: [],
       },
     }),
@@ -555,4 +561,252 @@ test("automatic program updates are off by default and independent of templates"
     { action: "configure", auto: true },
     { action: "check" },
   ]);
+});
+
+test("ribbon slots merge by fingerprint and keep price selection across refresh", async ({
+  page,
+}) => {
+  await lab(page, "paired");
+  const qa = process.env.RIBBON_GALLERY;
+  if (qa && process.env.BASELINE) {
+    await page.route("**/assets/*", (r) =>
+      r.fulfill({ path: qa + "/before" + new URL(r.request().url()).pathname }),
+    );
+    await page.route(
+      (u) => u.pathname === "/",
+      (r) => r.fulfill({ path: qa + "/before/index.html" }),
+    );
+  }
+  const now = Date.now() / 1000;
+  const row = {
+    kind: "ribbon",
+    name: "照片打印机色带",
+    model: "Smart 2 Pro",
+    device: "Princiao Smart 2 Pro",
+    slot: "色带",
+    type: "色带",
+    remainingSupported: true,
+    firstSeen: now - 80000,
+    physical: "c".repeat(64),
+    remaining: 100,
+    remainingAt: now - 50400,
+    lastSeen: now - 50400,
+    loaded: false,
+  };
+  let local: any = { ...row, id: "1".repeat(24) },
+    remote: any = {
+      ...row,
+      id: "2".repeat(24),
+      remainingAt: now,
+      lastSeen: now,
+      loaded: true,
+    },
+    offline = false;
+  await page.route("**/api/v1/materials", (r) => {
+    const other = r.request().url().includes(root),
+      nodeId = other ? node : "a".repeat(32);
+    if (other && offline) return r.fulfill({ status: 503 });
+    return r.fulfill({
+      json: {
+        nodeId,
+        items: [],
+        ribbons: [{ ...(other ? remote : local), nodeId }],
+      },
+    });
+  });
+  const saved: string[] = [];
+  await page.route("**/manage/material-prices*", (r) => {
+    if (r.request().method() === "POST")
+      saved.push(r.request().postDataJSON().id);
+    return r.fulfill({ json: { revision: "v1", amount: 30 } });
+  });
+  await page.goto("/#materials");
+  const cards = page.locator(".supply.ribbon");
+  await expect(cards.filter({ hasText: peer.name })).toHaveCount(1);
+  const old = qa && process.env.BASELINE;
+  await expect(cards).toHaveCount(old ? 2 : 1);
+  if (qa)
+    await page.screenshot({ path: qa + (old ? "/before.png" : "/after.png") });
+  if (old) return;
+  await expect(
+    page.locator(".title").filter({ hasText: "耗材库" }).first(),
+  ).toContainText("色带 1 台");
+  await expect(page.locator(".toggle-group")).toContainText("1 台");
+  await cards.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("当前查看 Studio-West");
+  await expect(dialog).toContainText("14 小时前");
+  if (qa)
+    await page.screenshot({ animations: "disabled", path: qa + "/detail.png" });
+  const refresh = async () => {
+    const done = page.waitForResponse("**" + root + "/api/v1/materials");
+    await page.getByLabel("刷新耗材").evaluate((b: HTMLElement) => b.click());
+    await done;
+  };
+  local = { ...local, remainingAt: now + 1, remaining: 37, lastSeen: now + 1 };
+  await refresh();
+  await expect(cards).toContainText("37%");
+  await dialog.getByLabel("每卷价格（元）").fill("34");
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => saved).toEqual([remote.id]);
+  await page.keyboard.press("Escape");
+  offline = true;
+  await refresh();
+  await expect(cards).toHaveCount(1);
+  offline = false;
+  remote = { ...remote, remainingAt: now + 2, remaining: 0 };
+  await refresh();
+  await expect(cards).toContainText("0%");
+  await expect(cards).toHaveCount(1);
+  remote.remaining = 101;
+  await refresh();
+  await expect(cards).toContainText("37%");
+  remote.slot = "色带 2";
+  await refresh();
+  await expect(cards).toHaveCount(2);
+  remote.slot = "色带";
+  remote.physical = "a".repeat(64);
+  await refresh();
+  await expect(cards).toHaveCount(2);
+  delete local.physical;
+  delete remote.physical;
+  remote.remaining = 100;
+  await refresh();
+  await expect(cards).toHaveCount(2);
+  local = {
+    ...local,
+    removed: true,
+    remaining: 100,
+    remainingAt: now - 50400,
+    lastSeen: now - 50400,
+  };
+  await refresh();
+  await expect(cards).toHaveCount(1);
+  await page.getByText(/已移除设备的色带记录/).click();
+  await expect(page.locator("details[open]")).toContainText("100%");
+  if (qa) await page.screenshot({ path: qa + "/history.png" });
+});
+
+test("identified rolls retain the latest level and original price key across hosts", async ({
+  page,
+}) => {
+  await lab(page, "paired");
+  const qa = process.env.ROLL_GALLERY,
+    old = qa && process.env.BASELINE;
+  if (old) {
+    await page.route("**/assets/*", (r) =>
+      r.fulfill({ path: qa + "/before" + new URL(r.request().url()).pathname }),
+    );
+    await page.route(
+      (u) => u.pathname === "/",
+      (r) => r.fulfill({ path: qa + "/before/index.html" }),
+    );
+  }
+  const now = Date.now() / 1000;
+  const common = {
+    id: "1".repeat(24),
+    name: "PLA Basic",
+    type: "PLA",
+    color: "FF9016",
+    identified: true,
+    remainingSupported: true,
+    loaded: true,
+    model: "A1",
+    firstSeen: now - 7200,
+    lastSeen: now - 300,
+    remaining: 89,
+    remainingAt: now - 300,
+    device: "Bambu A1",
+    slot: "AMS Lite 1",
+    pricePerGram: 0.05,
+  };
+  const other = {
+    ...common,
+    id: "2".repeat(24),
+    slot: "AMS Lite 2",
+    remaining: 52,
+    pricePerGram: 0.08,
+  };
+  const remote = {
+    ...common,
+    device: "Bambu X2D",
+    slot: "AMS 4",
+    lastSeen: now,
+    remainingAt: now,
+    remaining: 32,
+  };
+  let offline = false;
+  await page.route("**/api/v1/materials", (r) => {
+    const peer = r.request().url().includes(root);
+    if (peer && offline) return r.fulfill({ status: 503 });
+    return r.fulfill({
+      json: {
+        nodeId: peer ? node : "a".repeat(32),
+        items: peer ? [remote] : [common, other],
+        ribbons: [],
+      },
+    });
+  });
+  const saves: string[] = [];
+  await page.route("**/manage/material-prices*", (r) => {
+    if (r.request().method() === "POST")
+      saves.push(r.request().postDataJSON().id);
+    return r.fulfill({ json: { amount: 65, revision: "v1" } });
+  });
+  await page.goto("/#materials");
+  const cards = page.locator(".supply");
+  await expect(cards.filter({ hasText: "32%" })).toHaveCount(1);
+  await expect(cards).toHaveCount(old ? 3 : 2);
+  if (qa)
+    await page.screenshot({
+      path: qa + (old ? "/before.png" : "/after.png"),
+      animations: "disabled",
+    });
+  if (old) return;
+  await expect(page.locator("main")).toContainText("线材 2 条");
+  await expect(page.locator(".toggle-group")).toContainText("2 条");
+  const search = page.getByRole("searchbox");
+  await search.fill("AMS Lite 1");
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText("32%");
+  await search.fill("Studio-West");
+  await expect(cards).toHaveCount(1);
+  await search.fill("");
+  await cards.filter({ hasText: "32%" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("线材来源");
+  await expect(dialog).toContainText("AMS Lite 1");
+  await expect(dialog).toContainText("AMS 4");
+  if (qa)
+    await page.screenshot({ path: qa + "/detail.png", animations: "disabled" });
+  await dialog.getByLabel("每卷价格（元）").fill("65");
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => saves).toEqual([common.id]);
+  await page.keyboard.press("Escape");
+  await cards.filter({ hasText: "52%" }).click();
+  await dialog.getByLabel("每卷价格（元）").fill("76");
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => saves).toEqual([common.id, other.id]);
+  await page.keyboard.press("Escape");
+  const refresh = async () => {
+    const done = page.waitForResponse("**" + root + "/api/v1/materials");
+    await page.getByLabel("刷新耗材").click();
+    await done;
+  };
+  offline = true;
+  common.lastSeen = now + 1;
+  common.remainingAt = now + 1;
+  common.remaining = 14;
+  await refresh();
+  await expect(cards.filter({ hasText: "14%" })).toHaveCount(1);
+  offline = false;
+  remote.lastSeen = now + 2;
+  remote.remaining = 101;
+  remote.remainingAt = now + 2;
+  await refresh();
+  await expect(cards.filter({ hasText: "14%" })).toHaveCount(1);
+  remote.remaining = 7;
+  await refresh();
+  await expect(cards.filter({ hasText: "7%" })).toHaveCount(1);
+  await expect(cards).toHaveCount(2);
 });

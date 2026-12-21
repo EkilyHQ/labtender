@@ -1,4 +1,4 @@
-"""Bounded local read models for paired dashboards. Never store commands or capabilities."""
+"""Durable encrypted dashboard replicas with a bounded hot set. Never authorize from replicas."""
 import asyncio
 import hashlib
 import hmac
@@ -26,6 +26,15 @@ MAX_AGE = 7 * 86400
 MAX_ENTRY = 12 * MIB
 MAX_SIZE = 32 * MIB
 MAX_KEYS = 256
+
+
+def durable(name):
+    return name in {"devices", "host", "files", "report", "materials", "timeline"} or name.startswith(("history/", "archive/"))
+
+
+def usable(name, age):
+    return age >= 0 and (age < MAX_AGE or durable(name))
+
 # Identical successful checks advance freshness in RAM. Checkpoint only
 # occasionally on the Pi's SD card. Changed data is persisted immediately.
 CHECKPOINT = 300
@@ -128,6 +137,8 @@ class Store:
                 db.execute("""CREATE TABLE IF NOT EXISTS views(
                     peer BLOB, slot BLOB, stamp REAL, size INTEGER, body BLOB,
                     PRIMARY KEY(peer,slot))""")
+                if "durable" not in {row[1] for row in db.execute("PRAGMA table_info(views)")}:
+                    db.execute("ALTER TABLE views ADD COLUMN durable INTEGER NOT NULL DEFAULT 0")
                 return fn(db)
         except ERRORS:
             log.warning("Dashboard snapshot storage unavailable")
@@ -146,7 +157,7 @@ class Store:
                 from cryptography.exceptions import InvalidTag
                 stamp, body = row
                 try:
-                    if 0 <= time.time()-stamp < MAX_AGE:
+                    if usable(name, time.time()-stamp):
                         packed = AESGCM(key).decrypt(body[:12], body[12:], slot + stamp.hex().encode())
                         decoder = zlib.decompressobj()
                         data = decoder.decompress(packed, MAX_ENTRY + 1)
@@ -167,11 +178,11 @@ class Store:
             body = nonce + AESGCM(key).encrypt(nonce, packed, slot + record.stamp.hex().encode())
             if not valid():
                 return
-            db.execute("INSERT OR REPLACE INTO views VALUES(?,?,?,?,?)",
-                       (hashlib.sha256(pk.encode()).digest(), slot, record.stamp, len(record.data), body))
+            db.execute("INSERT OR REPLACE INTO views VALUES(?,?,?,?,?,?)",
+                       (hashlib.sha256(pk.encode()).digest(), slot, record.stamp, len(record.data), body, durable(name)))
             total = 0
             for i, (row, size, stamp) in enumerate(db.execute(
-                    "SELECT rowid,size,stamp FROM views ORDER BY stamp DESC").fetchall()):
+                    "SELECT rowid,size,stamp FROM views WHERE durable=0 ORDER BY stamp DESC").fetchall()):
                 total += size
                 if i >= MAX_KEYS or total > MAX_SIZE or not 0 <= time.time()-stamp < MAX_AGE:
                     db.execute("DELETE FROM views WHERE rowid=?", (row,))
@@ -206,29 +217,39 @@ class Views:
         self.closed = False
         self.slots = asyncio.Semaphore(4)
         self.last_devices = {}
+        self.reconciled = {}
         self.started = False
         self.purged = False
 
     async def start(self):
-        """Load only device names and last-seen state. Larger views are lazy."""
+        """Restore display-only hardware and device summaries. Larger views are lazy."""
         self.started = True
 
         async def restore(pk):
+            await self.lookup(pk, "host")
             saved = await self.lookup(pk, "devices")
-            if saved and pk not in self.room.snapshots and self.key(pk):
+            if saved and pk not in self.last_devices and self.key(pk):
                 self.last_devices[pk] = (saved.stamp, json.loads(saved.data), self.key(pk))
         await asyncio.gather(*(restore(pk) for pk in list(self.room.links)))
 
     def devices(self, pk):
         stamp, rows, key = self.last_devices.get(pk, (0, None, None))
-        if rows is not None and 0 <= time.time()-stamp < MAX_AGE and key and self.key(pk) == key:
+        if rows is not None and stamp <= time.time() and key and self.key(pk) == key:
             return stamp, rows
         return 0, None
 
-    def observe(self, pk, rows, stamp):
+    def host(self, pk):
+        record = self.records.get((pk, "host", self.key(pk)))
+        if record and record.age >= 0:
+            return json.loads(record.data)
+
+    def observe(self, pk, rows, stamp, detail=None):
         key = self.key(pk) if self.started else None
         if not key:
             return
+        if detail and detail["nodeId"] == self.room.links[pk]["node"]:
+            host = {k: detail[k] for k in ("nodeId", "name", "locationName", "hardware")}
+            self.save(pk, "host", Record(json.dumps(host).encode(), float(stamp)))
         # Keep the latest safe state in memory, independently of disk write frequency.
         # No controls, jobs, camera, queue, addresses or live sensor values.
         fields = ("id", "name", "kind", "state", "updated", "progress", "physical", "model",
@@ -281,7 +302,7 @@ class Views:
         return hmac.digest(self.room.key.private_bytes_raw(), json.dumps(scope).encode(), "sha256")
 
     def forget(self, pk=None):
-        for d in (self.records, self.failures, self.pending, self.reads, self.dirty, self.written):
+        for d in (self.reconciled, self.records, self.failures, self.pending, self.reads, self.dirty, self.written):
             for k in list(d):
                 if pk is None or k[0] == pk:
                     obj = d.pop(k)
@@ -298,6 +319,9 @@ class Views:
             self.purged = pk is None
 
     def disconnect(self, pk):
+        for slot in list(self.reconciled):
+            if slot[0] == pk:
+                del self.reconciled[slot]
         for k, record in list(self.records.items()):
             if k[0] == pk and record.live:
                 self.records[k] = Record(record.data, record.stamp)
@@ -311,7 +335,11 @@ class Views:
         self.records.move_to_end(k)
         used = sum(len(r.data) for r in self.records.values())
         while len(self.records) > MAX_KEYS or used > MAX_SIZE:
-            key, old = self.records.popitem(last=False)
+            key = next((slot for slot in self.records if slot not in self.dirty and slot != k
+                        and slot != getattr(self, "writing", None)), None)
+            if key is None:
+                break
+            old = self.records.pop(key)
             self.dirty.pop(key, None)
             self.written.pop(key, None)
             used -= len(old.data)
@@ -340,7 +368,7 @@ class Views:
             await asyncio.wait([self.reads[k]])
         value = self.records.get(k)
         if value and self.key(pk) == key:
-            if 0 <= value.age < MAX_AGE:
+            if usable(name, value.age):
                 self.records.move_to_end(k)
                 return value
             self.records.pop(k, None)
@@ -374,8 +402,9 @@ class Views:
         try:
             while self.dirty:
                 k, _ = self.dirty.popitem(last=False)
+                self.writing = k
                 value = self.records.get(k)
-                if not value or not 0 <= value.age < MAX_AGE:
+                if not value or not usable(k[1], value.age):
                     continue
                 last = self.written.get(k)
                 if last is not None and 0 <= value.stamp - last < CHECKPOINT:
@@ -388,22 +417,26 @@ class Views:
                 if await asyncio.to_thread(self.store.save, *k, value, valid) and valid():
                     self.written[k] = value.stamp
         finally:
+            self.writing = None
             self.saves.discard(asyncio.current_task())
 
     def denied(self, k):
         failure = self.failures.get(k)
         return failure is not None and failure[2]
 
+    def online(self, pk):
+        return self.room.replica_target(pk) is not None
+
     async def _fetch(self, k, fetch, link, prior):
         pk, name, key = k
         try:
             async with self.slots:
-                if not self.room.connected(pk) or self.key(pk) != key or self.room.links.get(pk) is not link:
+                if not self.online(pk) or self.key(pk) != key or self.room.links.get(pk) is not link:
                     return
                 data = await fetch(prior.data if prior else None)
                 if not isinstance(data, bytes) or not 0 < len(data) <= MAX_ENTRY:
                     raise ValueError("Invalid dashboard view")
-                if (self.pending.get(k) is asyncio.current_task() and self.room.connected(pk)
+                if (self.pending.get(k) is asyncio.current_task() and self.online(pk)
                         and self.key(pk) == key and self.room.links.get(pk) is link):
                     self.save(pk, name, Record(data, time.time(), True))
                     self.failures.pop(k, None)
@@ -433,7 +466,7 @@ class Views:
         value = await self.lookup(pk, name)
         if self.key(pk) != key:
             return View()
-        online = self.room.connected(pk)
+        online = self.online(pk)
         if not online:
             self.disconnect(pk)
             return View(value, stale=True)
@@ -450,13 +483,113 @@ class Views:
             if self.denied(k):
                 return View(denied=True)
             value = self.records.get(k)
-            if value and not 0 <= value.age < MAX_AGE:
+            if value and not usable(name, value.age):
                 value = None
             return View(value, stale=not value or not value.live or k in self.failures
-                        or not self.room.connected(pk))
+                        or not self.online(pk))
         if self.denied(k):
             return View(refreshing=bool(task), denied=True)
         return View(value, refreshing=bool(task), stale=due or bool(task) or k in self.failures)
+
+    async def replicate(self, pk, link):
+        """Advance one peer without a browser. Share pending reads with the dashboard."""
+        from studio_report import read_source
+        from urllib.parse import urlencode
+
+        async def pull(name, path, query, ttl):
+            async def fetch(previous):
+                async with asyncio.timeout(22):
+                    raw = await self.room.file_request(pk, path, 2*MIB, query=query,
+                                                       compact=True, previous=previous)
+                    return projection(name, raw, link["node"])
+            return await self.read(pk, name, fetch, ttl, "settle")
+
+        if not self.key(pk) or not self.online(pk):
+            return
+        async with asyncio.TaskGroup() as group:
+            group.create_task(pull("materials", "/api/v1/materials", "", 30))
+            group.create_task(pull("timeline", "/api/v1/print-timeline", "days=7", 60))
+            if self.room.files:
+                group.create_task(self.room.files.catalog(pk, link, "settle"))
+            group.create_task(read_source(self.room, pk, "settle", asyncio.Semaphore(1)))
+        for row in self.devices(pk)[1] or []:
+            device = row["id"]
+            if not valid_device(device):
+                continue
+            cursor = 0
+            key = self.key(pk)
+            slot = pk, device, key
+            checked = self.reconciled.get(slot)
+            while key and self.room.links.get(pk) is link and self.key(pk) == key and self.online(pk):
+                name = history_slot(device, cursor)
+                prior = await self.lookup(pk, name)
+                # Resume from the first missing page, periodically reconcile older edits.
+                if cursor and prior and prior.live and prior.age < 3600:
+                    page = prior
+                else:
+                    query = dict(device=device, limit=10)
+                    if cursor:
+                        query["before"] = cursor
+                    view = await pull(name, "/api/v1/print-history", urlencode(query), 30 if not cursor else 3600)
+                    if view.stale or not view.record:
+                        break
+                    page = view.record
+                if not cursor:
+                    head = hashlib.sha256(page.data).digest()
+                    if checked and checked[0] == head and time.monotonic() < checked[1]:
+                        break
+                data = json.loads(page.data)
+                if not data.get("more"):
+                    self.reconciled[slot] = (head, time.monotonic() + 3600)
+                    break
+                if not data["items"]:
+                    break
+                last = data["items"][-1]["id"]
+                if type(last) is not int or last <= 0 or (cursor and last >= cursor):
+                    break
+                cursor = last
+                await asyncio.sleep(0 if prior else 0.1)
+
+    async def maintain(self):
+        workers = {}
+        async def sync(pk, link):
+            try:
+                await self.replicate(pk, link)
+            except Exception:
+                log.exception("Dashboard replication interrupted")
+        try:
+            while True:
+                for pk, link in list(self.room.links.items()):
+                    if pk not in workers and self.key(pk) and self.online(pk):
+                        workers[pk] = asyncio.create_task(sync(pk, link))
+                await asyncio.sleep(15)
+                workers = {pk: task for pk, task in workers.items() if not task.done()}
+        finally:
+            for task in workers.values():
+                task.cancel()
+            await asyncio.gather(*workers.values(), return_exceptions=True)
+
+    async def search_history(self, pk, device, before, term, limit):
+        key = self.key(pk)
+        cursor, matches, oldest = 0, [], time.time()
+        while key and self.key(pk) == key:
+            record = await self.lookup(pk, history_slot(device, cursor))
+            if not record or self.key(pk) != key:
+                raise HTTPException(503, "历史尚未同步完整")
+            oldest = min(oldest, record.stamp)
+            data = json.loads(record.data)
+            for row in data["items"]:
+                if (not row.get("open") and (not before or row["id"] < before)
+                        and term in (row.get("task", "") + " " + row.get("printer", "")).lower()):
+                    matches.append(row)
+            if len(matches) > limit or not data.get("more") or not data["items"]:
+                return JSONResponse(dict(items=matches[:limit], more=len(matches)>limit, localHistory=True),
+                                    headers=View(Record(b"", oldest), stale=True).headers())
+            last = data["items"][-1]["id"]
+            if type(last) is not int or last <= 0 or (cursor and last >= cursor):
+                break
+            cursor = last
+        raise HTTPException(503)
 
     async def proxy(self, pk, path, request):
         """Only explicitly allowlisted dashboard GETs can use a snapshot."""
@@ -465,9 +598,19 @@ class Views:
         action = mode(request)
         query = request.query_params
         device = query.get("device", "")
+        if (action and path == "/api/v1/print-history" and valid_device(device)
+                and not self.online(pk) and len(query) == len(query.multi_items())
+                and set(query) <= {"device", "limit", "before", "q"}
+                and query.get("limit") == "10" and len(query.get("q", "")) <= 128
+                and query.get("before", "0").isascii() and query.get("before", "0").isdigit() and len(query.get("before", "")) <= 19
+                and ("before" in query or "q" in query)):
+            before = int(query.get("before", "0"))
+            head = await self.lookup(pk, history_slot(device, 0))
+            if before and head and not json.loads(head.data).get("more"):
+                raise HTTPException(503)
+            return await self.search_history(pk, device, before, query.get("q", "").strip().lower(), 10)
         if (path == "/api/v1/print-history" and len(query.multi_items()) == 2
-                and query.get("limit") == "10" and 1 <= len(device) <= 96
-                and device.isascii() and device.replace("_", "").replace("-", "").isalnum()):
+                and query.get("limit") == "10" and valid_device(device)):
             name, ttl = "history/"+device, 12
         elif action and path == "/api/v1/materials" and not query:
             name, ttl = "materials", 9
@@ -475,7 +618,7 @@ class Views:
             name, ttl = "timeline", 30
         else:
             return
-        if not action and self.room.connected(pk):
+        if not action and self.online(pk):
             return  # ordinary live GETs keep streaming as before
         key = self.key(pk)
         if not key:
@@ -486,7 +629,7 @@ class Views:
                 raw = await self.room.file_request(pk, path, 2*MIB, query=str(query), compact=True, previous=prior)
             return projection(name, raw, link["node"])
         view = await self.read(pk, name, fetch, ttl, action)
-        if not self.key(pk) == key or self.room.links.get(pk) is not link:
+        if self.key(pk) != key or self.room.links.get(pk) is not link:
             raise HTTPException(403)
         if view.denied and not view.refreshing:
             raise HTTPException(403, headers={"X-Lab-View-Denied": "1", "Cache-Control": "no-store"})
@@ -496,6 +639,11 @@ class Views:
             raise HTTPException(503, "暂时无法读取对方节点")
         if view.stale:
             data = json.loads(view.record.data)
+            if name.startswith("history/") and data.get("more") and data["items"]:
+                cursor = data["items"][-1]["id"]
+                data["localHistory"] = bool(await self.lookup(pk, history_slot(device, cursor)))
+                if self.key(pk) != key:
+                    raise HTTPException(403)
             if name == "materials":
                 for row in data["items"] + data.get("ribbons", []):
                     row["loaded"] = False
@@ -518,14 +666,29 @@ class Views:
         await asyncio.gather(*jobs, *self.saves, return_exceptions=True)
 
 
+def valid_device(device):
+    return (isinstance(device, str) and 1 <= len(device) <= 96 and device.isascii()
+            and device.replace("_", "").replace("-", "").isalnum())
+
+
+def history_slot(device, cursor):
+    return f"archive/{device}/{cursor}" if cursor else "history/" + device
+
+
 def projection(name, raw, node):
     data = json.loads(raw)
     if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
             or data.get("error") or data.get("partial")):
         raise ValueError("Incomplete view")
-    if name.startswith("history/"):
-        if len(data["items"]) > 10 or any(
-                row["device"] != name[8:] or row["nodeId"] != node for row in data["items"]):
+    if name.startswith(("history/", "archive/")):
+        device = name.split("/")[1]
+        rows = data["items"]
+        bound = int(name.rsplit("/", 1)[1]) if name.startswith("archive/") else 2**63
+        if (len(rows) > 10 or (data.get("more") and not rows)
+                or any(row["device"] != device or row["nodeId"] != node or type(row["id"]) is not int
+                       or not 0 < row["id"] < bound for row in rows)
+                or len({row["id"] for row in rows}) != len(rows)
+                or (data.get("more") and rows[-1]["id"] != min(row["id"] for row in rows))):
             raise ValueError("History identity mismatch")
     elif data.get("nodeId") != node:
         raise ValueError("Wrong node")

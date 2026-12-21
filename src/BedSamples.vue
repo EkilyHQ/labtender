@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   Camera,
@@ -9,7 +10,7 @@ import {
   RefreshCw,
   Trash2,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 
 import { photoLabels as labels } from "./dataset";
 import { bedRequest } from "./bedRequest";
@@ -146,33 +147,43 @@ onBeforeUnmount(() => controller.abort());
     <div class="sheet">
       <div class="top">
         <h2 id="bed-samples-title">清床标注</h2>
-        <button aria-label="关闭" @click="dialog?.close()"><X /></button>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="关闭"
+          @click="dialog?.close()"
+          ><X
+        /></Button>
       </div>
       <div class="body">
         <div class="controls">
           <strong>{{ name }}</strong>
-          <div class="filter" v-if="items.length">
-            <button
+          <div class="filter segments" v-if="items.length">
+            <Button
+              variant="segment"
+              size="sm"
               :aria-pressed="!onlyPending"
               :disabled="busy"
               @click="filter(false)"
             >
               全部 {{ items.length }}
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="segment"
+              size="sm"
               :aria-pressed="onlyPending"
               :disabled="busy"
               @click="filter(true)"
             >
               待标注 {{ pending.length }}
-            </button>
+            </Button>
           </div>
         </div>
         <div class="feedback" v-if="error" role="alert">
           {{ error
-          }}<button class="secondary" @click="load('list')">
+          }}<Button variant="secondary" class="secondary" @click="load('list')">
             <RefreshCw />重新加载
-          </button>
+          </Button>
         </div>
         <div v-else-if="busy" class="feedback" role="status">
           <LoaderCircle class="spin" />{{
@@ -210,15 +221,21 @@ onBeforeUnmount(() => controller.abort());
             <span v-if="current.label === 'pending'">待标注</span>
           </div>
           <p class="help">根据照片中的打印板状态标注。标注不会触发打印。</p>
-          <div class="labels" role="group" aria-label="照片标注">
-            <button
+          <div
+            class="labels grid grid-cols-3 gap-2 mt-2"
+            role="group"
+            aria-label="照片标注"
+          >
+            <Button
+              variant="outline"
+              class="bg-muted aria-pressed:border-accent-foreground aria-pressed:bg-accent aria-pressed:text-accent-foreground"
               v-for="(text, key) in labels"
               :key="key"
               :aria-pressed="current.label === key"
               @click="load('edit', index, key)"
             >
               <Check v-if="current.label === key" />{{ text }}
-            </button>
+            </Button>
           </div>
         </template>
         <div v-else class="feedback" role="status">
@@ -243,7 +260,8 @@ onBeforeUnmount(() => controller.abort());
         </p>
       </div>
       <footer>
-        <button
+        <Button
+          variant="soft"
           v-if="canCapture"
           title="拍照并加入工作室数据集"
           class="capture"
@@ -252,8 +270,9 @@ onBeforeUnmount(() => controller.abort());
           aria-label="拍照并加入工作室数据集"
         >
           <Camera />拍照保存
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="destructive"
           v-if="current && !error"
           class="delete"
           aria-label="删除照片"
@@ -261,28 +280,36 @@ onBeforeUnmount(() => controller.abort());
           @click="load('edit', index, 'delete')"
         >
           <Trash2 />
-        </button>
+        </Button>
         <span class="spacer"></span>
         <template v-if="current && !error">
-          <button
+          <Button
+            variant="secondary"
             class="secondary"
             aria-label="上一张"
             :disabled="busy || index === 0"
             @click="load('photo', index - 1)"
           >
             <ChevronLeft />
-          </button>
+          </Button>
           <span>{{ index + 1 }} / {{ shown.length }}</span>
-          <button
+          <Button
+            variant="secondary"
             class="secondary"
             aria-label="下一张"
             :disabled="busy || index + 1 >= shown.length"
             @click="load('photo', index + 1)"
           >
             <ChevronRight />
-          </button>
+          </Button>
         </template>
-        <button v-else class="secondary" @click="dialog?.close()">关闭</button>
+        <Button
+          variant="secondary"
+          v-else
+          class="secondary"
+          @click="dialog?.close()"
+          >关闭</Button
+        >
       </footer>
     </div>
   </dialog>
@@ -307,33 +334,13 @@ dialog {
 .controls {
   margin-bottom: 14px;
 }
-.filter {
-  display: flex;
-  gap: 3px;
-  padding: 3px;
-  background: var(--bg);
-  border-radius: 11px;
-}
-.filter button {
-  min-height: 30px;
-  color: var(--sub);
-  padding: 0 10px;
-  font-size: 13px;
-  border-radius: 8px;
-}
-.filter [aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--card);
-  box-shadow: var(--selection-shadow);
-}
-
 .meta {
   margin: 13px 0;
 }
 .meta p,
 .help,
 footer {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -341,27 +348,14 @@ footer {
   margin: 3px 0 0;
 }
 .meta span {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
   padding: 4px 9px;
   font-size: 12px;
   border-radius: 9px;
 }
-.labels {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 8px;
-}
 .labels button {
-  padding: 0 2px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-}
-.labels button[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: var(--accent);
+  padding-inline: 2px;
 }
 .labels svg {
   width: 16px;
@@ -369,20 +363,16 @@ footer {
 .saved {
   margin-top: 10px;
   text-align: center;
-  color: var(--positive);
+  color: var(--success);
   font-size: 13px;
 }
 .limit {
-  color: var(--alert);
+  color: var(--warning);
   font-size: 13px;
   margin-top: 14px;
 }
 footer button {
   padding: 0 11px;
-}
-footer .capture {
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 footer .spacer {
   margin-right: auto;
@@ -397,13 +387,6 @@ footer {
   footer button {
     padding: 0 9px;
   }
-}
-footer .delete {
-  color: var(--danger);
-  background: var(--danger-soft);
-}
-button:disabled {
-  opacity: 0.45;
 }
 @media (max-width: 360px) {
   footer {

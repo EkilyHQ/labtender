@@ -196,3 +196,27 @@ class Materials(unittest.TestCase):
             )
             inv.collect([ribbon_batch(device | dict(online=False, updated=20))])
             self.assertEqual(inv.response()["ribbons"][0]["remainingAt"], 15)
+
+class RibbonCacheTests(unittest.TestCase):
+    def test_old_record_bound_before_removal(self):
+        from shared_devices import fingerprint
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "materials.json"
+            device = dict(id="photo", name="Printer", model="Smart 2 Pro", online=True, updated=10, ribbon=60)
+            inv = Inventory(path)
+            inv.collect([ribbon_batch(device)])
+            inv.flush()
+            inv = Inventory(path)
+            old = inv.response()["ribbons"][0]
+            inv.bind_ribbons({})
+            self.assertNotIn("physical", inv.response(set())["ribbons"][0])
+            for field in ("ipp_uuid", "serial"):
+                self.assertEqual(fingerprint({field:"ABC123456"}), fingerprint({field:"abc123456"}))
+            key = fingerprint(dict(ipp_uuid="printer-uuid-1234"))
+            inv.bind_ribbons({"photo":key})
+            inv.flush()
+            cache = Inventory(path)
+            row = cache.response(set())["ribbons"][0]
+            self.assertTrue(row["removed"])
+            self.assertEqual((row["id"],row["remaining"],row["physical"]), (old["id"],60,key))
+            self.assertFalse(cache.response({"photo"})["ribbons"][0]["removed"])

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown } from "lucide-vue-next";
+import { ChevronDown } from "@lucide/vue";
 defineProps<{
   panel: string;
   name: string;
@@ -20,8 +20,8 @@ defineEmits<{ toggle: [] }>();
       <ChevronDown aria-hidden="true" /><b>{{ name }}</b
       ><span>{{ count }} {{ unit }}</span>
     </button>
-    <div class="fold" :id="panel" :inert="collapsed">
-      <div class="contents"><slot /></div>
+    <div class="fold overflow-hidden grid" :id="panel" :inert="collapsed">
+      <div class="fold-content min-h-0"><slot /></div>
     </div>
   </div>
 </template>
@@ -33,19 +33,19 @@ defineEmits<{ toggle: [] }>();
   gap: 8px;
   padding: 10px 4px;
   cursor: pointer;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 15px;
   text-align: left;
   overflow-wrap: anywhere;
 }
 
 .toggle-group:hover {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .toggle-group span {
   white-space: nowrap;
   font-size: 12px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .toggle-group svg {
   width: 16px;
@@ -55,12 +55,7 @@ defineEmits<{ toggle: [] }>();
   transform: rotate(-90deg);
 }
 .fold {
-  overflow: hidden;
-  display: grid;
   grid-template-rows: 1fr;
-}
-.contents {
-  min-height: 0;
 }
 .fold[inert] {
   grid-template-rows: 0fr;

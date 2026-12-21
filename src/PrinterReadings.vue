@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Fan } from "lucide-vue-next";
+import { Fan } from "@lucide/vue";
 export type Readings = {
   speed?: { mode: string | null; percent: number | null };
   phase?: string;
@@ -74,16 +74,16 @@ const details = computed(() => {
 <template>
   <div
     v-if="fans.length || info.amsEnvironment.length || details.length"
-    class="readings"
+    class="readings border-t border-t-border mt-3.5 grid gap-3 text-muted-foreground text-2xs"
   >
-    <div v-if="fans.length" class="fans">
+    <div v-if="fans.length" class="fans grid grid-cols-2">
       <div v-for="fan in fans" :key="fan.label">
         <Fan aria-hidden="true" />{{ fan.label
         }}<b>{{ fan.value }}<span> / 15</span></b>
       </div>
     </div>
     <div
-      class="environment"
+      class="environment gap-3.5"
       v-for="unit in info.amsEnvironment"
       :key="unit.index"
     >
@@ -98,17 +98,9 @@ const details = computed(() => {
 </template>
 <style scoped>
 .readings {
-  border-top: 1px solid var(--line);
   padding-top: 13px;
-  margin-top: 14px;
-  display: grid;
-  gap: 12px;
-  color: var(--sub);
-  font-size: 12px;
 }
 .fans {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 9px 14px;
 }
 .fans div,
@@ -123,7 +115,7 @@ const details = computed(() => {
   height: 14px;
 }
 b {
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -133,14 +125,11 @@ b {
 }
 .fans span {
   font-weight: 400;
-  color: var(--sub);
-}
-.environment {
-  gap: 14px;
+  color: var(--muted-foreground);
 }
 .states {
   flex-wrap: wrap;
   gap: 6px 12px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 </style>

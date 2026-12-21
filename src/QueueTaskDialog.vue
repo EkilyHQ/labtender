@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef } from "vue";
-import { ChevronDown, ListOrdered, SlidersHorizontal } from "lucide-vue-next";
+import { ChevronDown, ListOrdered, SlidersHorizontal } from "@lucide/vue";
 import { type Device, type QueueItem, duration } from "./devices";
 import { nozzleSummary, temperature, type SliceInfo } from "./fileLibrary";
 import { queueUrl, queueDownload } from "./taskDetails";
@@ -141,13 +141,13 @@ summary span {
   text-align: right;
   font-size: 12px;
   font-weight: 450;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 summary svg {
   flex: none;
   width: 16px;
   height: 16px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .settings[open] > summary {
   padding-bottom: 14px;

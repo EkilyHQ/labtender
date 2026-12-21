@@ -1,13 +1,18 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Button } from "@/components/ui/button";
 import TimelineDot from "./TimelineDot.vue";
 import { address, route } from "./mesh";
 import { readViews, syncText, AccessChanged } from "./viewCache";
 
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { ChevronRight, FileBox, FileImage, ScanLine } from "lucide-vue-next";
+import { ChevronRight, FileBox, FileImage, ScanLine } from "@lucide/vue";
 import HistoryTaskDialog from "./HistoryTaskDialog.vue";
 import { date, title, outcome, type Entry } from "./taskDetails";
 const props = defineProps<{
+  picking?: boolean;
+  query?: string;
+  since?: number;
   device: string;
   deviceName: string;
   active: boolean;
@@ -19,6 +24,7 @@ const props = defineProps<{
   canReprint?: boolean;
 }>();
 const emit = defineEmits<{
+  pick: [entry: Entry];
   current: [entry?: Entry];
   reprint: [record: number];
 }>();
@@ -34,8 +40,15 @@ const rows = ref<Entry[]>([]),
   error = ref(""),
   more = ref(false);
 const displayed = computed(() =>
-  rows.value.filter(
-    (item) => !item.open || (!props.active && !props.disconnected),
+  rows.value.filter((item) =>
+    props.picking
+      ? (!props.since || (item.ended ?? item.seen) >= props.since) &&
+        (!props.query ||
+          [item.task, item.printer]
+            .join(" ")
+            .toLowerCase()
+            .includes(props.query.trim().toLowerCase()))
+      : !item.open || (!props.active && !props.disconnected),
   ),
 );
 const periods = computed(() => {
@@ -109,6 +122,7 @@ async function load(append = false, force = false) {
       rows.value = append ? [...rows.value, ...incoming] : incoming;
       if (snapshot) {
         readOnly(snapshot);
+        more.value = !!data.localHistory && !!data.more;
         error.value = "";
         continue;
       }
@@ -191,10 +205,21 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <li v-if="snapshotAt || refreshing" class="empty history-sync" role="status">
-    {{ syncText({ oldest: snapshotAt, refreshing: refreshing ? 1 : 0 }) }}
-    <button v-if="!busy && !error" @click="load(false, true)">刷新</button>
-  </li>
+  <Teleport v-if="!picking" defer to="#history-status">
+    <SyncBadge
+      scope="历史"
+      :label="snapshotAt ? '历史快照' : '历史同步'"
+      :note="syncText({ oldest: snapshotAt, refreshing: refreshing ? 1 : 0 })"
+    >
+      <Button
+        variant="link"
+        size="inline"
+        v-if="!busy && !error"
+        @click="load(false, true)"
+        >刷新</Button
+      >
+    </SyncBadge>
+  </Teleport>
   <template v-for="(r, i) in displayed" :key="r.id">
     <li v-if="periods[i] && periods[i] !== periods[i - 1]" class="period">
       <span>{{ periods[i] }}</span>
@@ -208,15 +233,16 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="history-line"
-        :disabled="!!snapshotAt || disconnected"
+        :class="{ choice: picking }"
+        :disabled="!picking && (!!snapshotAt || disconnected)"
         aria-haspopup="dialog"
-        @click="selected = r.id"
+        @click="picking ? emit('pick', r) : (selected = r.id)"
       >
         <FileImage v-if="photo" class="file" /><ScanLine
           v-else-if="r.calibration"
           class="file"
         /><FileBox v-else class="file" />
-        <b class="name"
+        <b class="name wrap-anywhere font-medium"
           ><span>{{ title(r) }}</span
           ><small v-if="photo && r.format">{{
             r.format.split("/").pop()?.toUpperCase()
@@ -227,7 +253,9 @@ onBeforeUnmount(() => {
             v-if="r.estimatedCost"
             title="按已关联料卷单价和切片用量估算"
             >{{ r.estimatedCost }}</span
-          ><span class="result" :class="r.state">{{ outcome(r) }}</span>
+          ><span class="result whitespace-nowrap" :class="r.state">{{
+            outcome(r)
+          }}</span>
           <time v-if="photo" :title="r.ended ? '结束上报' : '最近记录'">{{
             date(r.ended ?? r.seen)
           }}</time></span
@@ -246,15 +274,24 @@ onBeforeUnmount(() => {
     </li>
   </template>
   <li v-if="error" class="empty error" role="alert">
-    {{ error }} <button @click="load(false, true)">刷新</button>
+    {{ error }}
+    <Button variant="link" size="inline" @click="load(false, true)"
+      >刷新</Button
+    >
   </li>
-  <li v-else-if="!active && !rows.length && !refreshing" class="empty">
+  <li v-else-if="!active && !displayed.length && !refreshing" class="empty">
     {{ busy ? "正在读取任务…" : "暂无打印记录" }}
   </li>
   <li v-if="more">
-    <button class="older" :disabled="busy" @click="load(true)">
+    <Button
+      variant="link"
+      size="inline"
+      class="older"
+      :disabled="busy"
+      @click="load(true)"
+    >
       加载更早的任务
-    </button>
+    </Button>
   </li>
 </template>
 <style scoped>
@@ -271,14 +308,14 @@ onBeforeUnmount(() => {
   scroll-margin-top: 6rem;
 }
 .history-line:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: -2px;
 }
 .history-line:disabled {
   cursor: default;
 }
 .history-line:enabled:hover {
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
+  background: color-mix(in srgb, var(--accent-foreground) 4%, transparent);
 }
 .photo .name {
   display: flex;
@@ -294,21 +331,17 @@ onBeforeUnmount(() => {
   max-width: 7em;
   overflow-wrap: anywhere;
   font-size: 11px;
-  color: var(--sub);
-  background: var(--bg);
+  color: var(--muted-foreground);
+  background: var(--background);
   padding: 2px 5px;
   border-radius: 4px;
-}
-.name {
-  overflow-wrap: anywhere;
-  font-weight: 500;
 }
 .outcome {
   display: flex;
   align-items: center;
   gap: 0.4rem 0.75rem;
   font-size: 0.775rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .photo .outcome {
   min-width: 12rem;
@@ -319,34 +352,33 @@ onBeforeUnmount(() => {
   padding: 0.16rem 0.55rem;
   background: color-mix(in srgb, currentColor 10%, var(--card));
   font-weight: 550;
-  white-space: nowrap;
 }
 .FINISH {
-  color: var(--positive);
-  background: var(--positive-soft);
+  color: var(--success);
+  background: var(--success-soft);
 }
 .FAILED {
-  color: var(--danger);
-  background: var(--danger-soft);
+  color: var(--destructive);
+  background: var(--destructive-soft);
 }
 .photo .PAUSE {
-  color: var(--alert);
+  color: var(--warning);
 }
 .history-line svg {
   width: 18px;
   height: 18px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .empty,
 .older {
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 16px;
   text-align: center;
 }
 .older {
   display: block;
   width: 100%;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 @container (max-width: 540px) {
   .past {

@@ -98,7 +98,7 @@ def record(device, tray, item, stamp):
     )
 
 
-def ribbon_batch(device):
+def ribbon_batch(device, physical=None):
     """IPP identifies a printer's ribbon slot, not an individual cartridge."""
     level = device.get("ribbon")
     stamp = device.get("updated")
@@ -121,11 +121,15 @@ def ribbon_batch(device):
         remaining=level,
         remainingAt=stamp,
     )
+    if physical:
+        row["physical"] = physical
     return device, [row], {"色带": key}
 
 
 def combine(old, new):
     result = new.copy()
+    if new.get("kind") == "ribbon" and old.get("physical"):
+        result.setdefault("physical", old["physical"])
     if (
         new.get("identified") and new.get("colorCode") is None
         and old.get("colorCode") and old.get("profile") == new.get("profile")
@@ -288,7 +292,17 @@ class Inventory:
             return row.get("remaining")
         return None
 
-    def response(self):
+    def bind_ribbons(self, identities):
+        # Keep the original slot/price key. A later removal must not erase the
+        # hardware identity of an observation made while still configured.
+        for row in self.rows.values():
+            if row.get("kind") != "ribbon" or row.get("physical"):
+                continue
+            if key := identities.get(row.get("deviceId")):
+                row["physical"] = key
+                self.dirty = self.urgent = True
+
+    def response(self, configured=None):
         items, ribbons = [], []
         for k, r in self.rows.items():
             # Old untagged X2D external presets were never physical sightings.
@@ -301,6 +315,8 @@ class Inventory:
             ):
                 continue
             target = ribbons if r.get("kind") == "ribbon" else items
+            if target is ribbons and configured is not None:
+                r = r | dict(removed=r.get("deviceId") not in configured)
             target.append(
                 r
                 | ({} if r.get("kind") == "ribbon" else color_fields(r))

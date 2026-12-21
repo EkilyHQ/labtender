@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { address, route } from "./mesh";
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -8,7 +9,7 @@ import {
   LoaderCircle,
   Printer,
   X,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { media, type Device } from "./devices";
 import JobFile from "./JobFile.vue";
 import { discard, maxFile, uploadFile } from "./jobUpload";
@@ -170,7 +171,11 @@ async function start() {
     const res = await fetch(route(device, "/manage/jobs/photo/start"), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ device: address(device).id, upload, confirmed: true }),
+      body: JSON.stringify({
+        device: address(device).id,
+        upload,
+        confirmed: true,
+      }),
       signal: c.signal,
     });
     if (res.status === 403) {
@@ -224,9 +229,15 @@ onBeforeUnmount(() => {
     <div class="sheet">
       <div class="top">
         <h2 id="photo-title">新建任务</h2>
-        <button aria-label="关闭" :disabled="sending" @click="close">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="关闭"
+          :disabled="sending"
+          @click="close"
+        >
           <X />
-        </button>
+        </Button>
       </div>
       <div v-if="sending" class="feedback" role="status">
         <LoaderCircle class="spin" />正在核对相纸并发送照片…
@@ -254,7 +265,9 @@ onBeforeUnmount(() => {
           </div>
           <JobFile v-else-if="!source" photo @file="choose" />
           <template v-else>
-            <div class="preview">
+            <div
+              class="preview grid place-items-center bg-background border border-border p-3.5"
+            >
               <div
                 class="paper"
                 :class="{ landscape, square: paper === 'oe_photo_3x3in' }"
@@ -262,21 +275,25 @@ onBeforeUnmount(() => {
                 <img :src="source" alt="打印范围预览" />
               </div>
             </div>
-            <div class="fit" role="group" aria-label="打印范围">
-              <button
+            <div class="fit segments my-3.5" role="group" aria-label="打印范围">
+              <Button
+                variant="segment"
+                class="min-w-0 flex-1 px-1"
                 :aria-pressed="!fill"
                 :disabled="busy"
                 @click="render(false)"
               >
                 完整显示
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="segment"
+                class="min-w-0 flex-1 px-1"
                 :aria-pressed="fill"
                 :disabled="busy"
                 @click="render(true)"
               >
                 居中铺满
-              </button>
+              </Button>
             </div>
           </template>
           <p class="details">{{ media(device) }} · 300 dpi · 1 张</p>
@@ -296,17 +313,19 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <footer v-if="!sending">
-        <button v-if="receipt" class="primary" @click="close">知道了</button>
+        <Button v-if="receipt" class="primary" @click="close">知道了</Button>
         <template v-else>
-          <button class="secondary" @click="close">取消</button>
-          <button
+          <Button variant="secondary" class="secondary" @click="close"
+            >取消</Button
+          >
+          <Button
             v-if="source && !unavailable"
             class="primary"
             :disabled="busy || !photo"
             @click="start"
           >
             <Printer />确认打印
-          </button>
+          </Button>
         </template>
       </footer>
     </div>
@@ -315,12 +334,7 @@ onBeforeUnmount(() => {
 <style scoped src="./jobDialog.css"></style>
 <style scoped>
 .preview {
-  display: grid;
-  place-items: center;
-  background: var(--bg);
-  border: 1px solid var(--line);
   border-radius: 16px;
-  padding: 14px;
 }
 .paper {
   position: relative;
@@ -349,27 +363,6 @@ onBeforeUnmount(() => {
   max-width: none;
   height: 150%;
   transform: translate(-50%, -50%) rotate(-90deg);
-}
-.fit {
-  display: flex;
-  gap: 4px;
-  margin: 14px 0;
-  padding: 4px;
-  background: var(--bg);
-  border-radius: 12px;
-}
-.fit button {
-  font-size: 14px;
-  min-height: 36px;
-  flex: 1;
-  color: var(--sub);
-  border-radius: 9px;
-  padding-inline: 4px;
-}
-.fit [aria-pressed="true"] {
-  background: var(--card);
-  color: var(--accent);
-  box-shadow: var(--selection-shadow);
 }
 .details {
   font-weight: 550;

@@ -1,0 +1,21 @@
+.resource-tile {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  background: var(--card);
+  color: var(--foreground);
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 19px;
+  padding: 14px 12px;
+  box-shadow: var(--elevation);
+}
+.resource-tile:hover {
+  border-color: var(--ring);
+  box-shadow: var(--hover-elevation);
+}
+.resource-tile:focus-visible {
+  outline-offset: 0;
+}

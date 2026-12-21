@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onBeforeUnmount } from "vue";
-import { ImageOff, LoaderCircle } from "lucide-vue-next";
+import { ImageOff, LoaderCircle } from "@lucide/vue";
 import { post, type DatasetRow } from "./dataset";
 import BedImage from "./BedImage.vue";
 const props = defineProps<{ item: DatasetRow; full?: boolean }>();
@@ -35,8 +35,14 @@ watch([() => props.item.key, () => props.item.host.online], load, {
 onBeforeUnmount(reset);
 </script>
 <template>
-  <span v-if="failed" class="bad"><ImageOff />照片不可用</span>
-  <span v-else-if="!url" class="loading"
+  <span
+    v-if="failed"
+    class="bad w-full h-full flex items-center justify-center text-muted-foreground text-xs bg-muted"
+    ><ImageOff />照片不可用</span
+  >
+  <span
+    v-else-if="!url"
+    class="loading w-full h-full flex items-center justify-center text-muted-foreground text-xs bg-muted"
     ><LoaderCircle class="spin" aria-label="正在读取照片"
   /></span>
   <BedImage
@@ -63,15 +69,7 @@ img {
 }
 .bad,
 .loading {
-  width: 100%;
-  height: 100%;
   min-height: 95px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   gap: 7px;
-  color: var(--sub);
-  font-size: 13px;
-  background: var(--panel);
 }
 </style>

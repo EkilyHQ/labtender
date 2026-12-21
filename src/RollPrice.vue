@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { ref, onMounted, onBeforeUnmount } from "vue";
 const props = defineProps<{ id: string; locked?: boolean }>();
 const emit = defineEmits<{ saved: [pricePerGram: number | null] }>();
@@ -89,7 +91,7 @@ onBeforeUnmount(() => clearInterval(timer));
   <form @submit.prevent="request(true)">
     <label>
       每卷价格（元）
-      <input
+      <Input
         v-model.number="price"
         type="number"
         min="0"
@@ -101,7 +103,7 @@ onBeforeUnmount(() => clearInterval(timer));
     </label>
     <label>
       每卷净重（克）
-      <input
+      <Input
         v-model.number="grams"
         type="number"
         min="1"
@@ -112,7 +114,7 @@ onBeforeUnmount(() => clearInterval(timer));
         @input="markDirty"
       />
     </label>
-    <button :disabled="!ready || busy || locked">保存</button>
+    <Button type="submit" :disabled="!ready || busy || locked">保存</Button>
     <small>留空保存可清除价格。{{ message }}</small>
   </form>
 </template>
@@ -126,7 +128,7 @@ form {
 }
 label,
 small {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 label {
@@ -140,11 +142,11 @@ input {
   display: block;
   margin-top: 6px;
   padding: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 8px;
   width: 100%;
   background: var(--card);
-  color: var(--ink);
+  color: var(--foreground);
 }
 button {
   background: #2456cc;

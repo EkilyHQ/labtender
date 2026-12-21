@@ -138,3 +138,50 @@ export function saveBlob(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
+
+export function listing(sources: Source[]) {
+  return sources.map((s) => ({
+    node: s.node,
+    name: s.name,
+    place: s.place,
+    local: s.local,
+    online: false,
+    writable: false,
+    placeholder: true,
+    items: s.items.map(
+      ({
+        id,
+        device,
+        printer,
+        captured,
+        label,
+        shared,
+        excluded,
+        trashed,
+      }) => ({
+        id,
+        device,
+        printer,
+        captured,
+        label,
+        shared,
+        excluded,
+        trashed,
+      }),
+    ),
+  }));
+}
+export function photoRows(
+  sources: Source[],
+  trash = false,
+  studio = true,
+): DatasetRow[] {
+  return sources
+    .flatMap((host) =>
+      host.items.map((r) => ({ ...r, key: host.node + "-" + r.id, host })),
+    )
+    .filter((r) =>
+      trash ? !!r.trashed : !r.trashed && (!studio || !r.excluded),
+    )
+    .sort((a, b) => (trash ? b.trashed - a.trashed : b.captured - a.captured));
+}

@@ -1,4 +1,11 @@
 <script setup lang="ts">
+import MaterialSample from "./MaterialSample.vue";
+import SyncBadge from "./SyncBadge.vue";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Empty, EmptyTitle } from "@/components/ui/empty";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Card } from "@/components/ui/card";
 import RollWeights from "./RollWeights.vue";
 import RollPrice from "./RollPrice.vue";
 import FoldGroup from "./FoldGroup.vue";
@@ -11,17 +18,14 @@ import {
   onMounted,
   onBeforeUnmount,
 } from "vue";
-import {
-  X,
-  Search,
-  Spool,
-  Palette,
-  ChevronDown,
-  Scale,
-  RefreshCw,
-} from "lucide-vue-next";
+import { X, Search, ChevronDown, Scale, RefreshCw } from "@lucide/vue";
 import { sharedCatalog, type Catalog, type SharedNode } from "./mesh";
+import type { LinkCard } from "./chat";
+const emit = defineEmits<{ pick: [card: LinkCard]; dismiss: [] }>();
 const props = defineProps<{
+  picking?: boolean;
+  localNode?: string;
+  reference?: LinkCard;
   manage?: boolean;
   offline: boolean;
   nodes: SharedNode[];
@@ -29,8 +33,14 @@ const props = defineProps<{
 }>();
 type Supply = FilamentColor & {
   id: string;
+  rawId: string;
+  deviceId?: string;
+  owner?: string;
   snapshot?: number;
   kind?: "ribbon";
+  physical?: string;
+  removed?: boolean;
+  host?: string;
   name: string;
   type: string;
   profile?: string | null;
@@ -53,12 +63,110 @@ function toggle(name: string) {
   if (collapsed.value.has(name)) collapsed.value.delete(name);
   else collapsed.value.add(name);
 }
-const rolls = ref<Supply[]>([]),
-  ribbons = ref<Supply[]>([]);
+const rollSources = ref<Supply[]>([]),
+  observations = ref<Supply[]>([]);
+// Preserve each catalog address for price edits even if another host
+// becomes the newest reader while the dialog is open.
+function supplyKey(r: Supply) {
+  if (r.kind !== "ribbon")
+    return r.identified === true && /^[a-f0-9]{24}$/.test(r.rawId)
+      ? "roll:" + r.rawId
+      : "source:" + r.id;
+
+  return r.physical && /^[a-f0-9]{64}$/.test(r.physical) && r.slot
+    ? JSON.stringify([r.physical, r.slot])
+    : r.id;
+}
+function stamp(r: Supply) {
+  return r.remaining !== null &&
+    Number.isInteger(r.remaining) &&
+    r.remaining >= 0 &&
+    r.remaining <= 100 &&
+    Number.isFinite(r.remainingAt) &&
+    (r.remainingAt ?? 0) > 0
+    ? r.remainingAt!
+    : 0;
+}
+function grouped(list: Supply[]) {
+  const groups = new Map<string, Supply[]>();
+  for (const r of list) {
+    const key = supplyKey(r);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(r);
+  }
+  for (const group of groups.values())
+    group.sort(
+      (a, b) =>
+        stamp(b) - stamp(a) ||
+        Number(!!a.snapshot) - Number(!!b.snapshot) ||
+        Number(b.loaded) - Number(a.loaded) ||
+        b.lastSeen - a.lastSeen ||
+        a.id.localeCompare(b.id),
+    );
+  return groups;
+}
+const bySlot = computed(() => grouped(observations.value));
+const byRoll = computed(() => grouped(rollSources.value));
+function records(r: Supply) {
+  return (r.kind === "ribbon" ? bySlot : byRoll).value.get(supplyKey(r)) ?? [r];
+}
+// The last printer to see a roll may not have a remaining-level sensor.
+function withReading(location: Supply): Supply {
+  const group = records(location);
+  const reader = group[0];
+  if (group.length === 1 || location.kind === "ribbon") return location;
+  return {
+    ...location,
+    firstSeen: Math.min(...group.map((r) => r.firstSeen)),
+    remaining: stamp(reader) ? reader.remaining : null,
+    remainingAt: stamp(reader) ? reader.remainingAt : null,
+    remainingSource: stamp(reader)
+      ? [
+          reader.remainingSource || reader.device,
+          reader.remainingSource ? reader.host : "",
+          reader.slot,
+          reader.snapshot ? "缓存" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : undefined,
+  };
+}
+const rolls = computed(() =>
+  Array.from(byRoll.value.values(), (group) => {
+    const latest = group.reduce((a, b) =>
+      b.lastSeen > a.lastSeen ||
+      (a.lastSeen === b.lastSeen && a.snapshot && !b.snapshot)
+        ? b
+        : a,
+    );
+    return withReading(latest);
+  }),
+);
+const ribbons = computed(() =>
+  Array.from(bySlot.value.values())
+    .filter((g) => g.some((r) => !r.removed))
+    .map((g) => g[0]),
+);
+const archived = computed(() =>
+  Array.from(bySlot.value.values())
+    .filter((g) => g.every((r) => r.removed))
+    .flat()
+    .filter((r) =>
+      [r.device, r.model, r.type, r.host]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.value.trim().toLowerCase()),
+    ),
+);
+const sources = computed(() => [...rollSources.value, ...observations.value]);
 const rows = computed(() => [...rolls.value, ...ribbons.value]);
 function refreshPrice(id: string, amount: number | null) {
-  const row = rows.value.find((item) => item.id === id);
-  if (row) row.pricePerGram = amount;
+  const row = sources.value.find((item) => item.id === id);
+  if (row)
+    for (const source of records(row)) {
+      if (source.rawId === row.rawId) source.pricePerGram = amount;
+    }
 }
 
 const query = ref(""),
@@ -95,6 +203,9 @@ async function load(force = false) {
         for (const { node, data, snapshot } of parts) {
           const project = (item: Supply) => ({
             ...item,
+            rawId: item.id,
+            owner: node?.nodeId,
+            host: node?.name ?? "本机",
             id: node ? node.nodeId + ":" + item.id : item.id,
             device: node ? item.device + " · " + node.name : item.device,
             loaded: !snapshot && item.loaded,
@@ -103,8 +214,8 @@ async function load(force = false) {
           next.push(...data.items.map(project));
           nextRibbons.push(...(data.ribbons ?? []).map(project));
         }
-        rolls.value = next;
-        ribbons.value = nextRibbons;
+        rollSources.value = next;
+        observations.value = nextRibbons;
         ready.value = true;
         error.value = localFailure
           ? "暂时无法更新耗材记录"
@@ -172,6 +283,9 @@ const visible = computed(() =>
         r.model,
         r.device,
         r.kind === "ribbon" ? "" : colorName(r),
+        records(r)
+          .map((x) => [x.device, x.host, x.model, x.slot].join(" "))
+          .join(" "),
         r.slot,
       ]
         .join(" ")
@@ -210,10 +324,58 @@ const selectedId = ref<string>();
 // A temporary refresh failure locks an already open editor without
 // unmounting the form. Never open an editor from a snapshot alone.
 const editStarted = ref(false);
-const detail = computed(() =>
-  rows.value.find((r) => r.id === selectedId.value),
+const detail = computed(() => {
+  const row = sources.value.find((r) => r.id === selectedId.value);
+  return row && withReading(row);
+});
+function refKey(r: Supply) {
+  if (r.kind === "ribbon" && r.physical && /^[a-f0-9]{64}$/.test(r.physical))
+    return "ribbon:" + r.physical + ":" + r.slot;
+  return (supplyKey(r).startsWith("roll:") ? "roll:" : "source:") + r.rawId;
+}
+const referenced = computed(() => {
+  const c = props.reference;
+  if (!c) return;
+  const match = rows.value.find(
+    (r) =>
+      refKey(r) === c.key &&
+      (!c.key.startsWith("source:") || (r.owner || props.localNode) === c.node),
+  );
+  return match;
+});
+watch(
+  referenced,
+  (r) => {
+    if (!props.reference || !r || selectedId.value) return;
+    selectedId.value = r.id;
+    nextTick(() => {
+      if (detail.value) modal.value?.showModal();
+    });
+  },
+  { immediate: true },
 );
 function inspect(r: Supply, event: MouseEvent) {
+  if (props.picking) {
+    const node = r.owner || props.localNode;
+    if (!node) return;
+    const label = [
+      r.slot?.replaceAll(" · ", " / ") || "未装机",
+      r.name || r.type,
+      r.kind === "ribbon" ? "" : colorName(r),
+      r.color ? "#" + r.color.slice(0, 6) : "",
+      r.device,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    emit("pick", {
+      type: "material",
+      node,
+      device: r.deviceId || "inventory",
+      key: refKey(r),
+      label: label.slice(0, 250),
+    });
+    return;
+  }
   (event.currentTarget as HTMLElement).focus({ preventScroll: true });
   selectedId.value = r.id;
   editStarted.value = !r.snapshot && !props.offline;
@@ -235,159 +397,208 @@ function amount(r: Supply) {
 }
 </script>
 <template>
-  <div class="row title">
-    <h1>耗材库</h1>
-    <span class="muted" v-if="ready"
-      >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
-    >
-    <button
-      v-if="manage"
-      class="row weights"
-      aria-haspopup="dialog"
-      @click="weights = true"
-    >
-      <Scale />卷重与余量
-    </button>
-    <button
-      class="icon"
-      :class="{ push: !manage }"
-      aria-label="刷新耗材"
-      :disabled="loading"
-      @click="load(true)"
-    >
-      <RefreshCw :class="{ spin: loading }" />
-    </button>
-  </div>
-  <RollWeights
-    v-if="manage && weights"
-    :rolls="rolls.filter((r) => !r.snapshot)"
-    @close="weights = false"
-  />
-  <div class="toolbar">
-    <div class="filters" role="group" aria-label="按打印机类型筛选耗材">
-      <button
-        v-for="name in filters"
-        :key="name"
-        :aria-pressed="filter === name"
-        @click="filter = name"
+  <template v-if="!reference">
+    <div class="row title">
+      <h1>耗材库</h1>
+      <SyncBadge scope="耗材" :note="syncNote" />
+      <span class="muted" v-if="ready"
+        >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
       >
-        {{ name }}
-      </button>
+      <Button
+        variant="soft"
+        v-if="manage && !picking"
+        class="row weights"
+        aria-haspopup="dialog"
+        @click="weights = true"
+      >
+        <Scale />卷重与余量
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        class="icon"
+        :class="{ push: !manage }"
+        aria-label="刷新耗材"
+        :disabled="loading"
+        @click="load(true)"
+      >
+        <RefreshCw :class="{ spin: loading }" />
+      </Button>
     </div>
-    <div class="pickers">
-      <div class="material-select">
-        <select aria-label="耗材类型" v-model="category">
-          <option value="">全部材料</option>
-          <option v-for="type in types" :key="type">{{ type }}</option></select
-        ><ChevronDown aria-hidden="true" />
+    <RollWeights
+      v-if="manage && weights"
+      :rolls="rolls.filter((r) => !r.snapshot)"
+      @close="weights = false"
+    />
+    <div class="toolbar">
+      <div
+        class="filters segments bg-border/60"
+        role="group"
+        aria-label="按打印机类型筛选耗材"
+      >
+        <Button
+          variant="segment"
+          size="default"
+          v-for="name in filters"
+          :key="name"
+          :aria-pressed="filter === name"
+          @click="filter = name"
+        >
+          {{ name }}
+        </Button>
       </div>
-      <label
-        ><Search /><input
-          type="search"
-          placeholder="搜索材料、色号或设备"
-          aria-label="搜索耗材"
-          v-model="query"
-      /></label>
-    </div>
-  </div>
-  <p v-if="syncNote" class="muted" role="status">{{ syncNote }}</p>
-  <p v-if="error || offline" role="alert" class="error">
-    {{ error || "看板连接中断，以下为上次读取结果" }}
-  </p>
-  <section class="library">
-    <div v-if="!ready && !error" role="status" class="empty">正在读取耗材…</div>
-    <template v-else-if="visible.length">
-      <FoldGroup
-        v-for="([name, items], index) in groups"
-        :key="name"
-        :panel="'supplies-' + index"
-        :name="name"
-        :count="items.length"
-        :unit="items[0].kind === 'ribbon' ? '台' : '条'"
-        :collapsed="collapsed.has(name)"
-        @toggle="toggle(name)"
-      >
-        <div class="tiles">
-          <button
-            v-for="r in items"
-            :key="r.id"
-            class="supply"
-            :class="{ ribbon: r.kind === 'ribbon' }"
-            aria-haspopup="dialog"
-            @click="inspect(r, $event)"
-          >
-            <span
-              class="sample"
-              :style="r.color ? { '--spool': '#' + r.color } : {}"
-              aria-hidden="true"
-              ><Palette v-if="r.kind === 'ribbon'" /><Spool
-                v-else-if="!r.color" /><span v-else
-            /></span>
-            <span class="identity">
-              <span class="tile-heading"
-                ><b :title="r.kind === 'ribbon' ? r.device : undefined">{{
-                  r.kind === "ribbon" ? r.device : colorName(r)
-                }}</b>
-                <em v-if="r.snapshot">快照</em>
-                <em v-else-if="r.loaded && r.slot.startsWith('外置')">{{
-                  locationState(r)
-                }}</em>
-                <span
-                  v-if="r.remainingAt || r.lastSeen"
-                  class="age"
-                  :title="r.remainingAt ? '余量更新' : '最近识别'"
-                  >{{ age(r.remainingAt || r.lastSeen) }}</span
-                >
-              </span>
-              <span class="position">
-                <template v-if="r.remaining !== null && r.remainingAt">
-                  <span class="level" aria-hidden="true">
-                    <span :style="{ width: r.remaining + '%' }"></span>
-                  </span>
-                  <span class="quantity">{{ r.remaining }}%</span>
-                </template>
-                <template v-else>余量未知</template>
-              </span>
-              <small v-if="r.pricePerGram != null">
-                {{ Number(r.pricePerGram.toPrecision(15)) }} 元 / 克
-              </small>
-            </span>
-          </button>
+      <div class="pickers flex gap-2.5 min-w-0">
+        <div class="material-select">
+          <NativeSelect aria-label="耗材类型" v-model="category">
+            <option value="">全部材料</option>
+            <option v-for="type in types" :key="type">
+              {{ type }}
+            </option></NativeSelect
+          ><ChevronDown aria-hidden="true" />
         </div>
-      </FoldGroup></template
-    >
-    <div v-else-if="ready" class="empty">
-      {{ rows.length ? "没有符合条件的耗材" : "尚未识别到耗材" }}
+        <label
+          ><Search /><Input
+            embedded
+            type="search"
+            placeholder="搜索材料、色号或设备"
+            aria-label="搜索耗材"
+            v-model="query"
+        /></label>
+      </div>
     </div>
-  </section>
+
+    <p v-if="error || offline" role="alert" class="error">
+      {{ error || "看板连接中断，以下为上次读取结果" }}
+    </p>
+    <Card as="section" size="panel" class="library">
+      <Empty
+        v-if="!ready && !error"
+        role="status"
+        class="py-11 text-muted-foreground"
+        >正在读取耗材…</Empty
+      >
+      <template v-else-if="visible.length">
+        <FoldGroup
+          v-for="([name, items], index) in groups"
+          :key="name"
+          :panel="'supplies-' + index"
+          :name="name"
+          :count="items.length"
+          :unit="items[0].kind === 'ribbon' ? '台' : '条'"
+          :collapsed="collapsed.has(name)"
+          @toggle="toggle(name)"
+        >
+          <div class="tiles grid gap-3">
+            <button
+              v-for="r in items"
+              :key="r.id"
+              class="supply resource-tile"
+              :class="{ choice: picking, ribbon: r.kind === 'ribbon' }"
+              :aria-haspopup="picking ? undefined : 'dialog'"
+              @click="inspect(r, $event)"
+            >
+              <MaterialSample :color="r.color" :ribbon="r.kind === 'ribbon'" />
+              <span class="identity grid gap-0.5 min-w-0">
+                <span class="tile-heading flex items-center min-w-0"
+                  ><b :title="r.kind === 'ribbon' ? r.device : undefined">{{
+                    r.kind === "ribbon" ? r.device : colorName(r)
+                  }}</b>
+                  <em v-if="r.snapshot">快照</em>
+                  <em v-else-if="r.loaded && r.slot.startsWith('外置')">{{
+                    locationState(r)
+                  }}</em>
+                  <span
+                    v-if="r.remainingAt || r.lastSeen"
+                    class="age ml-auto pl-1 text-muted-foreground whitespace-nowrap"
+                    :title="r.remainingAt ? '余量更新' : '最近识别'"
+                    >{{ age(r.remainingAt || r.lastSeen) }}</span
+                  >
+                </span>
+                <span
+                  class="position flex items-center min-w-0 text-2xs text-muted-foreground whitespace-nowrap"
+                >
+                  <template v-if="r.remaining !== null && r.remainingAt">
+                    <span
+                      class="level flex-1 bg-border overflow-hidden"
+                      aria-hidden="true"
+                    >
+                      <span :style="{ width: r.remaining + '%' }"></span>
+                    </span>
+                    <span
+                      class="quantity ml-1 text-right tabular-nums text-accent-foreground font-semibold"
+                      >{{ r.remaining }}%</span
+                    >
+                  </template>
+                  <template v-else>余量未知</template>
+                </span>
+                <small v-if="r.pricePerGram != null">
+                  {{ Number(r.pricePerGram.toPrecision(15)) }} 元 / 克
+                </small>
+              </span>
+            </button>
+          </div>
+        </FoldGroup></template
+      >
+      <Empty v-else-if="ready" class="empty surface p-8" role="status">
+        <EmptyTitle>{{
+          rows.length ? "没有符合条件的耗材" : "尚未识别到耗材"
+        }}</EmptyTitle>
+      </Empty>
+    </Card>
+    <details
+      v-if="
+        archived.length &&
+        filter !== '3D 打印机' &&
+        (!category || category === '色带')
+      "
+      class="mt-4 text-sm text-muted-foreground"
+    >
+      <summary class="cursor-pointer">
+        已移除设备的色带记录 · {{ archived.length }} 条
+      </summary>
+      <Button
+        v-for="r in archived"
+        :key="r.id"
+        variant="ghost"
+        class="mt-2 h-auto whitespace-normal"
+        @click="inspect(r, $event)"
+        >{{ r.device }} · {{ amount(r) }} · {{ time(r.lastSeen) }}</Button
+      >
+    </details>
+  </template>
+  <div v-else-if="!referenced" class="p-4" role="status">
+    {{ loading ? "正在读取耗材…" : "这条耗材记录在当前工作室不可用"
+    }}<Button variant="ghost" @click="emit('dismiss')">返回</Button>
+  </div>
   <dialog
     ref="modal"
     aria-labelledby="supply-title"
-    @close="selectedId = undefined"
+    @close="
+      selectedId = undefined;
+      if (reference) emit('dismiss');
+    "
     @click.self="modal?.close()"
   >
-    <div v-if="detail" class="details">
+    <div v-if="detail" class="details wrap-anywhere">
       <div class="row">
-        <div
-          class="sample"
-          :style="detail.color ? { '--spool': '#' + detail.color } : {}"
-          aria-hidden="true"
-        >
-          <Palette v-if="detail.kind === 'ribbon'" /><Spool
-            v-else-if="!detail.color"
-          /><span v-else />
-        </div>
+        <MaterialSample
+          :color="detail.color"
+          :ribbon="detail.kind === 'ribbon'"
+        />
+
         <h2 id="supply-title">
           {{ detail.kind === "ribbon" ? "色带" : detail.name }}
         </h2>
-        <button
+        <Button
+          variant="ghost"
+          size="icon"
           class="icon push"
           aria-label="关闭耗材详情"
           autofocus
           @click="modal?.close()"
         >
           <X />
-        </button>
+        </Button>
       </div>
       <dl>
         <div>
@@ -478,14 +689,51 @@ function amount(r: Supply) {
           <dd>{{ time(detail.firstSeen) }}</dd>
         </div>
       </dl>
+      <section
+        v-if="detail.kind === 'ribbon' || records(detail).length > 1"
+        class="grid gap-2 text-sm"
+      >
+        <strong
+          >{{ detail.kind === "ribbon" ? "色带" : "线材" }}来源 · 当前查看
+          {{ detail.host }}</strong
+        >
+        <div
+          v-for="item in records(detail)"
+          :key="item.id"
+          class="flex flex-wrap items-center gap-2"
+        >
+          <span
+            >{{
+              item.kind === "ribbon"
+                ? item.host
+                : item.device + " · " + item.slot
+            }}
+            · {{ amount(item) }} · {{ age(item.remainingAt || item.lastSeen)
+            }}{{
+              item.snapshot ? " · 缓存" : item.removed ? " · 已移除" : ""
+            }}</span
+          >
+          <span v-if="item.pricePerGram != null"
+            >{{ item.pricePerGram }} 元 / 克</span
+          >
+          <Button
+            v-if="item.id !== detail.id"
+            variant="soft"
+            @click="inspect(item, $event)"
+            >查看该来源</Button
+          >
+        </div>
+      </section>
       <RollPrice
         v-if="manage && (editStarted || (!detail.snapshot && !offline))"
         :locked="!!detail.snapshot || offline"
-        :id="detail.id.split(':').pop()!"
+        :id="detail.rawId"
         :key="detail.id"
         @saved="refreshPrice(detail.id, $event)"
       />
-      <p v-if="detail.kind === 'ribbon'">单价按打印机的色带槽位登记。</p>
+      <p v-if="detail.kind === 'ribbon'">
+        单价按所选来源的色带槽位登记，同一记录在工作室同步。
+      </p>
       <p v-else-if="!detail.identified">
         单价按当前设备、槽位和耗材资料登记。可在「卷重与余量」登记无标签卷。
       </p>
@@ -498,18 +746,18 @@ function amount(r: Supply) {
     </div>
   </dialog>
 </template>
+<style scoped src="./resourceTile.css"></style>
 <style scoped>
 .weights {
   margin-left: auto;
   padding: 8px 12px;
   border-radius: 10px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 550;
   white-space: nowrap;
 }
 .toolbar,
-.filters,
 label,
 .sample {
   display: flex;
@@ -521,39 +769,18 @@ label,
   gap: 12px;
   flex-wrap: wrap;
 }
-.filters {
-  gap: 3px;
-  padding: 4px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--line) 62%, var(--bg));
-}
-.filters button {
-  padding: 7px 15px;
-  border-radius: 8px;
-  color: var(--sub);
-  font-size: 14px;
-  white-space: nowrap;
-}
-.filters button:hover {
-  background: var(--card);
-}
-.filters button[aria-pressed="true"] {
-  font-weight: 600;
-  background: var(--card);
-  box-shadow: var(--selection-shadow);
-  color: var(--accent);
-}
 label {
   padding: 0 12px;
   gap: 8px;
   border-radius: 10px;
-  border: 1px solid var(--field-line);
-  color: var(--sub);
+  border: 1px solid var(--input);
+  color: var(--muted-foreground);
   background: var(--card);
 }
 label:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent-foreground);
+  box-shadow: 0 0 0 3px
+    color-mix(in srgb, var(--accent-foreground) 16%, transparent);
 }
 label input:focus-visible {
   outline: 0;
@@ -564,7 +791,7 @@ input {
   padding: 9px 0;
   border: none;
   background: transparent;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .library {
   padding: 0;
@@ -574,53 +801,17 @@ input {
   container: inventory / inline-size;
 }
 .tiles {
-  display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 204px), 1fr));
-  gap: 12px;
   padding: 4px 3px 16px;
-}
-.supply {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: 40px minmax(0, 1fr);
-  gap: 10px;
-  align-items: center;
-  background: var(--card);
-  color: var(--ink);
-  text-align: left;
-  border: 1px solid var(--line);
-  border-radius: 19px;
-  padding: 14px 12px;
-  box-shadow: var(--elevation);
-}
-.supply:hover {
-  border-color: var(--field-focus);
-  box-shadow: var(--hover-elevation);
-}
-.supply:focus-visible {
-  outline-offset: 0;
 }
 .identity {
   grid-column: 2/-1;
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-.tile-heading,
-.position {
-  display: flex;
-  align-items: center;
-  min-width: 0;
 }
 .tile-heading {
   flex-wrap: wrap;
 }
 .age {
-  margin-left: auto;
-  padding-left: 4px;
-  color: var(--sub);
   font-size: 11px;
-  white-space: nowrap;
 }
 .identity b {
   font-size: 15px;
@@ -628,72 +819,36 @@ input {
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.position {
-  font-size: 12px;
-  color: var(--sub);
-  white-space: nowrap;
-}
 .ribbon .tile-heading {
   flex-wrap: nowrap;
-}
-.ribbon .sample {
-  background: conic-gradient(
-    #fa626c,
-    #ffb734,
-    #f4e15c,
-    #37c58b,
-    #28bdec,
-    #6861ee,
-    #e76ab2,
-    #fa626c
-  );
-  color: white;
-}
-.ribbon .sample svg {
-  width: 62%;
-  height: 62%;
-  filter: drop-shadow(0 1px 2px #16244b66);
 }
 .tile-heading em {
   font-size: 11px;
   font-style: normal;
   margin-left: 6px;
-  color: var(--sub);
-  background: var(--bg);
+  color: var(--muted-foreground);
+  background: var(--background);
   padding: 2px 4px;
   border-radius: 5px;
 }
 .level {
-  flex: 1;
   height: 5px;
   border-radius: 99px;
-  background: var(--line);
-  overflow: hidden;
 }
 .level > span {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--accent-foreground);
 }
 .quantity {
   width: 3.25em;
-  margin-left: 4px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--accent);
-  font-weight: 600;
-}
-.empty {
-  text-align: center;
-  padding: 45px 0;
-  color: var(--sub);
 }
 dialog {
   background: var(--card);
-  color: var(--ink);
+  color: var(--foreground);
   padding: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 22px;
   width: min(420px, calc(100vw - 28px));
   max-height: 90dvh;
@@ -706,7 +861,6 @@ dialog::backdrop {
 }
 .details {
   padding: clamp(16px, 4vw, 24px);
-  overflow-wrap: anywhere;
 }
 .details h2 {
   font-size: 19px;
@@ -726,7 +880,7 @@ dl div {
 }
 dt,
 .details p {
-  color: var(--sub);
+  color: var(--muted-foreground);
   flex: none;
 }
 dd {
@@ -757,39 +911,6 @@ dd {
   .supply:active {
     transform: scale(0.98);
   }
-}
-.sample {
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  background: var(--bg);
-  color: var(--sub);
-  flex: none;
-  justify-content: center;
-}
-.sample span {
-  border-radius: 50%;
-  width: 100%;
-  height: 100%;
-  background:
-    radial-gradient(ellipse at 40% 12%, #ffffff47, transparent 65%),
-    var(--spool);
-  border: 1px solid #77809044;
-  display: grid;
-  place-items: center;
-  box-shadow: inset 0 -3px 4px #0b163b20;
-}
-.sample span:after {
-  content: "";
-  width: 30%;
-  height: 30%;
-  border-radius: 50%;
-  background: var(--card);
-  border: 1px solid #6d819744;
-  box-shadow:
-    0 0 0 3px #ffffff38,
-    0 0 0 4px #0000000d,
-    0 0 0 6px #ffffff1c;
 }
 @container inventory (min-width: 346px) and (max-width: 453px) {
   .tiles {
@@ -837,11 +958,6 @@ dd {
     text-align: center;
   }
 }
-.pickers {
-  display: flex;
-  gap: 10px;
-  min-width: 0;
-}
 .material-select {
   position: relative;
   display: flex;
@@ -857,7 +973,7 @@ dd {
   width: 16px;
   height: 16px;
   pointer-events: none;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 select {
   appearance: none;
@@ -867,9 +983,9 @@ select {
   font: inherit;
   padding: 8px 33px 8px 12px;
   background: var(--card);
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 10px;
-  color: var(--ink);
+  color: var(--foreground);
   max-width: 155px;
 }
 @media (max-width: 740px) {

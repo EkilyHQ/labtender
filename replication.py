@@ -37,6 +37,8 @@ class Replication:
         if type(limit) is not int or not 1 <= limit <= 1048576:
             limit = DEFAULT_LIMIT // MIB
         self.store = Store(location(home), limit * MIB)
+        self.store.authorized = self.can_read
+        self.store.restore_catalog()
         self.snapshot = None
         self.own = {}
         self.state = {}
@@ -51,6 +53,12 @@ class Replication:
         self.next_verify = 0
         self.previous = set()
         room.replication = self
+
+    def can_read(self, source):
+        # Retain private recovery points after removal, but never expose them
+        # through the dashboard under a new key or a revoked membership.
+        return any(link["node"] == source[0] and identity(link) == source and self.room.can_snapshot(pk)
+                   for pk, link in list(self.room.links.items()))
 
     def blocked(self):
         if self.updates.switching or self.updates.lease:

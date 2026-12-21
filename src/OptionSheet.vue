@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { Button, buttonVariants } from "@/components/ui/button";
 import { nextTick, ref, watch } from "vue";
-import { ArrowLeft, X } from "lucide-vue-next";
+import { ArrowLeft, X } from "@lucide/vue";
 const props = defineProps<{
   open: boolean;
   title: string;
@@ -43,30 +44,41 @@ watch(
 </script>
 <template>
   <dialog
-    class="option-sheet"
+    class="option-sheet ml-auto mr-0 my-0 h-dvh max-h-none max-w-none flex-col overflow-hidden border-0 bg-card p-0 text-foreground open:flex compact:w-full"
     ref="panel"
-    :class="{ wide }"
+    :class="wide ? 'wide w-[min(1080px,95vw)]' : 'w-[min(755px,98vw)]'"
     :aria-label="title"
     @cancel.prevent="escape"
     @click.self="dismiss"
   >
-    <div class="bar">
-      <button
+    <div
+      class="bar flex min-h-16 items-center gap-3 border-b border-border bg-muted px-5 py-3 compact:min-h-14 compact:gap-2 compact:px-3.5 compact:py-2.5"
+    >
+      <Button
+        variant="ghost"
+        size="icon"
         type="button"
         v-if="back"
         @click="emit('back')"
         :disabled="busy"
         :aria-label="back"
-        class="icon"
+        class="icon border border-border bg-card"
         :title="back"
       >
         <ArrowLeft />
-      </button>
-      <h2>{{ title }}</h2>
+      </Button>
+      <h2
+        class="m-0 min-w-0 flex-1 truncate text-[17px] tracking-normal compact:text-base"
+      >
+        {{ title }}
+      </h2>
       <slot name="actions" />
       <button
         type="button"
-        class="icon"
+        :class="[
+          buttonVariants({ variant: 'ghost', size: 'icon' }),
+          'icon border border-border bg-card',
+        ]"
         aria-label="关闭"
         autofocus
         ref="close"
@@ -76,88 +88,21 @@ watch(
         <X />
       </button>
     </div>
-    <div class="sheet-content" ref="body"><slot /></div>
+    <div
+      class="sheet-content min-h-0 flex-1 overflow-auto overscroll-contain pb-[env(safe-area-inset-bottom)]"
+      ref="body"
+    >
+      <slot />
+    </div>
   </dialog>
 </template>
 <style scoped>
 .option-sheet {
-  width: min(755px, 98vw);
-  max-width: none;
-  height: 100dvh;
-  max-height: none;
-  margin: 0 0 0 auto;
-  padding: 0;
-  border: 0;
-  background: var(--card);
-  color: var(--ink);
   box-shadow: -10px 0 48px #0e1f3e18;
-  overflow: hidden;
-}
-.option-sheet[open] {
-  display: flex;
-  flex-direction: column;
-}
-.option-sheet.wide {
-  width: min(1080px, 95vw);
 }
 .option-sheet::backdrop {
   background: rgb(14 27 51/0.32);
   backdrop-filter: blur(2px);
-}
-.sheet-content {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding-bottom: env(safe-area-inset-bottom);
-}
-.bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 13px 22px;
-  min-height: 64px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
-}
-.bar h2 {
-  font-size: 17px;
-  margin: 0;
-  flex: 1;
-  min-width: 0;
-  letter-spacing: 0;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-}
-.bar .icon {
-  color: var(--sub);
-  border: 1px solid var(--line);
-  background: var(--card);
-  border-radius: 50%;
-  flex: none;
-}
-.bar .icon:hover {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-@media (max-width: 740px) {
-  .option-sheet,
-  .option-sheet.wide {
-    width: 100%;
-  }
-  .bar {
-    min-height: 56px;
-    padding: 10px 14px;
-    gap: 9px;
-  }
-  .bar h2 {
-    font-size: 16px;
-  }
 }
 @media (prefers-reduced-motion: no-preference) {
   .option-sheet[open] {

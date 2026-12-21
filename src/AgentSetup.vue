@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { computed, ref } from "vue";
-import { Bot, Download, ShieldCheck } from "lucide-vue-next";
+import { Bot, Download, ShieldCheck } from "@lucide/vue";
 import SetupCommand from "./SetupCommand.vue";
 
 const props = defineProps<{ embedded?: boolean; demo: boolean }>();
@@ -55,9 +57,18 @@ const register = computed(() => {
 </script>
 
 <template>
-  <section class="agent" aria-labelledby="agent-title">
-    <div class="intro">
-      <div class="symbol"><Bot aria-hidden="true" /></div>
+  <Card
+    as="section"
+    size="panel"
+    class="agent overflow-hidden"
+    aria-labelledby="agent-title"
+  >
+    <div class="intro flex-wrap border-b border-b-border">
+      <div
+        class="symbol h-11 w-11 flex-none justify-center bg-accent text-accent-foreground rounded-lg"
+      >
+        <Bot aria-hidden="true" />
+      </div>
       <div class="lead">
         <h2 id="agent-title">连接 Labtender</h2>
         <p>
@@ -119,7 +130,7 @@ const register = computed(() => {
     <ol v-else>
       <li>
         <h3>选择权限</h3>
-        <div class="choices">
+        <div class="choices gap-x-4 gap-y-2.5 flex-wrap mx-0 my-2.5">
           <div role="radiogroup" aria-label="工具权限" class="switcher">
             <label
               v-for="item in modes"
@@ -144,11 +155,12 @@ const register = computed(() => {
       <li v-if="mode !== 'read'">
         <div class="download">
           <h3>安装本机上传工具</h3>
-          <a
+          <Button
+            as="a"
             href="/assets/labtender-mcp.zip"
-            class="primary"
+            class="ms-auto max-[610px]:px-2 max-[610px]:text-2xs"
             download="labtender-mcp.zip"
-            ><Download aria-hidden="true" />下载安装包</a
+            ><Download aria-hidden="true" />下载安装包</Button
           >
         </div>
         <p>
@@ -186,17 +198,15 @@ const register = computed(() => {
         />
       </li>
     </ol>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .agent {
   padding: 0 clamp(18px, 2vw, 30px);
-  overflow: hidden;
 }
 .intro,
 .download,
 .symbol,
-.primary,
 .choices,
 .switcher,
 .permissions {
@@ -207,19 +217,8 @@ const register = computed(() => {
   margin-inline-start: auto;
 }
 .intro {
-  flex-wrap: wrap;
   gap: 13px;
   padding: 21px 0;
-  border-bottom: 1px solid var(--line);
-}
-.symbol {
-  height: 44px;
-  width: 44px;
-  flex: none;
-  justify-content: center;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-radius: 14px;
 }
 .symbol svg {
   height: 25px;
@@ -235,23 +234,12 @@ h3 {
 }
 p {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 5px 0 11px;
   line-height: 1.6;
 }
 .lead p {
   margin: 2px 0 0;
-}
-.primary {
-  margin-left: auto;
-  padding: 8px 12px;
-  text-decoration: none;
-  gap: 7px;
-  justify-content: center;
-  flex: none;
-}
-.primary:hover {
-  background: var(--button-hover);
 }
 ol {
   counter-reset: step;
@@ -274,8 +262,8 @@ li::before {
   position: absolute;
   display: grid;
   place-items: center;
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  background: var(--accent);
   font-size: 13px;
   font-weight: 680;
   width: 24px;
@@ -289,16 +277,11 @@ li:not(:last-child)::after {
   top: 30px;
   bottom: -15px;
   width: 1px;
-  background: var(--line);
-}
-.choices {
-  gap: 10px 16px;
-  flex-wrap: wrap;
-  margin: 10px 0;
+  background: var(--border);
 }
 .switcher {
   border-radius: 11px;
-  background: var(--bg);
+  background: var(--background);
   padding: 3px;
   gap: 2px;
 }
@@ -312,12 +295,12 @@ li:not(:last-child)::after {
   font-size: 13px;
   white-space: nowrap;
   border-radius: 8px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 550;
   cursor: pointer;
 }
 .switcher label.chosen {
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--card);
   box-shadow: var(--selection-shadow);
 }
@@ -332,7 +315,7 @@ li:not(:last-child)::after {
   border-radius: inherit;
 }
 .switcher label:has(:focus-visible) {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 2px;
 }
 .permissions {
@@ -355,7 +338,7 @@ li:not(:last-child)::after {
   width: 15px;
   height: 15px;
   margin-top: 3px;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .hint {
   font-size: 12px;
@@ -369,10 +352,6 @@ li:not(:last-child)::after {
   }
   .clients {
     grid-column: 1/-1;
-  }
-  .primary {
-    font-size: 12px;
-    padding: 6px 8px;
   }
   .switcher {
     width: 100%;

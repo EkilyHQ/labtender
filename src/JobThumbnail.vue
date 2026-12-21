@@ -11,7 +11,7 @@ function failed() {
 onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
-  <div class="thumbnail">
+  <div class="thumbnail w-full h-full">
     <PrinterArt v-if="state !== 'ready'" :openFrame="openFrame" />
     <img
       v-if="state !== 'unavailable'"
@@ -24,10 +24,6 @@ onBeforeUnmount(() => clearTimeout(timer));
   </div>
 </template>
 <style scoped>
-.thumbnail {
-  width: 100%;
-  height: 100%;
-}
 .thumbnail img,
 .thumbnail svg {
   width: 100%;

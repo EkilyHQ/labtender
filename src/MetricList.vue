@@ -3,7 +3,7 @@ import { formatReading, type Reading } from "./templates";
 defineProps<{ items: Reading[]; compact?: boolean }>();
 </script>
 <template>
-  <div class="readings" :class="{ compact }">
+  <div class="readings grid gap-4 min-w-0" :class="{ compact }">
     <div v-for="m in items" :key="m.label">
       <span>{{ m.label }}</span>
       <strong :class="{ empty: m.value == null }">{{
@@ -14,10 +14,7 @@ defineProps<{ items: Reading[]; compact?: boolean }>();
 </template>
 <style scoped>
 .readings {
-  display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
-  gap: 16px;
-  min-width: 0;
 }
 .readings > div {
   min-width: 0;
@@ -28,7 +25,7 @@ defineProps<{ items: Reading[]; compact?: boolean }>();
 }
 .readings span,
 .empty {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
 }
 strong {
@@ -42,7 +39,7 @@ strong {
   grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
   gap: 10px;
   padding-top: 14px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 .compact strong {
   font-size: 18px;

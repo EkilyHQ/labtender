@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { onMounted, onUnmounted, ref } from "vue";
 import {
   Check,
@@ -6,7 +7,7 @@ import {
   ChevronRight,
   Radio,
   RefreshCw,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   kindIcon,
   templateLabel,
@@ -99,12 +100,14 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <div role="region" class="nearby" aria-label="局域网发现">
-    <div class="bar">
+  <div role="region" class="nearby mx-2.5 my-0" aria-label="局域网发现">
+    <div class="bar text-muted-foreground text-2xs">
       <Radio aria-hidden="true" />
       <h3>局域网发现</h3>
       <span v-if="hints.length">{{ hints.length }} 台</span>
-      <button
+      <Button
+        variant="link"
+        size="inline"
         type="button"
         :disabled="loading || scanning"
         @click="find(true)"
@@ -113,7 +116,7 @@ onUnmounted(() => {
         <RefreshCw :class="{ spin: scanning }" />{{
           scanning ? "查找中" : "重新查找"
         }}
-      </button>
+      </Button>
     </div>
     <div role="status" v-if="message || !hints.length" class="status">
       {{
@@ -135,13 +138,17 @@ onUnmounted(() => {
         @click="choose(row)"
       >
         <component class="record-symbol" :is="kindIcon(profile(row)?.kind)" />
-        <span class="info">
+        <span
+          class="info grid gap-1 text-start min-w-0 flex-1 wrap-anywhere font-normal text-muted-foreground"
+        >
           <b>{{ title(row) }}</b>
           <span
             >{{ row.host }}{{ row.port ? " · " + row.port : ""
             }}{{ row.serial ? " · 尾号 " + row.serial.slice(-4) : "" }}</span
           >
-          <span v-if="row.templates.length !== 1" class="match"
+          <span
+            v-if="row.templates.length !== 1"
+            class="match text-accent-foreground"
             >{{
               row.templates.length
                 ? row.templates.length + " 个模板匹配"
@@ -159,7 +166,9 @@ onUnmounted(() => {
       </button>
       <div v-if="expanded === key(row)" class="candidates">
         <p v-if="!row.templates.length">请先核实设备型号。{{ row.model }}</p>
-        <button
+        <Button
+          variant="link"
+          size="inline"
           v-for="t in candidates(row)"
           :key="t.id"
           type="button"
@@ -167,14 +176,13 @@ onUnmounted(() => {
           @click="choose(row, t.id)"
         >
           {{ templateLabel(t) }}<ChevronRight />
-        </button>
+        </Button>
       </div>
     </div>
   </div>
 </template>
 <style scoped>
 .nearby {
-  margin: 0 10px;
   padding: 12px 0 16px;
   border-top: 0;
 }
@@ -187,28 +195,26 @@ button {
 }
 .bar {
   padding: 0 8px 6px;
-  color: var(--sub);
-  font-size: 12px;
 }
 .bar > svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 17px;
 }
 h3 {
   font-size: 14px;
   font-weight: 600;
-  color: var(--ink);
+  color: var(--foreground);
   margin: 0;
   letter-spacing: 0;
 }
 button {
   font-size: 13px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 550;
   border-radius: 10px;
 }
 button:hover:not(:disabled) {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 button svg {
   width: 15px;
@@ -224,7 +230,7 @@ button svg {
 p {
   font-size: 13px;
   line-height: 1.6;
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin: 0;
   padding: 2px 10px 6px;
 }
@@ -233,34 +239,21 @@ p {
   text-align: start;
   gap: 10px;
   padding: 11px 10px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .device-hint[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.info {
-  display: grid;
-  gap: 4px;
-  text-align: start;
-  min-width: 0;
-  flex: 1;
-  overflow-wrap: anywhere;
-  font-weight: 400;
-  color: var(--sub);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 .info b {
   font-size: 14px;
   font-weight: 600;
-  color: var(--ink);
-}
-.match {
-  color: var(--accent);
+  color: var(--foreground);
 }
 .candidates {
   margin: 0 8px 8px 20px;
   padding: 0 0 0 9px;
-  border-left: 2px solid var(--line);
+  border-left: 2px solid var(--border);
 }
 .candidates button {
   padding: 9px 10px;

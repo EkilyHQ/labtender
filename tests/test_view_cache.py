@@ -332,3 +332,14 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         live_only = await load(None)
         self.assertEqual(live_only["hosts"], 1)
         self.assertNotIn("sync", live_only)
+
+    async def test_durable_slots_survive_age_and_cache_pressure(self):
+        c, pk = self.cache, self.pk
+        stamp = time.time() - 400 * 86400
+        with patch.object(vc, "MAX_KEYS", 2), patch.object(vc, "MAX_SIZE", 15):
+            for name in ("files", "materials", "timeline", "report", "history/test"):
+                c.save(pk, name, vc.Record(b'{"items":[]}', stamp))
+            await asyncio.gather(*c.saves)
+            c.records.clear()
+            for name in ("files", "materials", "timeline", "report", "history/test"):
+                self.assertEqual((await c.lookup(pk, name)).stamp, stamp)

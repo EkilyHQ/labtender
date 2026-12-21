@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { Switch } from "@/components/ui/switch";
+import { Input } from "@/components/ui/input";
 import { computed } from "vue";
-import { Radio } from "lucide-vue-next";
+import { Radio } from "@lucide/vue";
 import {
   discoveryText,
   type Definition,
@@ -45,29 +47,27 @@ function setModels(event: Event) {
 </script>
 <template>
   <div class="rule">
-    <div class="head">
+    <div class="head flex items-center gap-2 flex-wrap text-sm">
       <Radio aria-hidden="true" /><strong>局域网发现</strong>
       <span v-if="rule">{{ method }}</span>
       <span v-else>手动添加</span>
-      <button
+      <Switch
         v-if="edit"
-        type="button"
-        role="switch"
+        class="ms-auto"
+        size="sm"
         aria-label="自动发现设备"
-        :aria-checked="!!rule"
-        @click="toggle"
-      >
-        <i />
-      </button>
+        :model-value="!!rule"
+        @update:model-value="toggle"
+      />
     </div>
     <p v-if="!edit && rule">{{ discoveryText(rule) }}</p>
     <template v-if="edit && rule">
       <template v-if="'models' in rule">
         <label
-          >广播型号<input
+          >广播型号<Input
             required
             maxlength="1164"
-            :value="rule.models.join(',')"
+            :model-value="rule.models.join(',')"
             @input="setModels"
             :placeholder="
               rule.method === 'bambu'
@@ -84,16 +84,19 @@ function setModels(event: Event) {
         </p>
       </template>
       <template v-else>
-        <div class="pair" :class="{ single: rule.method !== 'mdns' }">
+        <div
+          class="pair grid gap-x-3 gap-y-0"
+          :class="{ single: rule.method !== 'mdns' }"
+        >
           <label v-if="rule.method === 'mdns'"
-            >mDNS 服务类型<input
+            >mDNS 服务类型<Input
               v-model.trim="rule.service"
               placeholder="_http._tcp"
               required
               maxlength="22"
           /></label>
           <label
-            >名称前缀<input
+            >名称前缀<Input
               v-model.trim="rule.namePrefix"
               :required="
                 rule.method === 'mdns' &&
@@ -123,46 +126,18 @@ function setModels(event: Event) {
   margin: 18px 0;
   padding: 14px 16px;
   border-radius: 12px;
-  background: var(--panel);
+  background: var(--muted);
   overflow-wrap: anywhere;
-}
-.head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 14px;
 }
 .head span,
 p {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .head svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 17px;
   height: 17px;
-}
-button {
-  margin-inline-start: auto;
-  width: 36px;
-  height: 22px;
-  background: var(--sub);
-  border-radius: 14px;
-  padding: 3px;
-}
-button[aria-checked="true"] {
-  background: var(--accent);
-}
-button i {
-  display: block;
-  border-radius: 50%;
-  background: white;
-  width: 16px;
-  height: 16px;
-}
-button[aria-checked="true"] i {
-  transform: translateX(14px);
 }
 p {
   margin: 7px 0 0;
@@ -173,7 +148,7 @@ label {
   gap: 6px;
   min-width: 0;
   font-size: 13px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
   margin-top: 12px;
 }
@@ -185,8 +160,6 @@ input {
   font-weight: 400;
 }
 .pair {
-  display: grid;
-  gap: 0 12px;
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
 }
 .pair.single {

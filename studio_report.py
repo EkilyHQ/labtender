@@ -400,34 +400,34 @@ def combine(sources, month, week, prices=None, offset=480, now=None):
             for k, cutoff in (("all", 0), ("month", month), ("week", week))}
 
 
+async def read_source(room, pk, mode, limit):
+    async def receive(previous):
+        async with limit, asyncio.timeout(22 if mode else 3):
+            current = pk in getattr(getattr(room, "plugins", None), "center_peers", ())
+            kwargs = dict(compact=True, previous=previous) if mode else {}
+            raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2,
+                                          query="v=3" if current else "v=2", **kwargs)
+            data = await asyncio.to_thread(Source.model_validate_json, raw)
+            if mode and data.incomplete:
+                raise ValueError("Incomplete report source")
+            return raw if mode else data
+    try:
+        if not mode:
+            return await receive(None), None
+        view = await room.views.read(pk, "report", receive, 45, mode)
+        return (await asyncio.to_thread(Source.model_validate_json, view.record.data)
+                if view.record else None), view
+    except (OSError, ValueError, TypeError, HTTPException):
+        return None, None
+
 async def sources_for(history, identities, room, printers=None, *, mode=None):
     # Cache each peer's validated projection, not totals or host-specific prices.
     links = list(room.links.items()) if room else []
     peers = [(pk, link) for pk, link in links if room.connected(pk) or (mode and room.can_snapshot(pk))]
     limit = asyncio.Semaphore(3)
 
-    async def remote(pk):
-        async def receive(previous):
-            async with limit, asyncio.timeout(22 if mode else 3):
-                current = pk in getattr(getattr(room, "plugins", None), "center_peers", ())
-                kwargs = dict(compact=True, previous=previous) if mode else {}
-                raw = await room.file_request(pk, mesh.REPORT, 8 * 1024**2,
-                                              query="v=3" if current else "v=2", **kwargs)
-                data = await asyncio.to_thread(Source.model_validate_json, raw)
-                if mode and data.incomplete:
-                    raise ValueError("Incomplete report source")
-                return raw if mode else data
-        try:
-            if not mode:
-                return await receive(None), None
-            view = await room.views.read(pk, "report", receive, 45, mode)
-            return (await asyncio.to_thread(Source.model_validate_json, view.record.data)
-                    if view.record else None), view
-        except (OSError, ValueError, TypeError, HTTPException):
-            return None, None
-
     async with asyncio.TaskGroup() as group:
-        requests = [group.create_task(remote(pk)) for pk, _ in peers]
+        requests = [group.create_task(read_source(room, pk, mode, limit)) for pk, _ in peers]
         try:
             own = await asyncio.to_thread(local, history, identities, printers)
         except sqlite3.Error:

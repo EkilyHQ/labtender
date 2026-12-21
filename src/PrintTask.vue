@@ -12,7 +12,7 @@ import {
 import { layerTrack } from "./plateView";
 import type { PreviewInfo } from "./fileLibrary";
 import { provide, computed, nextTick, ref, watch } from "vue";
-import { ChevronRight, FileBox, Layers, ScanLine } from "lucide-vue-next";
+import { ChevronRight, FileBox, Layers, ScanLine } from "@lucide/vue";
 import QueueList from "./QueueList.vue";
 import PrintHistory from "./PrintHistory.vue";
 import ReprintDialog from "./ReprintDialog.vue";
@@ -206,15 +206,17 @@ const live = computed(() => {
           aria-haspopup="dialog"
           @click="viewing = true"
         >
-          <div class="name">
+          <div class="name flex items-center gap-2">
             <ScanLine v-if="device.calibration" /><FileBox v-else />
-            <span class="task-name">{{ title }}</span>
+            <span class="task-name wrap-anywhere font-semibold">{{
+              title
+            }}</span>
             <ChevronRight class="chevron push" />
           </div>
           <div class="task-progress">
             <div class="row">
               <b>{{ device.progress ?? "—" }}%</b>
-              <span class="remaining"
+              <span class="remaining whitespace-nowrap"
                 >剩余
                 <span class="wide">{{ duration(device.minutes) }}</span><span
                   class="compact"
@@ -226,7 +228,7 @@ const live = computed(() => {
                 ></span
               >
               <span
-                class="speed-mode"
+                class="speed-mode whitespace-nowrap"
                 v-if="speed(device)"
                 :title="speed(device)"
                 >{{
@@ -235,13 +237,17 @@ const live = computed(() => {
                     : speed(device)
                 }}</span
               >
-              <span v-if="!device.calibration" class="push layers"
+              <span
+                v-if="!device.calibration"
+                class="push layers flex items-center gap-2 text-muted-foreground whitespace-nowrap"
                 ><Layers />第 {{ device.layer ?? "—" }} /
                 {{ device.layers ?? "—" }} 层</span
               >
             </div>
           </div>
-          <div class="task-time">
+          <div
+            class="task-time flex items-center gap-2 text-muted-foreground justify-between tabular-nums"
+          >
             <span title="以首次记录该任务的时间为准">{{
               start ? clock(start) : "—"
             }}</span>
@@ -257,10 +263,14 @@ const live = computed(() => {
             :title="image ? '按层显示切片配色和暂停点' : '打印层数'"
           />
         </button>
-        <div class="foot" v-if="pauseEta(device) || axis?.filaments.length">
+        <div
+          class="foot flex items-center flex-wrap"
+          v-if="pauseEta(device) || axis?.filaments.length"
+        >
           <button
             v-if="pauseEta(device)"
             class="notice"
+            aria-haspopup="dialog"
             @click="viewing = true"
           >
             <strong v-if="pause != null"
@@ -268,7 +278,7 @@ const live = computed(() => {
             >{{ pauseEta(device) }}
           </button>
           <div
-            class="palette"
+            class="palette flex items-center flex-wrap ml-auto relative justify-end"
             @mouseleave="tip = undefined"
             @keydown.esc="tip = undefined"
           >
@@ -302,7 +312,9 @@ const live = computed(() => {
         :now="now"
         @current="observed = $event"
         :device-name="device.name"
-        :disconnected="device.connection === 'stale' || device.meshOnline === false"
+        :disconnected="
+          device.connection === 'stale' || device.meshOnline === false
+        "
         :show-cost="showCost"
         :can-reprint="canReprint"
         @reprint="request = { record: $event }"
@@ -323,15 +335,8 @@ const live = computed(() => {
   </div>
 </template>
 <style scoped>
-.name,
-.task-time,
-.layers {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
 .name svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
   width: 1.15rem;
   height: 1.15rem;
 }
@@ -354,18 +359,16 @@ const live = computed(() => {
   outline-offset: -3px;
 }
 .task-line:hover {
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
+  background: color-mix(in srgb, var(--accent-foreground) 4%, transparent);
 }
 .task-name {
-  overflow-wrap: anywhere;
   font-size: 1rem;
-  font-weight: 600;
   letter-spacing: -0.01em;
 }
 .name .chevron {
   width: 18px;
   height: 18px;
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .task-progress {
   margin: 0.85rem 0 0.7rem;
@@ -388,7 +391,6 @@ const live = computed(() => {
 }
 .layers,
 .task-time {
-  color: var(--sub);
   font-size: 0.85rem;
 }
 .layers svg {
@@ -412,18 +414,18 @@ const live = computed(() => {
   justify-content: center;
   gap: 12px;
   font-size: 0.81rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 600;
   line-height: 20px;
 }
 .chronology .present > span {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .chronology :deep(.period > span)::before,
 .chronology :deep(.period > span)::after {
   content: "";
   height: 1px;
-  background: var(--line);
+  background: var(--border);
   flex: 0 1 48px;
 }
 .chronology :deep(.task-card ~ .history-sync:has(~ .task-card))::before,
@@ -435,7 +437,7 @@ const live = computed(() => {
   top: 0;
   bottom: calc(-1 * var(--gap));
   width: 2px;
-  background: var(--line);
+  background: var(--border);
 }
 .chronology :deep(.task-card:not(:has(~ .task-card)))::before {
   bottom: 50%;
@@ -444,7 +446,7 @@ const live = computed(() => {
   top: 50%;
 }
 .chronology :deep(.past) {
-  --dot: var(--sub);
+  --dot: var(--muted-foreground);
 }
 .chronology :deep(.past:has(.FINISH)) {
   --dot: #1aae92;
@@ -452,29 +454,18 @@ const live = computed(() => {
 .chronology :deep(.past:has(.FAILED)) {
   --dot: #e25a64;
 }
-.foot,
-.palette {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-}
 .foot {
   padding: 0 var(--inset) 0.8rem;
   gap: 5px;
 }
 .notice {
   font-size: 0.8rem;
-  color: var(--sub);
+  color: var(--muted-foreground);
   text-align: left;
 }
 .notice strong {
   color: #cf761d;
   margin-right: 0.4em;
-}
-.palette {
-  margin-left: auto;
-  position: relative;
-  justify-content: flex-end;
 }
 .reel {
   padding: 5px 3px;
@@ -487,12 +478,12 @@ const live = computed(() => {
   box-shadow: inset 0 0 0 1px #64708855;
 }
 .reel.using i {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 2px;
 }
 .reel:hover i,
 .reel:focus-visible i {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-foreground);
   outline-offset: 1px;
 }
 .palette span {
@@ -513,22 +504,15 @@ const live = computed(() => {
   flex-wrap: wrap;
   row-gap: 5px;
 }
-.remaining,
-.layers,
-.speed-mode {
-  white-space: nowrap;
-}
 .remaining {
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 0.85rem;
 }
 .task-time {
   margin: 3px 0 0;
-  justify-content: space-between;
-  font-variant-numeric: tabular-nums;
 }
 .task-time b {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 580;
 }
 .compact {

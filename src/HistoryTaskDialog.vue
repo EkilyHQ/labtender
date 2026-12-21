@@ -1,12 +1,7 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { ref } from "vue";
-import {
-  Archive,
-  FileImage,
-  ScanLine,
-  Download,
-  Printer,
-} from "lucide-vue-next";
+import { Archive, FileImage, ScanLine, Download, Printer } from "@lucide/vue";
 import TaskDialog from "./TaskDialog.vue";
 import SupplyRecord from "./SupplyRecord.vue";
 import JobPreview from "./JobPreview.vue";
@@ -60,7 +55,10 @@ function facts(r: Entry) {
     :facts="facts(r)"
     @close="$emit('close')"
   >
-    <div class="more" v-if="r.lastPause || r.errors?.length">
+    <div
+      class="more text-xs text-muted-foreground"
+      v-if="r.lastPause || r.errors?.length"
+    >
       <div
         v-if="r.lastPause"
         class="last-pause"
@@ -92,9 +90,9 @@ function facts(r: Entry) {
       :record="r.id"
       :device="r.device"
     />
-    <div v-if="r.archived" class="archive">
-      <div class="archive-bar">
-        <span class="archive-name" title="切片已归档">
+    <div v-if="r.archived" class="archive mt-4 border-t border-t-hairline">
+      <div class="archive-bar justify-between">
+        <span class="archive-name min-w-0 flex-1" title="切片已归档">
           <Archive aria-label="切片已归档" />
           <b>{{ filename || r.slice?.filename || "切片已归档" }}</b>
         </span>
@@ -104,14 +102,15 @@ function facts(r: Entry) {
         >
           <Download />下载原文件
         </a>
-        <button
+        <Button
+          variant="soft"
           v-if="canReprint && !photo && !r.open"
           class="reprint"
           aria-haspopup="dialog"
           @click="$emit('reprint', r.id)"
         >
           <Printer />重新打印
-        </button>
+        </Button>
       </div>
     </div>
     <template v-if="r.archived" #preview>
@@ -130,10 +129,6 @@ function facts(r: Entry) {
   overflow-wrap: anywhere;
   font-weight: 500;
 }
-.more {
-  font-size: 13px;
-  color: var(--sub);
-}
 .last-pause {
   margin-top: 14px;
   display: flex;
@@ -141,14 +136,10 @@ function facts(r: Entry) {
   flex-wrap: wrap;
 }
 .last-pause b {
-  color: var(--ink);
+  color: var(--foreground);
 }
 .more p {
   margin: 12px 0 0;
-}
-.archive {
-  margin-top: 16px;
-  border-top: 1px solid var(--hairline);
 }
 .archive-bar,
 .archive-name,
@@ -160,11 +151,6 @@ function facts(r: Entry) {
 }
 .archive-bar {
   padding-top: 0.55rem;
-  justify-content: space-between;
-}
-.archive-name {
-  min-width: 0;
-  flex: 1;
 }
 .archive-name b {
   min-width: 0;
@@ -181,11 +167,11 @@ function facts(r: Entry) {
   margin-left: 0.4rem;
   font-weight: 600;
   border-radius: 10px;
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent-foreground);
+  background: var(--accent);
 }
 .reprint:hover {
-  background: color-mix(in srgb, var(--accent) 9%, var(--accent-soft));
+  background: color-mix(in srgb, var(--accent-foreground) 9%, var(--accent));
 }
 @container (max-width: 485px) {
   .archive-bar:has(.reprint) {
@@ -204,11 +190,11 @@ function facts(r: Entry) {
   }
 }
 .archive-name svg {
-  color: var(--sub);
+  color: var(--muted-foreground);
 }
 .archive-bar a {
   flex-shrink: 0;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 550;
   text-decoration: none;
   min-height: 2rem;

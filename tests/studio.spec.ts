@@ -96,6 +96,7 @@ async function board(
   });
   await page.route("**/manage/**", (r) => {
     const path = new URL(r.request().url()).pathname;
+    if (path === "/manage/chat") return r.fallback();
     if (path === "/manage/bed-ai")
       return options.models
         ? r.fallback()
@@ -567,7 +568,9 @@ test("cached photo metadata cannot request images, edit, or survive an access de
     await expect(shots).toHaveCount(4);
     await expect(shots.first()).toBeDisabled();
     await expect(page.locator(".gallery img")).toHaveCount(0);
-    await expect(page.getByText(/只读快照.*后台更新中/)).toBeVisible();
+    await page.getByRole("button", {name:/^照片同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"照片同步详情"})).toContainText(/只读快照.*后台更新中/);
+    await page.keyboard.press("Escape");
     expect(
       calls.slice(start).filter((r) => /edit|image|thumb|export/.test(r.path)),
     ).toEqual([]);

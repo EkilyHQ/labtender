@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { ScanEye } from "lucide-vue-next";
+import { ScanEye } from "@lucide/vue";
 import { bedAI, type Prediction } from "./bedAI";
 import type { DatasetRow } from "./dataset";
 
@@ -42,7 +42,12 @@ watch(
 );
 </script>
 <template>
-  <div class="suggestion" v-if="result" :class="result.label" role="status">
+  <div
+    class="suggestion flex items-center gap-2 bg-muted border border-border text-muted-foreground px-3 py-2.5 rounded-lg"
+    v-if="result"
+    :class="result.label"
+    role="status"
+  >
     <ScanEye />
     <div>
       <strong
@@ -68,16 +73,8 @@ watch(
 </template>
 <style scoped>
 .suggestion {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  color: var(--sub);
   margin: 8px 0 12px;
   font-size: 13px;
-  padding: 10px 12px;
-  border-radius: 12px;
   line-height: 1.5;
 }
 .suggestion strong,
@@ -87,13 +84,13 @@ watch(
   margin: 0;
 }
 .suggestion.occupied {
-  color: var(--alert);
-  background: var(--amber);
+  color: var(--warning);
+  background: var(--warning-soft);
   border-color: transparent;
 }
 .suggestion.clear {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
   border-color: transparent;
 }
 svg {

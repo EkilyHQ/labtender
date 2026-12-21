@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import SyncBadge from "./SyncBadge.vue";
+import { Progress } from "@/components/ui/progress";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { readModel, syncText } from "./viewCache";
 import ReplicaStatus from "./ReplicaStatus.vue";
 import RemoteHost from "./RemoteHost.vue";
@@ -14,7 +20,7 @@ import {
   Pencil,
   MonitorCog,
   Box,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import NetworkMap from "./NetworkMap.vue";
 import HostPlugins from "./HostPlugins.vue";
 import MeshPanel from "./MeshPanel.vue";
@@ -24,10 +30,14 @@ import { scopedId } from "./mesh";
 import { active, status, type Device } from "./devices";
 import {
   deviceStatus,
+  groups,
+  available,
+  type Observation,
   peerStatus,
   transportName,
   type Host,
   type NodeInfo,
+  type SharedHost,
   type MappedDevice,
 } from "./topology";
 const props = defineProps<{
@@ -88,7 +98,22 @@ function selectIcon(id: string, field: string, event: Event) {
   }
   iconRevision.value++;
 }
-function platform(id: string, n?: NodeInfo) {
+function lastHost(peer: SharedHost, mismatch = direct.value?.mismatch) {
+  if (peer.changed || mismatch) return;
+  const source = peer.detail || peer.lastHost;
+  if (source?.nodeId !== peer.node || !source.hardware) return;
+  const { model, os, arch, cores } = source.hardware;
+  return {
+    nodeId: peer.node,
+    name: source.name,
+    locationName: source.locationName,
+    hardware: { model, os, arch, cores },
+  };
+}
+function platform(
+  id: string,
+  n?: Partial<Pick<NodeInfo, "hardware" | "local">>,
+) {
   const model = n?.hardware?.model || "";
   const os = n?.hardware?.os || "";
   const pi = /raspberry pi/i.test(model);
@@ -153,18 +178,22 @@ const hosts = computed<Host[]>(() => {
       peer.detail?.nodeId === peer.node
         ? peer.detail
         : undefined;
-    const parent = peer.via && result.find((h) => h.id === peer.via);
+    const display = detail || lastHost(peer);
+    const parent =
+      peer.via &&
+      direct.value?.peers.find((h) => h.node === peer.via && !h.changed);
     // Hosts are ordered by increasing distance. Never draw an unknown
     // parent as a direct connection to this computer.
     if (peer.via && !parent) continue;
     result.push({
+      observed: peer.devices !== undefined,
       automatic: peer.automatic,
       via: peer.via,
       path: peer.path,
       id: peer.node,
       name: peer.name,
       local: false,
-      platform: platform(peer.node, detail),
+      platform: platform(peer.node, display),
       tailHint:
         connected && peer.transport === "lan"
           ? detail?.tailscale === "Surge"
@@ -174,7 +203,7 @@ const hosts = computed<Host[]>(() => {
               : undefined
           : undefined,
       online: connected,
-      location: detail?.locationName || "共享主机",
+      location: display?.locationName || "共享主机",
       transport: peer.transport,
       slicer:
         connected &&
@@ -202,26 +231,11 @@ const hosts = computed<Host[]>(() => {
   }
   return result;
 });
-const via = computed(() => {
-  if (!local.value) return false;
-  if (direct.value?.peers.length)
-    return direct.value.peers.some(
-      (p) => p.transport === undefined || p.transport === "tailscale",
-    );
-  return direct.value?.tailscale ?? local.value.tailscale === "Running";
-});
 const tailAccess = computed(() => {
   const s = direct.value;
   if (s?.tailscaleProxy === "Surge") return "Surge";
   if (s?.tailscale ?? local.value?.tailscale === "Running") return "native";
 });
-const overlayLive = computed(
-  () =>
-    !!direct.value?.peers.some(
-      (p) => p.transport === "tailscale" && p.connected,
-    ) ||
-    (direct.value?.tailscale ?? ready.value),
-);
 const host = computed(() => hosts.value.find((h) => h.id === selected.value));
 const routeHosts = computed(() =>
   (host.value?.path ?? []).flatMap((id) =>
@@ -238,6 +252,11 @@ const remote = computed(() =>
 const identityChanged = computed(
   () => remote.value?.changed || direct.value?.mismatch,
 );
+const lastHardware = computed(() => {
+  if (!remote.value || host.value?.online) return;
+  const hardware = lastHost(remote.value)?.hardware;
+  return [hardware?.model, hardware?.os].filter(Boolean).join(" · ");
+});
 const current = computed<NodeInfo | undefined>(() => {
   const row = rows.value.find((n) => n.nodeId === selected.value);
   if (row) return row;
@@ -363,12 +382,19 @@ async function load() {
         name: n.name,
         locationName: n.locationName,
         online: false,
-        hardware: { model: n.hardware?.model, os: n.hardware?.os },
+        version: n.local ? n.version : undefined,
+        hardware: {
+          model: n.hardware?.model,
+          os: n.hardware?.os,
+          arch: n.local ? n.hardware?.arch : undefined,
+        },
         sharing: n.sharing && {
           ready: false,
           peers: n.sharing.peers.map((p) => ({
             node: p.node,
             name: p.name,
+            lastHost: lastHost(p, !!n.sharing?.mismatch),
+
             automatic: p.automatic,
             via: p.via,
             path: p.path,
@@ -378,6 +404,8 @@ async function load() {
               id: d.id,
               name: d.name,
               kind: d.kind,
+              alsoLocal: d.alsoLocal,
+              sameAs: d.sameAs,
               online: false,
             })),
           })),
@@ -427,6 +455,8 @@ function openLocal() {
 }
 defineExpose({
   openLocal,
+  localHost: local,
+  usingSnapshot: computed(() => failed.value || !!snapshotAt.value),
   localName: computed(() => local.value?.name),
   hasSharedDevices: computed(() =>
     hosts.value.some((h) => !h.local && h.devices.length > 0),
@@ -445,9 +475,37 @@ function deviceActivity(owner: Host, d: MappedDevice) {
   }
   return deviceStatus(d, owner.online);
 }
+function observations(owner: string, id: string) {
+  return (
+    [...groups(hosts.value).values()].find((rows) =>
+      rows.some((o) => o.host.id === owner && o.device.id === id),
+    ) ?? []
+  );
+}
+const routes = computed(() =>
+  observations(host.value?.id ?? "", deviceId.value),
+);
+function target(o: Observation) {
+  return o.host.local ? o.device.id : scopedId(o.host.id, o.device.id);
+}
+function follow(o: Observation) {
+  if (
+    failed.value ||
+    snapshotAt.value ||
+    !routes.value.includes(o) ||
+    !available(o)
+  )
+    return;
+  emit("inspect", target(o));
+}
 function openDevice(owner: string, d: MappedDevice) {
   if (snapshotAt.value) return;
-  if (props.manage && !d.displayOnly && local.value?.nodeId === owner) {
+  if (
+    observations(owner, d.id).length < 2 &&
+    props.manage &&
+    !d.displayOnly &&
+    local.value?.nodeId === owner
+  ) {
     emit("edit", d.id);
     return;
   }
@@ -506,24 +564,24 @@ async function save() {
 <template>
   <p v-if="failed && !host" role="alert" class="error">
     节点连接中断，{{ rows.length ? "以下为上次读取结果" : "正在尝试重新连接" }}
-    <button @click="load">重试</button>
-  </p>
-  <p v-if="snapshotAt && !failed" class="stale-note" role="status">
-    {{ syncText({ oldest: snapshotAt, refreshing: 1 }) }}
+    <Button variant="link" size="inline" @click="load">重试</Button>
   </p>
   <NetworkMap
     v-if="hosts.length"
     :manage="manage"
     :hosts="hosts"
-    :tail="via"
-    :ready="overlayLive"
+    :edges="direct?.edges"
     :tail-access="tailAccess"
     :stale="failed || !!snapshotAt"
     @host="choose"
     @device="openDevice"
     @sharing="openLocal"
-  />
-  <section
+  >
+    <SyncBadge scope="拓扑" :note="snapshotAt && !failed ? syncText({ oldest: snapshotAt, refreshing: 1 }) : ''" />
+  </NetworkMap>
+  <Card
+    as="section"
+    size="panel"
     v-else-if="(failed || loaded) && devices?.length"
     class="fallback"
     aria-label="本机设备"
@@ -542,10 +600,10 @@ async function save() {
       }}<span class="push">{{ deviceStatus(d) }}</span
       ><ChevronRight />
     </button>
-  </section>
-  <section v-else-if="!failed" role="status">
+  </Card>
+  <Card as="section" size="panel" v-else-if="!failed" role="status">
     {{ loaded ? "暂无主机" : "正在读取主机信息…" }}
-  </section>
+  </Card>
   <OptionSheet
     :open="!!host"
     :title="deviceId ? '设备详情' : '主机详情'"
@@ -555,9 +613,18 @@ async function save() {
     @close="choose('')"
   >
     <div v-if="failed" role="alert" class="stale-note">
-      主机连接中断，以下为上次读取结果。<button @click="load">重试</button>
+      主机连接中断，以下为上次读取结果。<Button
+        variant="link"
+        size="inline"
+        @click="load"
+        >重试</Button
+      >
     </div>
-    <div v-if="routeHosts.length" class="route" aria-label="连接路径">
+    <div
+      v-if="routeHosts.length"
+      class="route flex items-center flex-wrap text-muted-foreground text-xs px-6.5 py-3.5 border-b border-b-hairline"
+      aria-label="连接路径"
+    >
       <span>{{ host?.online && !failed ? "连接路径" : "上次路径" }}</span>
       <template v-for="(step, i) in routeHosts" :key="step.id">
         <span
@@ -579,27 +646,72 @@ async function save() {
         </button>
       </template>
     </div>
-    <div v-if="host && deviceId" class="details">
+    <div
+      v-if="host && deviceId"
+      class="details wrap-anywhere px-6.5 py-6 @container min-w-0"
+    >
       <template v-if="leaf">
         <div class="heading">
-          <span class="hardware"><NetworkIcon :device="leaf" /></span>
-          <div class="identity">
+          <span class="hardware grid place-items-center w-14 flex-none h-13"
+            ><NetworkIcon :device="leaf"
+          /></span>
+          <div class="identity flex-1 min-w-0">
             <h2>{{ leaf.name }}</h2>
             <div class="sub">
-              {{ host.name }} · {{ deviceActivity(host, leaf) }}
+              <template v-if="routes.length > 1"
+                >{{ routes.filter(available).length }} /
+                {{ routes.length }} 条连接在线</template
+              >
+              <template v-else
+                >{{ host.name }} · {{ deviceActivity(host, leaf) }}</template
+              >
             </div>
           </div>
         </div>
-        <p v-if="!host.local" class="note">
-          设备连接和模板由「{{ host.name }}」管理。
-        </p>
-        <button
-          v-if="(!manage || embedded) && host.online && !failed"
-          class="edit"
-          @click="inspect"
-        >
-          查看设备 <ChevronRight />
-        </button>
+        <section v-if="routes.length > 1" class="mt-5">
+          <h3 class="font-semibold">设备连接</h3>
+          <div
+            v-for="o in routes"
+            :key="target(o)"
+            class="flex flex-wrap items-center justify-between gap-2 border-b py-3"
+          >
+            <div>
+              <strong>{{ o.host.name }}</strong>
+              {{ deviceActivity(o.host, o.device) }}
+              <p class="text-muted-foreground text-xs">
+                {{ o.host.local ? "本机" : o.host.state }}
+              </p>
+            </div>
+            <Button
+              variant="soft"
+              v-if="o.host.local && manage && !o.device.displayOnly"
+              @click="emit('edit', o.device.id)"
+              >编辑配置</Button
+            >
+            <Button
+              variant="soft"
+              :disabled="failed || !!snapshotAt || !available(o)"
+              @click="follow(o)"
+              :aria-label="'经' + o.host.name + '查看设备'"
+              >查看设备 <ChevronRight
+            /></Button>
+          </div>
+          <p class="note">
+            选择连接后查看该主机的队列和控制项。切换连接不会重发指令。
+          </p>
+        </section>
+        <template v-else>
+          <p v-if="!host.local" class="note">
+            设备连接和模板由「{{ host.name }}」管理。
+          </p>
+          <Button
+            variant="soft"
+            v-if="(!manage || embedded) && host.online && !failed"
+            class="edit"
+            @click="inspect"
+          >
+            查看设备 <ChevronRight /> </Button
+        ></template>
       </template>
       <p v-else>该主机已不再提供此设备。</p>
     </div>
@@ -612,36 +724,43 @@ async function save() {
           :key="field"
         >
           {{ field === "shape" ? "设备外形" : "操作系统" }}
-          <select
-            :value="preference(host.id, field)"
+          <NativeSelect
+            class="w-full min-w-0 h-10"
+            :model-value="preference(host.id, field)"
             @change="selectIcon(host.id, field, $event)"
           >
             <option value="">自动识别</option>
             <option v-for="(label, key) in options" :key="key" :value="key">
               {{ label }}
             </option>
-          </select>
+          </NativeSelect>
         </label>
       </div>
-      <small>{{
+      <p class="icon-hint" :role="iconError ? 'alert' : undefined">{{
         iconError
           ? "无法保存，请检查浏览器存储权限"
           : "仅在此浏览器生效，选择自动识别可重置。"
-      }}</small>
+      }}</p>
     </details>
     <div
-      class="details nodes"
+      class="details nodes wrap-anywhere px-6.5 py-6 @container min-w-0"
       v-if="!deviceId && current"
       :key="current.nodeId"
     >
       <div class="heading">
-        <span class="hardware"><NetworkIcon :platform="host?.platform" /></span>
-        <div class="identity">
+        <span class="hardware grid place-items-center w-14 flex-none h-13"
+          ><NetworkIcon :platform="host?.platform"
+        /></span>
+        <div class="identity flex-1 min-w-0">
           <div class="row">
             <h2>{{ remote?.name || current.name }}</h2>
-            <span class="state" :class="{ stale: failed || !current.online }">{{
-              failed ? "连接中断" : current.online ? "在线" : "离线"
-            }}</span>
+            <span
+              class="state text-2xs bg-success-soft text-success"
+              :class="{ stale: failed || !current.online }"
+              >{{
+                failed ? "连接中断" : current.online ? "在线" : "离线"
+              }}</span
+            >
           </div>
           <div class="sub">
             {{ current.studioName }}　/　{{ current.locationName }}
@@ -650,9 +769,14 @@ async function save() {
             >
           </div>
         </div>
-        <button v-if="editable && !draft" class="edit" @click="edit">
+        <Button
+          variant="soft"
+          v-if="editable && !draft"
+          class="edit"
+          @click="edit"
+        >
           <Pencil />编辑名称
-        </button>
+        </Button>
         <span class="sub" v-else-if="!current.local && !remote?.managedMember"
           >主机信息仅查看</span
         >
@@ -662,35 +786,41 @@ async function save() {
         @submit.prevent="save"
       >
         <label
-          >地点名称<input
+          >地点名称<Input
             v-model="draft.locationName"
             required
             maxlength="40"
             :disabled="saving"
         /></label>
         <label
-          >节点名称<input
+          >节点名称<Input
             v-model="draft.name"
             required
             maxlength="40"
             :disabled="saving"
         /></label>
         <div class="actions">
-          <button type="button" :disabled="saving" @click="draft = undefined">
-            取消</button
-          ><button
+          <Button
+            variant="secondary"
+            type="button"
+            :disabled="saving"
+            @click="draft = undefined"
+          >
+            取消</Button
+          ><Button
+            type="submit"
             class="save"
             :disabled="
               saving || !draft.name.trim() || !draft.locationName.trim()
             "
           >
             {{ saving ? "保存中…" : "保存" }}
-          </button>
+          </Button>
         </div>
         <p class="error" role="alert" v-if="warning">{{ warning }}</p>
       </form>
       <p v-if="notice" role="status">{{ notice }}</p>
-      <div class="metadata">
+      <div class="metadata flex flex-wrap mx-0 my-4.5">
         <span>{{
           current.role === "shared"
             ? "共享节点"
@@ -707,14 +837,16 @@ async function save() {
       <p v-if="remote && !current.online && !failed" class="offline-note">
         主机离线，资源和设备数据来自上次上报。
       </p>
-      <div class="resources">
+      <div class="resources grid grid-cols-3 gap-3">
         <div v-for="r in resources" :key="r.label">
           <div class="row">
             <component :is="r.icon" />{{ r.label
             }}<b class="push">{{ r.value }}%</b>
           </div>
-          <div class="track"><div :style="{ width: r.value + '%' }" /></div>
-          <div class="resource-info">
+          <Progress aria-hidden="true" class="track" :model-value="r.value" />
+          <div
+            class="resource-info flex flex-wrap gap-x-2.5 gap-y-0.5 text-2xs"
+          >
             {{ r.caption }}<span v-if="r.free">可用 {{ r.free }}</span>
           </div>
         </div>
@@ -827,14 +959,14 @@ async function save() {
           </dl>
         </div>
       </div>
-      <div class="totals">
+      <div class="totals pt-5 border-t border-t-border">
         <h3><Box />设备统计</h3>
         <div class="counts">
           <div v-for="[key, value] in counts" :key="key">
             {{ key }}<b>{{ value }}</b>
           </div>
         </div>
-        <div v-if="host" class="device-rows">
+        <div v-if="host" class="device-rows mt-3">
           <p v-if="remote && !remote.devices" class="note">
             尚未收到设备清单。
           </p>
@@ -854,7 +986,14 @@ async function save() {
         </div>
       </div>
       <HostPlugins
-        v-if="remote?.capabilities && host?.online && (remote.capabilities.length || !manage || !remote.managedMember || identityChanged)"
+        v-if="
+          remote?.capabilities &&
+          host?.online &&
+          (remote.capabilities.length ||
+            !manage ||
+            !remote.managedMember ||
+            identityChanged)
+        "
         :capabilities="remote.capabilities"
       />
       <RemoteHost
@@ -866,9 +1005,14 @@ async function save() {
         :name="host.name"
         @changed="load"
       />
-      <button v-if="remote && manage" class="edit manage" @click="openLocal">
+      <Button
+        variant="soft"
+        v-if="remote && manage"
+        class="edit manage"
+        @click="openLocal"
+      >
         管理本机共享<ChevronRight />
-      </button>
+      </Button>
       <div v-if="manage && current.local" class="controls">
         <MeshPanel :hosts="hosts" @changed="load" />
         <HostPlugins
@@ -879,17 +1023,29 @@ async function save() {
         <SoftwareUpdate />
       </div>
     </div>
-    <div class="details" v-else-if="!deviceId && host && remote">
+    <div
+      class="details wrap-anywhere px-6.5 py-6 @container min-w-0"
+      v-else-if="!deviceId && host && remote"
+    >
       <div class="heading">
-        <span class="hardware"><NetworkIcon :platform="host.platform" /></span>
-        <div class="identity">
+        <span class="hardware grid place-items-center w-14 flex-none h-13"
+          ><NetworkIcon :platform="host.platform"
+        /></span>
+        <div class="identity flex-1 min-w-0">
           <h2>{{ host.name }}</h2>
           <div class="sub">{{ host.state }}</div>
         </div>
         <span v-if="!remote.managedMember" class="sub">主机信息仅查看</span>
       </div>
       <HostPlugins
-        v-if="remote.capabilities && host.online && (remote.capabilities.length || !manage || !remote.managedMember || identityChanged)"
+        v-if="
+          remote.capabilities &&
+          host.online &&
+          (remote.capabilities.length ||
+            !manage ||
+            !remote.managedMember ||
+            identityChanged)
+        "
         :capabilities="remote.capabilities"
       />
       <p v-if="identityChanged" class="offline-note">
@@ -898,10 +1054,15 @@ async function save() {
       <template v-else>
         <p v-if="!host.online" class="offline-note">
           {{ remote.online ? host.state : "主机离线" }}，{{
-            remote.devices ? "以下为上次收到的设备。" : "尚未收到设备清单。"
+            remote.devices?.length
+              ? "以下为上次收到的设备。"
+              : remote.devices
+                ? "上次收到的设备清单为空。"
+                : "尚未收到设备清单。"
           }}
         </p>
         <p v-else-if="!remote.devices" class="note">尚未收到设备清单。</p>
+        <p v-if="lastHardware" class="note">上次记录 · {{ lastHardware }}</p>
         <p v-if="remote.support === 'unsupported'" class="note">
           对方版本暂不支持主机详情和数据同步，请在对方主机上升级 Labtender。
         </p>
@@ -926,8 +1087,11 @@ async function save() {
         <NetworkIcon :device="d" />{{ d.name }}
         <span class="push">{{ deviceActivity(host, d) }}</span><ChevronRight />
       </button>
-      <p v-if="!identityChanged && remote.devices?.length === 0" class="note">
-        {{ host.online ? "暂无共享设备" : "上次收到的设备清单为空" }}
+      <p
+        v-if="host.online && !identityChanged && remote.devices?.length === 0"
+        class="note"
+      >
+        暂无共享设备
       </p>
       <RemoteHost
         v-if="
@@ -938,22 +1102,20 @@ async function save() {
         :name="host.name"
         @changed="load"
       />
-      <button v-if="manage" class="edit manage" @click="openLocal">
+      <Button
+        variant="soft"
+        v-if="manage"
+        class="edit manage"
+        @click="openLocal"
+      >
         管理本机共享<ChevronRight />
-      </button>
+      </Button>
     </div>
   </OptionSheet>
 </template>
 <style scoped>
 .route {
-  display: flex;
-  align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
-  color: var(--sub);
-  font-size: 13px;
-  padding: 14px 26px;
-  border-bottom: 1px solid var(--hairline);
 }
 .route .leg {
   display: inline-flex;
@@ -976,7 +1138,7 @@ async function save() {
   height: 14px;
 }
 .route button {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 560;
   padding: 3px 2px;
   overflow-wrap: anywhere;
@@ -986,10 +1148,7 @@ async function save() {
   text-decoration: underline;
 }
 .route button:last-child {
-  color: var(--ink);
-}
-.details {
-  overflow-wrap: anywhere;
+  color: var(--foreground);
 }
 h3,
 .edit,
@@ -1010,7 +1169,7 @@ dt,
 .note,
 .peer-device span {
   font-size: 13px;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-weight: 400;
 }
 .edit svg {
@@ -1018,56 +1177,51 @@ dt,
 }
 svg {
   flex: none;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .icon-settings {
+  margin: 16px 26px 0;
   padding: 14px 18px;
-  border: 1px solid #dce4f1;
+  border: 1px solid var(--border);
   border-radius: 16px;
-  background: white;
-  margin: 12px 0;
+  background: var(--card);
   font-size: 14px;
 }
 .icon-settings summary {
   cursor: pointer;
-  color: #2457cd;
+  color: var(--primary);
   font-weight: 600;
 }
-.icon-settings div {
-  display: flex;
-  flex-wrap: wrap;
+.icon-settings > div {
+  display: grid;
+  grid-template-columns: 56px repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: center;
-  margin: 14px 0;
+  margin-top: 16px;
 }
 .icon-settings div > svg {
   width: 56px;
   height: 48px;
 }
 .icon-settings label {
-  flex: 1;
-  min-width: 100px;
-}
-.icon-settings select {
-  width: 100%;
-  display: block;
-  padding: 7px;
-  margin-top: 5px;
-  border: 1px solid #ced9eb;
-  border-radius: 9px;
-  color: inherit;
-  background: white;
-  font: inherit;
-}
-.icon-settings small {
-  color: #576a85;
-}
-.hardware {
   display: grid;
-  place-items: center;
-  width: 56px;
-  flex: none;
-  height: 52px;
+  min-width: 0;
+  gap: 6px;
+}
+.icon-settings .icon-hint {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.icon-settings .icon-hint[role="alert"] {
+  color: var(--destructive);
+}
+@media (max-width: 740px) {
+  .icon-settings { margin: 12px 16px 0; padding: 14px; }
+}
+@media (max-width: 540px) {
+  .icon-settings > div { grid-template-columns: 44px minmax(0, 1fr); }
+  .icon-settings div > svg { width: 44px; grid-row: 1 / 3; }
 }
 .hardware :deep(svg) {
   width: 100%;
@@ -1076,10 +1230,10 @@ svg {
 .peer-device {
   padding: 12px 0;
   width: 100%;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 .peer-device:hover {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .peer-device > :deep(svg:first-child) {
   width: 35px;
@@ -1089,14 +1243,11 @@ svg {
   white-space: nowrap;
 }
 .offline-note {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
   font-size: 13px;
   border-radius: 10px;
   padding: 10px 12px;
-}
-.device-rows {
-  margin-top: 12px;
 }
 .controls {
   margin-top: 22px;
@@ -1106,19 +1257,14 @@ svg {
 }
 .stale-note {
   margin: 16px;
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
   border-radius: 8px;
   padding: 12px;
 }
 .error button,
 .stale-note button {
-  color: var(--accent);
-}
-.details {
-  padding: 24px 26px;
-  container-type: inline-size;
-  min-width: 0;
+  color: var(--accent-foreground);
 }
 .heading {
   display: flex;
@@ -1130,17 +1276,13 @@ svg {
   height: 44px;
   display: grid;
   place-items: center;
-  background: var(--accent-soft);
+  background: var(--accent);
   border-radius: 11px;
   flex: none;
 }
 .glyph svg {
   width: 24px;
   height: 24px;
-}
-.identity {
-  flex: 1;
-  min-width: 0;
 }
 .identity .row {
   gap: 9px;
@@ -1151,38 +1293,35 @@ h2 {
   font-size: 21px;
 }
 .state {
-  font-size: 12px;
   border-radius: 20px;
   font-weight: 560;
   padding: 3px 10px;
-  background: var(--positive-soft);
-  color: var(--positive);
 }
 .stale {
-  background: var(--amber);
-  color: var(--alert);
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .edit,
 .actions button,
 .error button {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 550;
   padding: 8px 10px;
   border-radius: 7px;
 }
 .edit {
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
 }
 .edit:hover,
 .actions button:hover {
-  background: var(--accent-soft);
+  background: var(--accent);
 }
 form {
   display: flex;
   align-items: end;
   gap: 12px;
   flex-wrap: wrap;
-  background: var(--bg);
+  background: var(--background);
   padding: 14px;
   margin-top: 16px;
   border-radius: 10px;
@@ -1199,21 +1338,13 @@ input {
   min-width: 0;
 }
 p[role="status"] {
-  color: var(--positive);
+  color: var(--success);
 }
 .metadata {
-  display: flex;
-  flex-wrap: wrap;
   gap: 5px 18px;
-  margin: 18px 0;
-}
-.resources {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
 }
 .resources > div {
-  background: var(--panel);
+  background: var(--muted);
   padding: 16px;
   border-radius: 12px;
 }
@@ -1226,12 +1357,6 @@ p[role="status"] {
 .track {
   height: 5px;
   margin: 11px 0;
-}
-.resource-info {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  font-size: 12px;
 }
 .facts {
   display: grid;
@@ -1252,7 +1377,7 @@ dd {
   font-size: 13px;
 }
 .dashboard-url {
-  color: var(--accent);
+  color: var(--accent-foreground);
   text-decoration: none;
   overflow-wrap: anywhere;
 }
@@ -1270,10 +1395,6 @@ dd {
     12px ui-monospace,
     monospace;
 }
-.totals {
-  padding-top: 20px;
-  border-top: 1px solid var(--line);
-}
 .counts {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
@@ -1281,14 +1402,14 @@ dd {
 }
 .counts > div {
   text-align: center;
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--border);
 }
 .counts > div:first-child {
   border: none;
 }
 .counts b {
   display: block;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 19px;
 }
 @container (max-width:580px) {
@@ -1313,7 +1434,7 @@ dd {
   .resources {
     grid-template-columns: 1fr;
     gap: 0;
-    border-block: 1px solid var(--line);
+    border-block: 1px solid var(--border);
     padding: 6px 0;
   }
   .resources > div {

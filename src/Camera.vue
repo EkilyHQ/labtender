@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import { deviceUrl } from "./mesh";
 
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { Expand, CameraOff, Video } from "lucide-vue-next";
+import { Expand, CameraOff, Video } from "@lucide/vue";
 import CameraViewer from "./CameraViewer.vue";
 import PrinterArt from "./PrinterArt.vue";
 import { pictures, videoStream } from "./live";
@@ -36,7 +38,10 @@ function stop() {
 }
 function arm(c: AbortController) {
   clearTimeout(watchdog);
-  watchdog = window.setTimeout(() => c.abort(), props.id.startsWith("@") ? 45000 : 15000);
+  watchdog = window.setTimeout(
+    () => c.abort(),
+    props.id.startsWith("@") ? 45000 : 15000,
+  );
 }
 function playing() {
   if (!controller || controller.signal.aborted) return;
@@ -50,17 +55,14 @@ async function connect() {
   const c = (controller = new AbortController());
   arm(c);
   try {
-    const response = await fetch(
-      deviceUrl(props.id) + "/live",
-      {
-        signal: c.signal,
-        cache: "no-store",
-        headers: {
-          Accept:
-            props.stream === "fmp4" ? "video/mp4" : "application/octet-stream",
-        },
+    const response = await fetch(deviceUrl(props.id) + "/live", {
+      signal: c.signal,
+      cache: "no-store",
+      headers: {
+        Accept:
+          props.stream === "fmp4" ? "video/mp4" : "application/octet-stream",
       },
-    );
+    });
     if (!response.ok || !response.body || c.signal.aborted) throw Error();
     if (props.stream === "fmp4") {
       await videoStream(video.value!, response.body, c.signal);
@@ -127,24 +129,30 @@ function enlarge(event: MouseEvent) {
 }
 </script>
 <template>
-  <section class="camera">
-    <div class="camera-toolbar">
+  <Card
+    as="section"
+    size="panel"
+    class="camera relative overflow-hidden p-0 @container"
+  >
+    <div class="camera-toolbar flex-wrap pointer-events-none">
       <h3><Video />现场画面</h3>
       <span
         v-if="online && resolution"
-        class="camera-meta"
+        class="camera-meta px-1.5 py-0.5 font-semibold whitespace-nowrap"
         title="相机上报分辨率"
         >{{ resolution }}</span
       >
       <span v-if="demo">示意图</span>
-      <button
+      <Button
+        variant="ghost"
+        size="icon"
         class="icon"
         title="全屏查看"
         :disabled="!ready && !demo"
         @click="enlarge"
       >
         <Expand />
-      </button>
+      </Button>
     </div>
     <button
       ref="frame"
@@ -196,14 +204,10 @@ function enlarge(event: MouseEvent) {
       />
       <img v-else-if="src" :src="src" alt="放大现场画面" />
     </CameraViewer>
-  </section>
+  </Card>
 </template>
 <style scoped>
 .camera {
-  position: relative;
-  overflow: hidden;
-  padding: 0;
-  container-type: inline-size;
   background: #0c1421;
 }
 .camera-toolbar,
@@ -217,13 +221,11 @@ h3,
   position: absolute;
   inset: 0 0 auto;
   z-index: 1;
-  flex-wrap: wrap;
   padding: 0.92rem 1rem 1.9rem var(--inset);
   color: #fff;
   font-size: 0.76rem;
   background: linear-gradient(#050b10bd, #050b1070 55%, transparent);
   text-shadow: 0 1px 3px #0008;
-  pointer-events: none;
 }
 h3 {
   font-size: 0.96rem;
@@ -231,12 +233,9 @@ h3 {
   letter-spacing: 0;
 }
 .camera-meta {
-  padding: 2px 6px;
   font-size: 11px;
-  font-weight: 600;
   line-height: 1.25;
   color: #fff;
-  white-space: nowrap;
   border-radius: 6px;
   background: #ffffff21;
   box-shadow: inset 0 0 0 1px #ffffff50;

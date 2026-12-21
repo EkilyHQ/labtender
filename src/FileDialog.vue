@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import { computed, ref, watch, onBeforeUnmount, nextTick } from "vue";
 import type { Device } from "./devices";
 import StepPreview from "./StepPreview.vue";
@@ -10,7 +12,7 @@ import {
   Layers3,
   Box,
   LoaderCircle,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import FileSlice from "./FileSlice.vue";
 import HostSlice from "./HostSlice.vue";
 import JobPreview from "./JobPreview.vue";
@@ -286,23 +288,27 @@ const facts = computed<[string, string][]>(() => {
         :url="download"
       />
     </template>
-    <div v-else class="layout" :class="{ split: (spec && view) || redoing }">
+    <div
+      v-else
+      class="layout border-t border-t-hairline mt-4 min-w-0"
+      :class="{ split: (spec && view) || redoing }"
+    >
       <div class="preview">
         <div
           v-if="options.length > 1 || download || (spec && view) || file.mesh"
-          class="actions"
+          class="actions text-xs gap-3 min-h-8.5 text-muted-foreground mt-2 flex-wrap"
         >
-          <select
+          <NativeSelect
             v-if="options.length > 1"
             :disabled="!!redoing || checking"
-            :value="selected"
+            :model-value="selected"
             @change="plate = Number(($event.target as HTMLSelectElement).value)"
             aria-label="预览打印盘"
           >
             <option v-for="n in options" :key="n" :value="n">
               第 {{ n }} 盘
             </option>
-          </select>
+          </NativeSelect>
           <span v-else-if="spec && view">第 {{ selected }} 盘</span>
           <span v-if="spec && view">{{ bytes(file.size) }}</span>
           <span class="geometry" :class="{ found: file.mesh?.[selected] }"
@@ -317,33 +323,39 @@ const facts = computed<[string, string][]>(() => {
           />
         </div>
         <template v-if="!redoing">
-          <div class="dispatch" v-if="manage && download">
+          <div
+            class="dispatch flex-wrap flex gap-2 items-center"
+            v-if="manage && download"
+          >
             <template v-if="compatible.length">
-              <select v-model="chosen" aria-label="目标打印机">
+              <NativeSelect v-model="chosen" aria-label="目标打印机">
                 <option disabled value="">选择打印机</option>
                 <option v-for="d in compatible" :key="d.id" :value="d.id">
                   {{ d.name }}
                 </option>
-              </select>
-              <button
+              </NativeSelect>
+              <Button
+                class="min-h-[38px] px-3.5 text-xs"
                 type="button"
                 :disabled="!chosen || offline"
                 @click="$emit('create', chosen, selected)"
               >
                 {{ file.project ? "工作室切片" : "新建任务" }}
-              </button>
+              </Button>
             </template>
-            <button
+            <Button
+              variant="soft"
               v-if="!file.project && file.mesh?.[selected]"
-              class="redo"
+              class="redo min-h-[38px] px-3.5 text-xs"
               :disabled="offline"
               @click="reslice"
             >
               <Layers3 />重新切片
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="soft"
               v-else-if="file.mesh?.[selected] == null && !file.meshPending"
-              class="redo"
+              class="redo min-h-[38px] px-3.5 text-xs"
               :disabled="offline || checking"
               @click="inspectMesh"
               title="取回原件，检查是否含可打印模型"
@@ -351,7 +363,7 @@ const facts = computed<[string, string][]>(() => {
               <LoaderCircle v-if="checking" class="spin" /><Box v-else />{{
                 checking ? "检测中" : "检测网格"
               }}
-            </button>
+            </Button>
           </div>
           <p v-if="message" class="unmatched" role="alert">{{ message }}</p>
           <p v-if="use.kind === 'cached' && !download" class="staged">
@@ -378,25 +390,31 @@ const facts = computed<[string, string][]>(() => {
         </template>
         <div
           v-else-if="generated"
-          class="compare"
+          class="compare mt-2 flex scroll-mt-3 items-center flex-wrap gap-1.5 text-xs text-muted-foreground"
           ref="compare"
           role="group"
           aria-label="对照切片"
         >
-          <button
-            type="button"
-            :aria-pressed="!displayingResult"
-            @click="displayingResult = false"
-          >
-            原切片
-          </button>
-          <button
-            type="button"
-            :aria-pressed="displayingResult"
-            @click="displayingResult = true"
-          >
-            新切片
-          </button>
+          <div class="segments">
+            <Button
+              variant="segment"
+              size="sm"
+              type="button"
+              :aria-pressed="!displayingResult"
+              @click="displayingResult = false"
+            >
+              原切片
+            </Button>
+            <Button
+              variant="segment"
+              size="sm"
+              type="button"
+              :aria-pressed="displayingResult"
+              @click="displayingResult = true"
+            >
+              新切片
+            </Button>
+          </div>
           <span v-if="displayingResult"
             >{{ generated.info.slice?.model || generated.info.printerModel
             }}{{
@@ -429,7 +447,10 @@ const facts = computed<[string, string][]>(() => {
           :base="generated"
           :layer="null"
         />
-        <div v-if="file.project" class="project-cover">
+        <div
+          v-if="file.project"
+          class="project-cover text-center text-muted-foreground text-sm p-5"
+        >
           <img
             v-if="view && !/\.stl$/i.test(use.filename)"
             :key="selected"
@@ -458,7 +479,7 @@ const facts = computed<[string, string][]>(() => {
         </p>
       </div>
       <section
-        class="slice redo-pane"
+        class="surface slice redo-pane p-[22px] border-t border-t-hairline"
         v-if="redoing && manage"
         ref="pane"
         aria-label="重新切片"
@@ -477,12 +498,15 @@ const facts = computed<[string, string][]>(() => {
       <FileSlice v-else-if="spec" :info="spec" />
       <div
         v-if="stored.length && !redoing"
-        class="related"
+        class="related mt-4 border-t border-t-hairline"
         role="group"
         aria-label="关联任务"
       >
         <h3>关联任务</h3>
-        <button
+        <Button
+          variant="ghost"
+          size="inline"
+          class="whitespace-normal wrap-anywhere"
           v-for="item in stored"
           :key="
             item.device +
@@ -497,22 +521,28 @@ const facts = computed<[string, string][]>(() => {
           <ListOrdered v-if="item.kind === 'queue'" class="queue" /><History
             v-else
           />
-          <span class="task"
+          <span class="task min-w-0 flex-1"
             ><b>{{ item.task || "未命名任务" }}</b
             ><span>{{ item.printer }} · 第 {{ item.plate }} 盘</span></span
           >
-          <span class="when" :class="{ queue: item.kind === 'queue' }">{{
-            item.kind === "queue"
-              ? "排队第 " + item.position + " 项"
-              : item.at
-                ? date(item.at)
-                : ""
-          }}</span>
+          <span
+            class="when tabular-nums shrink-0"
+            :class="{ queue: item.kind === 'queue' }"
+            >{{
+              item.kind === "queue"
+                ? "排队第 " + item.position + " 项"
+                : item.at
+                  ? date(item.at)
+                  : ""
+            }}</span
+          >
           <ChevronRight />
-        </button>
+        </Button>
       </div>
     </div>
-    <div class="hash">
+    <div
+      class="hash mt-4 border-t border-t-hairline flex items-baseline gap-3 text-muted-foreground text-2xs"
+    >
       <span
         >{{
           generated ? (displayingResult ? "新切片 · " : "原切片 · ") : ""
@@ -524,21 +554,11 @@ const facts = computed<[string, string][]>(() => {
   </TaskDialog>
 </template>
 <style scoped>
-.project-cover {
-  text-align: center;
-  color: var(--sub);
-  font-size: 14px;
-  padding: 20px;
-}
 .project-cover img {
   max-width: 100%;
   max-height: 34vh;
 }
 .dispatch {
-  flex-wrap: wrap;
-  display: flex;
-  gap: 8px;
-  align-items: center;
   margin: 10px 0 4px;
 }
 .dispatch select {
@@ -546,93 +566,45 @@ const facts = computed<[string, string][]>(() => {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--ink);
+  color: var(--foreground);
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 8px;
   min-height: 38px;
   font-size: 13px;
 }
-.dispatch button {
-  min-height: 38px;
-  background: var(--button);
-  color: var(--button-ink);
-  border-radius: 10px;
-  padding: 9px 14px;
-  font-weight: 600;
-  font-size: 13px;
-}
-.dispatch .redo,
 .geometry,
 .redo-pane h3 {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.dispatch .redo {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.dispatch .redo:hover {
-  background: color-mix(in srgb, var(--accent) 18%, var(--card));
-}
 .geometry.found,
 .redo-pane h3 svg {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .redo-pane h3 {
   margin: 0 0 16px;
   font-size: 16px;
-}
-.compare {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 13px;
-  color: var(--sub);
-  margin: 8px 0 0;
-  scroll-margin-top: 12px;
-}
-.compare button {
-  min-height: 32px;
-  color: inherit;
-  border-radius: 8px;
-  font-weight: 600;
-  padding: 6px 10px;
-  background: var(--panel);
-}
-.compare button[aria-pressed="true"] {
-  background: var(--button);
-  color: var(--button-ink);
 }
 .compare span {
   margin-inline-start: auto;
 }
 .source-note {
   font-weight: 600;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 13px;
   margin: 8px 0 0;
 }
-.dispatch button:disabled {
-  opacity: 0.45;
-}
 .task-dialog.with-slice:not(:has(.job.large)) {
   width: min(1060px, calc(100vw - 36px));
-}
-.layout {
-  border-top: 1px solid var(--hairline);
-  margin-top: 16px;
-  min-width: 0;
 }
 .preview {
   min-width: 0;
 }
 .slice {
   margin-top: 15px;
-  border-top: 1px solid var(--hairline);
   padding-top: 15px;
 }
 @container (min-width: 906px) {
@@ -654,32 +626,18 @@ const facts = computed<[string, string][]>(() => {
     min-width: 0;
   }
 }
-
-.related,
-.hash {
-  margin-top: 16px;
-  border-top: 1px solid var(--hairline);
-}
 .actions,
 .related button {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.actions {
-  font-size: 13px;
-  gap: 12px;
-  min-height: 34px;
-  color: var(--sub);
-  margin-top: 8px;
-  flex-wrap: wrap;
-}
 .original-download {
   margin-left: auto;
 }
 select {
   padding: 6px 10px;
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 9px;
   background: var(--card);
   font-size: 13px;
@@ -698,37 +656,24 @@ h3 {
   width: 100%;
   padding: 9px 0;
   text-align: left;
-  color: var(--sub);
+  color: var(--muted-foreground);
   font-size: 12px;
   border-radius: 8px;
 }
 .related button:hover {
-  background: var(--panel);
-  color: var(--accent);
-}
-.task {
-  min-width: 0;
-  flex: 1;
+  background: var(--muted);
+  color: var(--accent-foreground);
 }
 .task b {
   display: block;
-  color: var(--ink);
+  color: var(--foreground);
   font-size: 14px;
   font-weight: 550;
-}
-.when {
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
 }
 .queue {
   color: var(--queue-ink);
 }
 .hash {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  color: var(--sub);
-  font-size: 12px;
   padding-top: 13px;
 }
 .hash span {
@@ -740,7 +685,7 @@ code {
 }
 .unmatched,
 .staged {
-  color: var(--sub);
+  color: var(--muted-foreground);
   line-height: 1.8;
   margin: 14px 0 0;
 }

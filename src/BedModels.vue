@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import {
   computed,
   onBeforeUnmount,
@@ -17,7 +19,7 @@ import {
   Play,
   Check,
   Pause,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import { date } from "./dataset";
 import { bedAI, taskID, type BedModelsStatus } from "./bedAI";
 import { transportName } from "./topology";
@@ -184,7 +186,9 @@ function pick(action: "activate" | "rollback" | "stop") {
 }
 </script>
 <template>
-  <div class="models">
+  <div
+    class="models mt-2.5 border border-border bg-card text-xs text-muted-foreground"
+  >
     <button
       class="toggle"
       :aria-expanded="expanded"
@@ -203,9 +207,9 @@ function pick(action: "activate" | "rollback" | "stop") {
       }}</span>
       <ChevronDown class="push" />
     </button>
-    <div class="inside" v-if="expanded">
-      <div class="bar">
-        <select
+    <div class="inside border-t border-t-hairline" v-if="expanded">
+      <div class="bar flex-wrap min-w-0">
+        <NativeSelect
           aria-label="清床模型设备"
           v-model="camera"
           v-if="device"
@@ -215,19 +219,21 @@ function pick(action: "activate" | "rollback" | "stop") {
           <option v-for="d in state?.cameras" :key="d.camera" :value="d.camera">
             {{ d.name || "已接收 · " + d.camera.slice(0, 8) }}
           </option>
-        </select>
+        </NativeSelect>
         <span v-if="device?.device"
           >共享标注 · 空板 {{ device.clear }} 张 · 有物品
           {{ device.occupied }} 张</span
         >
-        <button
+        <Button
+          variant="ghost"
+          size="icon"
           class="push icon"
           aria-label="刷新模型状态"
           @click="refresh"
           :disabled="!!busy"
         >
           <RefreshCw />
-        </button>
+        </Button>
       </div>
       <div v-if="issue" class="warning" role="alert">
         <AlertTriangle />{{ issue }}
@@ -236,11 +242,14 @@ function pick(action: "activate" | "rollback" | "stop") {
         在采集照片的主机上发起训练。其他主机可以在「选项 → 网络拓扑 →
         本机」中启用清床模型训练。
       </p>
-      <div v-else-if="device && state" class="columns">
+      <div
+        v-else-if="device && state"
+        class="columns mt-3 grid gap-5 border-t border-t-hairline pt-4"
+      >
         <div>
           <h3>模型版本</h3>
-          <div class="bar" v-if="selected">
-            <select
+          <div class="bar flex-wrap min-w-0" v-if="selected">
+            <NativeSelect
               aria-label="模型版本"
               v-model="version"
               :disabled="!!busy"
@@ -261,7 +270,7 @@ function pick(action: "activate" | "rollback" | "stop") {
                       : ""
                 }}
               </option>
-            </select>
+            </NativeSelect>
           </div>
           <p v-else>
             还没有模型。标注不同打印任务的空板和有物品照片，再开始训练。
@@ -270,7 +279,9 @@ function pick(action: "activate" | "rollback" | "stop") {
             校验失败，请选用其他版本。
           </p>
           <div v-else-if="metrics && selected" class="quality">
-            <div class="figures">
+            <div
+              class="figures grid bg-muted px-0.5 py-3 mx-0 my-2.5 text-2xs text-center"
+            >
               <div>
                 <b>{{ metrics.train }}</b>训练照片
               </div>
@@ -286,7 +297,7 @@ function pick(action: "activate" | "rollback" | "stop") {
               </div>
             </div>
             <div
-              class="confidence"
+              class="confidence text-success font-semibold"
               :class="{ limited: !selected.clearAllowed }"
             >
               <Check v-if="selected.clearAllowed" /><AlertTriangle v-else />
@@ -328,26 +339,37 @@ function pick(action: "activate" | "rollback" | "stop") {
               </p>
             </details>
           </div>
-          <div class="bar options" v-if="selected && state.enabled">
-            <button
+          <div
+            class="bar options flex-wrap min-w-0 mt-3.5"
+            v-if="selected && state.enabled"
+          >
+            <Button
               class="primary"
               v-if="device.active !== version"
               :disabled="!!busy || selected.damaged"
               @click="pick('activate')"
             >
               启用此版本
-            </button>
-            <button v-else :disabled="!!busy" @click="pick('stop')">
+            </Button>
+            <Button
+              variant="link"
+              size="action"
+              v-else
+              :disabled="!!busy"
+              @click="pick('stop')"
+            >
               <Pause />停用模型
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="link"
+              size="action"
               v-if="device.previous"
               :title="device.previous"
               :disabled="!!busy"
               @click="pick('rollback')"
             >
               <History />回滚到 {{ device.previous.slice(0, 8) }}
-            </button>
+            </Button>
           </div>
           <p v-if="!state.enabled">
             在「选项 → 网络拓扑 →
@@ -358,8 +380,8 @@ function pick(action: "activate" | "rollback" | "stop") {
         <div>
           <template v-if="device.device">
             <h3>训练主机</h3>
-            <div class="bar" v-if="workers.length">
-              <select
+            <div class="bar flex-wrap min-w-0" v-if="workers.length">
+              <NativeSelect
                 aria-label="训练主机"
                 v-model="trainer"
                 :disabled="!!busy || running"
@@ -374,8 +396,8 @@ function pick(action: "activate" | "rollback" | "stop") {
                       : transportName(w.transport)
                   }}{{ w.busy ? " · 忙碌" : "" }}
                 </option>
-              </select>
-              <button
+              </NativeSelect>
+              <Button
                 class="primary"
                 :disabled="
                   !!busy || running || device.clear < 3 || device.occupied < 3
@@ -385,14 +407,14 @@ function pick(action: "activate" | "rollback" | "stop") {
                 "
               >
                 <Play />{{ busy === "train" ? "读取样本中" : "开始训练" }}
-              </button>
+              </Button>
             </div>
             <div v-else>
               <p>
                 暂无可用训练主机。可在空闲电脑的「选项 → 网络拓扑 →
                 本机」启用清床模型训练。排队后将等待符合要求的工作站上线。
               </p>
-              <button
+              <Button
                 class="primary"
                 :disabled="
                   !!busy || running || device.clear < 3 || device.occupied < 3
@@ -400,7 +422,7 @@ function pick(action: "activate" | "rollback" | "stop") {
                 @click="change('queue-train', { id: taskID(), target: null })"
               >
                 <Play />排队等待
-              </button>
+              </Button>
             </div>
             <p>
               仅使用本机采集并共享的标注照片。发送画面特征和标签，按打印任务分组验证。至少需
@@ -409,8 +431,8 @@ function pick(action: "activate" | "rollback" | "stop") {
           </template>
           <template v-if="selected && !selected.damaged">
             <h3>分发模型</h3>
-            <div class="bar" v-if="receivers.length">
-              <select
+            <div class="bar flex-wrap min-w-0" v-if="receivers.length">
+              <NativeSelect
                 aria-label="接收主机"
                 v-model="peer"
                 class="stretch"
@@ -424,16 +446,17 @@ function pick(action: "activate" | "rollback" | "stop") {
                       : transportName(w.transport)
                   }}{{ w.busy ? " · 忙碌" : "" }}
                 </option>
-              </select>
-              <button
-                class="outline"
+              </NativeSelect>
+              <Button
+                variant="soft"
+                class="outline-action"
                 @click="
                   change('distribute', { id: taskID(), target: peer, version })
                 "
                 :disabled="!!busy || running || !peer"
               >
                 <Send />发送版本
-              </button>
+              </Button>
             </div>
             <p>
               {{
@@ -449,7 +472,7 @@ function pick(action: "activate" | "rollback" | "stop") {
             role="status"
             :class="{ warning: job.phase === 'failed' }"
           >
-            <div class="bar">
+            <div class="bar flex-wrap min-w-0">
               <b>{{
                 job.phase === "ready" && job.action === "distribute"
                   ? "接收主机已保存"
@@ -468,12 +491,13 @@ function pick(action: "activate" | "rollback" | "stop") {
                 :value="job.progress || undefined"
                 aria-label="计算进度"
               />
-              <button
+              <Button
+                variant="secondary"
                 :disabled="!!busy"
                 @click="change('cancel', { id: job.id })"
               >
                 取消任务
-              </button>
+              </Button>
             </template>
             <p v-if="job.message">{{ job.message }}</p>
             <p v-if="job.phase === 'waiting' && job.reasons?.length">
@@ -495,14 +519,8 @@ function pick(action: "activate" | "rollback" | "stop") {
 </template>
 <style scoped>
 .models {
-  margin-top: 10px;
   border-radius: 13px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  font-size: 13px;
-  color: var(--sub);
 }
-button,
 .bar,
 .confidence,
 .warning,
@@ -527,43 +545,33 @@ svg {
 .toggle strong,
 .toggle svg:first-child,
 h3 {
-  color: var(--ink);
+  color: var(--foreground);
 }
 .toggle[aria-expanded="true"] svg:last-child {
   transform: rotate(180deg);
 }
 button.toggle:hover {
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .inside {
-  border-top: 1px solid var(--hairline);
   padding: 12px 16px 14px;
-}
-.bar {
-  flex-wrap: wrap;
-  min-width: 0;
 }
 .bar select {
   background: var(--card);
-  border: 1px solid var(--field-line);
+  border: 1px solid var(--input);
   border-radius: 10px;
   height: 36px;
   min-width: 0;
   max-width: 100%;
   padding: 0 28px 0 10px;
-  color: var(--ink);
+  color: var(--foreground);
   text-overflow: ellipsis;
 }
 .stretch {
   flex: 1 1 144px;
 }
 .columns {
-  margin-top: 12px;
-  display: grid;
   grid-template-columns: 1.1fr 1fr;
-  gap: 20px;
-  border-top: 1px solid var(--hairline);
-  padding-top: 16px;
 }
 .columns > div {
   min-width: 0;
@@ -572,35 +580,11 @@ button.toggle:hover {
   border-left: 1px solid var(--hairline);
   padding-left: 20px;
 }
-button,
 select {
   font: inherit;
 }
-button:not(.primary, .toggle) {
-  color: var(--accent);
-  font-weight: 600;
-}
-button.primary,
-button.outline {
-  min-height: 36px;
-  font-weight: 600;
-  justify-content: center;
-  padding: 6px 13px;
-  border-radius: 10px;
-}
-button.primary {
-  color: var(--button-ink);
-  background: var(--button);
-}
-button.primary:enabled:hover {
-  background: var(--button-hover);
-}
-button.outline {
-  background: var(--accent-soft);
-}
 .options {
   gap: 15px;
-  margin-top: 14px;
 }
 h3 {
   font-size: 14px;
@@ -622,50 +606,42 @@ p {
 }
 .warning,
 .confidence.limited {
-  color: var(--alert);
+  color: var(--warning);
 }
 .figures {
-  display: grid;
   grid-template-columns: 1fr 1fr 1.45fr;
-  background: var(--panel);
-  padding: 12px 2px;
-  margin: 10px 0;
-  font-size: 12px;
-  text-align: center;
   border-radius: 11px;
 }
 .figures div + div {
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--border);
 }
 .figures b {
   display: block;
   font-size: 18px;
   font-variant-numeric: tabular-nums;
-  color: var(--ink);
+  color: var(--foreground);
   line-height: 1.45;
 }
 .figures .risk b {
-  color: var(--danger);
+  color: var(--destructive);
 }
 .confidence {
   gap: 5px;
-  color: var(--positive);
-  font-weight: 600;
 }
 .job {
   display: block;
-  background: var(--panel);
+  background: var(--muted);
   padding: 10px 12px;
   margin-top: 12px;
   border-radius: 10px;
 }
 .job.warning {
-  background: var(--amber);
+  background: var(--warning-soft);
 }
 progress {
   width: 100%;
   height: 6px;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   margin: 8px 0;
 }
 summary {

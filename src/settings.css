@@ -1,73 +1,22 @@
 /* Shared controls for local administration and the embedded settings page. */
-.settings {
-  --control-radius: 10px;
-}
-.settings :is(.primary, .save) {
-  color: var(--button-ink);
-  background: var(--button);
-  border-color: transparent;
-  border-radius: var(--control-radius);
-  font-weight: 600;
-  box-shadow: 0 1px 2px #0d255116;
-}
-.settings :is(.primary, .save):enabled:hover {
-  background: var(--button-hover);
-}
-.settings :is(.primary, .save):disabled {
-  opacity: 1;
-  background: var(--line);
-  color: var(--sub);
-  box-shadow: none;
-}
-.settings
-  :is(
-    input:not([type="radio"], [type="checkbox"], [type="file"]),
-    select,
-    textarea
-  ) {
-  border: 1px solid var(--field-line);
-  border-radius: var(--control-radius);
-  background: var(--card);
-  color: var(--ink);
-}
-.settings
-  :is(
-    input:not([type="radio"], [type="checkbox"], [type="file"]),
-    select,
-    textarea
-  ):disabled {
-  background: var(--bg);
-  color: var(--sub);
-  border-color: var(--line);
-}
-.settings
-  :is(
-    input:not([type="radio"], [type="checkbox"], [type="file"]),
-    select,
-    textarea
-  ):focus-visible {
-  border-color: var(--accent);
-  outline: 3px solid color-mix(in srgb, var(--accent) 16%, transparent);
-  outline-offset: 0;
-}
 .settings .layout {
   background: var(--card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: var(--panel-radius);
   box-shadow: var(--elevation);
   overflow: hidden;
 }
 .settings .catalog {
-  background: var(--panel);
+  background: var(--muted);
 }
 .settings .record-symbol {
-  color: var(--sub);
+  color: var(--muted-foreground);
   padding: 7px;
   height: 33px;
   width: 33px;
   background: var(--card);
-  border-radius: var(--control-radius);
-  box-shadow: inset 0 0 0 1px var(--line);
+  border-radius: var(--radius);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 @media (min-width: 741px) {
   .settings .item[aria-pressed="true"] {
@@ -79,14 +28,14 @@
     inset-inline-start: 0;
     inset-block: 12px;
     width: 3px;
-    background: var(--accent);
+    background: var(--accent-foreground);
     border-radius: 999px;
     pointer-events: none;
   }
   .settings [aria-pressed="true"] .record-symbol {
-    color: var(--accent);
+    color: var(--accent-foreground);
     box-shadow: inset 0 0 0 1px
-      color-mix(in srgb, var(--accent) 25%, transparent);
+      color-mix(in srgb, var(--accent-foreground) 25%, transparent);
   }
 }
 @media (max-width: 1150px) {
@@ -99,6 +48,6 @@
 }
 @media (prefers-contrast: more) {
   .settings :is(input, select, textarea):focus-visible {
-    outline: 2px solid var(--ink);
+    outline: 2px solid var(--foreground);
   }
 }

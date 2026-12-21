@@ -3,7 +3,7 @@ import { fixture as studio, center } from "./computeFixture";
 import { test, expect, type Page } from "@playwright/test";
 
 const before = !!process.env.CACHE_BASELINE;
-const dir = "artifacts/local-qa/cache13/";
+const dir = process.env.LOCAL_FIRST_QA ? "artifacts/local-qa/local-first/" : "artifacts/local-qa/cache13/";
 const sample = ["收纳盒底座", "抽屉分隔板", "旋钮外壳", "相机支架"].map(
   (name, i) => ({
     sha256: "abcd"[i].repeat(64),
@@ -116,9 +116,9 @@ for (const width of [1340, 390])
         if (before) await expect(page.getByText("正在读取文件…")).toBeVisible();
         else {
           await expect(tiles).toHaveCount(3);
-          await expect(page.locator(".notice[role=status]")).toContainText(
-            /只读快照.*后台更新中/,
-          );
+          await page.getByRole("button", {name:/^文件同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"文件同步详情"})).toContainText(/只读快照.*后台更新中/);
+    await page.keyboard.press("Escape");
           await expect(page.locator(".import-files")).toBeDisabled();
         }
         await capture(page, "files-" + width);
@@ -130,7 +130,7 @@ for (const width of [1340, 390])
         hold.release();
       }
       if (!before) {
-        await expect(page.locator(".notice[role=status]")).toHaveCount(0);
+        await expect(page.getByRole("button",{name:/^文件同步详情/})).toHaveCount(0);
         await expect(page.getByRole("searchbox")).toHaveValue("收纳盒");
         await expect(tiles).toHaveCount(1);
         await page.getByRole("searchbox").clear();
@@ -164,14 +164,9 @@ test("history retains only finished rows while the device request is pending", a
     await expect(lines).toHaveCount(before ? 0 : 3);
     if (!before) {
       await expect(lines.first()).toBeDisabled();
-      await expect(page.locator(".task-list [role=status]")).toContainText(
-        "后台更新中",
-      );
-      const note = page.locator(".history-sync");
-      await expect(note).toHaveCSS("position", "relative");
-      expect(
-        await note.evaluate((el) => getComputedStyle(el, "::before").width),
-      ).toBe("2px");
+      await page.getByRole("button", {name:/^历史同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"历史同步详情"})).toContainText("后台更新中");
+    await page.keyboard.press("Escape");
     }
     await capture(page, "history");
   } finally {
@@ -203,9 +198,9 @@ test("materials show previous rolls until the live response arrives", async ({
   try {
     await expect(rolls).toHaveCount(before ? 0 : 9);
     if (!before)
-      await expect(
-        page.locator("main [role=status]").filter({ hasText: "后台更新中" }),
-      ).toBeVisible();
+      await page.getByRole("button", {name:/^耗材同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"耗材同步详情"})).toContainText("后台更新中");
+    await page.keyboard.press("Escape");
     await capture(page, "materials");
   } finally {
     hold.release();
@@ -241,7 +236,9 @@ test("a disk snapshot revalidates once, permission loss drops both copies", asyn
   const tiles = page.locator(".file-grid .file");
   try {
     await expect(tiles).toHaveCount(2);
-    await expect(page.getByText(/只读快照.*后台更新中/)).toBeVisible();
+    await page.getByRole("button", {name:/^文件同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"文件同步详情"})).toContainText(/只读快照.*后台更新中/);
+    await page.keyboard.press("Escape");
   } finally {
     hold.release();
   }
@@ -285,9 +282,9 @@ test("overview keeps the studio report and timeline during revalidation", async 
     if (before) await expect(count).toHaveCount(0);
     else {
       await expect(count).toHaveText(txt);
-      await expect(page.locator(".studio-report [role=status]")).toContainText(
-        "后台更新中",
-      );
+      await page.getByRole("button", {name:/^战报同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"战报同步详情"})).toContainText("后台更新中");
+    await page.keyboard.press("Escape");
       await expect(page.locator(".gantt")).toBeVisible();
     }
     await capture(page, "overview");
@@ -373,7 +370,9 @@ test("a cold local response cannot erase a previous mixed directory while waitin
     await settle;
     await expect(tiles).toHaveCount(4);
     await expect(tiles.first()).toBeDisabled();
-    await expect(page.getByText(/后台更新中/)).toBeVisible();
+    await page.getByRole("button", {name:/^文件同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"文件同步详情"})).toContainText(/后台更新中/);
+    await page.keyboard.press("Escape");
   } finally {
     hold.release();
   }
@@ -450,7 +449,9 @@ test("materials with an untrusted row owner are excluded from both renders", asy
   for (let i = 0; i < 2; i++) {
     await go(page, "materials");
     await expect(page.locator(".supply:not(.ribbon)")).toHaveCount(9);
-    await expect(page.getByText(/部分主机未同步/)).toBeVisible();
+    await page.getByRole("button", {name:/^耗材同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"耗材同步详情"})).toContainText("部分主机未同步");
+    await page.keyboard.press("Escape");
     await expect(page.getByText(/错误归属/)).toHaveCount(0);
     await go(page, "files");
     await expect(
@@ -491,18 +492,20 @@ test("topology and compute center retain safe summaries while each request is pe
   });
   await go(page, "settings");
   try {
-    await expect(page.locator(".stale-note")).toContainText("后台更新中");
+    await page.getByRole("button", {name:/^拓扑同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"拓扑同步详情"})).toContainText("后台更新中");
+    await page.keyboard.press("Escape");
     await expect(map.locator(".map-host")).toHaveCount(4);
     await map.locator(".map-host").first().click({ timeout: 2500 });
     await expect(page.getByRole("dialog", { name: "主机详情" })).toHaveCount(0);
     await compute.click();
-    await expect(map.locator(".center [role=status]")).toContainText(
-      "只读快照",
-    );
+    await page.getByRole("button", {name:/^计算中心同步详情/}).click();
+    await expect(page.getByRole("dialog", {name:"计算中心同步详情"})).toContainText("只读快照");
+    await page.keyboard.press("Escape");
     await expect(map.locator(".metrics strong").first()).toHaveText("734");
     await expect(constraints).toHaveCount(0);
     hosts.release();
-    await expect(page.locator(".stale-note")).toHaveCount(0);
+    await expect(page.getByRole("button",{name:/^拓扑同步详情/})).toHaveCount(0);
     await expect(constraints).toHaveCount(0);
     jobs.release();
     await expect(constraints).toBeEnabled();
@@ -612,4 +615,31 @@ test("directory snapshots can be inspected but are outside all bulk and edit sel
   await page.keyboard.press("Escape");
   await expect(remote).toBeEnabled();
   expect(writes).toBe(0);
+});
+
+test("offline pages remain read-only and paginate from local history", async ({ page }) => {
+  await page.route("**/api/v1/print-history?*", async (route) => {
+    const older = new URL(route.request().url()).searchParams.has("before");
+    const data = await (await page.request.get("/api/v1/print-history?device=a1&limit=10")).json();
+    const item = data.items.find((row: any) => !row.open);
+    await route.fulfill({
+      headers: { "X-Lab-Snapshot": "1797541200" },
+      json: { items: [{ ...item, id: older ? 4 : 13, task: older ? "抽屉分隔板" : "收纳盒底座" }],
+              localHistory: true, more: !older },
+    });
+  });
+  await open(page);
+  await go(page, "a1");
+  const rows = page.locator(".task-list .history-line");
+  await expect(rows.first()).toBeDisabled();
+  const more = page.getByRole("button", { name: "加载更早的任务" });
+  if (!before) {
+    await expect(more).toBeVisible();
+    await more.click();
+    await expect(rows).toHaveCount(2);
+    await expect(rows.last()).toBeDisabled();
+    await expect(more).toHaveCount(0);
+  }
+  await rows.last().scrollIntoViewIfNeeded();
+  await capture(page, "offline");
 });

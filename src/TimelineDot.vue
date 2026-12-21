@@ -42,13 +42,13 @@ const shown = ref(false);
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: var(--dot, var(--tone, var(--accent)));
+  background: var(--dot, var(--tone, var(--accent-foreground)));
   box-shadow: 0 0 0 3px var(--card);
 }
 .time-dot:hover::before,
 .time-dot:focus-visible::before {
   box-shadow: 0 0 0 4px
-    color-mix(in srgb, var(--dot, var(--accent)) 20%, var(--card));
+    color-mix(in srgb, var(--dot, var(--accent-foreground)) 20%, var(--card));
 }
 time {
   position: absolute;

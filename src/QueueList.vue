@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import { computed, ref, watch } from "vue";
 import {
   ArrowUp,
@@ -7,7 +8,7 @@ import {
   Printer,
   X,
   GripVertical,
-} from "lucide-vue-next";
+} from "@lucide/vue";
 import {
   type Device,
   type PrintQueue,
@@ -94,24 +95,26 @@ function drop(position: number) {
 </script>
 <template>
   <div
-    class="task-card queue-list"
+    class="task-card queue-list text-muted-foreground text-2xs"
     role="region"
     aria-label="打印队列"
     :aria-busy="busy"
   >
-    <div class="heading">
+    <div class="heading gap-2 min-h-12 flex-wrap">
       <ListOrdered aria-hidden="true" /><b>打印队列</b
       ><span class="count">{{ queue.items.length }}</span>
       <span v-if="total" class="total">约 {{ total }}</span>
-      <button
+      <Button
+        variant="soft"
+        size="sm"
         v-if="manage && device.online && !active(device) && !first.review"
-        class="review"
+        class="review ml-auto"
         :disabled="busy"
         @click="emit('review', first)"
         aria-haspopup="dialog"
       >
         <Printer />核对首项
-      </button>
+      </Button>
     </div>
     <ol role="list">
       <li
@@ -123,7 +126,7 @@ function drop(position: number) {
       >
         <span
           v-if="manage"
-          class="grip"
+          class="grip self-stretch"
           aria-hidden="true"
           :draggable="!busy"
           title="拖动排序"
@@ -137,8 +140,8 @@ function drop(position: number) {
           aria-haspopup="dialog"
           @click="view(item)"
         >
-          <span class="number">{{ i + 1 }}</span>
-          <span class="name">
+          <span class="number text-center">{{ i + 1 }}</span>
+          <span class="name flex-1 min-w-0 gap-2.5 justify-between">
             <b :title="item.task">{{ item.task }}</b>
             <span v-if="item.review" class="alert">开印状态待核对</span>
             <span v-else>{{
@@ -146,30 +149,49 @@ function drop(position: number) {
             }}</span>
           </span>
         </button>
-        <div v-if="manage && removing === item.id" class="actions confirm">
-          <button :disabled="busy" @click="removing = undefined">取消</button>
-          <button class="remove" :disabled="busy" @click="change(item.id)">
+        <div
+          v-if="manage && removing === item.id"
+          class="actions confirm flex-none"
+        >
+          <Button
+            variant="secondary"
+            :disabled="busy"
+            @click="removing = undefined"
+            >取消</Button
+          >
+          <Button
+            variant="destructive"
+            class="remove"
+            :disabled="busy"
+            @click="change(item.id)"
+          >
             确认移除
-          </button>
+          </Button>
         </div>
-        <div v-else-if="manage" class="actions">
-          <button
+        <div v-else-if="manage" class="actions flex-none">
+          <Button
+            variant="ghost"
+            size="icon-sm"
             :aria-label="'上移第 ' + (i + 1) + ' 项'"
             title="上移"
             :disabled="busy || i === 0"
             @click="change(item.id, i - 1)"
           >
             <ArrowUp />
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
             :aria-label="'下移第 ' + (i + 1) + ' 项'"
             title="下移"
             :disabled="busy || i === queue.items.length - 1"
             @click="change(item.id, i + 1)"
           >
             <ArrowDown />
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
             class="remove"
             :aria-label="'移除第 ' + (i + 1) + ' 项'"
             title="从队列移除"
@@ -177,7 +199,7 @@ function drop(position: number) {
             @click="removing = item.id"
           >
             <X />
-          </button>
+          </Button>
         </div>
       </li>
     </ol>
@@ -201,8 +223,6 @@ function drop(position: number) {
 .queue-list {
   margin-bottom: clamp(0.75rem, 2.5cqi, 1rem);
   padding: 0 var(--inset, 1.25rem);
-  color: var(--sub);
-  font-size: 12px;
 }
 .heading,
 li,
@@ -214,9 +234,6 @@ button,
   align-items: center;
 }
 .heading {
-  gap: 8px;
-  min-height: 48px;
-  flex-wrap: wrap;
   padding-block: 7px;
 }
 .heading svg,
@@ -226,7 +243,7 @@ button,
 }
 .heading b {
   font-size: 14px;
-  color: var(--ink);
+  color: var(--foreground);
 }
 .count {
   background: var(--queue-soft);
@@ -244,20 +261,12 @@ button svg {
   width: 16px;
   height: 16px;
 }
-button:enabled:hover {
-  background: var(--bg);
-  color: var(--accent);
+.queue-item:enabled:hover {
+  background: var(--background);
+  color: var(--accent-foreground);
 }
 button:disabled {
   opacity: 0.28;
-}
-.review {
-  gap: 5px;
-  color: var(--accent);
-  margin-left: auto;
-  background: var(--accent-soft);
-  font-weight: 600;
-  padding-inline: 10px;
 }
 .review svg {
   color: inherit;
@@ -276,12 +285,11 @@ li {
   border-top: 1px solid var(--hairline);
 }
 .target {
-  box-shadow: inset 0 2px var(--accent);
-  background: var(--accent-soft);
+  box-shadow: inset 0 2px var(--accent-foreground);
+  background: var(--accent);
 }
 .grip {
   cursor: grab;
-  align-self: stretch;
 }
 .grip svg {
   pointer-events: none;
@@ -290,7 +298,6 @@ li {
 }
 .number {
   min-width: 1.5em;
-  text-align: center;
   font-weight: 650;
 }
 .queue-item {
@@ -304,17 +311,11 @@ li {
   outline-offset: -2px;
 }
 .queue-item:is(:hover, :focus-visible) b {
-  color: var(--accent);
-}
-.name {
-  flex: 1;
-  min-width: 0;
-  gap: 10px;
-  justify-content: space-between;
+  color: var(--accent-foreground);
 }
 .name b {
   font-size: 13px;
-  color: var(--ink);
+  color: var(--foreground);
   font-weight: 550;
   white-space: nowrap;
   overflow: hidden;
@@ -324,19 +325,16 @@ li {
 .name span {
   flex: none;
 }
-.actions {
-  flex: none;
-}
 .confirm button {
   padding-inline: 5px;
 }
 .remove:enabled:hover,
 .confirm .remove {
-  background: var(--danger-soft);
-  color: var(--danger);
+  background: var(--destructive-soft);
+  color: var(--destructive);
 }
 .alert {
-  color: var(--alert);
+  color: var(--warning);
 }
 p {
   margin: 0;

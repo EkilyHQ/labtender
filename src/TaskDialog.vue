@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button } from "@/components/ui/button";
 import {
   onActivated,
   onBeforeUnmount,
@@ -6,7 +7,7 @@ import {
   ref,
   type Component,
 } from "vue";
-import { FileBox, X } from "lucide-vue-next";
+import { FileBox, X } from "@lucide/vue";
 
 defineProps<{
   kind: string;
@@ -40,19 +41,25 @@ onBeforeUnmount(() => modal.value?.close());
     @cancel.prevent="dismiss"
     @click.self="dismiss"
   >
-    <div class="sheet">
-      <div class="heading">
-        <span class="symbol" aria-hidden="true"
+    <div class="sheet @container flex flex-col wrap-anywhere">
+      <div class="heading gap-3 border-b border-b-hairline">
+        <span class="symbol w-10.5 h-10.5" aria-hidden="true"
           ><component :is="icon || FileBox"
         /></span>
-        <div class="heading-text">
+        <div class="heading-text flex-1 min-w-0 overflow-auto">
           <h2>{{ title }}</h2>
-          <div class="subtitle">
+          <div
+            class="subtitle gap-x-2.5 gap-y-1 text-muted-foreground text-xs flex-wrap"
+          >
             <span>{{ device }}</span>
-            <span class="state">{{ state }}</span>
+            <span class="state text-2xs font-semibold whitespace-nowrap">{{
+              state
+            }}</span>
           </div>
         </div>
-        <button
+        <Button
+          variant="ghost"
+          size="icon"
           class="close"
           type="button"
           aria-label="关闭"
@@ -60,9 +67,9 @@ onBeforeUnmount(() => modal.value?.close());
           @click="dismiss"
         >
           <X />
-        </button>
+        </Button>
       </div>
-      <div class="body">
+      <div class="body overflow-y-auto overscroll-contain">
         <div class="details">
           <dl class="facts">
             <div v-for="[label, value] of facts" :key="label">
@@ -87,12 +94,12 @@ onBeforeUnmount(() => modal.value?.close());
   border: none;
   padding: 0;
   border-radius: 22px;
-  color: var(--ink);
+  color: var(--foreground);
   background: var(--card);
   font-size: 14px;
   box-shadow:
     0 18px 70px #050f2840,
-    0 0 0 1px var(--line);
+    0 0 0 1px var(--border);
 }
 .task-dialog:not(:has(.job)) {
   width: min(510px, calc(100vw - 28px));
@@ -106,11 +113,7 @@ onBeforeUnmount(() => modal.value?.close());
   backdrop-filter: blur(4px);
 }
 .sheet {
-  container-type: inline-size;
-  display: flex;
-  flex-direction: column;
   max-height: calc(100dvh - 32px);
-  overflow-wrap: anywhere;
 }
 .heading,
 .subtitle,
@@ -120,9 +123,7 @@ onBeforeUnmount(() => modal.value?.close());
   align-items: center;
 }
 .heading {
-  gap: 12px;
   padding: 19px var(--inset) 16px;
-  border-bottom: 1px solid var(--hairline);
 }
 .symbol,
 .close {
@@ -130,8 +131,6 @@ onBeforeUnmount(() => modal.value?.close());
   justify-content: center;
 }
 .symbol {
-  width: 42px;
-  height: 42px;
   border-radius: 13px;
   color: var(--tone);
   background: var(--tint);
@@ -141,10 +140,7 @@ onBeforeUnmount(() => modal.value?.close());
   height: 22px;
 }
 .heading-text {
-  flex: 1;
-  min-width: 0;
   max-height: 28dvh;
-  overflow: auto;
 }
 h2 {
   margin: 0;
@@ -155,34 +151,25 @@ h2 {
 }
 .subtitle {
   margin-top: 5px;
-  gap: 4px 10px;
-  color: var(--sub);
-  font-size: 13px;
-  flex-wrap: wrap;
 }
 .state {
   color: var(--tone);
   background: var(--tint);
-  font-size: 12px;
-  font-weight: 600;
   border-radius: 16px;
   padding: 2px 9px;
-  white-space: nowrap;
 }
 .close {
   width: 34px;
   height: 34px;
   border-radius: 50%;
-  background: var(--bg);
-  color: var(--sub);
+  background: var(--background);
+  color: var(--muted-foreground);
 }
 .close:hover {
-  background: var(--line);
-  color: var(--ink);
+  background: var(--border);
+  color: var(--foreground);
 }
 .body {
-  overflow-y: auto;
-  overscroll-behavior: contain;
   padding: 0 var(--inset) 19px;
 }
 .facts {
@@ -194,7 +181,7 @@ h2 {
   font-size: 13px;
 }
 dt {
-  color: var(--sub);
+  color: var(--muted-foreground);
   margin-bottom: 4px;
 }
 dd {
@@ -310,7 +297,7 @@ dd {
 }
 @media (prefers-contrast: more) {
   .task-dialog {
-    outline: 1px solid var(--ink);
+    outline: 1px solid var(--foreground);
   }
 }
 </style>
