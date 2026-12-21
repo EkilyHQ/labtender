@@ -188,7 +188,6 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         return sw.Updates(current, "linux", self.root, persist, lambda: self.reason)
 
     def claim(self):
-        self.subject.idle_since = time.monotonic() - 31
         return self.subject.worker(dict(action="claim"))
 
     async def test_update_receipt_survives_restart_without_requeue(self):
@@ -205,27 +204,26 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
             await restored.change(install | {"version":CURRENT})
         self.assertEqual(self.start(TARGET).data["operations"], restored.data["operations"])
 
-    async def test_device_bridge_defers_update_during_transfer_and_confirmation(self):
+    async def test_mesh_send_only_and_no_settle_delay(self):
         s = self.subject
-        called = []
-
-        async def next_hop(scope, receive, send):
-            called.append(scope["path"])
-            self.assertEqual(s.transfers, 1)
-            self.assertTrue(s.block())
-
-        operation = "/manage/reprint/prepare"
+        await s.change(AUTO)
+        await s.check()
         route = mesh.studio.Route(("a" * 32, "b" * 32, "c" * 32), "1" * 64)
-        for path in (mesh.PREFIX + route.encode(operation), "/manage/mesh/peer/" + "c" * 32 + operation):
-            scope = dict(type="http", method="POST", path=path)
-            s.settle_until = 0
-            self.assertFalse(s.block())
-            before = time.monotonic()
-            await s.dispatch(scope, None, None, next_hop)
-            self.assertEqual(s.transfers, 0)
-            self.assertGreaterEqual(s.settle_until, before + 180)
-            self.assertTrue(s.block())
-        self.assertEqual(len(called), 2)
+        for operation in ("/manage/reprint/prepare", "/manage/reprint/start", "/manage/jobs/photo/start"):
+            async def next_hop(*_):
+                self.assertEqual(s.ready(), not operation.endswith("/start"))
+            for path in (mesh.PREFIX + route.encode(operation), "/manage/mesh/peer/" + "c" * 32 + operation):
+                await s.dispatch(dict(type="http", method="POST", path=path), None, None, next_hop)
+                self.assertTrue(s.ready())
+
+    async def test_manual_windows_switch_only_waits_for_send(self):
+        s = self.subject
+        s.platform = "windows"
+        manual = dict(action="switch", lease="manual")
+        self.reason = "正在发送打印任务"
+        self.assertFalse(s.worker(manual)["ready"])
+        self.reason = ""
+        self.assertTrue(s.worker(manual)["ready"])
 
     async def test_installed_after_device_routes_like_serve(self):
         from admin import management
@@ -307,14 +305,14 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
     async def test_switch_double_checks_and_rollback_stops_automatic_retry(self):
         s = self.subject
         await s.check()
-        self.reason = "有待确认的开印操作"
+        self.reason = "正在发送打印任务"
         await s.change(INSTALL)
         self.assertEqual(self.claim(), {})
         self.assertEqual(s.status()["reason"], self.reason)
         self.reason = ""
         lease = self.claim()["lease"]
         self.assertEqual(self.claim(), {})
-        self.reason = "正在上传"
+        self.reason = "正在发送打印任务"
         self.assertEqual(s.worker(dict(action="switch", lease=lease, target=TARGET)), {"ready": False})
         self.assertFalse(s.switching)
         s.worker(dict(action="failed", lease=lease))
@@ -338,11 +336,18 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         await s.check()
         await s.change(INSTALL)
         scope = dict(type="http", method="GET", path="/manage/files/library/abc/1/download")
+        async def background(*_):
+            self.assertTrue(s.ready())
+        await s.dispatch(scope, None, None, background)
+        for path in ("/manage/files/stage", "/manage/mesh/peer/node/manage/reprint/prepare"):
+            await s.dispatch(scope | dict(method="POST", path=path), None, None, background)
         async def stream(*_):
             self.assertEqual(self.claim(), {})
             await asyncio.sleep(0)
             self.assertEqual(s.transfers, 1)
-        await s.dispatch(scope, None, None, stream)
+        for path in ("/manage/reprint/start", "/manage/jobs/photo/start",
+                     "/mesh/v1/manage/reprint/start", "/manage/mesh/peer/node/manage/jobs/photo/start"):
+            await s.dispatch(scope | dict(method="POST", path=path), None, None, stream)
         self.assertEqual(s.transfers, 0)
         lease = self.claim()["lease"]
         self.assertTrue(s.worker(dict(action="switch", lease=lease, target=TARGET))["ready"])
@@ -360,7 +365,6 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         s.install(admin)
         await s.check()
         await s.change(INSTALL)
-        s.idle_since = time.monotonic() - 31
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=admin)) as http:
             good = {"X-Labtender-Worker": s.secret}
             for port, headers, code in ((8080, good, 403), (8081, {}, 403), (8081, good, 200)):
@@ -375,8 +379,7 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         s = self.subject
         await s.change(AUTO)
         await s.check()
-        self.assertFalse(s.ready())
-        s.idle_since -= 31
+        self.assertTrue(s.ready())
         with patch.object(sw, "launch_linux") as launch:
             await s.tick()
             launch.assert_called_once()
@@ -396,31 +399,22 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         state = Object(bed_sampler=Object(tasks={}), reprints=jobs)
         check = lambda: sw.busy(state, mcp, lambda: True)
         self.assertFalse(check())
-        for collection in (jobs.busy, mcp.uploads.pending, state.bed_sampler.tasks):
-            if isinstance(collection, set):
-                collection.add(1)
-            else:
-                collection["id"] = True
-            self.assertTrue(check())
-            collection.clear()
+        jobs.busy.add("test")
+        self.assertTrue(check())
+        jobs.busy.clear()
+        mcp.uploads.pending["upload"] = True
+        state.bed_sampler.tasks["capture"] = True
+        state.replication = Object(transferring=True)
+        state.plugins = Object(pending=True)
         jobs.history.pending.append("terminal event")
-        self.assertTrue(check())
-        jobs.history.pending.clear()
-        jobs.history.reprint_pending = lambda device: device == "test"
-        self.assertIn("开印回执", check())
-        jobs.history.reprint_pending = lambda device: False
+        jobs.history.reprint_pending = lambda device: True
         jobs.tickets[1] = Object(expires=time.monotonic()+100)
-        self.assertTrue(check())
-        jobs.tickets.clear()
         jobs.uploads.items["x"] = (None, time.monotonic()+567)
-        self.assertTrue(check())
-        jobs.uploads.items.clear()
         job.inflight = Object(done=lambda: False)
-        self.assertTrue(check())
-        self.assertTrue(sw.device_block([dict(kind="photo", online=True, state="IDLE", queue=1)]))
         for status in ("RUNNING", "PAUSE", "PREPARE", "UNKNOWN"):
-            self.assertTrue(sw.device_block([dict(kind="3d", online=True, state=status)]))
-
+            printer.snapshot = lambda: dict(kind="3d", online=False, state=status)
+            self.assertFalse(sw.busy(state, mcp, lambda: False))
+            self.assertTrue(sw.device_block([printer.snapshot()]))  # unchanged training gate
 
 class WindowsOverlay(unittest.TestCase):
     """Run real bootstrap control flow against a disposable SCM and service image."""
@@ -473,10 +467,10 @@ class WindowsOverlay(unittest.TestCase):
         for key, value in self.payload.items():
             self.assertEqual((self.root / "data" / key).read_bytes(), value)
 
-    def test_first_overlay_adds_helper_keeps_data_then_can_update_when_idle(self):
+    def test_first_overlay_during_print_protects_send(self):
         b = self.b
-        self.http.open.side_effect = [reply(b'[{"state":"RUNNING","kind":"3d","online":true}]'),
-                                      reply(b"[]"), reply(json.dumps(dict(status="ok",version=TARGET)).encode()),
+        self.http.open.side_effect = [reply(b'[{"state":"SENDING"}]'),
+                                      reply(b'[{"state":"RUNNING","kind":"3d","online":true}]'), reply(json.dumps(dict(status="ok",version=TARGET)).encode()),
                                       reply(b'<script src="/assets/index.js"></script>'),
                                       reply(json.dumps(dict(current=TARGET, supported=True)).encode())]
         with self.assertRaises(RuntimeError):

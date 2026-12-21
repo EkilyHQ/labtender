@@ -490,7 +490,7 @@ test("a software update waits, can be cancelled and never manages the paired hos
       posts.push(body);
       if (body.action === "install") {
         state.phase = "waiting";
-        state.reason = "有待确认的开印操作";
+        state.reason = "正在发送打印任务";
       } else if (body.action === "cancel") state.phase = "available";
     }
     return route.fulfill({ json: state });
@@ -502,7 +502,7 @@ test("a software update waits, can be cancelled and never manages the paired hos
   await banner.getByText("更新内容").click();
   await expect(banner.locator(".notes")).toContainText("<b>普通文字</b>");
   await banner.getByRole("button", { name: "更新本机" }).click();
-  await expect(banner).toContainText("有待确认的开印操作，空闲后自动继续");
+  await expect(banner).toContainText("正在发送打印任务");
   await banner.getByRole("button", { name: "取消更新" }).click();
   await expect(banner.getByText("更新本机")).toBeVisible();
   expect(posts).toEqual([
@@ -548,7 +548,7 @@ test("automatic program updates are off by default and independent of templates"
   await page.getByRole("button", { name: "连接实验室" }).click();
   const panel = page.getByRole("region", { name: "程序更新" });
   await expect(panel).toContainText("已是最新版本");
-  const control = panel.getByRole("switch", { name: "空闲时自动更新" });
+  const control = panel.getByRole("switch", { name: "自动更新" });
   await expect(control).not.toBeChecked();
   await control.click();
   await expect(control).toBeChecked();

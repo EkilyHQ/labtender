@@ -1,4 +1,4 @@
-"""Per-host update preferences, idle gate and one-shot worker leases.
+"""Per-host update preferences, dispatch gate and one-shot worker leases.
 
 The management service owns the decision to switch. Only the installed helper
 may claim that decision, and the installer checks it again immediately before
@@ -21,7 +21,6 @@ import mesh
 import release_update as release
 
 DAY = 86400
-IDLE_SECONDS = 30
 LEASE_SECONDS = 3600
 API = "/manage/software"
 FAILURE = "更新未完成，当前版本仍在运行。请检查网络、可用空间和安装日志后重试。"
@@ -65,36 +64,10 @@ def device_block(rows):
 
 
 def busy(state, mcp, healthy):
-    if not healthy():
-        return "等待设备状态刷新"
-    if getattr(state, "replication", None) and state.replication.transferring:
-        return "正在同步工作室副本"
-    if getattr(state, "plugins", None) and state.plugins.pending:
-        return "正在接收、切片、计算或等待取回模型"
-    jobs = state.reprints
-    if jobs.busy or jobs.lock.locked() or state.bed_sampler.tasks:
-        return "正在发送任务或保存设备数据"
-    now = time.monotonic()
-    if any(ticket.expires > now for ticket in jobs.tickets.values()):
-        return "有待确认的开印操作"
-    if (any(expires > now for _, expires in jobs.uploads.items.values())
-            or getattr(getattr(mcp, "uploads", None), "pending", None)):
-        return "有文件正在上传或暂存"
-    if jobs.history.error or jobs.history.pending:
-        return "等待打印历史恢复"
-    for printer in jobs.printers:
-        job = getattr(printer, "job", None)
-        for field in ("saving", "inflight"):
-            task = getattr(job, field, None)
-            if task and not task.done():
-                return "正在读取或保存切片"
-        snapshot = printer.snapshot()
-        if snapshot.get("kind") == "3d" and jobs.history.reprint_pending(snapshot["id"]):
-            return "正在等待开印回执"
-        reason = device_block([snapshot])
-        if reason:
-            return reason
-    return ""
+    # Reprints own this set from start through publish and acknowledgement.
+    # Device activity is still relevant to training, but not to updates.
+    jobs = getattr(state, "reprints", None)
+    return "正在发送打印任务" if jobs and jobs.busy else ""
 
 
 def launch_linux():
@@ -114,8 +87,9 @@ class Updates:
         self.data = dict(source="github", auto=False, checked=0, latest=None, scheduled=None, attempted=None, skipped=None, error="")
         self.checking = False
         self.transfers = 0
-        self.idle_since = None
-        self.until = self.settle_until = 0
+        self.wake = asyncio.Event()
+        self.ready_since = None
+        self.until = 0
         self.launched = -100.0
         self.lease = None
         self.hold = ""
@@ -158,12 +132,12 @@ class Updates:
         self.data = updated
 
     def block(self):
-        if self.transfers or time.monotonic() < self.settle_until:
-            return "正在传输文件或核对任务"
+        if self.transfers:
+            return "正在发送打印任务"
         try:
             return self.activity()
         except Exception:
-            return "等待确认设备状态"
+            return "正在核对发送状态"
 
     @property
     def switching(self):
@@ -201,7 +175,7 @@ class Updates:
             automatic = (self.data["auto"] and item and item["version"] not in
                          (self.data["attempted"], self.data["skipped"]))
             self.write(checked=time.time(), latest=item, error="", scheduled="auto" if automatic else None)
-            self.idle_since = None
+            self.ready_since = None
         finally:
             self.checking = False
 
@@ -256,29 +230,27 @@ class Updates:
                 raise HTTPException(409, "已有更新任务，请先核对状态")
         else:
             raise HTTPException(409, "请刷新后核对可用版本")
-        self.idle_since = None
+        self.ready_since = None
         if self.data["scheduled"]:
-            self.hold = self.block() or "正在确认设备持续空闲"
+            self.hold = self.block() or "等待本机更新服务"
+            self.wake.set()
         return self.status()
 
     def fail(self):
         self.write(scheduled=None, attempted=self.data["latest"]["version"], error=FAILURE)
         self.lease = None
-        self.idle_since = None
+        self.ready_since = None
 
     def ready(self):
         if not self.data["scheduled"] or self.lease or self.switching:
             return False
         self.hold = self.block()
         if self.hold:
-            self.idle_since = None
+            self.ready_since = None
             return False
         now = time.monotonic()
-        if self.idle_since is None:
-            self.idle_since = now
-        if now - self.idle_since < IDLE_SECONDS:
-            self.hold = "正在确认设备持续空闲"
-            return False
+        if self.ready_since is None:
+            self.ready_since = now
         self.hold = "等待本机更新服务"
         return True
 
@@ -307,7 +279,8 @@ class Updates:
             return {}
         self.hold = self.block()
         if self.hold or time.monotonic() - self.launched > LEASE_SECONDS:
-            self.idle_since = self.lease = None
+            self.ready_since = self.lease = None
+            self.launched = -100.0
             return {"ready": False}
         # No await between checking live state and closing the admission gate.
         self.write(scheduled=None, attempted=target, error="")
@@ -319,7 +292,7 @@ class Updates:
         if self.lease and time.monotonic() - self.launched > LEASE_SECONDS:
             self.fail()
         elif self.ready():
-            if time.monotonic() - self.idle_since > 180:
+            if time.monotonic() - self.ready_since > 180:
                 self.fail()
             elif self.platform == "linux" and time.monotonic() - self.launched > 90:
                 self.launched = time.monotonic()
@@ -334,7 +307,11 @@ class Updates:
 
     async def run(self):
         while self.platform:
-            await asyncio.sleep(5)
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=5)
+            except TimeoutError:
+                pass
+            self.wake.clear()
             try:
                 await self.tick()
             except (OSError, HTTPException):
@@ -350,18 +327,17 @@ class Updates:
             return await handler(scope, receive, send)
         if self.switching:
             return await JSONResponse({"detail": "看板正在更新，请稍后重试"}, 503)(scope, receive, send)
+        # Includes forwarded starts, but not uploads, preflight or background sync.
+        if scope["method"] != "POST" or not path.endswith(("/reprint/start", "/jobs/photo/start")):
+            return await handler(scope, receive, send)
         self.transfers += 1
-        self.idle_since = None
+        self.ready_since = None
         try:
             return await handler(scope, receive, send)
         finally:
             self.transfers -= 1
-            if path == "/manage/files/stage":
-                self.settle_until = max(self.settle_until, time.monotonic() + 180)
-            elif path.endswith(("/reprint/start", "/jobs/photo/start")):
-                self.settle_until = max(self.settle_until, time.monotonic() + 120)
-            elif path.endswith("/reprint/prepare") and path.startswith(("/manage/mesh/peer/", mesh.PREFIX + "/")):
-                self.settle_until = max(self.settle_until, time.monotonic() + 180)
+            if not self.transfers and self.data["scheduled"]:
+                self.wake.set()
 
     def install(self, admin):
         @admin.get(API)

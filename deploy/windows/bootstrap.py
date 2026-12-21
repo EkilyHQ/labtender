@@ -114,15 +114,14 @@ def preflight():
     if SERVICE in active and services.QueryServiceStatus(SERVICE)[1] != scm.SERVICE_STOPPED:
         if UPDATER in active:
             if not release_update.before_stop((ROOT / "VERSION").read_text(), lease or "manual"):
-                raise RuntimeError("Update deferred, printer or transfer busy")
+                raise RuntimeError("Update deferred, print dispatch or update in progress")
         else:
             # Initial overlay of a pre-updater host. It has no approval API.
             # Verify the visible device state as well as the installer's user notice.
-            from software_update import device_block
             http = build_opener(ProxyHandler({}))
             with http.open("http://127.0.0.1:8080/api/v1/devices", timeout=8) as response:
-                if device_block(json.load(response)):
-                    raise RuntimeError("Wait for idle printers before first upgrade")
+                if any(row.get("state") == "SENDING" for row in json.load(response)):
+                    raise RuntimeError("Wait for print dispatch before first upgrade")
     elif lease:
         raise ValueError("Dashboard unavailable")
     try:

@@ -269,7 +269,7 @@ class Supervisor:
                 and json.loads((self.app / ENTRY).with_name("RELEASE.json").read_bytes()).get("localTest")
                 is False
             )
-            next_check = time.monotonic() + 10
+            next_check = time.monotonic() + 1
             while not self.stopping.wait(1) and os.getppid() == parent:
                 if self.child.poll() is not None:
                     raise RuntimeError("Dashboard exited")
@@ -278,7 +278,7 @@ class Supervisor:
                         release.perform(TARGET, self.current, HOME, self.install, self.stopping.is_set)
                     except Exception as exc:
                         print("Update failed:", type(exc).__name__, file=self.log, flush=True)
-                    next_check = time.monotonic() + 15
+                    next_check = time.monotonic() + 1
         finally:
             stop(self.child)
 

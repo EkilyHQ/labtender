@@ -201,7 +201,7 @@ class Linked(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.status_code, 200, r.text)
                 await state.plugins.items[ident].task
                 self.assertEqual(state.plugins.items[ident].phase, "ready")
-                self.assertIn("切片", software_update.busy(state, None, lambda: True))
+                self.assertFalse(software_update.busy(state, None, lambda: True))
             r = await self.local.post(self.url + STL, headers=HEAD, content=SAMPLE)
             self.assertEqual(r.status_code, 409)
             self.assertEqual(len(state.plugins.items), plugins.CAPACITY)

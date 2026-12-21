@@ -360,7 +360,7 @@ python hms_catalog.py 039 20P 093 094 22E 239 26A 31B 32X 331
 
 #### 主机程序更新
 
-支持正式安装的 Pi 和 Windows。看板每天检查一次官方 GitHub Releases，有新版在总览展开「更新内容」，点「更新本机」安排安装。在「选项 → 网络拓扑 → 本机 → 程序更新」可立即检查或开启「空闲时自动更新」，默认只提醒。每个节点独立选择，不改变设备模板订阅、模板版本或配对状态。首次升级和恢复流程见 [Pi 主机](deploy/README.md) 与 [Windows](deploy/windows/README.md)。
+支持正式安装的 Pi 和 Windows。看板每天检查一次官方 GitHub Releases，有新版在总览展开「更新内容」，点「更新本机」立即更新。自动更新仅等待正在发送的打印任务，切换前再次检查。在「选项 → 网络拓扑 → 本机 → 程序更新」可立即检查或开启「自动更新」，默认只提醒。每个节点独立选择，不改变设备模板订阅、模板版本或配对状态。首次升级和恢复流程见 [Pi 主机](deploy/README.md) 与 [Windows](deploy/windows/README.md)。
 
 在本机「程序更新 → 下载源」选择官方直连（默认）、自动选择或国内加速。自动选择按 GH Fast、GH-Proxy、GitHub 的顺序尝试公开安装包。指定加速源失败时回到 GitHub。版本及安装包 SHA-256 始终从 GitHub 官方获取。Linux 主机在自动或加速模式下先从清华 PyPI 镜像下载依赖，失败后从 PyPI 官方重新下载。官方直连只访问官方源。已有离线依赖目录优先，所有依赖均受包内 deploy/linux.lock 的版本及 SHA-256 约束。仅影响 Labtender 更新进程，不修改系统 pip 配置。Mac 和 Windows 使用随包依赖。
 

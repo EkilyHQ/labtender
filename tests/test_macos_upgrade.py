@@ -105,7 +105,6 @@ class MacUpgrade(unittest.TestCase):
             return sw.Updates(version, mac.TARGET, home, persist, lambda: reason)
 
         def idle_update():
-            updates.idle_since = time.monotonic() - sw.IDLE_SECONDS - 1
             release.perform(mac.TARGET, old, home, host.install)
 
         self.enterContext(patch.object(mac, "verify_release", side_effect=verify_package))
@@ -122,10 +121,10 @@ class MacUpgrade(unittest.TestCase):
         self.assertIsNone(updates.data["scheduled"])
         asyncio.run(updates.change(dict(action="configure", auto=True)))
         self.assertEqual(updates.data["scheduled"], "auto")
-        reason = sw.device_block([dict(kind="3d", online=True, state="RUNNING")])
+        reason = "正在发送打印任务"
         idle_update()
         self.assertEqual(fetched, [release.LATEST])
-        self.assertIn("工作", updates.hold)
+        self.assertIn("发送", updates.hold)
         reason = ""
         before = release.before_stop
 
@@ -138,7 +137,7 @@ class MacUpgrade(unittest.TestCase):
 
         with patch.object(release, "before_stop", side_effect=become_busy):
             idle_update()
-        self.assertIn("传输", updates.hold)
+        self.assertIn("发送", updates.hold)
         self.assertEqual(host.child.pid, pid)
         self.assertIsNone(host.child.poll())
         self.assertFalse(host.previous.exists())

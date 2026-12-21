@@ -274,7 +274,7 @@ const updateState = computed(() => {
   if (!s) return "";
   if (!s.supported) return "未启用更新服务";
   if (s.phase === "checking") return "检查中";
-  if (s.phase === "waiting") return "等待空闲";
+  if (s.phase === "waiting") return "等待更新";
   if (s.phase === "preparing") return "准备更新";
   if (s.phase === "switching") return "正在切换版本";
   if (s.failed) return "检查或更新未完成";
@@ -917,7 +917,7 @@ async function save() {
                 {{
                   current.software.supported
                     ? current.software.auto
-                      ? "空闲时自动更新"
+                      ? "自动更新"
                       : "仅提醒"
                     : "未启用"
                 }}

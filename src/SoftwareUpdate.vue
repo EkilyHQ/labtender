@@ -65,9 +65,9 @@ const detail = computed(() => {
   if (!s) return "";
   if (!s.supported) return "请先使用正式安装包启用更新服务";
   if (s.phase === "waiting")
-    return (s.reason || "正在确认设备空闲") + "，空闲后自动继续";
+    return s.reason || "等待本机更新服务";
   if (s.phase === "preparing")
-    return "正在核验安装包并准备更新，切换前会再次检查设备";
+    return "正在核验安装包并准备更新，切换前会再次核对任务发送状态";
   if (s.phase === "switching") return "等待" + label + "重新连接";
   if (s.phase === "checking") return "正在检查 GitHub Releases…";
   if (s.failed) return "上次更新未完成，仍在运行 v" + s.current;
@@ -77,7 +77,7 @@ const detail = computed(() => {
       s.current +
       " · " +
       (s.latest.size / 1048576).toFixed(1) +
-      " MiB · 空闲后重启" +
+      " MiB · 安装后重启看板" +
       label +
       "看板"
     );
@@ -278,11 +278,11 @@ onBeforeUnmount(() => {
       class="preference gap-3 mt-3.5 pt-3.5 border-t border-t-border justify-between"
     >
       <div>
-        <strong :id="labelId">空闲时自动更新</strong>
+        <strong :id="labelId">自动更新</strong>
         <p>
           每天检查官方版本。{{
             status.auto
-              ? "打印、传输和待确认任务结束后再安装。"
+              ? "有新版即安装，仅在发送打印任务时等待。"
               : "目前只提醒，手动选择何时安装。"
           }}
         </p>

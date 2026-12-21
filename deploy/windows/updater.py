@@ -33,7 +33,7 @@ def run(stopped):
     os.chdir(ROOT)
     current = (ROOT / "VERSION").read_text(encoding="ascii")
     release_update.version(current)
-    while not stopped.wait(10):
+    while not stopped.wait(1):
         try:
             (BASE / "LabtenderUpdate.exe").unlink(missing_ok=True)
         except OSError:

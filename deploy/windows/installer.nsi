@@ -23,7 +23,7 @@ VIAddVersionKey "LegalCopyright" "Labtender contributors"
 !define MUI_UNICON "mark.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "安装 Labtender"
-!define MUI_WELCOMEPAGE_TEXT "在这台电脑上运行实验室看板，连接局域网中的 3D 打印机、照片打印机和其他设备。$\r$\n$\r$\n同一局域网的主机可直接配对，跨网络可使用 Tailscale。只有双方确认后才会共享设备。$\r$\n$\r$\n升级前请确认打印机空闲，文件传输结束，且没有待确认的开印操作。安装会重启看板服务，保留已有配置、打印历史和队列。"
+!define MUI_WELCOMEPAGE_TEXT "在这台电脑上运行实验室看板，连接局域网中的 3D 打印机、照片打印机和其他设备。$\r$\n$\r$\n同一局域网的主机可直接配对，跨网络可使用 Tailscale。只有双方确认后才会共享设备。$\r$\n$\r$\n升级前请确认没有正在发送的打印任务。安装会重启看板服务，保留已有配置、打印历史和队列。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "Labtender 已就绪"
@@ -129,7 +129,7 @@ Section "Labtender"
   SetOutPath "$INSTDIR"
   !insertmacro maintenance next prepare
   StrCmp $0 "0" switch
-  MessageBox MB_OK|MB_ICONSTOP "无法准备看板。请确认打印机空闲、没有文件传输或待确认操作，并检查端口 8080、8081。$\r$\n$1" /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "无法准备看板。请确认没有正在发送的打印任务，并检查端口 8080、8081。$\r$\n$1" /SD IDOK
   RMDir /r "$INSTDIR\next"
   SetErrorLevel 5
   Abort
