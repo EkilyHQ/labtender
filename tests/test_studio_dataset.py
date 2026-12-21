@@ -82,6 +82,18 @@ class Studio(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(early["items"]), 2)
             self.assertFalse(early["writable"])
             self.assertTrue(early["replica"])
+            self.assertEqual(data["pending"], [self.node])
+            headers = {"X-Lab-View": "progress"}
+            with patch.object(self.left, "file_request", side_effect=AssertionError("unexpected network")):
+                own = await c.post("/manage/dataset/list", json={"node": self.left.identity["nodeId"]},
+                                   headers=headers)
+            self.assertTrue(own.json()["source"]["local"])
+            updated = await c.post("/manage/dataset/list", json={"node": self.node}, headers=headers)
+            self.assertEqual(updated.json()["source"]["node"], self.node)
+            self.assertTrue(updated.json()["source"]["writable"])
+            self.assertEqual((await c.post("/manage/dataset/list", json={"node": self.node})).status_code, 400)
+            self.assertEqual((await c.post("/manage/dataset/list", json={"node": "f"*32},
+                                           headers=headers)).status_code, 404)
             self.assertTrue((await self.view(c))["writable"])
 
     async def test_collaborative_labels_dedupe_offline_and_recovery(self):

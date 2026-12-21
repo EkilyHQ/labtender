@@ -5,13 +5,14 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 import threading
 import time
 import zlib
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -39,7 +40,8 @@ def usable(name, age):
 # occasionally on the Pi's SD card. Changed data is persisted immediately.
 CHECKPOINT = 300
 VIEW_HEADER = "x-lab-view"
-MODES = {"first", "settle", "refresh"}
+MODES = {"first", "settle", "refresh", "progress"}
+PROGRESS_WAIT = 0.2
 ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError)
 
 
@@ -100,11 +102,14 @@ class View:
     refreshing: bool = False
     stale: bool = False
     denied: bool = False
+    pending: str | None = None
 
     def headers(self):
         h = {"Cache-Control": "private, no-store"}
         if self.refreshing:
             h["X-Lab-Refreshing"] = "1"
+        if self.pending:
+            h["X-Lab-Pending"] = self.pending
         if self.record and self.stale:
             h["X-Lab-Snapshot"] = str(int(self.record.stamp))
         return h
@@ -113,6 +118,7 @@ class View:
 def summary(views):
     stale = [v.record.stamp for v in views if v.stale and v.record]
     return dict(denied=any(v.denied for v in views), refreshing=sum(v.refreshing for v in views),
+                pending=[v.pending for v in views if v.pending],
                 snapshots=len(stale), oldest=int(min(stale)) if stale else None)
 
 
@@ -202,6 +208,42 @@ class Store:
                                               (hashlib.sha256(pk.encode()).digest(),)))
 
 
+class ReadBudget:
+    """Limit contention at the first hop, including several peers behind one relay."""
+    def __init__(self):
+        self.active = {}
+        self.background = set()
+        self.changed = asyncio.Event()
+
+    def promote(self, task):
+        if task in self.background:
+            self.background.remove(task)
+            self.changed.set()
+
+    @asynccontextmanager
+    async def slot(self, gateway):
+        task = asyncio.current_task()
+        while True:
+            # The direct route can disappear while this request is queued.
+            hop = gateway()
+            on_path = sum(value == hop for value in self.active.values())
+            # Leave space for a user opening a different view. Joining a
+            # queued background read promotes that exact task instead of
+            # opening another connection for the same resource.
+            if (len(self.active) < 4 and on_path < 2 and
+                    (task not in self.background or
+                     (not on_path and len(self.background.intersection(self.active)) < 2))):
+                break
+            self.changed.clear()
+            await self.changed.wait()
+        self.active[task] = hop
+        try:
+            yield
+        finally:
+            del self.active[task]
+            self.changed.set()
+
+
 class Views:
     """Return a snapshot immediately. All browsers share one refresh per paired resource."""
     def __init__(self, room, home):
@@ -215,7 +257,8 @@ class Views:
         self.dirty = OrderedDict()
         self.written = {}
         self.closed = False
-        self.slots = asyncio.Semaphore(4)
+        self.budget = ReadBudget()
+        self.completed = asyncio.Event()
         self.last_devices = {}
         self.reconciled = {}
         self.started = False
@@ -326,7 +369,7 @@ class Views:
             if k[0] == pk and record.live:
                 self.records[k] = Record(record.data, record.stamp)
         for k in list(self.failures):
-            if k[0] == pk:
+            if k[0] == pk and not self.denied(k):
                 del self.failures[k]
 
     def _remember(self, k, value):
@@ -427,10 +470,26 @@ class Views:
     def online(self, pk):
         return self.room.replica_target(pk) is not None
 
+    def pending_ids(self):
+        # Ephemeral change hints, not resource identifiers or credentials.
+        return sorted(t.get_name() for t in self.pending.values() if t not in self.budget.background)
+
+    def _finished(self, task):
+        if task in self.budget.background:
+            self.budget.background.discard(task)
+        else:
+            # Every subscriber gets the same edge, including other tabs.
+            # A slow consumer samples the latest set instead of queuing events.
+            self.completed.set()
+            self.completed = asyncio.Event()
+
     async def _fetch(self, k, fetch, link, prior):
         pk, name, key = k
+        def gateway():
+            path = self.room.replica_target(pk)
+            return path.nodes[1] if path and not isinstance(path, str) else link["node"]
         try:
-            async with self.slots:
+            async with self.budget.slot(gateway):
                 if not self.online(pk) or self.key(pk) != key or self.room.links.get(pk) is not link:
                     return
                 data = await fetch(prior.data if prior else None)
@@ -471,25 +530,37 @@ class Views:
             self.disconnect(pk)
             return View(value, stale=True)
         due = not value or not value.live or value.age >= ttl or action == "refresh" or k in self.failures
-        if due and k not in self.pending and len(self.pending) < 64 and (
+        # Progress checks inspect the original batch; they cannot start a
+        # new round just because another peer outlived a short TTL.
+        capacity = 48 if action == "sync" else 64
+        if due and action != "progress" and k not in self.pending and len(self.pending) < capacity and (
                 action == "refresh" or time.monotonic() >= self.failures.get(k, (0, 0))[1]):
-            self.pending[k] = asyncio.create_task(self._fetch(k, fetch, self.room.links[pk], value))
+            job = asyncio.create_task(self._fetch(k, fetch, self.room.links[pk], value), name=secrets.token_hex(8))
+            self.pending[k] = job
+            job.add_done_callback(self._finished)
+            if action == "sync":
+                self.budget.background.add(job)
         task = self.pending.get(k)
-        if task and action == "settle":
+        if task and action != "sync":
+            self.budget.promote(task)
+        if task and action in ("settle", "sync", "progress"):
             # Browser navigation/cancellation must not abort the refresh for everyone.
-            await asyncio.wait([task])
+            await asyncio.wait([task], timeout=PROGRESS_WAIT if action == "progress" else None)
             if self.key(pk) != key:
                 return View()
             if self.denied(k):
                 return View(denied=True)
+            if self.pending.get(k) is task:
+                return View(value, refreshing=True, stale=True, pending=task.get_name())
             value = self.records.get(k)
             if value and not usable(name, value.age):
                 value = None
             return View(value, stale=not value or not value.live or k in self.failures
                         or not self.online(pk))
         if self.denied(k):
-            return View(refreshing=bool(task), denied=True)
-        return View(value, refreshing=bool(task), stale=due or bool(task) or k in self.failures)
+            return View(denied=True)
+        return View(value, refreshing=bool(task), stale=due or bool(task) or k in self.failures,
+                    pending=task.get_name() if task else None)
 
     async def replicate(self, pk, link):
         """Advance one peer without a browser. Share pending reads with the dashboard."""
@@ -502,7 +573,7 @@ class Views:
                     raw = await self.room.file_request(pk, path, 2*MIB, query=query,
                                                        compact=True, previous=previous)
                     return projection(name, raw, link["node"])
-            return await self.read(pk, name, fetch, ttl, "settle")
+            return await self.read(pk, name, fetch, ttl, "sync")
 
         if not self.key(pk) or not self.online(pk):
             return
@@ -510,8 +581,8 @@ class Views:
             group.create_task(pull("materials", "/api/v1/materials", "", 30))
             group.create_task(pull("timeline", "/api/v1/print-timeline", "days=7", 60))
             if self.room.files:
-                group.create_task(self.room.files.catalog(pk, link, "settle"))
-            group.create_task(read_source(self.room, pk, "settle", asyncio.Semaphore(1)))
+                group.create_task(self.room.files.catalog(pk, link, "sync"))
+            group.create_task(read_source(self.room, pk, "sync", asyncio.Semaphore(1)))
         for row in self.devices(pk)[1] or []:
             device = row["id"]
             if not valid_device(device):

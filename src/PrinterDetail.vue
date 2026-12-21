@@ -36,6 +36,7 @@ import {
 } from "./devices";
 const props = defineProps<{
   device: Device;
+  via?: string;
   demo: boolean;
   manage: boolean;
   eta: string;
@@ -73,6 +74,35 @@ const speedMode = computed(() => {
     : null;
 });
 const sound = computed(() => props.device.readings?.promptSound);
+const sync = computed(() => {
+  const d = props.device;
+  if (d.meshOnline === false)
+    return {
+      label: "已断开",
+      note: props.disconnected ? "看板正在重连" : "远程主机已断开",
+    };
+  if (d.meshVia)
+    return {
+      label: "中转连接",
+      note:
+        (props.via ? "经 " + props.via + " 中转" : "经工作室主机中转") +
+        " · 设备和队列仍由 " + (d.meshHost || "来源主机") + " 管理",
+    };
+  const q = d.meshQuality;
+  if (!q) return { label: "待更新", note: "等待远程主机上报" };
+  return {
+    label: q.slow ? "较慢" : "同步正常",
+    note: [
+      q.slow ? "网络较慢" : "远程同步",
+      q.age + " 秒前更新",
+      "最近传输约 " + q.delay + " 秒",
+      "同步间隔超过 12 秒 " + q.gaps + " 次",
+    ].join(" · "),
+  };
+});
+const alternative = computed(() =>
+  props.device.connections?.find((c) => c.id !== props.device.id && c.online),
+);
 const temperatureRows = computed(() => {
   const device = props.device;
   const order = ["tool0", "tool1", "nozzle", "bed", "chamber"];
@@ -114,11 +144,9 @@ const temperatureRows = computed(() => {
           </button>
           <DeviceBadge v-else :device="device" />
           <SyncBadge v-if="device.meshNode || device.meshQuality" :key="device.id" scope="设备"
-            :label="device.meshOnline === false ? '已断开' : device.meshQuality?.slow ? '较慢' : device.meshQuality ? '同步正常' : '待更新'"
+            :label="sync.label"
             :warning="device.meshOnline === false || device.meshQuality?.slow"
-            :note="device.meshOnline === false ? '远程主机已断开' : device.meshQuality
-              ? [(device.meshQuality.slow ? '网络较慢' : '远程同步'), device.meshQuality.age + ' 秒前更新', '最近传输约 ' + device.meshQuality.delay + ' 秒', '同步间隔超过 12 秒 ' + device.meshQuality.gaps + ' 次'].join(' · ')
-              : '等待远程主机上报'" />
+            :note="sync.note" />
           <span id="history-status" class="contents" />
           <small v-if="demo">模拟数据</small>
         </div>
@@ -173,6 +201,8 @@ const temperatureRows = computed(() => {
               ? "设备连接已断开"
               : "等待新鲜遥测"
         }}
+        <Button v-if="alternative" variant="link" size="inline"
+          @click="$emit('connect', alternative.id)">切换到 {{ alternative.host }}</Button>
       </p>
       <div
         class="workspace printer-workspace"
@@ -185,6 +215,7 @@ const temperatureRows = computed(() => {
           <Camera
             v-if="device.panels.includes('camera')"
             :id="device.id"
+            :via="device.meshVia"
             :stream="device.cameraStream"
             :open-frame="device.openFrame"
             :online="device.online"

@@ -171,7 +171,7 @@ test("mobile type navigation folds independently and dismisses on selection", as
 });
 
 test("empty type and disconnected overview stay scoped", async ({ page }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     data.devices = data.devices.filter(
@@ -194,7 +194,7 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   const start = await page.evaluate(
     () => new Date(2026, 11, 12, 23, 30).getTime() / 1000,
   );
-  await page.route("**/api/v1/events", (route) => route.abort());
+  await page.route("**/api/v1/events*", (route) => route.abort());
   await page.route("**/api/v1/overview", async (route) => {
     const data = await (await route.fetch()).json();
     // Settings tests can temporarily register another CNC on this demo server.

@@ -27,7 +27,13 @@ export function deviceUrl(device: string) {
   return base + "/api/v1/devices/" + encodeURIComponent(id);
 }
 
-export type SharedNode = { nodeId: string; name: string };
+export type SharedNode = {
+  nodeId: string;
+  name: string;
+  via?: string;
+  offline?: boolean;
+  snapshotAt?: number;
+};
 
 export function scopedId(node: string, id: string) {
   const key = "@" + node + ":" + id;
@@ -50,13 +56,25 @@ export async function sharedCatalog(
     undefined,
     ...nodes.filter((n) => /^[a-f0-9]{32}$/.test(n.nodeId)),
   ];
-  let removed = false;
-  for (const key of results.keys()) {
-    if (key && !sources.some((source) => source?.nodeId === key)) {
+  let invalidated = false;
+  for (const [key, old] of results) {
+    const node = sources.find((source) => source?.nodeId === key);
+    if (key && !node) {
       results.delete(key);
-      removed = true;
+      invalidated = true;
+    } else if (node?.offline && !old.snapshot) {
+      results.set(key, {
+        ...old,
+        node,
+        snapshot: old.received,
+        refreshing: false,
+      });
+      invalidated = true;
     }
   }
+  const waiting = new Set(
+    sources.map((n) => n?.nodeId ?? "").filter((key) => !results.has(key)),
+  );
   const errors = new Set<string>();
   function publish() {
     if (signal.aborted) return;
@@ -65,7 +83,7 @@ export async function sharedCatalog(
     const info = syncText({
       snapshots: times.length,
       oldest: times.length ? Math.min(...times) : 0,
-      refreshing: parts.filter((p) => p.refreshing).length,
+      refreshing: waiting.size + parts.filter((p) => p.refreshing).length,
     });
     changed(
       parts,
@@ -75,7 +93,7 @@ export async function sharedCatalog(
       errors.has(""),
     );
   }
-  if (removed) publish();
+  if (invalidated) publish();
   await Promise.all(
     sources.map(async (node) => {
       const key = node?.nodeId ?? "";
@@ -88,6 +106,7 @@ export async function sharedCatalog(
           force,
         )) {
           const { data } = view;
+          waiting.delete(key);
           if (node && data.nodeId !== key) throw new AccessChanged();
           if (
             !Array.isArray(data.items) ||
@@ -110,19 +129,34 @@ export async function sharedCatalog(
             !view.snapshot &&
             !data.items.length &&
             results.has(key)
-          )
+          ) {
+            const previous = results.get(key)!;
+            results.set(key, {
+              ...previous,
+              snapshot: previous.snapshot || previous.received,
+              refreshing: true,
+            });
+            publish();
             continue;
+          }
           if (data.error) {
             if (results.has(key)) throw Error();
             errors.add(key);
           }
           const { remember, ...accepted } = view;
-          remember?.();
-          results.set(key, { ...accepted, node, received: Date.now() / 1000 });
+          const received = Date.now() / 1000;
+          if (!node?.offline) remember?.();
+          results.set(key, {
+            ...accepted,
+            node,
+            received,
+            snapshot: view.snapshot || (node?.offline ? received : 0),
+          });
           publish();
         }
       } catch (cause) {
         if (signal.aborted) return;
+        waiting.delete(key);
         errors.add(key);
         const old = results.get(key);
         if (old && !(cause instanceof AccessChanged))

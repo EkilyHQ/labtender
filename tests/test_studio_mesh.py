@@ -3,6 +3,7 @@
 import hashlib
 import json
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -269,7 +270,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
 
         # Exercise the real dashboard serialization, not the test host stub.
         local = dict(id="test", nodeId="a" * 32, name="Local", kind="3d", errors=[], panels=[], online=True)
-        sample = dict(devices=[local], timestamp=123)
+        sample = dict(devices=[local], timestamp=time.time())
         self.enterContext(patch.object(app, "sample", sample))
         self.enterContext(patch.object(app, "room", self.mac.room))
         self.enterContext(patch.object(app, "healthy", return_value=True))

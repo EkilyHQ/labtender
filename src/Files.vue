@@ -90,6 +90,7 @@ const props = defineProps<{
   picking?: boolean;
   requestedFile?: string;
   initialTrash?: boolean;
+  accessPending?: boolean;
   offline: boolean;
   manage: boolean;
   devices: Device[];
@@ -126,6 +127,7 @@ watch(
   },
 );
 const items = shallowRef<PrintFile[]>();
+const waitingForOwner = shallowRef(new Set<string>());
 const memory = ref(false),
   syncNote = ref("");
 const busy = ref(false),
@@ -283,11 +285,17 @@ function updateFolders(data?: Organization) {
     location.value = 0;
   if (!data && pane.value !== "studio") switchPane("studio");
 }
+let initialDirectory:
+  { organization?: Organization; cache?: CacheStats } | undefined;
 watch(
   () => props.manage,
   (allowed) => {
     if (!allowed) updateFolders();
-    else refresh();
+    else if (initialDirectory) {
+      updateFolders(initialDirectory.organization);
+      cache.value = initialDirectory.cache;
+    } else refresh();
+    initialDirectory = undefined;
   },
 );
 const limit = ref(pageSize);
@@ -390,40 +398,58 @@ async function load(force = false) {
         )
       )
         throw Error();
+      let listing: PrintFile[] = data.items;
+      const waiting = new Set<string>();
       if (
-        items.value &&
+        items.value?.length &&
         view.refreshing &&
         !view.memory &&
         !data.sync?.denied &&
         !data.sync?.snapshots &&
         data.partial
       ) {
-        // A cold server can reply with just its own files while the peer
-        // loads. Keep the known directory, including the current filter.
-        memory.value = true;
-        syncNote.value ||= "上次的文件目录 · 后台更新中";
-        continue;
+        // A cold server may only have local rows. Keep old names visible,
+        // without locking the confirmed files behind an unrelated host.
+        const arrived = new Set(data.items.map((f: PrintFile) => f.sha256));
+        listing = [...listing];
+        for (const file of items.value) {
+          if (arrived.has(file.sha256)) continue;
+          waiting.add(file.sha256);
+          listing.push({ ...file, snapshotOnly: true });
+        }
       }
+      waitingForOwner.value = waiting;
       view.remember?.();
+      // The file list can win the initial race with access and telemetry.
+      // Apply its directory only once the manager's scope is established.
+      initialDirectory = props.accessPending
+        ? { organization: data.organization, cache: data.cache }
+        : undefined;
       if (props.manage) updateFolders(data.organization);
       cache.value = props.manage ? data.cache : undefined;
-      memory.value = view.memory;
+      memory.value = view.memory || (!!waiting.size && !data.items.length);
       syncNote.value = syncText(
         view.memory ? { oldest: view.snapshot, refreshing: 1 } : data.sync,
       );
       if (data.partial && !syncNote.value)
         syncNote.value = "部分主机的文件未同步，列表可能包含上次同步的记录";
       error.value = data.error ? "部分任务尚未同步" : "";
-      items.value = data.items;
+      if (waiting.size) syncNote.value = "部分文件仅有上次记录 · 后台更新中";
+      items.value = listing;
       if (requested && !view.memory) {
-        if (items.value?.some((f) => f.sha256 === requested)) {
+        if (
+          !waiting.has(requested) &&
+          listing.some((f) => f.sha256 === requested)
+        ) {
           selected.value = requested;
           requested = undefined;
-        } else error.value = "分享的文件暂不可用，请核对来源主机或回收站";
+        } else if (!view.refreshing)
+          error.value = "分享的文件暂不可用，请核对来源主机或回收站";
       }
       if (selected.value && !detail.value) selected.value = undefined;
     }
   } catch (cause) {
+    initialDirectory = undefined;
     if (cause instanceof AccessChanged) {
       items.value = undefined;
       cache.value = undefined;
@@ -453,11 +479,13 @@ onMounted(() => {
   load();
   timer = window.setInterval(refresh, 30000);
   document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("online", refresh);
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
   clearTimeout(progressTimer);
   document.removeEventListener("visibilitychange", refresh);
+  window.removeEventListener("online", refresh);
   controller.abort();
 });
 const devices = computed(() => {
@@ -1156,7 +1184,7 @@ function displayName(use: FileUse) {
         </Teleport>
       </template>
       <Empty
-        v-if="!items && busy"
+        v-if="busy && !items?.length && !children.length"
         role="status"
         class="surface min-h-48 gap-2 text-muted-foreground"
       >
@@ -1313,7 +1341,9 @@ function displayName(use: FileUse) {
               :aria-haspopup="selection ? undefined : 'dialog'"
               :aria-pressed="selection?.includes(file.sha256)"
               :disabled="
+                accessPending ||
                 (!picking && memory) ||
+                waitingForOwner.has(file.sha256) ||
                 (file.snapshotOnly && (trash || !!selection)) ||
                 (!!selection &&
                   selection.length >= 512 &&
@@ -1336,7 +1366,7 @@ function displayName(use: FileUse) {
                   :use="use"
                   :base="base"
                   :plate="plate"
-                  :memory="memory"
+                  :memory="memory || waitingForOwner.has(file.sha256)"
                   :unavailable="unavailable"
                 />
                 <span
@@ -1397,7 +1427,12 @@ function displayName(use: FileUse) {
                 >
                 <span
                   class="origin block text-muted-foreground text-2xs truncate"
-                  v-if="use.device.startsWith('@')"
+                  v-if="waitingForOwner.has(file.sha256)"
+                  >上次记录 · 等待同步</span
+                >
+                <span
+                  class="origin block text-muted-foreground text-2xs truncate"
+                  v-else-if="use.device.startsWith('@')"
                 >
                   {{ use.printer.split(" · ").at(-1) }} ·
                   {{
@@ -1515,6 +1550,7 @@ function displayName(use: FileUse) {
         key="trash"
         ref="album"
         mode="trash"
+        :offline="offline"
         :connections="connections"
       />
       <FileDialog

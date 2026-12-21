@@ -87,8 +87,9 @@ export async function studioFixture(page: Page, opt: Options = {}) {
   await page.addInitScript(() =>
     Object.assign(window, { EventSource: class {} }),
   );
+  const sample = await (await page.request.get("/api/v1/overview")).json();
   await page.route("**/api/v1/overview", async (route) => {
-    const data = await (await route.fetch()).json();
+    const data = { ...sample, timestamp: Date.now() / 1000 };
     if (opt.controls) data.demo = false;
     data.sharedNodes = sharing.peers
       .filter((p) => p.connected)

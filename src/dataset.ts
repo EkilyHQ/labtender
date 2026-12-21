@@ -59,6 +59,47 @@ export type Source = {
   }[];
 };
 export type DatasetRow = PhotoEntry & { key: string; host: Source };
+
+// These are authenticated POST reads. Keep their bodies off the persistent
+// cache and leave room in the browser's connection pool for the status stream,
+// full-size viewer and explicit edits. One distant host can use only one slot.
+const thumbnails = new Set<() => void>();
+const remote = new Set<string>();
+let activeThumbnails = 0;
+export async function thumbnail(row: DatasetRow, signal: AbortSignal) {
+  const host = row.host.local || row.host.replica ? "" : row.host.node;
+  await new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    function cancel() {
+      thumbnails.delete(start);
+      reject(signal.reason);
+    }
+    function start() {
+      if (activeThumbnails >= 2 || (host && remote.has(host))) return;
+      thumbnails.delete(start);
+      signal.removeEventListener("abort", cancel);
+      activeThumbnails++;
+      if (host) remote.add(host);
+      resolve();
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    thumbnails.add(start);
+    start();
+  });
+  try {
+    signal.throwIfAborted();
+    const response = await post(
+      "thumb",
+      { node: row.host.node, id: row.id },
+      signal,
+    );
+    return await response.blob();
+  } finally {
+    activeThumbnails--;
+    if (host) remote.delete(host);
+    thumbnails.forEach((start) => start());
+  }
+}
 export const photoLabels = {
   clear: "安全",
   occupied: "危险",
@@ -106,7 +147,7 @@ export async function post(
   action: string,
   body: object,
   signal: AbortSignal,
-  first = false,
+  view?: "first" | "progress",
 ) {
   const res = await fetch("/manage/dataset/" + action, {
     method: "POST",
@@ -118,7 +159,7 @@ export async function post(
     headers: {
       "Content-Type": "application/json",
       "X-Labtender": "manage",
-      ...(action === "list" && first ? { "X-Lab-View": "first" } : {}),
+      ...(action === "list" && view ? { "X-Lab-View": view } : {}),
     },
     body: JSON.stringify(body),
   });

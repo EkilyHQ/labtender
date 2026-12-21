@@ -414,17 +414,26 @@ def bed_sampler(dashboard):
     return getattr(admin.state, "bed_sampler", None) if admin is not None else None
 
 
-async def collect():
-    global local, peers, sample, last_tick, tail_state, tail_destination, tail_until
-    sampler = bed_sampler(app)
-    next_check = 0
+async def watch_network():
+    """Never stall the local sampler on a slow tailscale status command."""
+    global local, peers, tail_state, tail_destination, tail_until
     while True:
-        if not demo and time.monotonic() >= next_check:
+        try:
             local, peers, tail_state, here, visible = await asyncio.to_thread(network)
-            tail_destination = here.ip if here else None
-            tail_until = time.monotonic() + 16
-            room.update(here, visible, tail_state)
-            next_check = time.monotonic() + 10
+        except OSError:
+            # Interface enumeration can race with sleep or a network switch.
+            # Drop remote access until a fresh probe, while localhost stays up.
+            local, peers, tail_state, here, visible = {}, {}, None, None, {}
+        tail_destination = here.ip if here else None
+        tail_until = time.monotonic() + 16
+        room.update(here, visible, tail_state)
+        await asyncio.sleep(10)
+
+
+async def collect():
+    global sample, last_tick
+    sampler = bed_sampler(app)
+    while True:
         sources = list(printers)
         devices = fixtures() if demo else [p.snapshot() for p in sources]
         read_materials(devices, sources)
@@ -573,6 +582,7 @@ async def lifespan(app):
                 )
         printer.start()
     compute_task = asyncio.create_task(room.plugins.maintain()) if not demo and room.plugins else None
+    discovery = None if demo else asyncio.create_task(watch_network())
     mesh_task = None if demo else asyncio.create_task(room.run())
     syncing = asyncio.create_task(room.replication.run()) if room.replication else None
     task = asyncio.create_task(collect())
@@ -593,6 +603,8 @@ async def lifespan(app):
             os.kill(os.getpid(), signal.SIGTERM)
 
     task.add_done_callback(supervise)
+    if discovery:
+        discovery.add_done_callback(supervise)
     try:
         while not sample:
             if task.done():
@@ -601,6 +613,10 @@ async def lifespan(app):
         async with mcp.run():
             yield
     finally:
+        if discovery:
+            discovery.cancel()
+            with suppress(asyncio.CancelledError):
+                await discovery
         if compute_task:
             compute_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -653,7 +669,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.28",
+    version="0.31.29",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -757,36 +773,31 @@ def dashboard_sample(request):
             devices=shared_devices.aggregate(sample["devices"], room.devices(dashboard=True),
                                               room.shared.identities() if room.shared else {},
                                               identity.get("name", "本机")),
-            sharedNodes=room.shared_nodes(), snapshotNodes=room.snapshot_nodes(),
-            viewScope=room.views.scope(),
+            sharedNodes=room.shared_nodes(dashboard=True), snapshotNodes=room.snapshot_nodes(),
+            viewScope=room.views.scope(), viewPending=room.views.pending_ids(),
         )
     return sample | dict(hostName=identity.get("name")) if can_manage(request) else sample
 
 
 @app.get("/api/v1/overview")
 async def overview(request: Request):
-    if request.scope.get(mesh.OVERLAY) and request.headers.get("accept") == mesh.FEED:
+    # Only authenticated peer polls can negotiate the compact transport.
+    paired = mesh.CALLER in request.scope and request.scope.get(mesh.TUNNEL, lambda: False)()
+    if paired and request.headers.get("accept") == mesh.FEED:
         delta = request.headers.get("x-lab-delta") == "1"
         async def updates():
-            base, seq = None, 0
+            encoder = mesh.StatusEncoder(delta)
             previous = None
-            while request.scope[mesh.TUNNEL]():
+            while request.scope[mesh.TUNNEL]() and healthy():
                 if sample["timestamp"] != previous:
                     previous = sample["timestamp"]
-                    data = dashboard_sample(request)
-                    raw = mesh.encode_status(data)
-                    if delta:
-                        current = json.loads(raw)
-                        packet = (mesh.status_delta(base, current, seq) if seq % 60
-                                  else dict(seq=seq, full=current))
-                        base, seq = current, seq + 1
-                        raw = mesh.encode_status(packet)
+                    raw = encoder.encode(dashboard_sample(request))
                     chunk = zlib.compress(raw, 1)
                     yield len(chunk).to_bytes(4, "big") + chunk
-                await asyncio.sleep(3)
+                await asyncio.sleep(2)
         return StreamingResponse(updates(), media_type=mesh.FEED, headers={"x-lab-delta":"1"} if delta else {})
     data = dashboard_sample(request)
-    if request.scope.get(mesh.OVERLAY) and request.headers.get("accept") == mesh.COMPACT:
+    if paired and request.headers.get("accept") == mesh.COMPACT:
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         return Response(zlib.compress(raw, 1), media_type=mesh.COMPACT)
     return data
@@ -846,8 +857,9 @@ async def live(device_id: str, request: Request):
     elif request.headers.get("accept") == "application/octet-stream":
         mime = "application/octet-stream"
     stream = p.camera.live(valid)
-    if request.scope.get(mesh.OVERLAY) and runtime(p).stream == "mjpeg":
-        stream = limited_preview(stream, request.headers.get("x-lab-slow") == "1")
+    slow = request.headers.get("x-lab-slow") == "1"
+    if (request.scope.get(mesh.OVERLAY) or slow) and runtime(p).stream == "mjpeg":
+        stream = limited_preview(stream, slow)
     return StreamingResponse(
         stream,
         media_type=mime,
@@ -1275,19 +1287,32 @@ def system():
 @app.get("/api/v1/events")
 async def events(request: Request):
     async def stream():
-        previous = None
+        encoder = mesh.StatusEncoder(request.query_params.get("delta") == "1")
+        previous = progress = None
         stopping = getattr(app.state, "stopping", lambda: False)
         while (
             not stopping()
             and healthy()
             and allowed(request.client.host, request.scope["server"][0])
         ):
+            changed = room.views.completed if encoder.delta and room.links and can_manage(request) else None
             if previous != sample["timestamp"]:
                 previous = sample["timestamp"]
-                yield "data: " + json.dumps(dashboard_sample(request)) + "\n\n"
-            await asyncio.sleep(1)
+                raw = encoder.encode(dashboard_sample(request))
+                yield b"data: " + raw + b"\n\n"
+            elif changed and changed is not progress:
+                # Completing a directory read does not make telemetry fresher.
+                yield b"event: views\ndata: " + mesh.encode_status(room.views.pending_ids()) + b"\n\n"
+            progress = changed
+            if progress:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(1):
+                        await progress.wait()
+                    await asyncio.sleep(.06)  # coalesce a burst of hosts
+            else:
+                await asyncio.sleep(1)
 
-    return StreamingResponse(stream(), media_type="text/event-stream")
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 
 @app.get("/manage.html")

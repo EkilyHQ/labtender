@@ -1,38 +1,70 @@
 <script setup lang="ts">
-import { ref, watch, onBeforeUnmount } from "vue";
+import { ref, watch, onBeforeUnmount, nextTick } from "vue";
 import { ImageOff, LoaderCircle } from "@lucide/vue";
-import { post, type DatasetRow } from "./dataset";
+import { post, thumbnail, type DatasetRow } from "./dataset";
 import BedImage from "./BedImage.vue";
 const props = defineProps<{ item: DatasetRow; full?: boolean }>();
 const url = ref(""),
   failed = ref(false);
 const emit = defineEmits<{ ready: [key: string] }>();
 let controller: AbortController | undefined;
+const placeholder = ref<HTMLElement>();
+let observer: IntersectionObserver | undefined;
 function reset() {
   controller?.abort();
+  observer?.disconnect();
   if (url.value) URL.revokeObjectURL(url.value);
   failed.value = false;
   url.value = "";
 }
-async function load() {
+async function schedule() {
   reset();
   const job = (controller = new AbortController());
+  if (props.full || !window.IntersectionObserver) return load(job);
+  await nextTick();
+  if (!placeholder.value || job.signal.aborted) return;
+  observer = new IntersectionObserver(
+    ([entry], current) => {
+      if (!entry.isIntersecting || job.signal.aborted) return;
+      current.disconnect();
+      void load(job);
+    },
+    { rootMargin: "240px" },
+  );
+  observer.observe(placeholder.value);
+}
+async function load(job: AbortController) {
   try {
-    const raw = await post(
-      props.full ? "image" : "thumb",
-      { node: props.item.host.node, id: props.item.id },
-      job.signal,
-    );
-    const blob = await raw.blob();
+    const item = props.item;
+    const blob = props.full
+      ? await (
+          await post("image", { node: item.host.node, id: item.id }, job.signal)
+        ).blob()
+      : await thumbnail(item, job.signal);
     if (!job.signal.aborted) url.value = URL.createObjectURL(blob);
   } catch {
     if (!job.signal.aborted) failed.value = true;
   }
 }
-watch([() => props.item.key, () => props.item.host.online], load, {
-  immediate: true,
+watch(
+  [
+    () => props.item.key,
+    () => props.item.host.online,
+    () => props.item.host.replica,
+  ],
+  schedule,
+  {
+    immediate: true,
+  },
+);
+function reconnect() {
+  if (failed.value) void schedule();
+}
+window.addEventListener("online", reconnect);
+onBeforeUnmount(() => {
+  reset();
+  window.removeEventListener("online", reconnect);
 });
-onBeforeUnmount(reset);
 </script>
 <template>
   <span
@@ -42,6 +74,7 @@ onBeforeUnmount(reset);
   >
   <span
     v-else-if="!url"
+    ref="placeholder"
     class="loading w-full h-full flex items-center justify-center text-muted-foreground text-xs bg-muted"
     ><LoaderCircle class="spin" aria-label="正在读取照片"
   /></span>

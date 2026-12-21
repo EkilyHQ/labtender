@@ -38,7 +38,7 @@ def sha(data):
 def payload(root):
     paths = list(FILES)
     for f in (root / "dist/assets").iterdir():
-        if re.fullmatch(r"(?:index|manage|Admin|stepViewer|step\.worker|occt-import-js|toolpath\.worker)-[\w-]{8}\.(?:css|js|wasm)", f.name):
+        if re.fullmatch(r"(?:index|manage|style|Admin|DashboardSettings|stepViewer|step\.worker|occt-import-js|toolpath\.worker)-[\w-]{8}\.(?:css|js|wasm)", f.name):
             paths.append("dist/assets/" + f.name)
     files = {}
     for name in paths:
@@ -50,6 +50,13 @@ def payload(root):
         assets = re.findall(r'(?:src|href)="/(assets/[^"]+)"', files[f"dist/{page}.html"].decode())
         if not assets or any("dist/" + path not in files for path in assets):
             raise ValueError(f"Incomplete {page} assets")
+    # Lazy imports only appear in the compiled module graph, not index.html.
+    # Validate references without widening the release file allowlist.
+    for name, body in files.items():
+        if name.startswith("dist/assets/") and name.endswith(".js"):
+            for ref in re.findall(rb"""["'](?:\./|/?assets/)([\w.-]+-[\w-]{8}\.(?:css|js|wasm))["']""", body):
+                if "dist/assets/" + ref.decode() not in files:
+                    raise ValueError(f"Missing asset referenced by {name}: {ref.decode()}")
     if not any(name.startswith("dist/assets/toolpath.worker-") for name in files):
         raise ValueError("Missing toolpath worker")
     return files

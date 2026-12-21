@@ -641,6 +641,7 @@ test("navigation eases, accumulates rapid clicks and restores live tracking", as
   await page.clock.pauseAt(now * 1000 + 10000);
   await scenario(page);
   await page.goto("/");
+  await page.clock.runFor(400); // Let the silent event stream fall back to a GET.
   await expect(page.locator(".bar.running")).toBeVisible();
   const scroll = page.locator(".time-scroll");
   const position = () => scroll.evaluate((el) => el.scrollLeft);

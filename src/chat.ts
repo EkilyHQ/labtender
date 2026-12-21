@@ -57,42 +57,76 @@ export function useChat(manage: Ref<boolean | null>) {
     seen.value[channel] = seq;
     save("chat.read." + epoch, JSON.stringify(seen.value));
   }
-  let busy = false;
+  let active: AbortController | undefined;
+  let timer: number | undefined,
+    failures = 0;
+  function stop() {
+    clearTimeout(timer);
+    active?.abort();
+    active = undefined;
+  }
   async function refresh() {
-    if (!manage.value || busy) return;
-    busy = true;
+    if (!manage.value || active || document.hidden) return;
+    clearTimeout(timer);
+    const request = (active = new AbortController());
     try {
       const params = new URLSearchParams();
       for (const c of channels) params.set(c, String(seen.value[c] || 0));
       params.set("epoch", info.value?.epoch || "");
       const res = await fetch("/manage/chat?" + params, {
         cache: "no-store",
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(6000)]),
       });
+      if (active !== request) return;
       if (res.status === 403 || res.status === 401) info.value = undefined;
       if (!res.ok) throw Error();
       const s: Status = await res.json();
-      if (!manage.value) return;
+      if (!manage.value || active !== request) return;
       if (s.epoch !== info.value?.epoch)
         seen.value = JSON.parse(get("chat.read." + s.epoch) || "{}");
       info.value = s;
       failed.value = false;
+      failures = 0;
     } catch {
-      failed.value = true;
+      if (active === request) {
+        failed.value = true;
+        failures++;
+      }
     } finally {
-      busy = false;
+      if (active === request) {
+        active = undefined;
+        if (manage.value && !document.hidden)
+          timer = window.setTimeout(
+            refresh,
+            5000 * 2 ** Math.min(3, Math.max(0, failures - 1)),
+          );
+      }
     }
   }
-  const timer = setInterval(refresh, 5000);
+  function resume() {
+    if (document.hidden) stop();
+    else void refresh();
+  }
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
   watch(
     manage,
     (ok) => {
       if (ok) refresh();
-      else info.value = undefined;
+      else {
+        stop();
+        info.value = undefined;
+        failed.value = false;
+        failures = 0;
+      }
     },
     { immediate: true },
   );
   watch(events, (v) => save("chat.events", v ? "on" : "off"));
-  onUnmounted(() => clearInterval(timer));
+  onUnmounted(() => {
+    stop();
+    document.removeEventListener("visibilitychange", resume);
+    window.removeEventListener("online", resume);
+  });
   return { info, failed, events, unread, mark, count, refresh };
 }

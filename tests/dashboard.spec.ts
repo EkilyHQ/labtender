@@ -106,7 +106,7 @@ test("overview groups live tasks and faults once and hides empty sections", asyn
   await expect(page.locator(".entry").first()).toBeVisible();
 });
 test("empty and failed connection", async ({ page }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const response = await r.fetch();
     await r.fulfill({ json: { ...(await response.json()), devices: [] } });

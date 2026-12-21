@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import os
 import socket
+import ssl
 import tempfile
 import time
 import unittest
@@ -544,6 +545,29 @@ class Routes(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.left.connected(item["id"]))
             self.assertTrue(self.left.status()["peers"][0]["approved"])
 
+    async def test_camera_read_switches_from_lan_to_verified_native_tailnet(self):
+        self.enable(tail=True)
+        self.a.connect(self.b)
+        self.b.connect(self.a)
+        await self.pair()
+        calls = []
+        tail = httpx.ASGITransport(app=self.b.inbound, client=(A.ip, 54321))
+
+        async def broken_lan(req):
+            calls.append((req.method, req.url.scheme, req.url.path.split("/")[-1]))
+            if req.url.scheme == "https":
+                raise httpx.ReadTimeout("lost LAN")
+            return await tail.handle_async_request(req)
+
+        self.left.transport = httpx.MockTransport(broken_lan)
+        async with self.a.browser() as browser:
+            response = await browser.get(self.b.base + "/api/v1/devices/test/live")
+        self.assertEqual(response.content, b"test-camera")
+        self.assertEqual(calls, [("GET", "https", "live"), ("GET", "http", "overview"),
+                                 ("GET", "http", "live")])
+        self.assertEqual(self.left.status()["peers"][0]["transport"], "tailscale")
+        self.b.printer.client.publish.assert_not_called()
+
     async def test_only_read_poll_can_fall_back_on_network_failure(self):
         self.enable(tail=True)
         self.a.connect(self.b)
@@ -551,6 +575,16 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         await self.pair()
         calls = []
         tail = httpx.ASGITransport(app=self.b.inbound, client=(A.ip, 54321))
+
+        async def invalid_peer(request):
+            calls.append((request.method, request.url.scheme))
+            raise httpx.ConnectError("TLS verification failed") from ssl.SSLCertVerificationError()
+
+        self.left.transport = httpx.MockTransport(invalid_peer)
+        self.assertFalse(await self.left.pull(B.id))
+        self.assertEqual(calls, [("GET", "https")])
+        self.assertIsNotNone(self.left.visible[B.id].direct)
+        calls.clear()
 
         async def link(request):
             calls.append((request.method, request.url.scheme))

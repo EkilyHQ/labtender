@@ -144,7 +144,7 @@ for (const scheme of ["light", "dark"] as const) {
     async ({ page }) => {
       await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
       await page.setViewportSize({ width: 1280, height: 850 });
-      await page.route("**/api/v1/events", (r) => r.abort());
+      await page.route("**/api/v1/events*", (r) => r.abort());
       await page.route("**/api/v1/overview", async (r) => {
         const data = await (await r.fetch()).json();
         // Settings tests may add a temporary device to the same demo server.

@@ -78,6 +78,8 @@ WRITE = re.compile(
 UPLOAD = "/manage/jobs/upload"
 LOCAL_STAGE = "/manage/files/local-stage"
 STAGED_PREVIEW = re.compile(r"/manage/files/staged/[a-f0-9]{64}/[1-9][0-9]{0,3}(?:/(?:cover|top|paths))?")
+TASK_ASSET = re.compile(r"(/api/v1/(?:print-history/[0-9]+/archive|devices/[a-zA-Z0-9_-]+/(?:queue/[0-9]+|job/[a-f0-9]{24})))"
+                        r"(?:/(info|cover|top|paths|download))?")
 
 
 # A signed operation namespace carries MCP provenance across every hop.
@@ -315,6 +317,28 @@ def status_delta(old, data, seq):
     return packet
 
 
+class StatusEncoder:
+    """One independent baseline per stream, with periodic full checkpoints."""
+    def __init__(self, delta):
+        self.delta = delta
+        self.base = None
+        self.seq = 0
+
+    def encode(self, data):
+        raw = encode_status(data)
+        if not self.delta:
+            return raw
+        # Detach nested queues and readings that can change between samples.
+        current = json.loads(raw)
+        if self.seq % 60 and self.base.get("viewScope") == current.get("viewScope"):
+            packet = status_delta(self.base, current, self.seq)
+        else:
+            packet = dict(seq=self.seq, full=current)
+        self.base = current
+        self.seq += 1
+        return encode_status(packet)
+
+
 def merge_status(old, packet, seq):
     if packet["seq"] != seq:
         raise ValueError("Status gap")
@@ -358,6 +382,21 @@ async def status_frames(response, delta=False):
             del pending[:4+n]
     if pending:
         raise ValueError("Incomplete status frame")
+
+
+def transport_loss(error):
+    """Only an interrupted connection may trigger another read path."""
+    if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException,
+                              httpx.RemoteProtocolError, OSError)):
+        return False
+    # TLS verification errors can be wrapped by both httpcore and httpx.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ssl.SSLError):
+            return False
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return True
 
 
 class Mesh:
@@ -542,7 +581,9 @@ class Mesh:
                 self.reachable.pop(pk, None)
                 self.views.disconnect(pk)
         self.here, self.visible = here, visible
-        if here and self.key and not self.available:
+        # A network probe can be late (e.g. after wake). Only a real change
+        # of identity or invalid membership should erase durable replicas.
+        if here and self.key and (self.workspace.invalid or self.state["host"] != identify(here, node)):
             self.snapshots.clear()
             self.quality.clear()
             self.views.forget()
@@ -1385,14 +1426,62 @@ class Mesh:
             if member and member.online and member.route.seal == studio.seal(link):
                 return member.route
 
+    def withdraw_direct(self, pk, peer):
+        self.backoff[peer.ip] = time.monotonic() + 10
+        self.routes.pop(pk, None)
+        self.refresh_routes()
+        return self.trusted(pk) and not self.visible[pk].direct
+
+    async def read_failover(self, pk, link, peer, here, seen, exc, *, management=False):
+        """Try the paired host's native tunnel before a verified member path.
+
+        Called before returning any bytes, never for writes, HTTP errors or
+        failed authentication. A newer status wins over an old socket error.
+        """
+        if (not transport_loss(exc)
+                or self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here
+                or not self.trusted(pk) or not self.can_snapshot(pk)
+                or self.reachable.get(pk) not in (None, seen)):
+            return
+        if peer.direct and self.direct is not None and self.tail_machine(pk):
+            if not self.withdraw_direct(pk, peer):
+                return
+            native = self.visible[pk]
+            # A newly selected address is not sufficient authority. Confirm
+            # this exact installation before resuming the original GET.
+            if (await self.pull(pk, preflight=True) and self.links.get(pk) is link
+                    and self.visible.get(pk) == native and self.connected(pk)):
+                return pk
+            return
+        if not link.get("group") or not self.workspace.log or link["group"] != self.workspace.log.group:
+            return
+        # Resolve synchronously using the same path checks as the next request.
+        # No other coroutine can observe this tentative withdrawal.
+        last = self.reachable.pop(pk, None)
+        route = None
+        try:
+            relay = self.studio.indirect(management=management).get(link["node"])
+            if relay and relay.online and relay.route.seal == studio.seal(link):
+                route = relay.route
+        finally:
+            if not route and last is not None:
+                self.reachable[pk] = last
+        if route and last is not None:
+            self.views.disconnect(pk)
+            self.wake.set()
+        return route
+
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
                            compact=False, previous=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = compute.permitted(method, path)
-        if work and isinstance(pk, str) and not self.connected(pk):
-            pk = self.replica_target(pk) or pk
-        if compact and method == "GET" and path in REPLICA_GET and isinstance(pk, str):
+        # A live library entry may have arrived over a signed member route.
+        # Use the same owner for its content, never a peer's merged library.
+        asset = method == "GET" and (TASK_ASSET.fullmatch(path) or
+                                     STAGED_PREVIEW.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path))
+        read = asset or (compact and method == "GET" and path in REPLICA_GET)
+        if (work or read) and isinstance(pk, str):
             pk = self.replica_target(pk) or pk
         route = pk if isinstance(pk, studio.Route) else None
         wire = path
@@ -1400,12 +1489,12 @@ class Mesh:
                 and (channel := self.fast(route)) and await channel.check()):
             return await channel.file_request(channel.pk, path, limit, body=body, filename=filename, query=query)
         if route:
-            if work:
+            if work or read:
                 worker = self.compute_member(route.nodes[-1])
                 if not worker or self.replica_target(worker) != route:
-                    raise HTTPException(503, "计算路径已变化")
+                    raise HTTPException(503, "工作室连接已变化")
                 worker_link = self.links[worker]
-            if not (work or (method == "GET" and path in REPLICA_GET) or (method == "POST" and path in (START_LOCK, UPLOAD))):
+            if not (work or read or (method == "POST" and path in (START_LOCK, UPLOAD))):
                 raise HTTPException(403)
             pk, wire = self.hop(route, path)
         if (not self.connected(pk) or not permitted(method, path)
@@ -1413,15 +1502,16 @@ class Mesh:
                     {studio_chat.SYNC: studio_chat.LIMIT, LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
         link, peer, here = self.links[pk], self.visible[pk], self.here
+        seen = self.reachable.get(pk)
 
         def valid():
             return (self.trusted(pk) and self.links.get(pk) is link
                     and self.visible.get(pk) == peer and self.here == here
                     and (not route or self.studio.gateway(route) == pk)
-                    and (not route or not work or (self.links.get(worker) is worker_link
-                                                   and self.can_snapshot(worker))))
+                    and (not route or not (work or read) or (self.links.get(worker) is worker_link
+                                                            and self.can_snapshot(worker))))
 
-        if body is not None and path != studio_chat.SYNC and (not await self.pull(pk) or not valid()):
+        if body is not None and path != studio_chat.SYNC and (not await self.pull(pk, preflight=True) or not valid()):
             raise HTTPException(503, "无法核对目标节点，未发送文件")
         if route:
             # Re-evaluate old-leaf compatibility after the write preflight.
@@ -1438,7 +1528,10 @@ class Mesh:
             headers["accept"] = view_cache.PACKED
             if previous:
                 headers["x-lab-base"] = hashlib.sha256(previous).hexdigest()
-        timeout = 8 if path in (studio_chat.SYNC, "/api/v1/files", DATASET, "/manage/studio-directories") else 65
+        # Reserve time for a second route inside the 22 s directory budget.
+        # Large downloads and write operations retain their own deadlines.
+        directory = compact and method == "GET" and path in REPLICA_GET
+        timeout = 8 if directory or path in (studio_chat.SYNC, "/api/v1/files", DATASET, "/manage/studio-directories") else 65
         if peer.overlay:
             timeout = max(timeout, 20)
         try:
@@ -1471,7 +1564,11 @@ class Mesh:
                         mime = res.headers.get("content-type", "").split(";")[0]
                         return await asyncio.to_thread(view_cache.unpack, mime, bytes(buf), previous, limit)
                     return bytes(buf)
-        except (httpx.HTTPError, TimeoutError, OSError):
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            if (not route and read
+                    and (alternate := await self.read_failover(pk, link, peer, here, seen, exc))):
+                return await self.file_request(alternate, path, limit, query=query,
+                                               compact=compact, previous=previous)
             raise HTTPException(502, "文件传输中断，请检查节点连接") from None
 
     async def template_catalog(self, node, key, parse):
@@ -1548,12 +1645,9 @@ class Mesh:
                 await self.prices.receive(self, pk, payload.get("priceVersion"))
         if self.weights:
             await self.weights.receive(self, pk, payload.get("weightVersion"))
-        await self.chat.sync(pk, link, payload.get("chat"))
 
-    async def accept_status(self, pk, peer, here, link, buf, schedule):
+    async def accept_status(self, pk, peer, here, link, buf, schedule, *, preflight=False):
         payload = json.loads(buf)
-        if peer.overlay and "timestamp" in payload and not abs(time.time()-payload["timestamp"]) < 90:
-            return
         rows = payload["devices"]
         details = None
         if "host" in payload:
@@ -1576,15 +1670,21 @@ class Mesh:
         if (self.trusted(pk) and self.links.get(pk) is link and self.here == here
                 and self.visible.get(pk) == peer):
             now = time.monotonic()
-            if peer.overlay and "timestamp" in payload:
+            if "timestamp" in payload:
                 stamp = payload["timestamp"]
+                if type(stamp) not in (float, int) or not abs(time.time()-stamp) < 90:
+                    return
                 last = self.quality.get(pk)
                 if last and stamp < last["stamp"]:
                     return
-                if last and stamp == last["stamp"]:
-                    return time.time()-stamp < 12 and self.connected(pk)
+                if last and stamp == last["stamp"] and self.connected(pk):
+                    # Membership can change between two polls of one sample.
+                    # A repeat must never renew the telemetry deadline.
+                    self.workspace.receive(pk, link, payload)
+                    return (self.links.get(pk) is link and self.connected(pk)
+                            and time.time()-stamp < 12)
                 delay = max(0, time.time()-stamp)
-                if delay > 25:
+                if delay > (25 if peer.overlay and not preflight else 12):
                     return
                 self.quality[pk] = dict(stamp=stamp, seen=now, delay=round(delay, 1),
                     gaps=(last["gaps"] + int(now-last["seen"] > 12)) if last else 0)
@@ -1639,44 +1739,50 @@ class Mesh:
                     return [(row["id"], row["busy"]) for row in rows]
                 if availability(previous) != availability(self.capabilities.get(pk, [])):
                     self.plugins.scheduler.notify()
-            if schedule and peer.overlay:
+            # Pairing and revocation have already been checked above. A slow
+            # folder, price or chat sync must not block telemetry or a command.
+            if schedule:
                 schedule(("metadata", pk), self.sync_metadata, pk, link, payload)
-            else:
+                schedule(("chat", pk), self.chat.sync, pk, link, payload.get("chat"))
+            elif not preflight:
                 await self.sync_metadata(pk, link, payload)
+                await self.chat.sync(pk, link, payload.get("chat"))
             return True
 
     async def monitor(self, pk, schedule):
         peer = self.visible.get(pk)
-        if not peer or not peer.overlay:
-            return await self.pull(pk)
-        # Reuse only this peer's pinned connection, only for read-only polls.
-        # Metadata transfers must not delay the next status update.
+        if not peer or not self.trusted(pk):
+            return
+        # One status connection per peer, never shared with transfers/writes.
+        # A peer that ignores FEED returns one ordinary overview per poll.
         link = self.links.get(pk)
         failures = 0
         async with self.client(peer, httpx.Timeout(36, connect=peer.connect_timeout)) as client:
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
-                   and self.trusted(pk) and self.overlay_target(pk) == peer.ip):
+                   and self.trusted(pk) and (not peer.overlay or self.overlay_target(pk) == peer.ip)):
                 ok = await self.pull(pk, poll_client=client, schedule=schedule)
                 failures = 0 if ok or self.connected(pk) else min(5, failures + 1)
                 await asyncio.sleep(2 if ok else 0.5 * 2**failures)
 
-    async def pull(self, pk, *, poll_client=None, schedule=None):
+    async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False):
         if not self.trusted(pk):
             return
         link, here, peer = self.links[pk], self.here, self.visible[pk]
+        seen = self.reachable.get(pk)
         try:
             # A signed overview gives the native peer a 90 s reverse-route hint.
             # Refresh via a new signed GET even when deltas arrive continuously.
-            renew_at = time.monotonic() + 40 if peer.overlay else None
+            renew_at = time.monotonic() + (40 if peer.overlay else 120)
             headers = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
-            if peer.overlay:
-                headers["accept"] = FEED if poll_client else COMPACT
-                if poll_client:
-                    headers["x-lab-delta"] = "1"
+            headers["accept"] = FEED if poll_client else COMPACT
+            if poll_client:
+                headers["x-lab-delta"] = "1"
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
             session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
-            async with asyncio.timeout(36 if poll_client else 20 if peer.overlay else 5) as deadline, session as client:
+            async with asyncio.timeout(20 if peer.overlay else 5) as deadline, session as client:
                 async with client.stream("GET", url, headers=headers) as res:
+                    if self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here:
+                        return
                     if (res.status_code != 200 or res.headers.get("content-encoding")
                             or not self.verified_reply(pk, headers, OVERVIEW, res)):
                         if self.links.get(pk) is link and self.visible.get(pk) == peer:
@@ -1698,26 +1804,32 @@ class Mesh:
                                 if link.get("group"):
                                     await self.introduce(client, self.url(peer, INTRODUCE), link["key"])
                         return
-                    if poll_client and peer.overlay and res.headers.get("content-type") == FEED:
+                    if poll_client and res.headers.get("content-type") == FEED:
                         async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
                             if not await self.accept_status(pk, peer, here, link, frame, schedule):
                                 return
-                            if renew_at is not None and time.monotonic() >= renew_at:
+                            seen = self.reachable.get(pk)
+                            if time.monotonic() >= renew_at:
                                 return True
-                            deadline.reschedule(asyncio.get_running_loop().time() + (35 if self.congested(pk) else 24))
+                            deadline.reschedule(asyncio.get_running_loop().time() + (16 if peer.overlay else 8))
                         return
                     buf = bytearray()
                     async for chunk in res.aiter_bytes():
                         if len(buf) + len(chunk) > 2 * 1024**2 + studio.MAX_BYTES:
                             return
                         buf.extend(chunk)
-                    if peer.overlay and res.headers.get("content-type") == COMPACT:
+                    if res.headers.get("content-type") == COMPACT:
                         buf = expand_overview(buf)
-            return await self.accept_status(pk, peer, here, link, buf, schedule)
+            return await self.accept_status(pk, peer, here, link, buf, schedule, preflight=preflight)
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
-            if (peer.overlay and self.visible.get(pk) == peer and self.connected(pk)
-                    and isinstance(exc, (httpx.TransportError, TimeoutError, OSError))
-                    and not isinstance(exc.__cause__, ssl.SSLError) and not isinstance(exc, ssl.SSLError)):
+            if (not transport_loss(exc) or self.links.get(pk) is not link or self.visible.get(pk) != peer
+                    or self.here != here or self.reachable.get(pk) not in (None, seen)):
+                return
+            # Prefer an available native Tailscale fallback to a relay.
+            native = self.tail_machine(pk)
+            if not (peer.direct and native) and await self.read_failover(pk, link, peer, here, seen, exc):
+                return
+            if (peer.overlay or not native) and self.connected(pk):
                 # A transient read failure never refreshes the last verified time
                 # or counts as a successful preflight for a write.
                 return
@@ -1725,12 +1837,9 @@ class Mesh:
             # identity and tries its own alternatives in refresh(). Rebuilding
             # its routes here would erase that identity and stop discovery.
             if self.direct is not None and peer.direct and self.visible.get(pk) == peer:
-                self.backoff[peer.ip] = time.monotonic() + 10
-                self.routes.pop(pk, None)
-                self.refresh_routes()
-                if self.trusted(pk) and not self.visible[pk].direct:
+                if self.withdraw_direct(pk, peer):
                     # Only this read-only poll may be attempted on a second path.
-                    return await self.pull(pk)
+                    return await self.pull(pk, schedule=schedule, preflight=preflight)
             return
 
     def device_sources(self):
@@ -1746,12 +1855,14 @@ class Mesh:
                 continue
             yield member.node, member.name, member.online, member.rows, (None if self.fast(member.route) else member.route.nodes[-2])
 
-    def shared_nodes(self):
-        return [dict(nodeId=node, name=name) for node, name, online, _, _ in self.device_sources() if online]
+    def shared_nodes(self, *, dashboard=False):
+        return [dict(nodeId=node, name=name) | ({"via": via} if dashboard and via else {})
+                for node, name, online, _, via in self.device_sources() if online]
 
     def snapshot_nodes(self):
         online = {m.node for m in self.members().values() if m.online}
-        return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.views.host(pk)))
+        return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.views.host(pk)),
+                     snapshotAt=int(self.views.devices(pk)[0]))
                 for pk, link in self.links.items()
                 if link["node"] not in online and not self.connected(pk) and self.can_snapshot(pk)]
 
@@ -1852,6 +1963,7 @@ class Mesh:
 
         tasks['resident'] = asyncio.create_task(self.chat.bridge.run())
         next_proxy = 0
+        monitors = {}
 
         def schedule(key, fn, *args):
             if key not in tasks:
@@ -1862,6 +1974,17 @@ class Mesh:
         try:
             while True:
                 self.wake.clear()
+                # A blackholed socket on the old Wi-Fi must not occupy the
+                # monitor slot after a route, pairing or local address change.
+                for pk, (local, peer, link) in list(monitors.items()):
+                    task = tasks.get(("pull", pk))
+                    if not task:
+                        del monitors[pk]
+                    elif (local != self.here or peer != self.visible.get(pk)
+                          or link is not self.links.get(pk) or not self.trusted(pk)):
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        del monitors[pk]
                 if sys.platform == "darwin" and not self.tail and time.monotonic() >= next_proxy:
                     next_proxy = time.monotonic() + 45
                     schedule("surge", self.refresh_proxy)
@@ -1870,7 +1993,9 @@ class Mesh:
                     for pk in self.links:
                         if pk not in self.visible and self.overlay_target(pk):
                             schedule(("overlay", pk), self.probe_overlay, pk)
-                        schedule(("pull", pk), self.monitor, pk, schedule)
+                        if pk not in monitors and self.trusted(pk):
+                            monitors[pk] = self.here, self.visible[pk], self.links[pk]
+                            schedule(("pull", pk), self.monitor, pk, schedule)
                     now = time.monotonic()
                     # If a LAN-only pairing later joins a tailnet, learn the
                     # Tailscale machine ID without repeatedly probing every
@@ -1961,10 +2086,11 @@ class Mesh:
         pk, wire = self.hop(route, path) if route else (target, path)
         if not self.connected(pk):
             raise HTTPException(503, "对方节点未连接")
-        peer, link = self.visible[pk], self.links[pk]
+        peer, link, here = self.visible[pk], self.links[pk], self.here
+        seen = self.reachable.get(pk)
 
         def valid():
-            return (self.trusted(pk) and self.links.get(pk) is link and self.visible.get(pk) == peer
+            return (self.here == here and self.trusted(pk) and self.links.get(pk) is link and self.visible.get(pk) == peer
                     and (not upstream or upstream())
                     and (not route or self.studio.gateway(route, management=bool(HOST_ROUTE.fullmatch(path))) == pk))
 
@@ -1978,7 +2104,7 @@ class Mesh:
                 return cached
         if not valid():
             raise HTTPException(403)
-        if req.method == "POST" and (not await self.pull(pk) or not valid()):
+        if req.method == "POST" and (not await self.pull(pk, preflight=True) or not valid()):
             raise HTTPException(503, "无法核对对方节点，操作未发送")
         if route and req.method == "POST":
             _, wire = self.hop(route, path)
@@ -1996,7 +2122,7 @@ class Mesh:
                 headers["x-lab-base"] = req.headers["x-lab-base"]
         if path.endswith("/live"):
             headers["accept"] = "application/octet-stream"
-            if peer.overlay and self.congested(pk):
+            if self.congested(pk) or req.headers.get("x-lab-slow") == "1":
                 headers["x-lab-slow"] = "1"
         client = self.client(peer, httpx.Timeout(95 if req.method == "POST" else 25, connect=peer.connect_timeout))
         try:
@@ -2004,15 +2130,25 @@ class Mesh:
             if req.method == "POST":
                 self.writing[pk] = self.writing.get(pk, 0) + 1
             try:
-                res = await client.send(request, stream=True)
+                # Leave room for a new read path before the camera watchdog.
+                # The body keeps the longer timeout for sparse preview frames.
+                if req.method == "GET" and path.endswith("/live") and not route and not upstream:
+                    async with asyncio.timeout(18 if peer.overlay else 8):
+                        res = await client.send(request, stream=True)
+                else:
+                    res = await client.send(request, stream=True)
             finally:
                 if req.method == "POST":
                     self.views.invalidate(pk)
                     self.writing[pk] -= 1
                     if not self.writing[pk]:
                         del self.writing[pk]
-        except (httpx.HTTPError, OSError):
+        except (httpx.HTTPError, OSError) as exc:
             await client.aclose()
+            if (req.method == "GET" and not route and not upstream and device_operation("GET", path)
+                    and (alternate := await self.read_failover(pk, link, peer, here, seen, exc,
+                                                               management=bool(HOST_ROUTE.fullmatch(path))))):
+                return await self.send_device(alternate, path, req, body)
             # Never retry a printer command on a network failure.
             raise HTTPException(502, "连接中断，请先核对设备和队列状态") from None
 

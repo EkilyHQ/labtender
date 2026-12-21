@@ -143,6 +143,37 @@ class Cluster(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 200, result.text)
         await self.left.pull(paired.B.id)
 
+    async def test_dashboard_returns_local_while_scheduler_and_tabs_share_slow_worker(self):
+        waiting, release = asyncio.Event(), asyncio.Event()
+        original = self.left.file_request
+
+        async def delayed(*args, **kwargs):
+            waiting.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        with patch.object(self.left, "file_request", side_effect=delayed) as reads:
+            full = asyncio.create_task(self.pa.center.snapshot())
+            try:
+                async with asyncio.timeout(2):
+                    await waiting.wait()
+                    replies = await asyncio.gather(*(self.local.get(VIEW, headers={"X-Lab-View": "first"})
+                                                      for _ in range(5)))
+                for reply in replies:
+                    own, peer = reply.json()["hosts"]
+                    self.assertEqual(own["status"], "online")
+                    self.assertEqual(peer["status"], "refreshing")
+                    self.assertNotIn("summary", peer)
+                self.assertFalse(full.done())
+                self.assertEqual(reads.await_count, 1)
+            finally:
+                release.set()
+                completed = await full
+            self.assertEqual(completed["hosts"][1]["status"], "online")
+            self.assertEqual((await self.local.get(VIEW)).json()["hosts"][1]["status"], "online")
+            self.assertEqual(reads.await_count, 1)
+            self.assertFalse(self.pa.center.pending)
+
     async def test_signed_offload_owner_storage_and_reuse_for_two_prints(self):
         record(self.db, 10, 50)
         record(self.db, 80, 120)

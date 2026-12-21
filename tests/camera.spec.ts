@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 test("single continuous JPEG feed, zoom, retry and teardown", async ({
   page,
 }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const response = await r.fetch();
     await r.fulfill({ json: { ...(await response.json()), demo: false } });

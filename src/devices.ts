@@ -42,6 +42,7 @@ export type Device = {
   meshHost?: string;
   nativeName?: string;
   meshOnline?: boolean;
+  meshVia?: string;
   meshQuality?: {age:number; delay:number; gaps:number; slow:boolean; reconnecting:boolean};
   lastState?: string;
   printQueue?: PrintQueue;

@@ -166,6 +166,7 @@ test("prompt sound never retries on a missing confirmation", async ({
     return r.fulfill({ status: 202, json: { pending: true } });
   });
   await page.goto("/#a1");
+  await page.clock.runFor(400); // Bootstrap without a first event before testing the command timeout.
   const sound = page.getByRole("switch", { name: "提示音" });
   await sound.click();
   await expect(sound).toBeDisabled();

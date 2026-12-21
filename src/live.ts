@@ -4,32 +4,51 @@ export async function pictures(
   show: (blob: Blob) => Promise<void>,
 ) {
   const reader = body.getReader();
-  let bytes = new Uint8Array(0);
+  // Weak links can fragment a single image into thousands of tiny reads.
+  // Grow once per size class and parse each header only once per frame.
+  let bytes = new Uint8Array(16384);
+  let length = 0,
+    size = 0;
   const decoder = new TextDecoder();
   for (;;) {
     const { value, done } = await reader.read();
     if (done) return;
-    const pending = new Uint8Array(bytes.length + value.length);
-    pending.set(bytes);
-    pending.set(value, bytes.length);
-    bytes = pending;
-    while (bytes.length) {
-      const header = decoder.decode(bytes.subarray(0, 256));
-      const end = header.indexOf("\r\n\r\n");
-      if (end < 0) {
-        if (bytes.length > 255) throw Error();
-        break;
+    if (length + value.length > bytes.length) {
+      const next = new Uint8Array(
+        Math.max(length + value.length, bytes.length * 2),
+      );
+      next.set(bytes.subarray(0, length));
+      bytes = next;
+    }
+    bytes.set(value, length);
+    length += value.length;
+    let offset = 0;
+    let latest: Uint8Array<ArrayBuffer> | undefined;
+    while (offset < length) {
+      if (!size) {
+        const header = decoder.decode(
+          bytes.subarray(offset, Math.min(offset + 256, length)),
+        );
+        const end = header.indexOf("\r\n\r\n");
+        if (end < 0) {
+          if (length - offset > 255) throw Error();
+          break;
+        }
+        size = Number(/Content-Length: (\d+)/i.exec(header.slice(0, end))?.[1]);
+        if (!(size > 0 && size <= 4000000)) throw Error();
+        offset += end + 4;
       }
-      const size = Number(
-        /Content-Length: (\d+)/i.exec(header.slice(0, end))?.[1],
-      );
-      if (!(size > 0 && size <= 4000000)) throw Error();
-      const start = end + 4;
-      if (bytes.length < start + size + 2) break;
-      await show(
-        new Blob([bytes.slice(start, start + size)], { type: "image/jpeg" }),
-      );
-      bytes = bytes.slice(start + size + 2);
+      if (length - offset < size + 2) break;
+      // After a stall several complete JPEGs can arrive together. Decode
+      // only the most recent, preserving any partial next frame.
+      latest = bytes.subarray(offset, offset + size);
+      offset += size + 2;
+      size = 0;
+    }
+    if (latest) await show(new Blob([latest], { type: "image/jpeg" }));
+    if (offset) {
+      bytes.copyWithin(0, offset, length);
+      length -= offset;
     }
   }
 }

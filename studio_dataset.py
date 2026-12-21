@@ -77,10 +77,46 @@ class Dataset:
     async def remote(self, pk, body, limit=MAX_DOCUMENT):
         return await self.room.file_request(pk, mesh.DATASET, limit, body=encode(body))
 
+    async def source(self, pk, link, *, first=False):
+        room, sync = self.room, self.room.replication
+        detail = room.details.get(pk)
+        online = room.connected(pk)
+        report = sync.receipt(pk) if sync and room.links.get(pk) is link else {}
+        result = dict(node=link["node"], name=(detail or {}).get("name") or link["name"], local=False,
+                      place=(detail or {}).get("locationName", ""), online=online, writable=False,
+                      items=[], lastSync=report.get("lastSync"), status="offline" if not online else
+                      "unsupported" if pk in room.details and not self.available(pk) else "pending")
+        if not first and self.available(pk):
+            try:
+                async with self.reads:
+                    if room.links.get(pk) is not link or not self.available(pk):
+                        raise HTTPException(503)
+                    raw = await self.remote(pk, {"action": "list"})
+                remote = studio_data.validate(json.loads(raw))
+                if sync:
+                    revoked = await asyncio.to_thread(sync.store.deleted, link["node"])
+                    remote["items"] = [r for r in remote["items"] if r["id"] not in revoked
+                                       and not studio_data.expired(r)]
+                if room.links.get(pk) is not link or not self.available(pk):
+                    raise HTTPException(503)
+                result.update(items=remote["items"], writable=True, status="live",
+                              backup=status(report, digest(remote)))
+                return result
+            except (*BROKEN, HTTPException):
+                result["status"] = "error"
+        if sync and report.get("recoverable"):
+            try:
+                offline = await asyncio.to_thread(sync.store.offline, identity(link))
+                if offline:
+                    result.update(items=offline["items"], replica=True, backup="verified")
+            except BROKEN:
+                result["backup"] = "damaged"
+        return result
+
     async def index(self, *, first=False):
         data = await asyncio.to_thread(self.photos.catalog)
         marker = digest(data)
-        room, sync = self.room, self.room.replication
+        room = self.room
         here = room.identity
         copies = []
         for pk, link in list(room.links.items()):
@@ -103,39 +139,8 @@ class Dataset:
                      local=True, online=True, writable=True, items=data["items"], copies=copies,
                      purged=len(data["purged"]))
 
-        async def source(pk, link):
-            detail = room.details.get(pk)
-            online = room.connected(pk)
-            report = sync.receipt(pk) if sync and room.links.get(pk) is link else {}
-            result = dict(node=link["node"], name=(detail or {}).get("name") or link["name"], local=False,
-                          place=(detail or {}).get("locationName", ""), online=online, writable=False,
-                          items=[], lastSync=report.get("lastSync"), status="offline" if not online else
-                          "unsupported" if pk in room.details and not self.available(pk) else "pending")
-            if not first and self.available(pk):
-                try:
-                    async with self.reads:
-                        raw = await self.remote(pk, {"action": "list"})
-                    remote = studio_data.validate(json.loads(raw))
-                    if sync:
-                        revoked = await asyncio.to_thread(sync.store.deleted, link["node"])
-                        remote["items"] = [r for r in remote["items"] if r["id"] not in revoked
-                                           and not studio_data.expired(r)]
-                    result.update(items=remote["items"], writable=True, status="live",
-                                  backup=status(report, digest(remote)))
-                    return result
-                except (*BROKEN, HTTPException):
-                    result["status"] = "error"
-            if sync and report.get("recoverable"):
-                try:
-                    offline = await asyncio.to_thread(sync.store.offline, identity(link))
-                    if offline:
-                        result.update(items=offline["items"], replica=True, backup="verified")
-                except BROKEN:
-                    result["backup"] = "damaged"
-            return result
-
         peers = list(room.links.items())
-        rows = await asyncio.gather(*(source(k, link) for k, link in peers))
+        rows = await asyncio.gather(*(self.source(k, link, first=first) for k, link in peers))
         return dict(sources=[local, *(r for r, (k, link) in zip(rows, peers) if room.links.get(k) is link)],
                     retentionDays=bed_check.RETENTION // 86400)
 
@@ -266,10 +271,23 @@ class Dataset:
                 if action == "list" and not data:
                     # The existing replica already handles deletions and retention.
                     # Render it first, without another persistent cache of private photos.
-                    first = (view_cache.mode(req) == "first" and
-                             any(self.available(pk) for pk in self.room.links))
+                    first = view_cache.mode(req) == "first"
                     data = await self.index(first=first)
-                    return dict(data, refreshing=True) if first else data
+                    if first:
+                        pending = [row["node"] for row in data["sources"] if row.get("status") == "pending"]
+                        data.update(refreshing=bool(pending), pending=pending)
+                    return data
+                if action == "list" and data.keys() == {"node"} and view_cache.mode(req) == "progress":
+                    # Only the authenticated local dashboard can request an
+                    # individual listing. Never use a peer's merged directory.
+                    require(isinstance(data["node"], str) and mesh.NODE.fullmatch(data["node"]))
+                    if data["node"] == self.node:
+                        return {"source": (await self.index(first=True))["sources"][0]}
+                    pk, link = self.peer(data["node"])
+                    result = await self.source(pk, link)
+                    if self.room.links.get(pk) is not link:
+                        raise HTTPException(403)
+                    return {"source": result}
                 if action in ("image", "thumb") and data.keys() == {"node", "id"}:
                     raw = await self.image(data["node"], data["id"], action == "thumb")
                     return Response(raw, media_type="image/jpeg")

@@ -605,6 +605,8 @@ class Plugins:
                 asyncio.get_running_loop().call_later(TTL, self.prune)
 
     async def close(self):
+        if self.center:
+            await self.center.close()
         await self.scheduler.close()
         for item in self.items.values():
             item.cancelled = True

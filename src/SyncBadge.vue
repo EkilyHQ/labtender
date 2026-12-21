@@ -8,6 +8,7 @@ const props = defineProps<{
   label?: string;
   scope: string;
   warning?: boolean;
+  showLabel?: boolean;
 }>();
 const dialog = ref<HTMLDialogElement>();
 const open = ref(false);
@@ -29,7 +30,7 @@ const summary = computed(
     <button
       type="button"
       class="sync-chip"
-      :class="{ warn: warning || stale }"
+      :class="{ warn: warning || stale, expanded: showLabel }"
       :style="{ visibility: note || open ? 'visible' : 'hidden' }"
       :aria-label="scope + '同步详情 · ' + (note ? summary : '已更新')"
       aria-haspopup="dialog"
@@ -155,5 +156,12 @@ const summary = computed(
   .printer-head .sync-chip span {
     display: inline;
   }
+}
+.sync-slot .sync-chip.expanded {
+  width: auto;
+  padding-inline: 0.7rem;
+}
+.sync-chip.expanded span {
+  display: inline;
 }
 </style>

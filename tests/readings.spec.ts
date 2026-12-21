@@ -81,7 +81,7 @@ for (const width of [320, 740, 741, 961, 1268, 1440, 1680]) {
 }
 
 test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const d = await (await r.fetch()).json();
     const [a, x] = d.devices;

@@ -10,6 +10,7 @@ import PrinterArt from "./PrinterArt.vue";
 import { pictures, videoStream } from "./live";
 const props = defineProps<{
   id: string;
+  via?: string;
   online: boolean;
   demo: boolean;
   stream?: "mjpeg" | "fmp4";
@@ -18,34 +19,47 @@ const props = defineProps<{
 }>();
 const src = ref(""),
   ready = ref(false),
+  delayed = ref(false),
   error = ref(""),
   frame = ref<HTMLElement>();
 const dialog = ref<InstanceType<typeof CameraViewer>>(),
   video = ref<HTMLVideoElement>(),
   canvas = ref<HTMLCanvasElement>();
 let controller: AbortController | undefined,
+  misses = 0,
   retry: number,
   watchdog: number,
+  delayNotice: number,
   animation: number;
 function stop() {
   clearTimeout(retry);
   clearTimeout(watchdog);
+  clearTimeout(delayNotice);
   controller?.abort();
   controller = undefined;
   ready.value = false;
+  delayed.value = false;
   if (src.value) URL.revokeObjectURL(src.value);
   src.value = "";
 }
 function arm(c: AbortController) {
   clearTimeout(watchdog);
+  clearTimeout(delayNotice);
+  // The reduced-bandwidth MJPEG stream intentionally spaces frames by 9 s.
+  if (ready.value)
+    delayNotice = window.setTimeout(() => {
+      delayed.value = true;
+    }, 14000);
   watchdog = window.setTimeout(
     () => c.abort(),
-    props.id.startsWith("@") ? 45000 : 15000,
+    props.id.startsWith("@") ? 26000 : 18000,
   );
 }
 function playing() {
   if (!controller || controller.signal.aborted) return;
   ready.value = true;
+  delayed.value = false;
+  misses = 0;
   error.value = "";
   arm(controller);
 }
@@ -55,12 +69,22 @@ async function connect() {
   const c = (controller = new AbortController());
   arm(c);
   try {
+    const network = (
+      navigator as Navigator & {
+        connection?: { saveData?: boolean; effectiveType?: string };
+      }
+    ).connection;
+    const slow =
+      network?.saveData ||
+      network?.effectiveType?.endsWith("2g") ||
+      misses >= 2;
     const response = await fetch(deviceUrl(props.id) + "/live", {
       signal: c.signal,
       cache: "no-store",
       headers: {
         Accept:
           props.stream === "fmp4" ? "video/mp4" : "application/octet-stream",
+        ...(slow && props.stream !== "fmp4" ? { "X-Lab-Slow": "1" } : {}),
       },
     });
     if (!response.ok || !response.body || c.signal.aborted) throw Error();
@@ -91,18 +115,33 @@ async function connect() {
       return;
     }
     error.value = "画面中断，正在重连…";
-    retry = window.setTimeout(connect, 2500);
+    retry = window.setTimeout(connect, 2500 * 2 ** Math.min(3, misses++));
   }
+}
+function resume() {
+  if (!ready.value || delayed.value) void connect();
+}
+function showPage(event: PageTransitionEvent) {
+  if (event.persisted) resume();
 }
 onMounted(() => {
   document.addEventListener("visibilitychange", connect);
+  window.addEventListener("online", resume);
+  window.addEventListener("pagehide", stop);
+  window.addEventListener("pageshow", showPage);
   connect();
 });
-watch(() => props.online, connect);
+watch([() => props.id, () => props.online, () => props.via], () => {
+  misses = 0;
+  void connect();
+});
 onBeforeUnmount(() => {
   stop();
   cancelAnimationFrame(animation);
   document.removeEventListener("visibilitychange", connect);
+  window.removeEventListener("online", resume);
+  window.removeEventListener("pagehide", stop);
+  window.removeEventListener("pageshow", showPage);
 });
 function mirror() {
   const el = video.value,
@@ -177,6 +216,9 @@ function enlarge(event: MouseEvent) {
         "
       />
       <img v-else-if="src" :src="src" alt="打印机现场" />
+      <span v-if="delayed" class="delayed" role="status"
+        >画面延迟，等待更新</span
+      >
       <span v-if="!demo && !ready"
         ><CameraOff v-if="error || !online" />{{
           !online ? "设备未连接" : error || "正在连接摄像头…"
@@ -190,9 +232,11 @@ function enlarge(event: MouseEvent) {
           ? '模拟画面'
           : !online
             ? '设备未连接'
-            : ready
-              ? ''
-              : error || '正在连接摄像头…'
+            : delayed
+              ? '画面延迟，等待更新'
+              : ready
+                ? ''
+                : error || '正在连接摄像头…'
       "
     >
       <PrinterArt v-if="demo" :openFrame="openFrame" />
@@ -269,6 +313,15 @@ h3 {
 .frame:disabled {
   opacity: 1;
   cursor: default;
+}
+.frame .delayed {
+  position: absolute;
+  bottom: 1rem;
+  background: #0c1421df;
+  color: white;
+  border-radius: 999px;
+  padding: 0.4rem 0.8rem;
+  font-size: 0.8rem;
 }
 .frame:focus-visible {
   outline-offset: -4px;

@@ -59,6 +59,7 @@ const props = defineProps<{
   picking?: boolean;
   initial?: string;
   connections: string;
+  offline: boolean;
 }>();
 const emit = defineEmits<{
   pick: [source: { node: string; id: string }];
@@ -70,6 +71,16 @@ const files = computed(() => props.mode === "files");
 const trash = computed(() => props.mode === "trash");
 const sources = shallowRef<Source[]>([]),
   days = ref(30);
+// Private photo edits require a direct, live owner. A device relay cannot
+// authorize an old image, even if the viewer stays open during a link change.
+const direct = computed(() => new Set(props.connections.split(",")));
+const availableSources = computed(() =>
+  sources.value.map((s) =>
+    s.writable && (props.offline || (!s.local && !direct.value.has(s.node)))
+      ? { ...s, writable: false, online: false, status: "offline" as const }
+      : s,
+  ),
+);
 const phase = ref<"read" | "write" | "export" | "">(""),
   error = ref(""),
   notice = ref("");
@@ -90,7 +101,7 @@ const actions = [
   { id: "uncertain", icon: CircleHelp },
 ] as const;
 const rows = computed(() =>
-  photoRows(sources.value, trash.value, studio.value),
+  photoRows(availableSources.value, trash.value, studio.value),
 );
 const place = (r: DatasetRow) => r.host.place || r.host.name;
 const deviceKey = (r: DatasetRow) => r.host.node + "/" + r.device;
@@ -136,7 +147,9 @@ const checked = computed(() =>
   visible.value.filter((r) => choice.value.includes(r.key)),
 );
 const folders = computed(() => files.value && !device.value);
-const incomplete = computed(() => sources.value.filter((s) => !s.writable));
+const incomplete = computed(() =>
+  availableSources.value.filter((s) => !s.writable),
+);
 const allSelected = computed(
   () =>
     chunk.value.length &&
@@ -217,9 +230,46 @@ const indexKey = "/manage/dataset/list";
 // Keep only a small listing for navigation. Never store images, annotation
 // history, edit revisions, backup receipts or writable flags in the view cache.
 
-async function read(first = false) {
+let refreshJob: AbortController | undefined;
+let individual = false;
+function interruptRead() {
+  refreshJob?.abort();
+  refreshJob = undefined;
+  restoring.value = false;
+}
+function discardAccess() {
+  refreshJob?.abort();
+  readModel(indexKey).forget();
+  sources.value = [];
+  savedAt.value = 0;
+  choice.value = [];
+  void close();
+}
+async function source(node: string, signal: AbortSignal) {
+  const reply = await post("list", { node }, signal, "progress");
+  const next: Source = (await reply.json()).source;
+  if (
+    next?.node !== node ||
+    next.local !== (node === local.value?.node) ||
+    (next.writable && !next.local && next.status !== "live") ||
+    !Array.isArray(next.items)
+  )
+    throw new AccessChanged("照片来源已变化，请刷新");
+  return next;
+}
+function commitListing() {
+  if (!sources.value.some((s) => s.placeholder)) {
+    savedAt.value = 0;
+    readModel(indexKey).remember(listing(sources.value));
+  }
+  revision.value++;
+  if (!devices.value.has(device.value) && device.value) device.value = "";
+  if (current.value && !opened.value) close();
+}
+async function read(job?: AbortController, edited?: string[]) {
+  const signal = job?.signal ?? controller.signal;
   const model = readModel(indexKey);
-  if (first) {
+  if (job && !sources.value.length) {
     const prior = model.previous();
     if (prior) {
       savedAt.value = prior.at;
@@ -227,10 +277,22 @@ async function read(first = false) {
     }
   }
   try {
+    if (edited && individual) {
+      // Only a host whose listing has finished can be edited. Other hosts
+      // continue loading independently and never replace this host's rows.
+      for (const node of edited) {
+        const next = await source(node, signal);
+        if (signal.aborted) return;
+        if (!model.current()) throw new AccessChanged("访问范围已改变，请刷新");
+        sources.value = sources.value.map((s) => (s.node === node ? next : s));
+      }
+      commitListing();
+      return;
+    }
     const body = await (
-      await post("list", {}, controller.signal, first)
+      await post("list", {}, signal, job ? "first" : undefined)
     ).json();
-    if (controller.signal.aborted) return;
+    if (signal.aborted) return;
     if (!model.current()) throw new AccessChanged("访问范围已改变，请刷新");
     if (
       !Array.isArray(body.sources) ||
@@ -238,10 +300,11 @@ async function read(first = false) {
     )
       throw Error("暂时无法读取照片目录");
     days.value = body.retentionDays ?? 30;
-    if (first && body.refreshing) {
+    individual = Array.isArray(body.pending);
+    if (job && body.refreshing) {
       // Show verified replicas immediately. Keep old placeholders only
       // for hosts still awaiting a reply and still in this studio.
-      const known = new Map(sources.value.map((s) => [s.node, s]));
+      const known = new Map(listing(sources.value).map((s) => [s.node, s]));
       sources.value = body.sources.map((s: Source) =>
         s.status === "pending" &&
         !s.replica &&
@@ -252,30 +315,55 @@ async function read(first = false) {
       );
       if (!sources.value.some((s) => s.placeholder)) savedAt.value = 0;
       restoring.value = true;
-      try {
+      if (!individual) {
+        // Older dashboards return a single complete second response.
         await read();
-      } finally {
-        restoring.value = false;
+        return;
       }
-      return;
-    }
-    const next: Source[] = body.sources;
-    sources.value = next;
-    savedAt.value = 0;
-    model.remember(listing(next));
-    revision.value++;
-    if (!devices.value.has(device.value) && device.value) device.value = "";
-    if (current.value && !opened.value) close();
-  } catch (e) {
-    if (e instanceof AccessChanged) {
-      model.forget();
-      sources.value = [];
-      savedAt.value = 0;
-      choice.value = [];
-      close();
+      const pending = sources.value
+        .filter((s) => !s.local && !s.writable && body.pending.includes(s.node))
+        .map((s) => s.node);
+      // Unlock the already verified sources. Pending ones stay read-only.
+      phase.value = "";
+      async function collect() {
+        while (pending.length && !signal.aborted) {
+          const node = pending.shift()!;
+          let next: Source;
+          try {
+            next = await source(node, signal);
+          } catch (cause) {
+            if (signal.aborted) return;
+            if (cause instanceof AccessChanged) throw cause;
+            const old = sources.value.find((s) => s.node === node)!;
+            next = { ...old, writable: false, status: "error" };
+          }
+          if (signal.aborted) return;
+          if (!model.current())
+            throw new AccessChanged("访问范围已改变，请刷新");
+          sources.value = sources.value.map((s) =>
+            s.node === node ? next : s,
+          );
+        }
+      }
+      await Promise.all([collect(), collect()]);
+      if (signal.aborted) return;
     } else {
-      // A failed refresh cannot authorize subsequent edits.
-      sources.value = sources.value.map((s) => ({ ...s, writable: false }));
+      sources.value = body.sources;
+    }
+    if (!job || phase.value !== "write") commitListing();
+  } catch (e) {
+    if (signal.aborted) return;
+    job?.abort();
+    if (e instanceof AccessChanged) {
+      discardAccess();
+    } else {
+      // An unverified owner cannot authorize another edit. Other confirmed
+      // sources keep working when only the edited host is unreachable.
+      sources.value = sources.value.map((s) =>
+        edited && individual && !edited.includes(s.node)
+          ? s
+          : { ...s, writable: false },
+      );
     }
     throw e;
   }
@@ -283,16 +371,21 @@ async function read(first = false) {
 const failure = (e: unknown) =>
   e instanceof Error ? e.message : "读取失败，请刷新后重试";
 async function refresh() {
-  if (phase.value) return;
+  if (phase.value || refreshJob) return;
+  const job = (refreshJob = new AbortController());
   error.value = "";
   phase.value = "read";
+  choice.value = [];
   try {
-    await read(!sources.value.length);
-    choice.value = [];
+    await read(job);
   } catch (e) {
-    error.value = failure(e);
+    if (job === refreshJob) error.value = failure(e);
   } finally {
-    phase.value = "";
+    if (job === refreshJob) {
+      refreshJob = undefined;
+      restoring.value = false;
+      if (phase.value === "read") phase.value = "";
+    }
   }
 }
 function confirmAction(action: Action, list: DatasetRow[]) {
@@ -349,7 +442,7 @@ async function change(action: Action, list: DatasetRow[]) {
       saved += items.length;
     }
     choice.value = [];
-    await read();
+    await read(undefined, [...grouped.keys()]);
     notice.value =
       action === "trash"
         ? "已移入回收站"
@@ -373,7 +466,9 @@ async function change(action: Action, list: DatasetRow[]) {
   } catch (e) {
     const msg = (saved ? "已处理 " + saved + " 张。" : "") + failure(e);
     choice.value = [];
-    await read().catch(() => {});
+    if (e instanceof AccessChanged) discardAccess();
+    else if (saved < list.length)
+      await read(undefined, [...grouped.keys()]).catch(() => {});
     error.value = msg;
   } finally {
     phase.value = "";
@@ -407,6 +502,7 @@ async function download(list: DatasetRow[]) {
       saveBlob(await res.blob(), "bed-samples.zip");
     }
   } catch (e) {
+    if (e instanceof AccessChanged) discardAccess();
     error.value = failure(e);
   } finally {
     phase.value = "";
@@ -416,12 +512,15 @@ const manualWritable = computed(() =>
   checked.value.every((r) => r.host.writable),
 );
 let timer: number;
-watch(
-  () => props.connections,
-  () => {
-    if (!choice.value.length && !current.value) refresh();
-  },
-);
+function resume() {
+  if (!document.hidden && !choice.value.length && !current.value)
+    void refresh();
+}
+watch([() => props.connections, () => props.offline], () => {
+  // Restoring the route alone must not re-enable an old edit revision.
+  sources.value = availableSources.value;
+  if (!props.offline && !choice.value.length && !current.value) void refresh();
+});
 onMounted(async () => {
   await refresh();
   if (props.initial) {
@@ -430,13 +529,16 @@ onMounted(async () => {
     else if (!error.value) notice.value = "照片已移出数据集或来源不可用";
   }
   if (controller.signal.aborted) return;
-  timer = window.setInterval(() => {
-    if (!document.hidden && !choice.value.length && !current.value) refresh();
-  }, 45000);
+  timer = window.setInterval(resume, 45000);
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
 });
 onBeforeUnmount(() => {
+  interruptRead();
   controller.abort();
   clearInterval(timer);
+  document.removeEventListener("visibilitychange", resume);
+  window.removeEventListener("online", resume);
 });
 defineExpose({ refresh });
 </script>
@@ -455,7 +557,7 @@ defineExpose({ refresh });
           savedAt
             ? syncText({
                 oldest: savedAt,
-                refreshing: phase === 'read' ? 1 : 0,
+                refreshing: phase === 'read' || restoring ? 1 : 0,
               })
             : restoring
               ? '已显示本机和已同步的照片，后台更新中'
@@ -473,11 +575,11 @@ defineExpose({ refresh });
         variant="ghost"
         size="icon"
         class="icon"
-        :disabled="!!phase"
+        :disabled="!!phase || restoring"
         aria-label="刷新数据集"
         @click="refresh"
       >
-        <RefreshCw :class="{ spin: phase === 'read' }" />
+        <RefreshCw :class="{ spin: phase === 'read' || restoring }" />
       </Button>
     </div>
     <div v-if="studio && local && !picking" class="summary">
@@ -500,7 +602,7 @@ defineExpose({ refresh });
       </div>
       <div>
         <Database /><strong
-          >{{ sources.filter((s) => s.writable).length
+          >{{ availableSources.filter((s) => s.writable).length
           }}<small> / {{ sources.length }}</small></strong
         ><span>在线来源</span>
       </div>
@@ -588,7 +690,7 @@ defineExpose({ refresh });
           savedAt
             ? syncText({
                 oldest: savedAt,
-                refreshing: phase === 'read' ? 1 : 0,
+                refreshing: phase === 'read' || restoring ? 1 : 0,
               })
             : restoring
               ? '已显示本机和已同步的照片，后台更新中'

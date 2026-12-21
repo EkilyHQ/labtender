@@ -60,7 +60,7 @@ async function refresh(force: unknown = false) {
   const peers = new Map(
     printers.value
       .filter((d) => d.meshNode && (d.meshOnline || d.meshQuality))
-      .map((d) => [d.meshNode!, { nodeId: d.meshNode!, name: d.name }]),
+      .map((d) => [d.meshNode!, { nodeId: d.meshNode!, name: d.name, offline: d.meshOnline === false }]),
   );
   try {
     await sharedCatalog(

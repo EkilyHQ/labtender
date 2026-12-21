@@ -260,6 +260,29 @@ test("share a photo, image and reference cards without commands", async ({
     [],
   );
 });
+test("a lost chat page recovers on an unchanged status without a second send", async ({
+  page,
+}) => {
+  let reads = 0,
+    writes = 0;
+  await setup(page);
+  await expect(page.locator(".message")).toHaveCount(3);
+  await page.route("**/manage/chat?channel=studio*", (route) => {
+    if (++reads === 1) return route.abort("connectionreset");
+    return route.fallback();
+  });
+  page.on("request", (request) => {
+    if (request.method() === "POST") writes++;
+  });
+  await page.getByRole("button", { name: "公告板" }).click();
+  await page.getByRole("button", { name: "工作室", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("读取失败");
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.locator(".message")).toHaveCount(3);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(reads).toBe(2);
+  expect(writes).toBe(0);
+});
 test("unread counter and loading, empty and failure states", async ({
   page,
 }) => {

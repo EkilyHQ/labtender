@@ -5,7 +5,35 @@ export type Sync = {
   oldest?: number;
   snapshots?: number;
   refreshing?: number;
+  pending?: string[];
 };
+
+// The dashboard stream carries opaque IDs of in-flight reads. Release the
+// browser's limited HTTP connections between short, progressive responses.
+// Never replay a mutation or reuse a response across an access change.
+const progress = new EventTarget();
+export function updatePending(ids: string[] = []) {
+  progress.dispatchEvent(new CustomEvent("update", { detail: new Set(ids) }));
+}
+export function waitForProgress(pending: string[], signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const timer = window.setTimeout(finish, 4000);
+    function check(event: Event) {
+      const active = (event as CustomEvent<Set<string>>).detail;
+      if (pending.some((id) => !active.has(id))) finish();
+    }
+    function finish() {
+      clearTimeout(timer);
+      progress.removeEventListener("update", check);
+      signal.removeEventListener("abort", finish);
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    progress.addEventListener("update", check);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
 type Entry = { text: string; at: number };
 const cache = new Map<string, Entry>();
 const limit = 4 * 1024 * 1024; // UTF-16 code units, at most 8 MiB
@@ -103,9 +131,12 @@ export async function* readViews(
       refreshing: true,
       memory: true,
     };
-  // Old nodes answer once. Only the dashboard requests a second response,
-  // and only when the server has a refresh in progress for this resource.
-  for (const mode of [force ? "refresh" : "first", "settle"]) {
+  // Older dashboards have no progress hints and settle in one more GET.
+  // Current dashboards return each available host without waiting for all.
+  const deadline = Date.now() + 45000;
+  let mode = force ? "refresh" : "first";
+  while (!signal.aborted) {
+    if (!model.current()) throw new AccessChanged();
     const response = await fetch(url, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(35000)]),
       cache: "no-store",
@@ -148,7 +179,15 @@ export async function* readViews(
       memory: false,
       remember: complete ? () => model.remember(data) : undefined,
     };
-    if (!refreshing) break;
+    if (!refreshing || mode === "settle") break;
+    const id = response.headers.get("X-Lab-Pending");
+    const pending = id ? [id] : data.sync?.pending;
+    if (!Array.isArray(pending) || !pending.length) mode = "settle";
+    else {
+      if (Date.now() > deadline) throw Error();
+      if (mode === "progress") await waitForProgress(pending, signal);
+      mode = "progress";
+    }
   }
 }
 export class AccessChanged extends Error {}

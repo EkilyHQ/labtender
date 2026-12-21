@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { lastSnapshot } from "./devices";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
-import { computed, ref, watch, watchEffect } from "vue";
+import { computed, ref, shallowRef, watch, watchEffect } from "vue";
 import {
   Wifi,
   WifiHigh,
@@ -37,14 +37,11 @@ import Materials from "./Materials.vue";
 import FileTabs from "./FileTabs.vue";
 import Files from "./Files.vue";
 import StudioPhotos from "./StudioPhotos.vue";
-import NodePanel from "./NodePanel.vue";
-import AboutPanel from "./AboutPanel.vue";
-import Admin from "./Admin.vue";
 import { dark } from "./theme";
-import ThemePicker from "./ThemePicker.vue";
 import CncArt from "./CncArt.vue";
 import DeviceCard from "./DeviceCard.vue";
 import StudioReport from "./StudioReport.vue";
+import StudioStatus from "./StudioStatus.vue";
 import TaskGantt from "./TaskGantt.vue";
 import TaskViewer from "./TaskViewer.vue";
 import type { TaskTarget } from "./taskDetails";
@@ -72,10 +69,12 @@ import "./sidebar.css";
 import { observeAlerts } from "./browserAlerts";
 import type { SharedNode } from "./mesh";
 import { clearViews, setViewScope } from "./viewCache";
+import { watchDashboard } from "./dashboardStream";
 type Snapshot = {
   sharedNodes?: SharedNode[];
   snapshotNodes?: SharedNode[];
   viewScope?: string;
+  viewPending?: string[];
   hostName?: string;
   brandingRevision: string;
   system: {
@@ -135,9 +134,14 @@ const distinct = computed(() =>
 const shared = computed(() => data.value?.sharedNodes ?? []);
 const readable = computed(() => [
   ...shared.value,
-  ...(data.value?.snapshotNodes ?? []),
+  ...(data.value?.snapshotNodes ?? []).map((n) => ({ ...n, offline: true })),
 ]);
-const catalogKey = computed(() => shared.value.map((n) => n.nodeId).join(","));
+const catalogKey = computed(() =>
+  shared.value
+    .map((n) => (n.via ? n.nodeId + "@" + n.via : n.nodeId))
+    .sort()
+    .join(","),
+);
 const selected = ref("");
 const task = ref<TaskTarget>();
 const taskDevice = computed(() =>
@@ -173,7 +177,6 @@ async function syncBrand(revision: string) {
     loadingBrand = false;
   }
 }
-let received = 0;
 function updateQueue(id: string, queue: PrintQueue) {
   const device = data.value?.devices.find((d) => d.id === id);
   if (device && queue.revision > (device.printQueue?.revision ?? -1)) {
@@ -203,61 +206,10 @@ function update(v: Snapshot) {
     observeAlerts(v.devices);
     data.value = v;
     syncBrand(v.brandingRevision);
-    received = Date.now();
     failure.value = false;
-    retryAt = 0;
-    misses = 0;
+    if (retryAccess && Date.now() >= retryAccess) void permissions();
   }
 }
-let retryAt = 0,
-  misses = 0,
-  checking = false;
-async function checkOverview() {
-  if (checking || (document.hidden && data.value) || Date.now() < retryAt)
-    return;
-  checking = true;
-  try {
-    const res = await fetch("/api/v1/overview", {
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.status === 401 || res.status === 403) {
-      data.value = undefined;
-      manage.value = false;
-      failure.value = true;
-      clearViews();
-    }
-    if (!res.ok) throw Error();
-    if (manage.value === false) void permissions();
-    const next: Snapshot = await res.json();
-    if (!Array.isArray(next.devices) || !Number.isFinite(next.timestamp))
-      throw Error();
-    // A delayed GET must not roll back a newer event or extend the lifetime
-    // of telemetry when the origin itself has stopped collecting.
-    if (!data.value || next.timestamp > data.value.timestamp) update(next);
-  } catch {
-    if (!received) failure.value = true;
-  } finally {
-    checking = false;
-    if (!received || Date.now() - received > 12000) {
-      retryAt = Date.now() + 1000 * 2 ** Math.min(5, ++misses);
-    }
-  }
-}
-void checkOverview();
-const stream = new EventSource("/api/v1/events");
-stream.onmessage = (e) => update(JSON.parse(e.data));
-stream.onerror = () => {
-  if (!received) failure.value = true;
-};
-function checkStream() {
-  if (Date.now() - received > 12000 && !document.hidden) {
-    if (received || !checking) failure.value = true;
-    void checkOverview();
-  }
-}
-setInterval(checkStream, 2000);
-document.addEventListener("visibilitychange", checkStream);
 watch(failure, (offline) => {
   if (offline) task.value = undefined;
 });
@@ -326,19 +278,68 @@ watch(selected, (value) => {
 const initialTrash = ref(false);
 const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
-const readonlyNetwork = ref<InstanceType<typeof NodePanel>>();
 const settings = computed(() => selected.value === "settings");
-async function permissions() {
+// Keep the topology, installers and template editor off the first device
+// render. Loading the editor must never interrupt the live dashboard.
+const settingsPage = shallowRef<
+  (typeof import("./DashboardSettings.vue"))["default"]
+>();
+const settingsFailed = ref(false);
+let openingSettings = false;
+async function loadSettings() {
+  if (!settings.value || settingsPage.value || openingSettings || settingsFailed.value)
+    return;
+  openingSettings = true;
   try {
-    const r = await fetch("/api/v1/access", { cache: "no-store" });
-    manage.value = r.ok && (await r.json()).manage === true;
+    settingsPage.value = (await import("./DashboardSettings.vue")).default;
   } catch {
-    manage.value = false;
+    settingsFailed.value = true;
+  } finally {
+    openingSettings = false;
   }
 }
-permissions();
-window.addEventListener("pageshow", (e) => {
-  if (e.persisted) permissions();
+watch(settings, loadSettings, { immediate: true });
+// Browsers can cache a rejected dynamic import until the document changes.
+function reloadDashboard() {
+  window.location.reload();
+}
+let accessRequest: AbortController | undefined;
+let retryAccess = 0;
+async function permissions() {
+  accessRequest?.abort();
+  const request = (accessRequest = new AbortController());
+  retryAccess = 0;
+  try {
+    const r = await fetch("/api/v1/access", {
+      cache: "no-store",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(6000)]),
+    });
+    if (!r.ok && ![401, 403].includes(r.status)) throw Error();
+    const allowed = r.ok && (await r.json()).manage === true;
+    if (accessRequest === request) manage.value = allowed;
+  } catch {
+    if (accessRequest === request) {
+      manage.value = false;
+      retryAccess = Date.now() + 4000;
+    }
+  }
+}
+void permissions();
+watchDashboard<Snapshot>({
+  apply: update,
+  disconnected() {
+    failure.value = true;
+  },
+  denied() {
+    accessRequest?.abort();
+    accessRequest = undefined;
+    retryAccess = Date.now();
+    data.value = undefined;
+    manage.value = false;
+    failure.value = true;
+    clearViews();
+  },
+  checkAccess: permissions,
 });
 const narrow = matchMedia("(max-width: 960px)");
 const mobile = ref(narrow.matches);
@@ -745,6 +746,7 @@ function hint(p: Device) {
       :key="accessEpoch"
       :disconnected="failure"
       :device="current"
+      :via="shared.find((n) => n.nodeId === current?.meshVia)?.name"
       @queue="updateQueue"
       :demo="data.demo"
       :manage="!failure && manage === true && current.meshOnline !== false"
@@ -790,7 +792,7 @@ function hint(p: Device) {
           v-if="chatting"
           :chat="chat"
           :link="selected" :nodes="readable" :connections="catalogKey" :offline="failure" :catalog-devices="distinct" :eta="eta"
-          :devices="data?.devices ?? []"
+          :devices="displayDevices"
           @task="task = $event"
           @show="show"
           @file="
@@ -808,7 +810,7 @@ function hint(p: Device) {
           :offline="failure"
         />
         <template v-else-if="dataset">
-          <template v-if="manage && !data?.demo">
+          <template v-if="manage && data && !data.demo">
             <div class="row title"><h1>文件</h1></div>
             <FileTabs
               pane="dataset"
@@ -823,6 +825,7 @@ function hint(p: Device) {
               :key="photoFolders ? 'folders' : 'studio'"
               :mode="photoFolders ? 'files' : 'studio'"
               :initial="photoFolders ? undefined : requestedPhoto"
+              :offline="failure"
               @folders="photoFolders = true"
               @dataset="showDataset"
               :connections="catalogKey"
@@ -830,48 +833,43 @@ function hint(p: Device) {
           </template>
           <Card as="section" size="panel" v-else>
             {{
-              manage === null
+              manage === null || (manage && !data && !failure)
                 ? "正在检查管理权限…"
-                : "此连接无法访问工作室数据集"
+                : failure && !data
+                  ? "看板正在重连，暂时无法读取数据集"
+                  : "此连接无法访问工作室数据集"
             }}
           </Card>
         </template>
         <Files
           v-else-if="files"
+          :access-pending="!failure && (!data || manage === null)"
           :requested-file="requestedFile"
           :initial-trash="initialTrash"
           @dataset="showDataset()"
           :manage="manage === true && !!data && !data.demo"
-          :devices="data?.devices ?? []"
+          :devices="displayDevices"
           :connections="catalogKey"
           @queue="updateQueue"
           :offline="failure"
           @task="task = $event"
         />
         <template v-else-if="settings">
-          <Admin v-if="manage" embedded :live="data?.devices" @inspect="show" />
-          <Card as="section" size="panel" v-else-if="manage === null"
-            >正在检查管理权限…</Card
-          >
-          <template v-else
-            ><div class="row title">
-              <h1>选项</h1>
-              <span class="muted">管理连接不可用</span>
-            </div>
-            <ThemePicker />
-            <NodePanel
-              ref="readonlyNetwork"
-              active
-              :devices="data?.devices.filter((d) => !d.meshNode)"
-              @inspect="show"
-            />
-            <AboutPanel
-              class="mt-gutter"
-              :host="readonlyNetwork?.localHost"
-              :cached="readonlyNetwork?.usingSnapshot"
-              :demo="data?.demo"
-            />
-          </template>
+          <component
+            v-if="settingsPage && manage !== null"
+            :is="settingsPage"
+            :manage="manage"
+            :devices="displayDevices"
+            :demo="data?.demo"
+            @inspect="show"
+          />
+          <Card as="section" size="panel" v-else-if="settingsFailed" role="alert">
+            选项未能加载，请检查连接。
+            <Button variant="link" @click="reloadDashboard">重新加载看板</Button>
+          </Card>
+          <Card as="section" size="panel" v-else role="status">
+            {{ manage === null ? "正在检查管理权限…" : "正在加载选项…" }}
+          </Card>
         </template>
         <Alert v-else-if="failure && !data" class="device-note border-border">
           <WifiOff aria-hidden="true" />
@@ -907,6 +905,11 @@ function hint(p: Device) {
                 <ArrowLeft />
               </Button>
               <h1>{{ overviewTitle }}</h1>
+              <StudioStatus
+                v-if="overview && !failure && manage && readable.length"
+                :nodes="readable"
+                :local="data.hostName || '本机'"
+              />
               <div v-if="visibleDevices.length && !failure" class="summary">
                 <span data-tone="ready"
                   ><b
@@ -958,7 +961,7 @@ function hint(p: Device) {
             <template v-if="overview">
               <StudioReport
                 :manage="!failure && manage === true && !data.demo"
-                :devices="data.devices"
+                :devices="displayDevices"
                 :now="data.timestamp"
               />
               <FoldGroup

@@ -36,7 +36,7 @@ for (const width of [320, 1268]) {
   );
 }
 test("photo current jobs, offline and missing tasks", async ({ page }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   const jobs = [
     { task: "sample.jpg", state: "RUNNING", format: "image/jpeg" },
     { task: "sample.jpg", state: "QUEUED", format: "image/urf" },

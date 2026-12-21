@@ -263,7 +263,7 @@ test("changing the connection family clears credentials and limits the payload",
 test("panel choices only change the layout and preserve printer jobs", async ({
   page,
 }) => {
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     data.devices[0].panels = ["materials"];
@@ -301,7 +301,7 @@ test("mobile custom category and expired links do not show other devices", async
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 820 });
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     data.devices.push({

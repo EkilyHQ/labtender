@@ -69,7 +69,8 @@ class ReleaseTests(TestCase):
             (source / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(package.ROOT / path, source / path)
         for name in ("node.json", "agent_mcp/config.json", "printer.cer", "deploy/example.json",
-                     "extra.py", "dist/private.3mf", "dist/assets/photo.jpg", "dist/assets/other.js"):
+                     "extra.py", "dist/private.3mf", "dist/assets/photo.jpg", "dist/assets/other.js",
+                     "dist/assets/private-12345678.js"):
             (source / name).write_text("private fixture")
         sha = "a" * 40
         checksums = package.build(source, self.out, sha)
@@ -87,6 +88,12 @@ class ReleaseTests(TestCase):
                 target.write_bytes(data)
         installed = self.root / ("labtender-" + self.version)
         self.assertEqual(host.manifest(installed)["commit"], sha)
+        settings, = (installed / "dist/assets").glob("DashboardSettings-*.js")
+        self.assertTrue(settings.read_bytes())
+        (source / "dist/assets" / settings.name).unlink()
+        with self.assertRaisesRegex(ValueError, "Missing asset referenced by"):
+            package.payload(source)
+        shutil.copyfile(settings, source / "dist/assets" / settings.name)
         (installed / "app.py").write_text("tampered")
         with self.assertRaises(ValueError):
             host.manifest(installed)

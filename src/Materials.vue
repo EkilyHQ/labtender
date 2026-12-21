@@ -18,7 +18,14 @@ import {
   onMounted,
   onBeforeUnmount,
 } from "vue";
-import { X, Search, ChevronDown, Scale, RefreshCw } from "@lucide/vue";
+import {
+  X,
+  Search,
+  ChevronDown,
+  Scale,
+  RefreshCw,
+  LoaderCircle,
+} from "@lucide/vue";
 import { sharedCatalog, type Catalog, type SharedNode } from "./mesh";
 import type { LinkCard } from "./chat";
 const emit = defineEmits<{ pick: [card: LinkCard]; dismiss: [] }>();
@@ -232,17 +239,28 @@ async function load(force = false) {
 }
 watch(
   () =>
-    [props.connections, props.nodes.map((n) => n.nodeId).join(",")].join("|"),
+    [
+      props.connections,
+      props.nodes
+        .map((n) => n.nodeId)
+        .sort()
+        .join(","),
+    ].join("|"),
   () => load(),
 );
+function resume() {
+  if (!document.hidden && !loading.value) void load();
+}
 onMounted(() => {
   load();
-  timer = window.setInterval(() => {
-    if (!document.hidden && !loading.value) load();
-  }, 10000);
+  timer = window.setInterval(resume, 10000);
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
+  document.removeEventListener("visibilitychange", resume);
+  window.removeEventListener("online", resume);
   ctrl?.abort();
 });
 const format = new Intl.DateTimeFormat("zh-CN", {
@@ -539,6 +557,13 @@ function amount(r: Supply) {
           </div>
         </FoldGroup></template
       >
+      <Empty
+        v-else-if="ready && loading && !rows.length"
+        class="empty surface p-8"
+        role="status"
+      >
+        <LoaderCircle class="spin" />正在同步工作室耗材…
+      </Empty>
       <Empty v-else-if="ready" class="empty surface p-8" role="status">
         <EmptyTitle>{{
           rows.length ? "没有符合条件的耗材" : "尚未识别到耗材"

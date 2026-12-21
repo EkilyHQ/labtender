@@ -90,6 +90,7 @@ type Summary = {
 };
 const states = {
   online: "在线",
+  refreshing: "正在同步",
   offline: "离线",
   indirect: "请升级发起主机以使用中转计算",
   unsupported: "尚未报告计算能力",
@@ -118,6 +119,9 @@ const data = ref<Model>(),
   status = ref(""),
   error = ref(false);
 const hosts = computed(() => data.value?.hosts || []);
+const syncing = computed(() =>
+  hosts.value.filter((h) => h.status === "refreshing"),
+);
 function connection(h: Host) {
   if (h.transport === "local") return "本机";
   if (h.status === "offline") return "未连接";
@@ -198,6 +202,7 @@ async function load() {
   try {
     const res = await fetch("/manage/compute/center", {
       cache: "no-store",
+      headers: { "X-Lab-View": "first" },
       signal: signal(),
     });
     if ([401, 403].includes(res.status)) {
@@ -209,7 +214,8 @@ async function load() {
     const next = await res.json();
     if (!Array.isArray(next.hosts) || !next.hosts[0]?.summary) throw Error();
     if (version === generation && model.current() && !lifetime.signal.aborted) {
-      model.remember({ hosts: next.hosts, editable: false });
+      if (!next.hosts.some((h: Host) => h.status === "refreshing"))
+        model.remember({ hosts: next.hosts, editable: false });
       snapshotAt.value = 0;
       data.value = next;
       error.value = false;
@@ -219,7 +225,10 @@ async function load() {
   } finally {
     reading = false;
     if (!lifetime.signal.aborted && !document.hidden)
-      timer = window.setTimeout(refresh, 5000);
+      timer = window.setTimeout(
+        refresh,
+        !error.value && syncing.value.length ? 1000 : 5000,
+      );
   }
 }
 function refresh() {
@@ -228,12 +237,14 @@ function refresh() {
 }
 onMounted(() => {
   document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("online", refresh);
   refresh();
 });
 onBeforeUnmount(() => {
   lifetime.abort();
   clearTimeout(timer);
   document.removeEventListener("visibilitychange", refresh);
+  window.removeEventListener("online", refresh);
 });
 const pending = ref(new Set<string>());
 const notices = ref<Record<string, string>>({});
@@ -319,7 +330,7 @@ async function save() {
   >
     <div class="head flex-wrap gap-x-3 gap-y-1.5">
       <h3>工作室计算中心</h3>
-      <SyncBadge scope="计算中心" :note="snapshotAt && !error ? syncText({ oldest: snapshotAt, refreshing: 1 }) : ''" />
+      <SyncBadge scope="计算中心" :note="!error ? syncText({ oldest: snapshotAt, refreshing: snapshotAt || syncing.length }) : ''" />
       <span v-if="data" class="muted"
         >{{ active.length }} / {{ hosts.length }} 台主机已上报</span
       >
@@ -514,9 +525,10 @@ async function save() {
           </div>
         </template>
         <div v-else class="absent text-muted-foreground">—</div>
-        <span v-if="!h.summary" class="along line text-xs">{{
-          states[h.status]
-        }}</span>
+        <span v-if="!h.summary" class="along line text-xs">
+          <LoaderCircle v-if="h.status === 'refreshing'" class="animate-spin" />
+          {{ states[h.status] }}
+        </span>
       </div>
       <div class="head jobs flex-wrap gap-x-3 gap-y-1.5 justify-between">
         <h3>任务动态</h3>

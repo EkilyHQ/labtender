@@ -1,16 +1,51 @@
 """One event loop for the public and management sockets."""
 
 import os
+import re
 import socket
 import mesh
 import lan_mesh
 import software_update
 import replication
 import uvicorn
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 
 from app import app, config, demo, printers, home, can_manage, identity, directory, history, room
 from app import mcp, healthy
 from admin import management, persist
+
+
+# Only Vite's content-addressed build files can survive a dashboard reload.
+# HTML, API responses, MCP downloads and user files keep their no-store policy.
+ASSET = re.compile(r"/assets/[\w.-]+-[\w-]{8}\.(?:js|css|wasm)", re.ASCII)
+LIST = re.compile(
+    r"(?:/manage/mesh/peer/[a-f0-9]{32})?/api/v1/(?:overview|files|materials|print-history|print-timeline|studio-report)"
+    r"|/manage/(?:nodes|compute/center|chat)"
+)
+
+
+def browser_transport(handler):
+    compressed = GZipMiddleware(handler, minimum_size=1024, compresslevel=3)
+
+    async def serve(scope, receive, send):
+        if scope["type"] != "http" or mesh.TUNNEL in scope or scope.get("labtender.mcp"):
+            return await handler(scope, receive, send)
+        path = scope["path"]
+        if scope["method"] != "GET":
+            if scope["method"] == "POST" and path in ("/manage/dataset/list", "/manage/bed/list"):
+                return await compressed(scope, receive, send)
+            return await handler(scope, receive, send)
+        if ASSET.fullmatch(path):
+            async def cache(message):
+                if message["type"] == "http.response.start" and message["status"] == 200:
+                    MutableHeaders(scope=message)["Cache-Control"] = "private, max-age=31536000, immutable"
+                await send(message)
+            return await compressed(scope, receive, cache)
+        if LIST.fullmatch(path):
+            return await compressed(scope, receive, send)
+        return await handler(scope, receive, send)
+    return serve
 
 
 def main(on_server=None):
@@ -52,7 +87,7 @@ def main(on_server=None):
         room.replication.install(admin)
 
     async def route(scope, receive, send):
-        return await updates.dispatch(scope, receive, send, dispatch)
+        return await updates.dispatch(scope, receive, send, browser)
 
     async def dispatch(scope, receive, send):
         if scope["type"] == "http" and scope["path"].startswith(mesh.PREFIX + "/"):
@@ -70,6 +105,7 @@ def main(on_server=None):
         )
         await (admin if is_admin else app)(scope, receive, send)
 
+    browser = browser_transport(dispatch)
     if not demo:
         room.direct = lan_mesh.Direct(room, config, route)
 

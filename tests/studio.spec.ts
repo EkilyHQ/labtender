@@ -37,6 +37,7 @@ async function board(
 ) {
   const data = await (await page.request.get("/api/v1/overview")).json();
   data.demo = false;
+  data.sharedNodes = [{ nodeId: guest, name: "工作站" }];
   const sources: Source[] = [
     {
       node: host,
@@ -78,7 +79,15 @@ async function board(
   const control = { conflict: false, fail: !!options.fail };
   const calls: { path: string; data: any }[] = [];
   await page.addInitScript(() =>
-    Object.assign(window, { EventSource: class {} }),
+    Object.assign(window, {
+      EventSource: class extends EventTarget {
+        constructor() {
+          super();
+          Object.assign(window, { studioStream: this });
+        }
+        close() {}
+      },
+    }),
   );
   await page.route("**/api/v1/**", (r) => {
     const path = new URL(r.request().url()).pathname;
@@ -175,7 +184,7 @@ async function board(
     await nav.getByRole("button", { name: "文件", exact: true }).click();
     await areas.getByText("回收站", { exact: true }).click();
   };
-  return { shots, sources, calls, nav, areas, viewer, openPhotos, control };
+  return { shots, sources, calls, nav, areas, viewer, openPhotos, control, data };
 }
 test("one collection, paired source edits, corrections and quick labels never skip a pending image", async ({
   page,
@@ -320,6 +329,100 @@ test("small screen, read failure and verified read-only offline photos", async (
       .locator(".photos")
       .evaluate((e) => e.scrollWidth - e.clientWidth),
   ).toBeLessThanOrEqual(1);
+});
+test("a local annotation can finish while another host's directory is still pending", async ({ page }) => {
+  const { shots, sources, calls, viewer } = await board(page);
+  await expect(shots).toHaveCount(4);
+  const remote = sources[1];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const queries: string[] = [];
+  await page.route("**/manage/dataset/list", async (r) => {
+    const { node } = r.request().postDataJSON();
+    if (!node) return r.fulfill({ json: {
+      sources: [sources[0], { ...remote, items: [], status: "pending", writable: false }],
+      pending: [remote.node], refreshing: true,
+    } });
+    expect(r.request().headers()["x-lab-view"]).toBe("progress");
+    queries.push(node);
+    if (node === remote.node) await pending;
+    return r.fulfill({ json: { source: sources.find((s) => s.node === node) } });
+  });
+  try {
+    await page.reload();
+    await expect(shots).toHaveCount(3);
+    await shots.first().click();
+    await expect(viewer.getByRole("button", { name: /安全/ })).toBeEnabled();
+    await page.keyboard.press("1");
+    await expect(viewer).toContainText("历史任务 #2");
+    expect(queries).toEqual([remote.node, host]);
+    expect(calls.filter((r) => r.path === "edit")).toHaveLength(1);
+  } finally {
+    release();
+  }
+  await expect(shots).toHaveCount(4);
+  await expect(viewer).toContainText("历史任务 #2");
+  expect(sources[0].items[0].label).toBe("clear");
+});
+test("a relay can keep the printer online without granting photo edits", async ({ page }) => {
+  const { shots, viewer, calls, data } = await board(page);
+  await expect(shots).toHaveCount(4);
+  await page.getByLabel("筛选地点").selectOption("南宁");
+  await shots.first().click();
+  await expect(viewer.getByRole("button", { name: /安全/ })).toBeEnabled();
+  const send = (via?: string) => page.evaluate((value) => {
+    (window as any).studioStream.onmessage({ data: JSON.stringify(value) });
+  }, { ...data, timestamp: ++data.timestamp, sharedNodes: [{ ...data.sharedNodes[0], via }] });
+  await send("c".repeat(32));
+  await expect(viewer).toContainText("当前照片只读");
+  await page.keyboard.press("1");
+  await send();
+  await expect(viewer).toContainText("当前照片只读");
+  await page.keyboard.press("1");
+  expect(calls.filter((r) => r.path === "edit")).toEqual([]);
+});
+test("an edit denial closes the image without fetching another listing", async ({ page }) => {
+  const { shots, viewer, calls } = await board(page);
+  await expect(shots).toHaveCount(4);
+  await shots.first().click();
+  await expect(viewer.getByRole("button", { name: /安全/ })).toBeEnabled();
+  const reads = calls.filter((r) => r.path === "list").length;
+  await page.route("**/manage/dataset/edit", (r) => r.fulfill({ status: 403 }));
+  await page.keyboard.press("1");
+  await expect(viewer).not.toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("当前连接无权访问数据集");
+  await expect(shots).toHaveCount(0);
+  expect(calls.filter((r) => r.path === "list")).toHaveLength(reads);
+});
+test("slow thumbnails leave room for the selected image and cancel queued reads", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { shots, calls, viewer } = await board(page, { rows: 48 });
+  await expect(shots).toHaveCount(24);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  await page.route("**/manage/dataset/thumb", async (r) => {
+    requests++;
+    await pending;
+    await r.fallback();
+  });
+  try {
+    await page.reload();
+    await expect(shots).toHaveCount(24);
+    await shots.first().scrollIntoViewIfNeeded();
+    await expect.poll(() => requests).toBe(2);
+    await shots.first().click();
+    await expect(viewer.locator("img").first()).toBeVisible();
+    expect(calls.some((c) => c.path === "image")).toBeTruthy();
+    expect(requests).toBe(2);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => { location.hash = "files"; });
+    await expect(shots).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(page.getByRole("heading", { name: "文件", exact: true })).toBeVisible();
+  expect(requests).toBe(2);
 });
 test("export respects selection ranges above 100 and only uses versioned IDs", async ({
   page,

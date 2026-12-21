@@ -75,6 +75,7 @@ const channel = ref<Channel>("studio"),
   feed = ref<HTMLElement>(),
   more = ref(false),
   error = ref(""),
+  readError = ref<"older" | "latest">(),
   loading = ref(false),
   sending = ref(false),
   draft = ref(""),
@@ -153,6 +154,11 @@ async function load(older = false) {
       cache: "no-store",
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
+    if (generation !== cycle) return;
+    if (res.status === 401 || res.status === 403) {
+      info.value = undefined;
+      return;
+    }
     if (!res.ok) throw Error();
     const data = await res.json();
     if (generation !== cycle || data.epoch !== epoch) return;
@@ -162,6 +168,7 @@ async function load(older = false) {
       !older &&
       (!rows.value.length || !el || h - el.scrollTop - el.clientHeight < 60);
     const list: Message[] = data.items.reverse();
+    if (older || readError.value === "latest") readError.value = undefined;
     if (!older && data.more && list[0]?.seq > newest.value) rows.value = [];
     if (older || !rows.value.length) more.value = !!data.more;
     if (older) rows.value = [...list, ...rows.value];
@@ -173,7 +180,7 @@ async function load(older = false) {
     }
     acknowledge();
   } catch {
-    if (generation === cycle) error.value = "聊天记录读取失败，请重试";
+    if (generation === cycle) readError.value = older ? "older" : "latest";
   } finally {
     if (generation === cycle) loading.value = false;
   }
@@ -184,6 +191,7 @@ function reset() {
   loading.value = false;
   rows.value = [];
   more.value = false;
+  readError.value = undefined;
   error.value = "";
   picker.value = "";
   target.value = undefined;
@@ -191,12 +199,16 @@ function reset() {
   load();
 }
 watch([channel, () => info.value?.epoch, muted], reset, { immediate: true });
-watch(
-  () => info.value?.channels?.[channel.value],
-  (v) => {
-    if (v && v > newest.value) load();
-  },
-);
+// A status poll can report the same high-water mark after a lost history
+// response. Recover on the next successful poll without resending any draft.
+watch(info, (status) => {
+  if (
+    status?.enabled &&
+    (readError.value === "latest" ||
+      status.channels[channel.value] > newest.value)
+  )
+    void load();
+});
 async function hardware() {
   try {
     const nodes = await (await fetch("/manage/nodes", { signal })).json();
@@ -717,14 +729,16 @@ watch(
           </div>
         </article>
       </div>
-      <div v-if="error" role="alert" class="px-4 py-2 text-sm text-destructive">
-        {{ error }}
+      <div
+        v-if="error || readError"
+        role="alert"
+        class="px-4 py-2 text-sm text-destructive"
+      >
+        {{ error || "聊天记录读取失败，请重试" }}
         <Button
+          v-if="readError"
           variant="ghost"
-          @click="
-            error = '';
-            load();
-          "
+          @click="load(readError === 'older')"
           >重试读取</Button
         >
       </div>
@@ -916,6 +930,7 @@ watch(
           <StudioPhotos
             mode="studio"
             picking
+            :offline="offline"
             :inert="working"
             :connections="connections"
             @pick="sharePhoto"

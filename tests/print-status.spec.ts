@@ -3,7 +3,7 @@ test("requested pause is neutral across navigation, hardware alerts remain visib
   page,
 }) => {
   let alert = false;
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     const p = data.devices[0];
@@ -45,7 +45,7 @@ test("cancelled job shows last pause without a failure banner", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 810 });
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     Object.assign(data.devices[0], {
@@ -98,7 +98,7 @@ for (const width of [1340, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: 910 });
-    await page.route("**/api/v1/events", (r) => r.abort());
+    await page.route("**/api/v1/events*", (r) => r.abort());
     let state = "CANCELLED";
     let errors: string[] = [];
     await page.route("**/api/v1/overview", async (r) => {
@@ -213,7 +213,7 @@ test("system calibration keeps progress and HMS without print-only information",
     "X 轴共振频率偏低，同步带可能松动 · HMS 03001000-00020001",
   ];
   const task = "auto_cali_for_user_param.gcode";
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", async (r) => {
     const data = await (await r.fetch()).json();
     const p = data.devices.find((item: { id: string }) => item.id === "x2d");
@@ -288,7 +288,7 @@ test("timelapse storage warning leaves progress blue and never masks a fault", a
   const fault = "挤出阻力异常 · HMS 03000900-00020002";
   const printer = data.devices[0];
   printer.errors = [warning];
-  await page.route("**/api/v1/events", (r) => r.abort());
+  await page.route("**/api/v1/events*", (r) => r.abort());
   await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
   await page.goto("/");
   const card = page.locator("#overview-running .device").first();

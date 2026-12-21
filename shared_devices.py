@@ -42,7 +42,11 @@ def aggregate(local, others, identities, name):
     for entries in groups.values():
         if len(entries) <= 1:
             continue
-        entries.sort(key=lambda d: (bool(d.get("meshNode")), not d.get("online"), bool(d.get("meshVia")), d["id"]))
+        # Pick an available path for the overview. Explicit device URLs and
+        # queues always remain pinned to the installation the user opened.
+        entries.sort(key=lambda d: (d.get("online") is False or d.get("meshOnline") is False,
+                                    bool(d.get("meshNode")), bool((d.get("meshQuality") or {}).get("slow")),
+                                    bool(d.get("meshVia")), d["id"]))
         connections = []
         for d in entries:
             q = d.get("printQueue")

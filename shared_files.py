@@ -1,4 +1,4 @@
-"""One-hop, content-addressed access to the studio library from a local manager."""
+"""Content-addressed access to the studio library from a local manager."""
 import asyncio
 import hashlib
 import io
@@ -32,8 +32,6 @@ from path_cache import VERSION
 INDEX = "/api/v1/files"
 PART_LIMITS = {"paths": 34 * MIB, "cover": 2 * MIB, "top": 2 * MIB, "download": jobs.LIMIT}
 INVALID = (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError)
-TASK = re.compile(r"(/api/v1/(?:print-history/\d+/archive|devices/[\w-]+/(?:queue/\d+|job/[a-f0-9]{24})))"
-                  r"(?:/(info|cover|top|paths|download))?")
 DOWNLOAD = re.compile(r"/manage/files/(queue|job)/([\w-]+)/([a-f0-9]+)/download")
 
 
@@ -353,14 +351,15 @@ class Library:
             for (pk, link), (items, failed, copies, view) in zip(peers, results):
                 if self.room.links.get(pk) is not link:
                     continue
+                online = self.room.replica_target(pk) is not None if mode else self.room.connected(pk)
                 if view and self.room.can_snapshot(pk):
                     views.append(view)
-                    if view.stale or not self.room.connected(pk):
+                    if view.stale or not online:
+                        partial = True
                         if view.record:
                             snapshots.append((pk, link, items, view.record.stamp))
-                            partial = True
                         continue
-                if not self.room.connected(pk) or (mode and not self.room.can_snapshot(pk)):
+                if not online or (mode and not self.room.can_snapshot(pk)):
                     continue
                 partial |= failed
                 if not failed:
@@ -442,7 +441,7 @@ class Library:
             return ordered, stats, partial
 
     def connected(self, src):
-        return self.room.links.get(src.pk) is src.link and self.room.connected(src.pk)
+        return self.room.links.get(src.pk) is src.link and self.room.replica_target(src.pk) is not None
 
     async def info(self, pk, base, *, original=False):
         try:
@@ -460,7 +459,7 @@ class Library:
 
     async def task_asset(self, pk, path):
         """Also populate the same cache from remote current, queued and history dialogs."""
-        match = TASK.fullmatch(path)
+        match = mesh.TASK_ASSET.fullmatch(path)
         download = DOWNLOAD.fullmatch(path)
         if match:
             base, part = match.groups()

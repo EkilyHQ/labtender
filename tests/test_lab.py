@@ -1,4 +1,6 @@
+import asyncio
 import json
+import zlib
 import os
 import time
 import unittest
@@ -8,8 +10,111 @@ from unittest.mock import Mock, patch
 
 os.environ["LABTENDER_DEMO"] = "1"
 import app
+import httpx
+import mesh
+import serve
+from fastapi import Request, Response
 from printers import Printer, normalize
 from fastapi.testclient import TestClient
+
+
+class DashboardTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_interface_probe_failure_revokes_remote_access_then_recovers(self):
+        here = SimpleNamespace(ip="100.90.1.2")
+        peers = {"100.90.3.4": "paired"}
+        local = {here.ip: "tailscale0"}
+        samples = [OSError("switching Wi-Fi"), (local, peers, "Running", here, {})]
+        observed = []
+
+        async def pause(seconds):
+            observed.append((app.allowed("127.0.0.1", "127.0.0.1"),
+                             app.allowed("100.90.3.4", here.ip)))
+            if len(observed) == 2:
+                raise asyncio.CancelledError
+
+        with patch.multiple(app, local=local, peers=peers, tail_state="Running", tail_destination=here.ip,
+                            tail_until=time.monotonic()+10, room=Mock(), network=Mock(side_effect=samples)), \
+             patch.object(app.asyncio, "sleep", pause), self.assertRaises(asyncio.CancelledError):
+            await app.watch_network()
+        self.assertEqual(observed, [(True, False), (True, True)])
+
+    def request(self, *, path="/api/v1/overview", query=b"", **scope):
+        return Request(dict(type="http", method="GET", path=path, query_string=query,
+                            client=("127.0.0.1", 4000), server=("127.0.0.1", 8080),
+                            headers=[(b"host", b"127.0.0.1:8080"), (b"x-lab-delta", b"1"),
+                                     (b"accept", mesh.FEED.encode())], **scope))
+
+    async def test_delta_includes_corrected_queue_and_scope_resets_baseline(self):
+        encoder = mesh.StatusEncoder(True)
+        sample = dict(timestamp=1, viewScope="a", devices=[dict(id="a1", printQueue=dict(revision=1))])
+        first = json.loads(encoder.encode(sample))
+        sample["devices"][0]["printQueue"]["revision"] = 2
+        sample["timestamp"] = 2
+        delta = json.loads(encoder.encode(sample))
+        self.assertEqual(mesh.merge_status(first["full"], delta, 1), sample)
+        self.assertEqual(first["full"]["devices"][0]["printQueue"]["revision"], 1)
+        sample.update(viewScope="b", timestamp=3, devices=[])
+        self.assertEqual(json.loads(encoder.encode(sample))["full"], sample)
+        for frame in range(3, 61):
+            sample["timestamp"] += 1
+            packet = json.loads(encoder.encode(sample))
+            self.assertEqual("full" in packet, frame == 60)
+        self.assertEqual(json.loads(mesh.StatusEncoder(False).encode(sample)), sample)
+
+    async def test_compact_feed_requires_signed_caller_and_stops_after_pair_loss(self):
+        state = dict(timestamp=1, devices=[])
+        allowed = True
+        with patch.multiple(app, sample=state, healthy=lambda: True, dashboard_sample=lambda _: state):
+            self.assertEqual(await app.overview(self.request()), state)
+            self.assertEqual(await app.overview(self.request(**{mesh.TUNNEL: lambda: True})), state)
+            reply = await app.overview(self.request(**{mesh.CALLER: "a", mesh.TUNNEL: lambda: allowed}))
+            self.assertEqual(reply.media_type, mesh.FEED)
+            self.assertEqual(reply.headers["x-lab-delta"], "1")
+            frame = await anext(reply.body_iterator)
+            self.assertEqual(len(frame) - 4, int.from_bytes(frame[:4], "big"))
+            self.assertEqual(json.loads(zlib.decompress(frame[4:])), dict(seq=0, full=state))
+            allowed = False
+            with patch.object(app.asyncio, "sleep"), self.assertRaises(StopAsyncIteration):
+                await anext(reply.body_iterator)
+
+    async def test_view_completion_is_independent_of_a_new_device_sample(self):
+        data = dict(timestamp=1, devices=[], viewPending=["slow"])
+        views = SimpleNamespace(completed=asyncio.Event(), pending_ids=lambda: [])
+        room = SimpleNamespace(links={"host": {}}, views=views)
+        with patch.multiple(app, room=room, sample=data, healthy=lambda: True, dashboard_sample=lambda _: data):
+            result = await app.events(self.request(path="/api/v1/events", query=b"delta=1"))
+            frames = result.body_iterator
+            self.assertEqual(json.loads((await anext(frames))[6:]), dict(seq=0, full=data))
+            views.completed.set()
+            views.completed = asyncio.Event()
+            self.assertEqual(await asyncio.wait_for(anext(frames), .8), b"event: views\ndata: []\n\n")
+            await frames.aclose()
+
+    async def test_only_hashed_web_assets_are_cacheable_and_streams_remain_raw(self):
+        async def reply(scope, receive, send):
+            await Response(b"abcd"*1500, headers={"Cache-Control": "no-store"})(scope, receive, send)
+        transport = httpx.ASGITransport(app=serve.browser_transport(reply))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080",
+                                     headers={"accept-encoding": "gzip"}) as client:
+            for path in ("/assets/index-Abcdef12.js", "/assets/site-12345_AB.css", "/assets/step-1234-ab_.wasm"):
+                res = await client.get(path)
+                self.assertEqual(res.headers.get("content-encoding"), "gzip")
+                self.assertIn("immutable", res.headers["cache-control"])
+            for path in ("/api/v1/overview", "/manage/compute/center", "/api/v1/files"):
+                res = await client.get(path)
+                self.assertEqual(res.headers.get("content-encoding"), "gzip")
+                self.assertEqual(res.headers["cache-control"], "no-store")
+            for path in ("/", "/api/v1/events?delta=1", "/api/v1/devices/a1/live", "/assets/test.js",
+                         "/mcp", "/manage/mesh/peer/"+"a"*32+"/api/v1/print-history/1/archive/download"):
+                res = await client.get(path)
+                self.assertNotIn("content-encoding", res.headers)
+                self.assertEqual(res.headers["cache-control"], "no-store")
+            for path in ("/manage/dataset/edit", "/manage/bed/photo", "/manage/bed/capture"):
+                self.assertNotIn("content-encoding", (await client.post(path)).headers)
+            for path in ("/manage/dataset/list", "/manage/bed/list"):
+                self.assertEqual((await client.post(path)).headers.get("content-encoding"), "gzip")
+            self.assertNotIn("content-encoding", (await client.get("/api/v1/overview",
+                             headers={"accept-encoding": "identity"})).headers)
 
 
 class Tests(unittest.TestCase):

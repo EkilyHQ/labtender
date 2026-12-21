@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import compute
 import compute_policy as rules
 import compute_profile
+import view_cache
 
 Capability = Literal["slice", "filament-analysis", "bed-train", "bed-infer"]
 Points = Annotated[int, Field(ge=0, le=1000)]
@@ -145,10 +146,16 @@ class Center:
     def __init__(self, plugins):
         self.plugins = plugins
         self.cache = {}
-        self.lock = asyncio.Lock()
+        self.pending = {}
         self.slots = asyncio.Semaphore(4)
 
-    async def peer(self, peer):
+    async def close(self):
+        tasks = [task for _, _, task in self.pending.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def peer(self, peer, *, progressive=False):
         room = self.plugins.room
         info = {k: peer[k] for k in ("node", "name", "transport")}
         if not peer["connected"] or peer["changed"]:
@@ -170,9 +177,39 @@ class Center:
         cache = self.cache.get(pk)
         if cache and cache[0] is link and cache[3] == target and time.monotonic() - cache[1] < 3:
             return dict(**info, **cache[2])
+        # The scheduler and all dashboards share one request to this exact
+        # installation and path. A slow worker cannot serialize other reads.
+        pending = self.pending.get(pk)
+        if pending and pending[0] is link and pending[1] == target:
+            task = pending[2]
+        else:
+            if pending:
+                pending[2].cancel()
+            task = asyncio.create_task(self._fetch(pk, link, target))
+            self.pending[pk] = link, target, task
+
+            def done(completed):
+                current = self.pending.get(pk)
+                if current and current[2] is completed:
+                    del self.pending[pk]
+                if not completed.cancelled():
+                    completed.exception()
+            task.add_done_callback(done)
+        await asyncio.wait([task], timeout=view_cache.PROGRESS_WAIT if progressive else None)
+        if task.cancelled() or room.links.get(pk) is not link or room.replica_target(pk) != target:
+            return dict(**info, status="offline")
+        if not task.done():
+            return dict(**info, status="refreshing")
+        return dict(**info, **task.result())
+
+    async def _fetch(self, pk, link, target):
+        room = self.plugins.room
+        relay = not isinstance(target, str)
         result = dict(status="unavailable")
         try:
             async with self.slots, asyncio.timeout(10 if relay else 4):
+                if room.links.get(pk) is not link or room.replica_target(pk) != target:
+                    return dict(status="offline")
                 if relay:
                     import host_plugins
                     raw = await room.file_request(target, compute.SUMMARY, 262144, query="measurement=1&workers=1")
@@ -182,13 +219,13 @@ class Center:
                 else:
                     raw = await room.file_request(pk, compute.SUMMARY, 32768, query="measurement=1")
                     summary = Summary.model_validate_json(raw)
-                if summary.node == peer["node"]:
+                if summary.node == link["node"]:
                     result = dict(status="online", summary=summary)
         except (HTTPException, ValueError, TypeError, AttributeError, TimeoutError, OSError, RecursionError) as exc:
             if isinstance(exc, HTTPException) and exc.status_code in (403, 404):
                 result = dict(status="unsupported")
         if room.links.get(pk) is not link or room.replica_target(pk) != target:
-            return dict(**info, status="offline")
+            return dict(status="offline")
         if relay:
             if "summary" in result:
                 self.plugins.relay_workers[pk] = link, target, time.monotonic(), workers
@@ -196,7 +233,7 @@ class Center:
                 self.plugins.relay_workers.pop(pk, None)
             self.plugins.scheduler.notify()
         self.cache[pk] = link, time.monotonic(), result, target
-        return dict(**info, **result)
+        return result
 
     async def refresh_workers(self):
         room = self.plugins.room
@@ -206,21 +243,21 @@ class Center:
                 if m.online and room.compute_member(m.node)]
         await asyncio.gather(*(self.peer(row) for row in rows))
 
-    async def snapshot(self):
+    async def snapshot(self, *, progressive=False):
         p = self.plugins
         room = p.room
-        async with self.lock:
-            for key in self.cache.keys() - room.links.keys():
-                del self.cache[key]
-            peers = room.topology()["peers"]
-            remote = await asyncio.gather(*(self.peer(row) for row in peers))
-            # A pairing may have changed during another host's slow response.
-            valid = {v["node"] for k, v in room.links.items() if room.replica_target(k)}
-            remote = [h for h in remote if "summary" not in h or h["node"] in valid]
-            identity = room.identity
-            hosts = [dict(node=identity["nodeId"], name=identity.get("name") or "本机",
-                          transport="local", status="online", summary=local(p)), *remote]
-            return dict(hosts=hosts, limits=p.limits, editable=bool(p.limit_path and not p.degraded))
+        for key in self.cache.keys() - room.links.keys():
+            del self.cache[key]
+        peers = room.topology()["peers"]
+        owners = {v["node"]: (k, v) for k, v in room.links.items()}
+        remote = await asyncio.gather(*(self.peer(row, progressive=progressive) for row in peers))
+        # A pairing may have changed during another host's slow response.
+        valid = {node for node, (k, v) in owners.items() if room.links.get(k) is v and room.replica_target(k)}
+        remote = [h for h in remote if h["status"] not in ("online", "refreshing") or h["node"] in valid]
+        identity = room.identity
+        hosts = [dict(node=identity["nodeId"], name=identity.get("name") or "本机",
+                      transport="local", status="online", summary=local(p)), *remote]
+        return dict(hosts=hosts, limits=p.limits, editable=bool(p.limit_path and not p.degraded))
 
 
 def install(plugins, admin):
@@ -322,7 +359,7 @@ def install(plugins, admin):
     async def view(req: Request):
         if mesh.TUNNEL in req.scope or req.scope.get("labtender.mcp"):
             raise HTTPException(403)
-        return await center.snapshot()
+        return await center.snapshot(progressive=view_cache.mode(req) == "first")
 
     @admin.post("/manage/compute/limits")
     async def limits(req: Request):

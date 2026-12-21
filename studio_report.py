@@ -432,6 +432,8 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
             own = await asyncio.to_thread(local, history, identities, printers)
         except sqlite3.Error:
             own = None
+    connected = {pk for pk, link in links if room.links.get(pk) is link and
+                 (room.replica_target(pk) if mode else room.connected(pk))}
     sources = [own] if own else []
     views = []
     unavailable = int(own is None)
@@ -439,14 +441,14 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
         peer, view = job.result()
         if room.links.get(pk) is not link or (mode and not room.can_snapshot(pk)):
             continue
-        online = room.connected(pk)
+        online = pk in connected
         if view:
             views.append(view)
         if peer and (online or view):
             sources.append(peer)
         elif online and not (view and view.refreshing):
             unavailable += 1
-    status = dict(hosts=len(sources), offline=sum(not room.connected(pk) for pk, _ in links),
+    status = dict(hosts=len(sources), offline=len(links) - len(connected),
                   unavailable=unavailable, incomplete=own is None or any(s.incomplete for s in sources))
     if mode:
         status["sync"] = view_cache.summary(views)
