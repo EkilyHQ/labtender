@@ -112,6 +112,57 @@ class Service(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(s.lease.allowed(self.cfg,boundary+1,8))
         self.assertFalse(s.lease.allowed(self.cfg,boundary+30,8))
 
+    async def test_two_voters_keep_renewal_when_last_heartbeats_arrive_before_tail(self):
+        # Three fixed voters. The third is offline. The two live peers last
+        # heard from each other at :40 and :36 in consecutive minutes.
+        self.mac.r.put("telegram", dict(self.cfg, voters=self.ids[:3]))
+        await self.poll(turns=4)
+        cfg = self.ubuntu.config()
+        self.assertEqual(cfg["voters"], self.ids[:3])
+        pair = (self.mac, self.ubuntu)
+        start = self.base - 10
+        for phase in range(0, 126, 2):
+            now = start + phase
+            for s in pair:
+                s.lease.health(True, now)
+                s.lease.pulse(cfg, now, [])
+            if not (40 < phase <= 62 or 96 < phase <= 118):
+                for src, dst in (pair, pair[::-1]):
+                    with dst.board.db() as db, db:
+                        dst.r.merge(db, src.r.rows["pulse/" + src.r.me])
+            if phase >= 10:
+                for s in pair:
+                    self.assertTrue(s.lease.covers(cfg, now, self.ubuntu.r.me, 8), phase)
+                self.assertTrue(self.ubuntu.lease.allowed(cfg, now, 8), phase)
+                self.assertFalse(self.mac.lease.allowed(cfg, now), phase)
+        # A future promise never prolongs the freshness of the other vote.
+        now += resident.FRESH
+        self.ubuntu.lease.health(True, now)
+        self.ubuntu.lease.pulse(cfg, now, [])
+        self.assertFalse(self.ubuntu.lease.allowed(cfg, now))
+
+    async def test_early_renewal_waits_for_current_owners_signed_vote(self):
+        def promises():
+            return [s.r.get("pulse/" + s.r.me)["following"] for s in self.hosts2]
+
+        for dt in (0, 5, 10, 15, 20):
+            await self.step(dt)
+        self.assertEqual(promises(), [""] * 4)  # healthy for less than 24s
+        await self.step(24)
+        self.assertEqual(promises(), ["", self.ubuntu.r.me, "", ""])
+        self.assertIsNone(self.ubuntu.lease.winner(self.cfg, self.base + 24, 1))
+        await self.step(26)
+        self.assertEqual(promises(), [self.ubuntu.r.me] * 4)
+        self.assertTrue(self.ubuntu.lease.allowed(self.cfg, self.base + 26, 22))
+
+    async def test_one_failed_probe_cannot_initiate_early_renewal(self):
+        for dt in (0, 5, 10, 15, 20):
+            await self.step(dt)
+        await self.step(24, down=(1,))
+        self.assertTrue(self.ubuntu.lease.healthy)
+        self.assertTrue(self.ubuntu.lease.allowed(self.cfg, self.base + 24))
+        self.assertFalse(any(s.r.get("pulse/" + s.r.me)["following"] for s in self.hosts2))
+
     async def test_split_and_missing_votes_are_not_zero_or_authority(self):
         for dt in (0,5,10):
             await self.step(dt)

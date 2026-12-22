@@ -16,7 +16,7 @@ from PIL import Image
 from fastapi import HTTPException, Request
 
 import studio_members as sm
-from resident import Records, Lease, TERM, FRESH
+from resident import Records, Lease, TERM, FRESH, REQUEST_WINDOW
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -105,7 +105,7 @@ class Bridge:
                 and self.lease.allowed(cfg,time.time(),seconds))
 
     async def api(self,cfg,method,data,image=None):
-        if method!="getMe" and not self.live(cfg,8):
+        if method!="getMe" and not self.live(cfg,REQUEST_WINDOW):
             raise PermissionError()
         token=self.secret(cfg)
         result=await asyncio.wait_for(asyncio.to_thread(request,token,method,data,image),7)
@@ -215,11 +215,11 @@ class Bridge:
         # continuous renewal on the same installation only. The pre-send
         # "unknown" write below is still terminal under every handover.
         continuous = (item["term"] == term-1 and self.lease.winner(cfg, now, -1) == self.r.me
-                      and self.live(cfg, 8))
+                      and self.live(cfg, REQUEST_WINDOW))
         if item["owner"]!=self.r.me or (item["term"]!=term and not continuous):
             self.r.put(key,dict(status="unknown",dest=dest,reason="reservation_expired"))
             return
-        if not self.committed(cfg,key) or not self.live(cfg,8):
+        if not self.committed(cfg,key) or not self.live(cfg,REQUEST_WINDOW):
             return
         payload={k:v for k,v in dest.items() if v}
         image=base64.b64decode(pic) if pic else None
@@ -232,7 +232,7 @@ class Bridge:
                     await asyncio.wait_for(self.card_details(card,detail,not image),2)
                 except Exception:
                     pass  # Optional metadata must not block a signed chat reference.
-            if not self.live(cfg,8):
+            if not self.live(cfg,REQUEST_WINDOW):
                 return
             if not allowed():
                 detail={}
@@ -241,7 +241,7 @@ class Bridge:
             payload.update(telegram_cards.render(card,text,detail,ip,bool(image)))
         else:
             payload["caption" if pic else "text"]=text[:1024 if pic else 4096]
-        if not self.live(cfg,8) or self.receipt(key)!=item or not self.committed(cfg,key):
+        if not self.live(cfg,REQUEST_WINDOW) or self.receipt(key)!=item or not self.committed(cfg,key):
             return
         # Only a confirmed Bad Request permits changing the payload and sending again.
         while True:
@@ -256,14 +256,14 @@ class Bridge:
                          (b"button url" in reason and b"invalid" in reason))
                 bad_photo=any(v in reason for v in (b"photo_invalid",b"image_process_failed",
                     b"photo_ext_invalid",b"photo_invalid_dimensions",b"wrong file identifier"))
-                if card and buttons and "reply_markup" in payload and self.live(cfg,8):
+                if card and buttons and "reply_markup" in payload and self.live(cfg,REQUEST_WINDOW):
                     rows=json.loads(payload.pop("reply_markup"))["inline_keyboard"]
                     field="caption" if image else "text"
                     links="\n".join(b["url"] for b in rows[0])
                     if len(links)+len(payload[field])<(1024 if image else 4096):
                         payload[field]+="\n"+links
                     continue
-                if bad_photo and card and image and not pic and self.live(cfg,8):
+                if bad_photo and card and image and not pic and self.live(cfg,REQUEST_WINDOW):
                     image=None
                     payload["text"]=payload.pop("caption")
                     continue
@@ -345,10 +345,10 @@ class Bridge:
         cfg=self.current()
         if not cfg:
             return
-        if self.live(cfg,8):
+        if self.live(cfg,REQUEST_WINDOW):
             try:
                 await self.outbound(cfg)
-                if self.live(cfg,8):
+                if self.live(cfg,REQUEST_WINDOW):
                     await self.poll(cfg)
                 if cfg != self.config():
                     return
@@ -397,7 +397,7 @@ class Bridge:
         fresh = len(pulses.keys() & set(voters))
         votes = self.lease.tally(cfg, pulses, int(now//TERM)) if cfg else {}
         candidates = sum(k in cfg["priority"] and p["ok"] for k,p in pulses.items())
-        serving = bool(winner and self.lease.covers(cfg, now, winner, 8))
+        serving = bool(winner and self.lease.covers(cfg, now, winner, REQUEST_WINDOW))
         phase = ("disabled" if not cfg or not cfg["enabled"] else
                  "running" if serving else "quorum" if fresh < quorum else
                  "unreachable" if not candidates else "handoff" if winner else "election")

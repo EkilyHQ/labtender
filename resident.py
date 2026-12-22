@@ -9,9 +9,13 @@ DOMAIN = b"resident"
 TERM = 60
 FRESH = 24
 GUARD = 3
-# Prepare a renewal while the current owner still has time to propagate it
-# over a slow, multi-hop link. Old readers ignore the extra signed fields.
+STABLE = 90
+REQUEST_WINDOW = 8
+# Late renewals also work with peers that do not announce their own vote
+# earlier. A stable owner can start one freshness interval before an API
+# operation first needs the following term.
 RENEW = 18
+EARLY_RENEW = FRESH + GUARD + REQUEST_WINDOW
 PAGE = 72000
 
 
@@ -204,6 +208,29 @@ class Lease:
             return tuple(rows[t][len(prefix):] if rows.get(t, "").startswith(prefix) else ""
                          for t in (term - 1, term, term + 1))
 
+    def _renew(self, cfg, current, term, now, choice, eligible):
+        left = (term + 1) * TERM - now
+        if not choice or left > EARLY_RENEW:
+            return False
+        owner = current[choice]
+        if now - owner["time"] >= FRESH / 2 or self.winner(cfg, now) != choice:
+            return False
+        if left <= RENEW:
+            return True
+        # A recovering preferred host may reach its stability threshold
+        # before this term ends. Keep the normal failback window open.
+        if any(cfg["priority"][k] > cfg["priority"][choice]
+               and now + left - current[k]["since"] >= STABLE for k in eligible):
+            return False
+        # Never extend a remote owner's tenure early based on a stale view
+        # of its health. Wait for its signed, durable self-vote for this
+        # specific next term. Every voter still requires a current majority.
+        if owner.get("failures") or now - owner["since"] < FRESH:
+            return False
+        if choice == self.r.me:
+            return not self.failures
+        return owner["term"] == term and owner.get("following") == choice
+
     def pulse(self,cfg,now,acks):
         r=self.r
         term=int(now//TERM)
@@ -212,14 +239,13 @@ class Lease:
                   and (k != r.me or self.healthy and now-self.last<FRESH)]
         choice=""
         if eligible:
-            stable=[k for k in eligible if now-current[k]["since"]>=90]
+            stable=[k for k in eligible if now-current[k]["since"]>=STABLE]
             votes = self.tally(cfg, current, term)
             incumbent = min((k for k in eligible if votes[k]),
                             key=lambda k:(-votes[k], -cfg["priority"][k], k), default=None)
             pool=stable or ([incumbent] if incumbent else eligible)
             choice=min(pool,key=lambda k:(-cfg["priority"][k],current[k]["since"],k))
-        renew = (now % TERM >= TERM - RENEW and choice and now-current[choice]["time"] < FRESH/2
-                 and self.winner(cfg,now) == choice)
+        renew = self._renew(cfg, current, term, now, choice, eligible)
         previous,choice,following = self._ballots(cfg,term,choice,renew)
         r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,
               previous=previous,following=following,
