@@ -141,6 +141,32 @@ class Service(unittest.IsolatedAsyncioTestCase):
         self.ubuntu.lease.pulse(cfg, now, [])
         self.assertFalse(self.ubuntu.lease.allowed(cfg, now))
 
+    async def test_one_recovered_probe_does_not_rotate_equal_priority_owners(self):
+        # The owner recovered 49 s before the renewal window. Its peer
+        # has been healthy longer, but has exactly the same priority.
+        pair = (self.mac, self.ubuntu)
+        self.mac.r.put("telegram", dict(self.cfg, voters=self.ids[:3],
+                                        priority={k: 50 for k in self.ids[:2]}))
+        await self.poll(turns=4)
+        cfg = self.mac.config()
+        start = self.base - 10
+        self.mac.lease.health(True, start - 2)
+        for dt in range(0, 190, 2):
+            now = start + dt
+            for s in pair:
+                if s != self.mac or not 92 < dt < 96:
+                    s.lease.health(s != self.mac or dt != 92, now)
+                s.lease.pulse(cfg, now, [])
+            for src, dst in (pair, pair[::-1]):
+                with dst.board.db() as db, db:
+                    dst.r.merge(db, src.r.rows["pulse/" + src.r.me])
+            if dt == 146:
+                self.assertEqual(self.mac.lease.since, start + 96)
+                self.assertEqual(self.ubuntu.lease.since, start)
+            if dt >= 10:
+                self.assertTrue(self.mac.lease.allowed(cfg, now, 8), dt)
+                self.assertFalse(self.ubuntu.lease.allowed(cfg, now), dt)
+
     async def test_early_renewal_waits_for_current_owners_signed_vote(self):
         def promises():
             return [s.r.get("pulse/" + s.r.me)["following"] for s in self.hosts2]

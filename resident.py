@@ -245,6 +245,14 @@ class Lease:
                             key=lambda k:(-votes[k], -cfg["priority"][k], k), default=None)
             pool=stable or ([incumbent] if incumbent else eligible)
             choice=min(pool,key=lambda k:(-cfg["priority"][k],current[k]["since"],k))
+            # A recovered probe resets "since". An equally ranked peer having
+            # a longer clean streak is not a reason for a handoff. Keep the
+            # current majority only after a full healthy freshness interval.
+            if (incumbent and choice != incumbent and votes[incumbent] > len(cfg["voters"]) // 2
+                    and cfg["priority"][incumbent] == cfg["priority"][choice]
+                    and not current[incumbent].get("failures")
+                    and now - current[incumbent]["since"] >= FRESH):
+                choice = incumbent
         renew = self._renew(cfg, current, term, now, choice, eligible)
         previous,choice,following = self._ballots(cfg,term,choice,renew)
         r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,

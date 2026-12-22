@@ -274,6 +274,71 @@ class Routes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(right.links, {})
             self.assertEqual(right.identity, self.b.local)
 
+    async def test_paired_lan_rediscovery_preserves_snapshots_until_real_removal(self):
+        self.enable()
+        left, right = self.left, self.right
+        for room in (left, right):
+            await room.views.start()
+            self.addAsyncCleanup(room.views.close)
+        await self.pair()
+        pk, = left.links
+        sender, = right.links
+        scope = left.views.scope()
+        left.reachable.clear()
+        left.views.disconnect(pk)
+        # After a restart the listener can be ready before the first
+        # reciprocal LAN beacon. No dashboard request may be dispatched.
+        right.clear_direct()
+        self.assertNotIn(sender, right.visible)
+        self.assertIn(sender, right.links)
+        replies = []
+
+        async def seen(response):
+            replies.append(response.status_code)
+
+        async with left.client(left.visible[pk], 3) as client:
+            client.event_hooks["response"].append(seen)
+            self.assertFalse(await left.pull(pk, poll_client=client))
+        self.assertEqual(replies, [503])
+        self.assertFalse(left.connected(pk))
+        self.assertEqual(scope, left.views.scope())
+        row, = left.devices(dashboard=True)
+        self.assertFalse(row["online"])
+        self.assertIsNone(row["printQueue"])
+        self.assertFalse(row["canReprint"])
+        with patch("mesh.httpx.AsyncHTTPTransport", return_value=self.client(self.a)):
+            await right.probe_direct(self.route(left))
+        self.assertTrue(await left.pull(pk))
+        self.assertEqual(scope, left.views.scope())
+        right.change(choice(right.status()["peers"][0], "remove"))
+        self.assertFalse(await left.pull(pk))
+        self.assertNotEqual(scope, left.views.scope())
+        self.assertFalse(left.devices(dashboard=True))
+        self.assertFalse(left.snapshot_nodes())
+
+    async def test_lan_rediscovery_only_defers_fresh_authenticated_overview(self):
+        self.enable()
+        await self.pair()
+        left, right = self.left, self.right
+        pk, = left.links
+        right.clear_direct()
+        url = f"https://127.0.0.1:{lan_mesh.PORT}{mesh.PREFIX}"
+        query = mesh.studio.QUERY
+        endpoint = url + mesh.OVERVIEW + "?" + query
+        async with httpx.AsyncClient(transport=self.client(self.b)) as client:
+            signed = left.sign(pk, "GET", mesh.OVERVIEW, query)
+            for change in ({"x-lab-to": "other"}, {"x-lab-key": "f"*64},
+                           {"x-lab-tag": "0"*64}, {"origin": "http://example.test"}):
+                self.assertEqual((await client.get(endpoint, headers=signed | change)).status_code, 403)
+            blocked = "/api/v1/devices/test/live"
+            reply = await client.get(url + blocked, headers=left.sign(pk, "GET", blocked))
+            self.assertEqual(reply.status_code, 403)
+            reply = await client.get(endpoint, headers=signed)
+            self.assertEqual((reply.status_code, reply.content), (503, b""))
+            self.assertEqual((await client.get(endpoint, headers=signed)).status_code, 403)
+            self.assertFalse(right.visible)
+            self.assertFalse(right.reachable)
+
     async def test_without_tailscale_pair_read_and_revoke(self):
         self.enable()
         await self.pair()

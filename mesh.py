@@ -1187,6 +1187,9 @@ class Mesh:
                 or not ((device_operation(req.method, wrapped[1]) or compute.permitted(req.method, wrapped[1]) or (req.method == "GET" and wrapped[1] in REPLICA_GET)) if wrapped else permitted(req.method, path))):
             return False
         link = self.links[peer.id]
+        return self._verify_tag(req, path, link, identify(peer, link["node"]))
+
+    def _verify_tag(self, req, path, link, sender):
         if req.headers.get("x-lab-key") != link["key"]:
             return False
         stamp = req.headers.get("x-lab-stamp", "")
@@ -1197,7 +1200,7 @@ class Mesh:
                 or abs(now - int(stamp.split(".")[0])) > 90
                 or not KEY.fullmatch(digest) or not KEY.fullmatch(tag)):
             return False
-        expected = proof(self.key, link["key"], identify(peer, link["node"]), self.state["host"],
+        expected = proof(self.key, link["key"], sender, self.state["host"],
                          req.method + link.get("group", ""), path, req.scope["query_string"].decode("latin1"),
                          req.headers.get("x-labtender-filename", ""), stamp, digest)
         if not hmac.compare_digest(tag, expected):
@@ -1208,6 +1211,25 @@ class Mesh:
             return False
         self.seen[tag] = now + 181
         return True
+
+    def _waiting_for_lan(self, req, sender):
+        # On restart the TLS listener can precede reciprocal discovery.
+        # Classify a signed poll as temporarily unavailable without granting
+        # a route or dispatching a dashboard request. Real denials stay 403.
+        link = self.links.get(sender)
+        if (not link or sender in self.visible or not self.lan_enabled or not self.available
+                or not self.can_snapshot(sender) or self.paused or not self.direct
+                or not self.direct.alive or not self.direct.pin
+                or req.scope.get(lan_mesh.TLS_MARKER) != self.direct.pin
+                or self.direct.overlay_client(req.scope) or "origin" in req.headers
+                or req.headers.get("x-lab-to") != self.here.id
+                or req.scope["query_string"] != studio.QUERY.encode()):
+            return False
+        dest, port = req.scope["server"]
+        if (port != lan_mesh.PORT or req.headers.get("host") != f"{dest}:{port}"
+                or self.direct.local(req.client.host) != dest):
+            return False
+        return self._verify_tag(req, OVERVIEW, link, [sender, link["owner"], link["node"]])
 
     async def introduce(self, client, url, key):
         # This message carries only a recipient-encrypted signed ledger.
@@ -1282,6 +1304,9 @@ class Mesh:
             return await channel.incoming(dict(scope, **{"labtender.shortcut": True}), receive, send, dashboard, admin)
         peer = self.incoming_peer(req)
         if not self.verify(peer, req, path):
+            if (peer is None and path == OVERVIEW and req.method == "GET"
+                    and not isinstance(self, Shortcut) and self._waiting_for_lan(req, sender)):
+                return await Response(status_code=503, headers={"Cache-Control": "no-store"})(scope, receive, send)
             response = self.denied(req) if path == OVERVIEW else Response(status_code=403)
             return await response(scope, receive, send)
         link = self.links[peer.id]
