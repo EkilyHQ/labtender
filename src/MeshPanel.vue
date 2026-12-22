@@ -551,7 +551,7 @@ onBeforeUnmount(() => {
         class="looking"
         v-if="ready && !state.workspace && !state.peers.length"
       >
-        <Search />正在寻找其他主机，请在对方的「网络拓扑」中点开本机，也开启发现。
+        <Search />正在寻找其他主机，请在对方的「设置 → 工作室」中点开本机，也开启发现。
       </p>
       <p v-if="state.peers.some((p) => p.changed)" class="error">
         {{

@@ -16,7 +16,11 @@ test("interrupted relay displays read-only snapshots",async({page})=>{
   await page.addInitScript(()=>Object.assign(window,{EventSource:class{}}));
   await page.goto("/");
   const meta=page.locator(".entry-meta");
-  await expect(meta.first()).toContainText(before?"主机离线":"正在重连");
-  if(!before) await expect(meta.first()).toContainText("56 秒前");
+  if (before) await expect(meta.first()).toContainText("主机离线");
+  else {
+    await expect(meta.first()).toContainText("待更新");
+    await expect(meta.first()).toContainText("更新于");
+    await expect(page.locator("aside")).not.toContainText(/重连|主机离线|树莓派 3/);
+  }
   if(before||process.env.WEAK_GALLERY) await page.locator("aside").first().screenshot({path:folder+(before?"old":"new")+".png",timeout:4000});
 });

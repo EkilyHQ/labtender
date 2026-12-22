@@ -73,6 +73,7 @@ export async function videoStream(
   video: HTMLVideoElement,
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
+  beforeDetach: () => void,
 ) {
   const Source =
     (window as Window & { ManagedMediaSource?: typeof MediaSource })
@@ -112,6 +113,7 @@ export async function videoStream(
   } finally {
     URL.revokeObjectURL(url);
     if (video.src === url) {
+      beforeDetach();
       video.removeAttribute("src");
       video.load();
     }

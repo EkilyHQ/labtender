@@ -49,6 +49,12 @@ const title = computed(() =>
 );
 const emit = defineEmits<{ queue: [queue: PrintQueue] }>();
 const request = ref<{ record: number | null; entry?: number }>();
+watch(
+  () => props.canReprint,
+  (allowed) => {
+    if (!allowed) request.value = undefined;
+  },
+);
 const list = ref<HTMLElement>();
 async function added(queue: PrintQueue) {
   emit("queue", queue);

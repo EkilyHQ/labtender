@@ -105,6 +105,77 @@ async function open(page: Page, peer: object, local = false) {
     .click();
   return page.getByRole("dialog", { name: "主机详情" });
 }
+for (const width of [320, 390, 1360]) {
+  test(
+    "studio health contains quality, both replica directions and private diagnostics " +
+      width,
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.route("**/api/v1/overview", async (r) => {
+        const data = await (await r.fetch()).json();
+        data.demo = false;
+        data.devices[0].readings.wifiDbm = -65;
+        data.sharedNodes = [{ nodeId: node, name: sample.name }];
+        data.viewScope = "private-studio";
+        await r.fulfill({ json: data });
+      });
+      const sheet = await open(page, {
+        ...sample,
+        transport: "lan",
+        syncAge: 1,
+      });
+      await expect(sheet).toBeVisible();
+      await page.keyboard.press("Escape");
+      let count = 0;
+      await page.route("**/api/v1/files", (r) =>
+        ++count === 1
+          ? r.fulfill({ status: 502, json: { detail: "private_token_123" } })
+          : r.fulfill({ json: { items: [] } }),
+      );
+      await page.evaluate(() => {
+        location.hash = "files";
+      });
+      await expect.poll(() => count).toBe(2);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(page.locator("main")).not.toContainText(
+        /502|private_token_123|同步详情/,
+      );
+      await page.evaluate(() => {
+        location.hash = "settings";
+      });
+      await expect(page.getByRole("tab", { name: "工作室" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await page.getByRole("button", { name: "运行状况" }).click();
+      const health = page.getByRole("region", { name: "工作室运行状况" });
+      await expect(health).toContainText("-65 dBm");
+      await expect(health).toContainText("局域网直连");
+      await expect(health).toContainText("可恢复");
+      await health.locator("summary").filter({ hasText: "西区电脑" }).click();
+      await expect(
+        health.getByRole("progressbar", { name: "同步到本机" }),
+      ).toHaveAttribute("value", "50");
+      await health.locator("summary").filter({ hasText: "诊断日志" }).click();
+      await expect(health.locator("ol")).toContainText("HTTP 502");
+      await expect(health.locator("ol")).toContainText("重试后恢复");
+      await expect(health.locator("ol")).not.toContainText(
+        /private_token_123|api\/v1/,
+      );
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBeLessThanOrEqual(width);
+      expect(
+        await health.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ).toBeLessThanOrEqual(1);
+      await health.getByRole("button", { name: "查看计算任务" }).click();
+      await expect(
+        page.getByRole("button", { name: "计算中心" }),
+      ).toHaveAttribute("aria-pressed", "true");
+    },
+  );
+}
+
 test("matching device IDs from separate hosts keep their own live status", async ({
   page,
 }) => {

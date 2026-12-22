@@ -122,7 +122,7 @@ async function request(label?: "occupied" | "uncertain") {
   } catch {
     status.value = "failed";
     current.value = undefined;
-    if (label) notice.value = "未确认标注结果，请在「选项」中查看记录。";
+    if (label) notice.value = "未确认标注结果，请在「设置」中查看记录。";
   } finally {
     busy.value = false;
     clearTimeout(timeout);

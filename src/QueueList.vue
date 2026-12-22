@@ -18,6 +18,7 @@ import {
 } from "./devices";
 import QueueTaskDialog from "./QueueTaskDialog.vue";
 import { editQueue } from "./printQueue";
+import { guardPending } from "./operationNotice";
 
 const props = defineProps<{
   device: Device;
@@ -30,6 +31,7 @@ const emit = defineEmits<{
 }>();
 const busy = ref(false);
 const error = ref("");
+guardPending(() => (busy.value ? "queue" : undefined));
 const removing = ref<number>();
 const selected = ref<number>();
 const position = computed(() =>
@@ -99,6 +101,7 @@ function drop(position: number) {
     role="region"
     aria-label="打印队列"
     :aria-busy="busy"
+    :data-queue-editing="removing != null || dragging != null ? '' : undefined"
   >
     <div class="heading gap-2 min-h-12 flex-wrap">
       <ListOrdered aria-hidden="true" /><b>打印队列</b

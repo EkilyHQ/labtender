@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { listing, photoRows } from "./dataset";
-import SyncBadge from "./SyncBadge.vue";
+import { logHealth, updatedAt } from "./studioHealth";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,6 @@ import {
   Check,
   AlertCircle,
   CircleHelp,
-  Database,
   CloudCheck,
   Download,
   Trash2,
@@ -49,7 +48,7 @@ import {
   type Source,
 } from "./dataset";
 import StudioImage from "./StudioImage.vue";
-import { AccessChanged, readModel, syncText } from "./viewCache";
+import { AccessChanged, readModel } from "./viewCache";
 import BedModels from "./BedModels.vue";
 import BedPrediction from "./BedPrediction.vue";
 const cameras = shallowRef<Record<string, string>>({});
@@ -379,7 +378,14 @@ async function refresh() {
   try {
     await read(job);
   } catch (e) {
-    if (job === refreshJob) error.value = failure(e);
+    if (job === refreshJob) {
+      logHealth("清床照片", "读取列表失败");
+      if (!rows.value.length)
+        error.value =
+          e instanceof AccessChanged
+            ? "无法访问照片，请检查权限"
+            : "暂时无法读取照片，请稍后重试";
+    }
   } finally {
     if (job === refreshJob) {
       refreshJob = undefined;
@@ -551,19 +557,6 @@ defineExpose({ refresh });
   >
     <div v-if="studio" class="row title">
       <h2>清床照片</h2>
-      <SyncBadge
-        scope="照片"
-        :note="
-          savedAt
-            ? syncText({
-                oldest: savedAt,
-                refreshing: phase === 'read' || restoring ? 1 : 0,
-              })
-            : restoring
-              ? '已显示本机和已同步的照片，后台更新中'
-              : ''
-        "
-      />
       <button
         v-if="!picking"
         class="push"
@@ -600,16 +593,14 @@ defineExpose({ refresh });
         <Check /><strong>{{ rows.length - pending }}</strong
         ><span>已标注</span>
       </div>
-      <div>
-        <Database /><strong
-          >{{ availableSources.filter((s) => s.writable).length
-          }}<small> / {{ sources.length }}</small></strong
-        ><span>在线来源</span>
-      </div>
     </div>
     <details class="health" v-if="studio && local && !picking">
       <summary>
-        <CloudCheck /><strong>数据备份</strong>
+        <CloudCheck /><strong>数据集详情</strong>
+        <ChevronDown class="push" />
+      </summary>
+      <div class="copy">
+        <b>数据备份</b>
         <span
           v-if="
             !local.items.some((r) => r.shared) &&
@@ -640,8 +631,13 @@ defineExpose({ refresh });
         }}</span>
         <span v-else-if="!local.copies?.length">尚无配对备份主机</span>
         <span v-else>本机照片尚未确认备份</span>
-        <ChevronDown class="push" />
-      </summary>
+      </div>
+      <p v-if="savedAt">{{ updatedAt(savedAt) }}</p>
+      <p v-for="s in restoring || savedAt ? [] : incomplete" :key="s.node">
+        {{ s.name }} ·
+        {{ s.status && s.status !== "live" ? phases[s.status] : "暂不可用" }}
+        {{ s.replica ? " · 只读恢复点" : "" }}
+      </p>
       <div v-for="copy in local.copies" :key="copy.node" class="copy">
         <b>{{ local.name }} → {{ copy.name }}</b>
         <span>{{ copy.place }}{{ copy.different ? " · 异地" : "" }}</span>
@@ -684,19 +680,6 @@ defineExpose({ refresh });
         ><ChevronRight /><b>{{ devices.get(device)?.row.printer }}</b></template
       >
       <span>{{ visible.length }} 张</span>
-      <SyncBadge
-        scope="照片"
-        :note="
-          savedAt
-            ? syncText({
-                oldest: savedAt,
-                refreshing: phase === 'read' || restoring ? 1 : 0,
-              })
-            : restoring
-              ? '已显示本机和已同步的照片，后台更新中'
-              : ''
-        "
-      />
       <Button
         variant="link"
         size="inline"
@@ -711,15 +694,6 @@ defineExpose({ refresh });
       照片移入回收站
       {{ days }}
       天后永久删除，已配对主机会在同步时清除相应副本。离线主机在重新连接后处理。
-    </p>
-    <p
-      v-for="s in restoring || savedAt ? [] : incomplete"
-      :key="s.node"
-      class="warning"
-    >
-      {{ s.name }} ·
-      {{ s.status && s.status !== "live" ? phases[s.status] : "暂不可用"
-      }}{{ s.replica ? "，显示只读恢复点" : "，暂未读取照片" }}
     </p>
     <div class="notice" v-if="error && !current" role="alert">
       {{ error
@@ -751,7 +725,7 @@ defineExpose({ refresh });
       <NativeSelect v-model="device" aria-label="筛选照片设备">
         <option value="">全部设备</option>
         <option v-for="[key, dev] of devices" :key="key" :value="key">
-          {{ dev.row.printer }} · {{ dev.row.host.name }}
+          {{ dev.row.printer }}
         </option>
       </NativeSelect>
       <NativeSelect v-model="status" aria-label="标注状态">
@@ -794,9 +768,7 @@ defineExpose({ refresh });
       >
         <Folder />
         <div>
-          <b>{{ d.row.printer }}</b><span
-            >{{ d.row.host.name }} · {{ d.count }} 张</span
-          >
+          <b>{{ d.row.printer }}</b><span>{{ d.count }} 张</span>
         </div>
         <ChevronRight class="push" />
       </Button>
@@ -883,7 +855,7 @@ defineExpose({ refresh });
               </Button>
             </template>
           </template>
-          <span v-else>只读副本</span>
+          <span v-else>仅可查看</span>
           <Button
             variant="link"
             size="inline"
@@ -926,7 +898,7 @@ defineExpose({ refresh });
               ><span
                 v-if="r.host.placeholder"
                 class="placeholder flex gap-1.5 items-center justify-center h-full text-muted-foreground"
-                ><Photo />上次记录</span
+                ><Photo />照片信息</span
               ><StudioImage v-else :item="r" /><span
                 class="tag bg-muted text-muted-foreground rounded-sm text-2xs font-semibold px-2 py-1"
                 :class="r.label"
@@ -934,12 +906,8 @@ defineExpose({ refresh });
               ></span
             >
             <span class="body px-3.5 py-3 grid gap-1">
-              <b>{{ r.printer }}</b><span
-                >{{ r.host.name
-                }}{{
-                  !r.shared ? " · 仅本机" : !r.host.writable ? " · 只读" : ""
-                }}</span
-              >
+              <b>{{ r.printer }}</b>
+              <span v-if="!r.shared">仅本机可见</span>
               <span>{{ date(r.captured) }}</span>
               <span v-if="r.trashed" class="remove"
                 >{{ date(r.trashed + days * 86400) }} 后清除</span
@@ -990,7 +958,7 @@ defineExpose({ refresh });
         <header>
           <div>
             <h2>{{ opened.printer }}</h2>
-            <span>{{ opened.host.name }} · {{ date(opened.captured) }}</span>
+            <span>{{ date(opened.captured) }}</span>
           </div>
           <Button
             variant="ghost"
@@ -1069,7 +1037,7 @@ defineExpose({ refresh });
             </button>
           </div>
           <p v-if="!opened.host.writable" class="hint">
-            来源主机不可用，当前照片只读。
+            当前照片仅可查看，暂时无法标注。
           </p>
           <details v-if="opened.history.length" :key="opened.id">
             <summary>
@@ -1204,7 +1172,7 @@ summary:hover {
 }
 .summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 17px;

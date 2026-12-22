@@ -1,7 +1,7 @@
 {
   "name": "labtender",
   "private": true,
-  "version": "0.31.29",
+  "version": "0.31.30",
   "type": "module",
   "scripts": {
     "build": "vue-tsc --noEmit && vite build && python3 labtender-mcp/package.py",

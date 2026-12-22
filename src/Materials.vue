@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import MaterialSample from "./MaterialSample.vue";
-import SyncBadge from "./SyncBadge.vue";
+import { updatedAt } from "./studioHealth";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Empty, EmptyTitle } from "@/components/ui/empty";
 import { Button } from "@/components/ui/button";
@@ -128,12 +128,7 @@ function withReading(location: Supply): Supply {
     remaining: stamp(reader) ? reader.remaining : null,
     remainingAt: stamp(reader) ? reader.remainingAt : null,
     remainingSource: stamp(reader)
-      ? [
-          reader.remainingSource || reader.device,
-          reader.remainingSource ? reader.host : "",
-          reader.slot,
-          reader.snapshot ? "缓存" : "",
-        ]
+      ? [reader.remainingSource || reader.device, reader.slot]
           .filter(Boolean)
           .join(" · ")
       : undefined,
@@ -192,7 +187,6 @@ function age(timestamp: number) {
 let timer: number;
 const catalogs = new Map<string, Catalog>();
 let ctrl: AbortController | undefined;
-const syncNote = ref("");
 async function load(force = false) {
   now.value = Date.now() / 1000;
   ctrl?.abort();
@@ -204,7 +198,7 @@ async function load(force = false) {
       "materials",
       request.signal,
       catalogs,
-      (parts, note, localFailure) => {
+      (parts, localFailure) => {
         const next: Supply[] = [],
           nextRibbons: Supply[] = [];
         for (const { node, data, snapshot } of parts) {
@@ -214,7 +208,6 @@ async function load(force = false) {
             owner: node?.nodeId,
             host: node?.name ?? "本机",
             id: node ? node.nodeId + ":" + item.id : item.id,
-            device: node ? item.device + " · " + node.name : item.device,
             loaded: !snapshot && item.loaded,
             snapshot,
           });
@@ -224,15 +217,16 @@ async function load(force = false) {
         rollSources.value = next;
         observations.value = nextRibbons;
         ready.value = true;
-        error.value = localFailure
-          ? "暂时无法更新耗材记录"
-          : parts.find((part) => part.data.error)?.data.error || "";
-        syncNote.value = note;
+        error.value =
+          localFailure && !next.length && !nextRibbons.length
+            ? "暂时无法读取耗材记录"
+            : "";
       },
       force,
     );
   } catch {
-    if (!request.signal.aborted) error.value = "暂时无法更新耗材记录";
+    if (!request.signal.aborted && !rows.value.length)
+      error.value = "暂时无法读取耗材记录";
   } finally {
     if (!request.signal.aborted) loading.value = false;
   }
@@ -418,7 +412,6 @@ function amount(r: Supply) {
   <template v-if="!reference">
     <div class="row title">
       <h1>耗材库</h1>
-      <SyncBadge scope="耗材" :note="syncNote" />
       <span class="muted" v-if="ready"
         >线材 {{ rolls.length }} 条 · 色带 {{ ribbons.length }} 台</span
       >
@@ -485,8 +478,9 @@ function amount(r: Supply) {
       </div>
     </div>
 
-    <p v-if="error || offline" role="alert" class="error">
-      {{ error || "看板连接中断，以下为上次读取结果" }}
+    <p v-if="error && !loading" role="alert" class="error">
+      {{ error }}
+      <Button variant="link" size="inline" @click="load(true)">重试</Button>
     </p>
     <Card as="section" size="panel" class="library">
       <Empty
@@ -521,8 +515,7 @@ function amount(r: Supply) {
                   ><b :title="r.kind === 'ribbon' ? r.device : undefined">{{
                     r.kind === "ribbon" ? r.device : colorName(r)
                   }}</b>
-                  <em v-if="r.snapshot">快照</em>
-                  <em v-else-if="r.loaded && r.slot.startsWith('外置')">{{
+                  <em v-if="r.loaded && r.slot.startsWith('外置')">{{
                     locationState(r)
                   }}</em>
                   <span
@@ -562,9 +555,13 @@ function amount(r: Supply) {
         class="empty surface p-8"
         role="status"
       >
-        <LoaderCircle class="spin" />正在同步工作室耗材…
+        <LoaderCircle class="spin" />正在读取耗材…
       </Empty>
-      <Empty v-else-if="ready" class="empty surface p-8" role="status">
+      <Empty
+        v-else-if="ready && !error"
+        class="empty surface p-8"
+        role="status"
+      >
         <EmptyTitle>{{
           rows.length ? "没有符合条件的耗材" : "尚未识别到耗材"
         }}</EmptyTitle>
@@ -714,14 +711,13 @@ function amount(r: Supply) {
           <dd>{{ time(detail.firstSeen) }}</dd>
         </div>
       </dl>
-      <section
+      <details
         v-if="detail.kind === 'ribbon' || records(detail).length > 1"
         class="grid gap-2 text-sm"
       >
-        <strong
-          >{{ detail.kind === "ribbon" ? "色带" : "线材" }}来源 · 当前查看
-          {{ detail.host }}</strong
-        >
+        <summary class="cursor-pointer text-muted-foreground">
+          识别记录 · {{ records(detail).length }} 条
+        </summary>
         <div
           v-for="item in records(detail)"
           :key="item.id"
@@ -735,7 +731,11 @@ function amount(r: Supply) {
             }}
             · {{ amount(item) }} · {{ age(item.remainingAt || item.lastSeen)
             }}{{
-              item.snapshot ? " · 缓存" : item.removed ? " · 已移除" : ""
+              item.removed
+                ? " · 已移除"
+                : item.id === detail.id
+                  ? " · 当前记录"
+                  : ""
             }}</span
           >
           <span v-if="item.pricePerGram != null"
@@ -745,10 +745,10 @@ function amount(r: Supply) {
             v-if="item.id !== detail.id"
             variant="soft"
             @click="inspect(item, $event)"
-            >查看该来源</Button
+            >查看该记录</Button
           >
         </div>
-      </section>
+      </details>
       <RollPrice
         v-if="manage && (editStarted || (!detail.snapshot && !offline))"
         :locked="!!detail.snapshot || offline"
@@ -756,18 +756,15 @@ function amount(r: Supply) {
         :key="detail.id"
         @saved="refreshPrice(detail.id, $event)"
       />
-      <p v-if="detail.kind === 'ribbon'">
-        单价按所选来源的色带槽位登记，同一记录在工作室同步。
-      </p>
+      <p v-if="detail.kind === 'ribbon'">单价按所选记录的色带槽位登记。</p>
       <p v-else-if="!detail.identified">
         单价按当前设备、槽位和耗材资料登记。可在「卷重与余量」登记无标签卷。
       </p>
       <p v-if="detail.kind === 'ribbon'">色带按设备记录，不推算相纸张数。</p>
-      <p v-if="detail.snapshot">只读快照 · {{ time(detail.snapshot) }}</p>
-      <p v-else-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
-      <p v-if="offline || error" role="alert">
-        暂时无法更新，显示上次读取结果。
+      <p v-if="detail.snapshot || offline">
+        {{ updatedAt(detail.snapshot || detail.lastSeen) }} · 暂不可编辑
       </p>
+      <p v-else-if="!detail.loaded">当前未识别到这条耗材，以上为历史记录。</p>
     </div>
   </dialog>
 </template>

@@ -61,10 +61,8 @@ for (const width of [1440, 390])
     );
     await snap("dialog");
     await page.keyboard.press("Escape");
-    await head.getByRole("button", { name: /历史同步详情/ }).click();
-    await expect(
-      page.getByRole("dialog", { name: "历史同步详情" }).getByText("刷新"),
-    ).toBeVisible();
+    await expect(head.getByRole("button", { name: /同步详情/ })).toHaveCount(0);
+    await expect(page.locator(".history-line").first()).toBeEnabled();
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBeLessThanOrEqual(width);

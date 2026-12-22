@@ -12,6 +12,7 @@ const props = defineProps<{
   r: Entry;
   deviceName: string;
   photo?: boolean;
+  readOnly?: boolean;
   canReprint?: boolean;
 }>();
 defineEmits<{ close: []; reprint: [record: number] }>();
@@ -27,7 +28,7 @@ function facts(r: Entry) {
       (r.layer ?? "—") + " / " + (r.layers ?? "—") + " 层",
     ]);
   if (r.estimatedCost) result.push(["耗材成本估算", r.estimatedCost]);
-  if (r.slice && !r.archived) {
+  if (r.slice && (!r.archived || props.readOnly)) {
     result.push([
       "切片文件",
       r.slice.filename + " · 第 " + r.slice.plate + " 盘",
@@ -85,12 +86,15 @@ function facts(r: Entry) {
       </p>
     </div>
     <SupplyRecord
-      v-if="canReprint && !photo && !r.calibration"
+      v-if="!readOnly && canReprint && !photo && !r.calibration"
       :key="r.device + '/' + r.id"
       :record="r.id"
       :device="r.device"
     />
-    <div v-if="r.archived" class="archive mt-4 border-t border-t-hairline">
+    <div
+      v-if="r.archived && !readOnly"
+      class="archive mt-4 border-t border-t-hairline"
+    >
       <div class="archive-bar justify-between">
         <span class="archive-name min-w-0 flex-1" title="切片已归档">
           <Archive aria-label="切片已归档" />
@@ -113,7 +117,7 @@ function facts(r: Entry) {
         </Button>
       </div>
     </div>
-    <template v-if="r.archived" #preview>
+    <template v-if="r.archived && !readOnly" #preview>
       <JobPreview
         archived
         :base="archiveUrl(r.id, r.device)"

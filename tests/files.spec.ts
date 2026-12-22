@@ -837,14 +837,14 @@ test("cached previews remain visible offline, but only a verified original can c
   await modal.getByRole("button", { name: "保存", exact: true }).click();
   await expect(modal).toHaveCount(0);
   const tiles = page.locator(".file-grid .file");
-  await expect(tiles.first()).toContainText("仅缩略图");
+  await expect(tiles.first()).not.toContainText(/仅缩略图|Studio-West/);
   await tiles.first().click();
   const file = page.getByRole("dialog");
-  await expect(file).toContainText("本机没有原件");
+  await expect(file).toContainText("暂时无法读取原件");
   await expect(file.getByRole("link")).toHaveCount(0);
   await expect(file.getByText("新建任务", { exact: true })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await expect(tiles.last()).toContainText("原件已缓存");
+  await expect(tiles.last()).not.toContainText(/原件已缓存|Studio-West/);
   await tiles.last().click();
   await expect(file.getByRole("link")).toHaveAttribute(
     "href",
@@ -1019,7 +1019,7 @@ test("mesh filter follows the matching plate, separates unknown and offers re-sl
     }),
   );
   await dialog.getByRole("button", { name: "重新切片" }).click();
-  await expect(dialog).toContainText(/没有可为.*切片的主机/);
+  await expect(dialog).toContainText(/暂时无法为.*切片/);
   await expect(dialog.getByRole("button", { name: "开始切片" })).toBeDisabled();
   await page.keyboard.press("Escape");
   await filter.selectOption("unknown");
@@ -1323,7 +1323,7 @@ test("stored project opens for slicing without staging a print", async ({
   await expect(page.getByRole("button", { name: "新建任务" })).toHaveCount(0);
   await page.getByRole("button", { name: "工作室切片" }).click();
   await expect(page.getByText("已保存到文件库")).toBeVisible();
-  await expect(page.getByText(/没有可为/)).toBeVisible();
+  await expect(page.getByText(/暂时无法为/)).toBeVisible();
   expect(calls.filter((s) => s.startsWith("POST"))).toEqual([]);
 });
 
@@ -1463,10 +1463,18 @@ test("STEP attachment preview and backup count", async ({ page }) => {
   await page.route("**/manage/files/library/**", (r) =>
     r.fulfill({ body, contentType: "application/octet-stream" }),
   );
-  await expect(page.locator(".file-grid .backup")).toContainText(
-    "异地副本 1 份",
-  );
+  await expect(page.locator(".file-grid .file")).toBeVisible();
+  await expect(page.locator(".file-grid .backup")).toHaveCount(0);
   await page.locator(".file-grid .file").dblclick();
+  const backup = page
+    .getByRole("dialog")
+    .locator("details")
+    .filter({ hasText: "副本详情" });
+  await expect(backup.locator("p")).toBeHidden();
+  await backup.locator("summary").click();
+  await expect(backup.locator("p")).toContainText(
+    "异地副本 1 份 · 南宁 · ThinkPad",
+  );
   await expect(page.getByText(/尺寸为/)).toBeVisible({ timeout: 12000 });
   if (process.env.PHASE)
     await page.screenshot({ path: "artifacts/local-qa/step/preview.png" });

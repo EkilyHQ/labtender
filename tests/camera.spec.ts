@@ -50,7 +50,8 @@ test("single continuous JPEG feed, zoom, retry and teardown", async ({
   });
   await page.goto("/#a1");
   const camera = page.locator(".camera");
-  await expect(camera.locator(".frame").getByText(/重连/)).toBeVisible();
+  await expect(camera).toBeVisible();
+  await expect(camera.locator(".frame").getByText(/重连|中断/)).toHaveCount(0);
   await expect(camera.getByRole("switch")).toHaveCount(0);
   await expect(camera.getByTitle("刷新画面")).toHaveCount(0);
   const image = camera.locator(".frame img");

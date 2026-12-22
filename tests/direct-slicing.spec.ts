@@ -113,6 +113,8 @@ test("a duplicated printer defaults to this host and switches queues without mut
   });
   await fixture(page);
   const routes = page.getByRole("group", { name: "打印机连接" });
+  await expect(routes).toBeHidden();
+  await page.locator("summary").filter({hasText: "切换队列"}).click();
   const here = routes.getByRole("button", { name: /工作室 Pi/ }),
     other = routes.getByRole("button", { name: /设计工作站/ });
   await expect(here).toHaveAttribute("aria-pressed", "true");
@@ -121,7 +123,8 @@ test("a duplicated printer defaults to this host and switches queues without mut
   ).toHaveCount(1);
   await expect(page.getByText("工作站独立任务")).toHaveCount(0);
   await other.click();
-  await expect(page.locator("main h1")).toHaveText("A1 · 设计工作站");
+  await expect(page.locator("main h1")).toHaveText("A1");
+  await page.locator("summary").filter({hasText: "切换队列"}).click();
   await expect(other).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByText("工作站独立任务")).toBeVisible();
   await here.click();
@@ -135,11 +138,14 @@ test("changing hosts preserves the selected category and its return link", async
 }) => {
   await fixture(page, "type/3d/a1");
   const routes = page.getByRole("group", { name: "打印机连接" });
+  await expect(routes).toBeHidden();
+  await page.locator("summary").filter({hasText: "切换队列"}).click();
   await routes.getByRole("button", { name: /设计工作站/ }).click();
-  await expect(page.locator("main h1")).toHaveText("A1 · 设计工作站");
+  await expect(page.locator("main h1")).toHaveText("A1");
   expect(decodeURIComponent(new URL(page.url()).hash)).toBe(
     "#type/3d/" + remote,
   );
+  await page.locator("summary").filter({hasText: "切换队列"}).click();
   await routes.getByRole("button", { name: /工作室 Pi/ }).click();
   await expect(page.locator("main h1")).toHaveText("A1");
   await page.getByRole("button", { name: "返回3D 打印机总览" }).click();
@@ -316,7 +322,8 @@ test("a dropped response resumes by id, verifies the result and stages it on the
   await expect(
     page.getByRole("status").filter({ hasText: /正在切片/ }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "重新查询" }).click();
+  await expect(page.getByText("正在核对切片进度")).toBeVisible();
+  await expect(page.getByRole("button", { name: "重新查询" })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "下载切片" })).toHaveAttribute(
     "download",
     "试件.gcode.3mf",
@@ -334,7 +341,7 @@ test("busy or incompatible slice hosts and narrow screens", async ({
   await page.emulateMedia({ colorScheme: "dark" });
   await open(page, [{ ...worker, busy: true }]);
   await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
-  await expect(page.getByText(/这台主机正在切片/)).toBeVisible();
+  await expect(page.getByText(/切片服务繁忙/)).toBeVisible();
   await expect(page.getByRole("button", { name: "开始切片" })).toBeDisabled();
   expect(
     await page
@@ -346,8 +353,9 @@ test("busy or incompatible slice hosts and narrow screens", async ({
       json: [{ ...worker, presets: [{ ...worker.presets[0], model: "X2D" }] }],
     }),
   );
+  await page.locator(".slicing summary").filter({hasText:"高级设置"}).click();
   await page.getByRole("button", { name: "重新查找" }).click();
-  await expect(page.getByText("没有可为 A1 切片的主机")).toBeVisible();
+  await expect(page.getByText("暂时无法为 A1 切片")).toBeVisible();
 });
 test("3MF uses a chosen plate and its original settings, cancellation is scoped to the same job", async ({
   page,
@@ -451,7 +459,7 @@ test("an unsliced 3MF can be explicitly saved with no worker and no queue writes
   await page
     .getByLabel("选择 3MF 文件")
     .setInputFiles({ ...stl, name: "把手.3mf" });
-  await expect(page.getByText("没有可为 A1 切片的主机")).toBeVisible();
+  await expect(page.getByText("暂时无法为 A1 切片")).toBeVisible();
   expect(posts).toEqual(["/manage/jobs/upload"]);
   await page.getByRole("button", { name: "保存到文件库" }).click();
   await expect(page.getByText("已保存到文件库")).toBeVisible();
@@ -507,17 +515,66 @@ test("automatic routing shows progress and retries on one persistent task withou
   await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
   const pick = page.getByLabel("切片主机", { exact: true });
   await expect(pick).toHaveValue("auto");
+  await expect(pick).toBeHidden();
+  await page.locator(".slicing summary").filter({hasText:"高级设置"}).click();
   await pick.selectOption(node + "/bambu-studio");
   await expect(pick).toHaveValue(node + "/bambu-studio");
   await pick.selectOption("auto");
   await page.getByRole("button", { name: "开始切片" }).click();
-  await expect(page.getByText("等待兼容主机空闲")).toBeVisible();
-  await expect(page.getByText("连接中断，正在查询原任务")).toBeVisible();
+  await expect(page.getByText("等待切片")).toBeVisible();
+  await expect(page.getByText("正在核对切片进度")).toBeVisible();
   await expect(
     page.getByRole("progressbar", { name: "切片阶段进度" }),
   ).toHaveAttribute("value", "30");
   await expect(page.getByRole("link", { name: "下载切片" })).toBeVisible();
-  await expect(page.getByText(/设计工作站 · 第 2 次/)).toBeVisible();
+  const details = page.locator(".slicing details").filter({hasText: "执行详情"});
+  await expect(details).not.toHaveAttribute("open", "");
+  await details.locator("summary").click();
+  await expect(details).toContainText(/设计工作站 · 第 2 次/);
   expect(jobs.size).toBe(1);
   expect(starts).toEqual([]);
 });
+for (const lost of ["502", "truncated"]) {
+  test("a lost compute submission is reconciled on the original ID without another upload · " + lost, async ({ page }) => {
+    const calls: string[] = [];
+    const writes: string[] = [];
+    let submitted = "";
+    page.on("request", req => {
+      if (req.method() === "POST" && /\/(?:reprint|slicing\/jobs|jobs\/upload)/.test(req.url())) writes.push(req.url());
+    });
+    await page.route("**/manage/slicing", r => r.fulfill({
+      json: [{ ...worker, compute: { version: 1, cores: 10, cpu: 7, memory: 8192, free: 3072 } }],
+    }));
+    await page.route("**/manage/compute/jobs/**", r => {
+      const req = r.request();
+      const path = new URL(req.url()).pathname;
+      const id = path.split("/")[4];
+      if (path.endsWith("/cancel")) return r.fulfill({json:{ok:true}});
+      if (path.endsWith("/download")) {
+        calls.push("download " + id);
+        return r.fulfill({body:output});
+      }
+      calls.push(req.method() + " " + id);
+      if (req.method() === "POST") {
+        submitted = id;
+        expect(req.postDataBuffer()).toEqual(stl.buffer);
+        return lost === "502"
+          ? r.fulfill({status:502,body:"private-host failed to reply"})
+          : r.fulfill({contentType:"application/json",body:'{"id":"'});
+      }
+      return r.fulfill({ json: {
+        id, inputSha256:hash(stl.buffer), worker:workerName,
+        phase:"ready", attempts:1, result,
+      } });
+    });
+    await fixture(page);
+    await page.getByRole("button",{name:"新建任务"}).click();
+    await page.getByLabel("选择 3MF 文件").setInputFiles(stl);
+    await page.getByRole("button",{name:"开始切片"}).click();
+    await expect(page.getByRole("link",{name:"下载切片"})).toBeVisible();
+    await expect(page.locator(".slicing")).not.toContainText(/private-host|502|重新查询/);
+    expect(submitted).toBeTruthy();
+    expect(calls).toEqual(["POST " + submitted,"GET " + submitted,"download " + submitted]);
+    expect(writes).toEqual([]);
+  });
+}

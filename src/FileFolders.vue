@@ -246,7 +246,8 @@ async function save() {
     emit("done");
     modal.value?.close();
   } catch {
-    if (!controller.signal.aborted) error.value = "未能保存，请检查连接后重试";
+    if (!controller.signal.aborted)
+      error.value = "保存结果未确认，请先检查文件夹内容";
   } finally {
     busy.value = false;
   }
@@ -384,7 +385,7 @@ async function save() {
         此文件夹下还有子目录，移出后可删除。
       </p>
       <p v-if="error || offline" class="failure" role="alert">
-        {{ error || "看板连接中断，正在重新连接…" }}
+        {{ error || "暂时无法保存，请稍后再试。" }}
       </p>
       <footer>
         <Button

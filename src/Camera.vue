@@ -3,7 +3,8 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { deviceUrl } from "./mesh";
 
-import { onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { logHealth, useDelayed } from "./studioHealth";
+import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { Expand, CameraOff, Video } from "@lucide/vue";
 import CameraViewer from "./CameraViewer.vue";
 import PrinterArt from "./PrinterArt.vue";
@@ -18,6 +19,8 @@ const props = defineProps<{
   resolution?: string;
 }>();
 const src = ref(""),
+  frozen = ref(""),
+  lastFrame = ref(0),
   ready = ref(false),
   delayed = ref(false),
   error = ref(""),
@@ -31,7 +34,68 @@ let controller: AbortController | undefined,
   watchdog: number,
   delayNotice: number,
   animation: number;
-function stop() {
+const picture = computed(() => src.value || frozen.value);
+const hasFrame = computed(() => ready.value || !!picture.value);
+const longWait = useDelayed(() => !hasFrame.value && !props.demo, 3000);
+const notice = computed(() => {
+  if (props.demo) return "模拟画面";
+  if (hasFrame.value) {
+    if (ready.value && !delayed.value && props.online) return "";
+    const stamp = new Date(lastFrame.value);
+    return (
+      "最后画面 · " +
+      stamp.toLocaleString("zh-CN", {
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      })
+    );
+  }
+  return (
+    error.value ||
+    (longWait.value ? (props.online ? "正在获取画面…" : "画面暂不可用") : "")
+  );
+});
+// The decoder releases its buffer on detachment. Keep just one frame in
+// memory, once per interruption, never on a permissions or device change.
+function freezeVideo() {
+  const el = video.value;
+  if (
+    !ready.value ||
+    !el ||
+    el.readyState < 2 ||
+    !el.videoWidth ||
+    frozen.value
+  )
+    return;
+  try {
+    const still = document.createElement("canvas");
+    still.width = el.videoWidth;
+    still.height = el.videoHeight;
+    const ctx = still.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(el, 0, 0);
+    frozen.value = still.toDataURL("image/jpeg", 0.9);
+  } catch {
+    // A browser that disallows frame capture must fall back to a placeholder.
+  }
+}
+function forget() {
+  if (src.value) URL.revokeObjectURL(src.value);
+  src.value = frozen.value = "";
+  lastFrame.value = 0;
+  if (canvas.value) canvas.value.width = 0;
+}
+function suspend() {
+  stop(false);
+  forget();
+  error.value = "";
+}
+function stop(retain = true) {
+  if (retain) freezeVideo();
   clearTimeout(retry);
   clearTimeout(watchdog);
   clearTimeout(delayNotice);
@@ -39,8 +103,6 @@ function stop() {
   controller = undefined;
   ready.value = false;
   delayed.value = false;
-  if (src.value) URL.revokeObjectURL(src.value);
-  src.value = "";
 }
 function arm(c: AbortController) {
   clearTimeout(watchdog);
@@ -57,6 +119,14 @@ function arm(c: AbortController) {
 }
 function playing() {
   if (!controller || controller.signal.aborted) return;
+  if (
+    props.stream === "fmp4" &&
+    (!video.value?.getAttribute("src") || video.value.readyState < 2)
+  )
+    return;
+  if (misses || delayed.value) logHealth("现场画面", "已恢复播放");
+  lastFrame.value = Date.now();
+  frozen.value = "";
   ready.value = true;
   delayed.value = false;
   misses = 0;
@@ -64,8 +134,9 @@ function playing() {
   arm(controller);
 }
 async function connect() {
+  if (document.hidden || props.demo) return suspend();
   stop();
-  if (!props.online || document.hidden || props.demo) return;
+  if (!props.online) return;
   const c = (controller = new AbortController());
   arm(c);
   try {
@@ -87,9 +158,19 @@ async function connect() {
         ...(slow && props.stream !== "fmp4" ? { "X-Lab-Slow": "1" } : {}),
       },
     });
-    if (!response.ok || !response.body || c.signal.aborted) throw Error();
+    c.signal.throwIfAborted();
+    if ([401, 403, 404].includes(response.status)) {
+      suspend();
+      error.value =
+        response.status === 404 ? "画面暂不可用" : "无法查看画面，请检查权限";
+      logHealth("现场画面", "访问失败 · HTTP " + response.status);
+      return;
+    }
+    if (!response.ok || !response.body) throw Error();
     if (props.stream === "fmp4") {
-      await videoStream(video.value!, response.body, c.signal);
+      await videoStream(video.value!, response.body, c.signal, () => {
+        if (controller === c && !document.hidden) freezeVideo();
+      });
     } else {
       await pictures(response.body, async (blob) => {
         const url = URL.createObjectURL(blob);
@@ -114,7 +195,8 @@ async function connect() {
       error.value = "浏览器不支持 H.264 实时播放";
       return;
     }
-    error.value = "画面中断，正在重连…";
+    logHealth("现场画面", "暂时没有新画面，自动重连中");
+    if (misses) error.value = "画面暂不可用";
     retry = window.setTimeout(connect, 2500 * 2 ** Math.min(3, misses++));
   }
 }
@@ -127,20 +209,24 @@ function showPage(event: PageTransitionEvent) {
 onMounted(() => {
   document.addEventListener("visibilitychange", connect);
   window.addEventListener("online", resume);
-  window.addEventListener("pagehide", stop);
+  window.addEventListener("pagehide", suspend);
   window.addEventListener("pageshow", showPage);
   connect();
 });
-watch([() => props.id, () => props.online, () => props.via], () => {
-  misses = 0;
-  void connect();
-});
+watch(
+  [() => props.id, () => props.online, () => props.via, () => props.stream],
+  ([id, , , stream], [prior, , , format]) => {
+    if (id !== prior || format !== stream) suspend();
+    misses = 0;
+    void connect();
+  },
+);
 onBeforeUnmount(() => {
-  stop();
+  suspend();
   cancelAnimationFrame(animation);
   document.removeEventListener("visibilitychange", connect);
   window.removeEventListener("online", resume);
-  window.removeEventListener("pagehide", stop);
+  window.removeEventListener("pagehide", suspend);
   window.removeEventListener("pageshow", showPage);
 });
 function mirror() {
@@ -187,7 +273,7 @@ function enlarge(event: MouseEvent) {
         size="icon"
         class="icon"
         title="全屏查看"
-        :disabled="!ready && !demo"
+        :disabled="!hasFrame && !demo"
         @click="enlarge"
       >
         <Expand />
@@ -197,9 +283,9 @@ function enlarge(event: MouseEvent) {
       ref="frame"
       class="frame"
       :class="{ demo, wide: stream === 'fmp4' }"
-      :aria-label="ready || demo ? '放大现场画面' : undefined"
+      :aria-label="hasFrame || demo ? '放大现场画面' : undefined"
       @click="enlarge"
-      :disabled="!ready && !demo"
+      :disabled="!hasFrame && !demo"
     >
       <PrinterArt v-if="demo" :openFrame="openFrame" />
       <video
@@ -215,30 +301,15 @@ function enlarge(event: MouseEvent) {
           video && !video.paused && video.currentTime > 0 && playing()
         "
       />
-      <img v-else-if="src" :src="src" alt="打印机现场" />
-      <span v-if="delayed" class="delayed" role="status"
-        >画面延迟，等待更新</span
-      >
-      <span v-if="!demo && !ready"
-        ><CameraOff v-if="error || !online" />{{
-          !online ? "设备未连接" : error || "正在连接摄像头…"
-        }}</span
-      >
+      <img v-if="!demo && picture" :src="picture" alt="打印机现场" />
+      <span v-if="!demo && notice && hasFrame" class="delayed" role="status">{{
+        notice
+      }}</span>
+      <span v-else-if="!demo && notice">
+        <CameraOff v-if="error || !online" />{{ notice }}
+      </span>
     </button>
-    <CameraViewer
-      ref="dialog"
-      :message="
-        demo
-          ? '模拟画面'
-          : !online
-            ? '设备未连接'
-            : delayed
-              ? '画面延迟，等待更新'
-              : ready
-                ? ''
-                : error || '正在连接摄像头…'
-      "
-    >
+    <CameraViewer ref="dialog" :message="notice">
       <PrinterArt v-if="demo" :openFrame="openFrame" />
       <canvas
         v-else-if="stream === 'fmp4'"
@@ -246,7 +317,7 @@ function enlarge(event: MouseEvent) {
         ref="canvas"
         aria-label="放大现场画面"
       />
-      <img v-else-if="src" :src="src" alt="放大现场画面" />
+      <img v-if="!demo && picture" :src="picture" alt="放大现场画面" />
     </CameraViewer>
   </Card>
 </template>

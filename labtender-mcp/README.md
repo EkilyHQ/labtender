@@ -28,7 +28,7 @@ claude mcp add --scope user --transport http labtender http://127.0.0.1:8080/mcp
 
 ## 带本机上传的命令行连接
 
-在看板「选项 → 智能体」选择客户端和权限后复制命令。在 Mac 或 Linux 电脑上准备 Python 3.11 或更高版本，将可信看板提供的 ZIP 保存在下载目录。以下示例给 Codex CLI 配置排队权限，给 Claude Code 配置可开印权限。已注册的用户可只更新本机连接工具，保留原命令。
+在看板「设置 → 智能体」选择客户端和权限后复制命令。在 Mac 或 Linux 电脑上准备 Python 3.11 或更高版本，将可信看板提供的 ZIP 保存在下载目录。以下示例给 Codex CLI 配置排队权限，给 Claude Code 配置可开印权限。已注册的用户可只更新本机连接工具，保留原命令。
 
 ```sh
 python3 -m venv "$HOME/.local/share/labtender-mcp"

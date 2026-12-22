@@ -214,7 +214,7 @@ async function load() {
     if (data.paths) void readPlot();
     else
       previewFailure.value = data.cachedOnly
-        ? "仅缓存了缩略图"
+        ? "暂时只能查看缩略图"
         : "切片未提供可用路径";
   } catch {
     if (!signal.aborted) error.value = label.value + "暂不可用";

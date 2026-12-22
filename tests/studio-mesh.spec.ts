@@ -95,7 +95,7 @@ test("relay device is addressed by owner for queue, history and speed, including
   const detail = page.getByRole("dialog", { name: "设备详情" });
   await expect(detail).toContainText("ThinkPad · 打印中 · 63%");
   await detail.getByRole("button", { name: "查看设备" }).click();
-  await expect(page.locator(".printer-head h1")).toContainText("ThinkPad");
+  await expect(page.locator(".printer-head h1")).toHaveText("南区 A1");
   await expect(page.getByRole("button", { name: "新建任务" })).toBeVisible();
   await expect
     .poll(() => requests.includes(target + "/api/v1/print-history"))

@@ -72,7 +72,7 @@ test("speed sends once on release and follows device reports", async ({
   await expect(slider).toBeEnabled();
   await expect(slider).toHaveAttribute("aria-valuenow", "3");
   await slider.press("ArrowRight");
-  await expect(page.getByText("当前连接没有控制权限")).toBeVisible();
+  await expect(page.getByText("没有设备控制权限")).toBeVisible();
   await expect(slider).toHaveAttribute("aria-valuenow", "3");
   await page.clock.install();
   await slider.click({ position: { x: 18, y: 20 } });

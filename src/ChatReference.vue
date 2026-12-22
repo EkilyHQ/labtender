@@ -34,7 +34,6 @@ const meta = computed(() => {
   const parts = label.split(" · ");
   const d = props.device;
   const name = d?.name;
-  const host = d?.meshHost;
   const source = name && label.endsWith(" · " + name) ? name : undefined;
   const short = source ? label.slice(0, -source.length - 3) : label;
   if (type === "file")
@@ -52,7 +51,7 @@ const meta = computed(() => {
   if (type === "device")
     return {
       title: parts[0],
-      sub: parts.slice(1).join(" · ") || host || d?.model,
+      sub: d?.model || parts.slice(1).join(" · "),
       icon: Printer,
     };
   const clean = short.replace(/ · #[a-f0-9]{6}(?= · |$)/i, "");

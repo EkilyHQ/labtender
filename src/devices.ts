@@ -1,3 +1,4 @@
+import { updatedAt } from "./studioHealth";
 import { deviceUrl } from "./mesh";
 import type { Reading } from "./templates";
 import type { Readings } from "./PrinterReadings.vue";
@@ -116,6 +117,14 @@ const calibrationLabels: Record<string, string> = {
   FINISH: "校准完成",
   FAILED: "校准失败",
 };
+// A missing telemetry sample does not establish a fault on the machine.
+export const staleDevice = (p: Device) =>
+  !p.online && (p.meshOnline === false || p.connection === "stale");
+export function freshness(p: Device) {
+  const age = p.meshQuality?.age;
+  if (!staleDevice(p) && (age == null || age < 10)) return "";
+  return updatedAt(p.updated || (age != null ? Date.now() / 1000 - age : null));
+}
 export const status = (p: Device) =>
   p.online
     ? p.kind === "cnc"
@@ -131,17 +140,11 @@ export const status = (p: Device) =>
           : (p.calibration && calibrationLabels[p.state]) ||
             labels[p.state] ||
             p.state
-    : p.meshOnline === false
-      ? p.meshQuality?.reconnecting ? "正在重连" : "主机离线"
-      : p.connection === "stale"
-        ? "数据过期"
-        : "离线";
+    : staleDevice(p) ? "待更新" : "离线";
 export function lastSnapshot(p: Device) {
-  if (!p.lastState || !p.meshQuality) return "";
-  const age = p.meshQuality.age;
-  const last = labels[p.lastState] || "状态未知";
-  return (age < 60 ? age + " 秒前" : Math.floor(age / 60) + " 分钟前") + " · " +
-    (p.lastState === "RUNNING" && p.progress != null ? p.progress + "%" : last);
+  if (!p.lastState || !labels[p.lastState]) return "";
+  return "上次状态 · " + labels[p.lastState] +
+    (["RUNNING", "PAUSE"].includes(p.lastState) && p.progress != null ? " " + p.progress + "%" : "");
 }
 export const jobUrl = (p: Device) => deviceUrl(p.id) + "/job/" + p.jobId;
 export const active = (p: Device) =>
@@ -168,7 +171,7 @@ export const neutral = (p: Device) =>
   !hasFaultMessage(p) &&
   (!!p.pauseReason || p.state === "CANCELLED" || p.state === "CANCELED");
 export const issue = (p: Device) =>
-  !p.online ||
+  (!p.online && !staleDevice(p)) ||
   p.accepting === false ||
   p.state === "STOPPED" ||
   (p.state === "PAUSE" && !p.pauseReason) ||
@@ -210,6 +213,7 @@ export const temps = (d: Device) =>
 
 /** Keep the same state colours in navigation, summaries and detail views. */
 export function deviceTone(p: Device) {
+  if (staleDevice(p)) return "neutral";
   if (!p.online) return "offline";
   if (issue(p)) return "fault";
   if (neutral(p)) return "neutral";

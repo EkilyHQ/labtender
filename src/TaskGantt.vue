@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import SyncBadge from "./SyncBadge.vue";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { scopedId, sharedCatalog, type Catalog } from "./mesh";
@@ -19,6 +18,8 @@ import {
   LocateFixed,
   RotateCw,
 } from "@lucide/vue";
+import TaskDialog from "./TaskDialog.vue";
+import { date } from "./taskDetails";
 import { active, type Device } from "./devices";
 import { useTimelineScroll } from "./useTimelineScroll";
 import { kindIcon } from "./templates";
@@ -47,7 +48,6 @@ const printers = computed(() =>
 const hours = ref(12);
 const history = shallowRef<TimelineTask[]>();
 const warning = ref("");
-const syncWarning = computed(() => /快照|后台更新|未同步/.test(warning.value));
 const limited = ref(false);
 let controller: AbortController | undefined;
 let timer: number;
@@ -68,14 +68,10 @@ async function refresh(force: unknown = false) {
       "print-timeline?days=7",
       request.signal,
       catalogs,
-      (parts, note, localFailure) => {
+      (parts, localFailure) => {
         const merged: TimelineTask[] = [],
           stale = new Set<string>();
-        let issue = localFailure
-          ? history.value
-            ? "任务记录未更新"
-            : "暂时无法加载任务记录"
-          : note;
+        let issue = localFailure && !parts.length ? "暂时无法加载任务记录" : "";
         for (const { node, data, snapshot } of parts) {
           try {
             for (const row of data.items as TimelineTask[]) {
@@ -87,7 +83,7 @@ async function refresh(force: unknown = false) {
               merged.push({ ...row, device });
             }
           } catch {
-            issue = "部分节点的任务记录未同步";
+            issue = "部分任务记录不完整";
           }
         }
         staleDevices.value = stale;
@@ -99,9 +95,25 @@ async function refresh(force: unknown = false) {
     );
   } catch {
     if (!request.signal.aborted)
-      warning.value = history.value ? "任务记录未更新" : "暂时无法加载任务记录";
+      warning.value = history.value?.length ? "" : "暂时无法加载任务记录";
   }
 }
+// The seven-day projection is already authorized and has enough information
+// to show a completed task. Never use it to open a live job or a queue.
+const summary = ref<{ device: string; id: number; first: number; label: string }>();
+const summaryRow = computed(() => {
+  const key = summary.value;
+  if (!key) return;
+  const row = history.value?.find(r => r.device === key.device && r.id === key.id && r.first === key.first && !r.open);
+  const device = printers.value.find(d => d.id === key.device);
+  if (!row || !device) return;
+  const facts: [string,string][] = [
+    ["首次记录",date(row.first)],
+    [row.ended ? "结束时间" : "最近记录",date(row.ended ?? row.seen)],
+  ];
+  return {device:device.name, title:row.calibration ? "自动校准" : row.task || "未命名任务", facts, label:key.label};
+});
+watch(summaryRow, row => { if (!row) summary.value = undefined; });
 function readOnly(bar: Bar) {
   return (
     !!props.disconnected ||
@@ -293,10 +305,20 @@ function details(bar: Bar, bars: Bar[]) {
 function track(event: PointerEvent, id: string) {
   if (!dragging.value && event.pointerType !== "touch") hovered.value = id;
 }
+function completed(bar: Bar) {
+  const target = bar.target;
+  if (target.kind !== "record") return;
+  return history.value?.find(r => r.device === target.device && r.id === target.record && !r.open);
+}
 function openTask(event: MouseEvent, bar: Bar) {
-  if (wasDrag(event) || readOnly(bar)) return;
+  if (wasDrag(event)) return;
   (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
   dismiss();
+  if (readOnly(bar)) {
+    const row = bar.closed && completed(bar);
+    if (row) summary.value = {device:row.device,id:row.id,first:row.first,label:bar.label};
+    return;
+  }
   emit("task", bar.target);
 }
 function dismiss() {
@@ -325,7 +347,7 @@ const vTip = {
 };
 function note(device: Device) {
   if (!history.value) return warning.value ? "" : "加载中…";
-  if (!device.online) return device.meshOnline === false ? "主机离线" : "离线";
+  if (!device.online) return device.meshOnline === false ? "暂无当前任务信息" : "离线";
   if (device.jobsError) return "任务暂不可用";
   if (browsing.value) return "此时段无任务";
   if (active(device)) return "等待任务记录";
@@ -345,9 +367,6 @@ function note(device: Device) {
   >
     <div class="controls">
       <h3><ChartNoAxesGantt aria-hidden="true" />任务时间线</h3>
-      <SyncBadge scope="时间线" :note="syncWarning ? warning : ''">
-        <Button v-if="!warning.includes('后台更新中')" variant="link" size="inline" @click="refresh(true)">重试</Button>
-      </SyncBadge>
       <div class="legend min-w-0 gap-3 flex-wrap">
         <span v-for="[color, label] in legend" :key="color"
           ><span class="swatch w-2.5 h-2.5" :class="color"></span
@@ -466,11 +485,7 @@ function note(device: Device) {
                 <component
                   :is="kindIcon(device.kind)"
                   aria-hidden="true"
-                /><span v-if="device.meshHost" class="linked">
-                  <span>{{ device.nativeName }}</span>
-                  <span>{{ device.meshHost }}</span>
-                </span>
-                <span v-else>{{ device.name }}</span>
+                /><span>{{ device.name }}</span>
                 <small v-if="hint">{{ hint }}</small>
               </button>
               <div class="plot relative h-6.5">
@@ -506,7 +521,7 @@ function note(device: Device) {
                     @focus="focused = bar.id"
                     @blur="focused = undefined"
                     aria-haspopup="dialog"
-                    :aria-disabled="readOnly(bar)"
+                    :aria-disabled="readOnly(bar) && !bar.closed"
                     @click="openTask($event, bar)"
                   >
                     <span
@@ -578,19 +593,22 @@ function note(device: Device) {
     <div
       class="warning gap-2 mt-2 text-warning"
       role="status"
-      v-if="(warning && !syncWarning) || limited"
+      v-if="warning || limited"
     >
-      {{ (!syncWarning && warning) || "仅显示最近 500 条任务" }}
+      {{ warning || "仅显示最近 500 条任务" }}
       <Button
         variant="link"
         size="inline"
-        v-if="warning && !syncWarning"
+        v-if="warning"
         @click="refresh(true)"
       >
         <RotateCw />重试
       </Button>
     </div>
   </Card>
+  <TaskDialog v-if="summaryRow" kind="历史任务" :title="summaryRow.title"
+    :device="summaryRow.device" :state="summaryRow.label" tone="neutral"
+    :facts="summaryRow.facts" @close="summary=undefined" />
 </template>
 <style scoped>
 .gantt {

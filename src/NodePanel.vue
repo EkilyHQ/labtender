@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StudioHealth from "./StudioHealth.vue";
 import SyncBadge from "./SyncBadge.vue";
 import { Progress } from "@/components/ui/progress";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -578,6 +579,17 @@ async function save() {
     @sharing="openLocal"
   >
     <SyncBadge scope="拓扑" :note="snapshotAt && !failed ? syncText({ oldest: snapshotAt, refreshing: 1 }) : ''" />
+    <template #health="{ compute }">
+      <StudioHealth
+        v-if="manage"
+        :hosts="hosts"
+        :local="local"
+        :readings="readings"
+        :stale="failed || !!snapshotAt"
+        @host="choose"
+        @compute="compute"
+      />
+    </template>
   </NetworkMap>
   <Card
     as="section"

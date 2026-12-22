@@ -96,10 +96,8 @@ test("signal, matching nozzle specs and camera toolbar", async ({ page }) => {
     await r.fulfill({ json: d });
   });
   await page.goto("/#x2d");
-  await expect(page.locator(".entry .signal")).toHaveCount(2);
-  await expect(page.getByTitle("Wi-Fi -51 dBm")).toBeVisible();
-  await expect(page.getByTitle("Wi-Fi -80 dBm")).toBeVisible();
-  await expect(page.locator(".signal svg:last-child")).toHaveCount(2);
+  await expect(page.locator(".printer-head")).toBeVisible();
+  await expect(page.locator(".entry .signal, [title*='dBm']")).toHaveCount(0);
   await expect(page.locator(".temperature-card h3")).toHaveCount(0);
   await expect(page.locator(".temp-label")).toHaveText([
     /喷嘴 1\s*不锈钢 0.4 mm/,

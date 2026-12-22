@@ -239,7 +239,7 @@ function pick(action: "activate" | "rollback" | "stop") {
         <AlertTriangle />{{ issue }}
       </div>
       <p v-if="state && !device">
-        在采集照片的主机上发起训练。其他主机可以在「选项 → 网络拓扑 →
+        在采集照片的主机上发起训练。其他主机可以在「设置 → 工作室 →
         本机」中启用清床模型训练。
       </p>
       <div
@@ -372,8 +372,7 @@ function pick(action: "activate" | "rollback" | "stop") {
             </Button>
           </div>
           <p v-if="!state.enabled">
-            在「选项 → 网络拓扑 →
-            本机」启用清床辅助判断，选用模型后即可离线判断。
+            在「设置 → 工作室 → 本机」启用清床辅助判断，选用模型后即可离线判断。
           </p>
           <p v-if="message" role="status">{{ message }}</p>
         </div>
@@ -411,7 +410,7 @@ function pick(action: "activate" | "rollback" | "stop") {
             </div>
             <div v-else>
               <p>
-                暂无可用训练主机。可在空闲电脑的「选项 → 网络拓扑 →
+                暂无可用训练主机。可在空闲电脑的「设置 → 工作室 →
                 本机」启用清床模型训练。排队后将等待符合要求的工作站上线。
               </p>
               <Button

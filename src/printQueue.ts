@@ -22,7 +22,9 @@ export async function editQueue(
       body: JSON.stringify({ device: address(device.id).id, revision, ...change }),
       signal: controller.signal,
     });
-    if (response.status === 403) throw Error("当前连接没有队列管理权限");
+    if ([401, 403].includes(response.status)) throw Error("当前没有队列管理权限");
+    if (response.status >= 500 || response.status === 408)
+      throw Error("未收到更新结果，请先核对队列");
     const data = await response.json();
     if (!response.ok)
       throw Error(

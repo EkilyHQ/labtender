@@ -64,7 +64,7 @@ const windows = ref(false);
 function updateName(name: string) {
   if (props.embedded) return;
   dashboardName.value = name;
-  document.title = name + " · 选项";
+  document.title = name + " · 设置";
 }
 const addressStates = {
   checking: "正在核验新地址上的设备身份…",
@@ -126,7 +126,7 @@ const list = ref<Device[]>([]),
 const library = ref<InstanceType<typeof TemplateLibrary>>();
 const tab = ref(0);
 const tabs = [
-  { title: "网络拓扑", icon: Network },
+  { title: "工作室", icon: Network },
   { title: "看板外观", icon: Palette },
   { title: "智能体", icon: Bot },
   { title: "关于", icon: Info },
@@ -520,7 +520,7 @@ onUnmounted(() => clearInterval(timer));
         </Button>
       </div>
       <div v-if="!target" class="row options-title min-h-10">
-        <h1>选项</h1>
+        <h1>设置</h1>
         <Button
           v-if="tab === 0"
           class="primary push add"
@@ -542,7 +542,7 @@ onUnmounted(() => clearInterval(timer));
       <TabsList
         v-if="!target"
         variant="line"
-        aria-label="选项分类"
+        aria-label="设置分类"
         class="mt-3"
       >
         <TabsTrigger

@@ -1,3 +1,5 @@
+import { readEvent } from "./studioHealth";
+
 // Keep data for navigation inside one document. Never persist dashboard data
 // in web storage, reuse an API response for actions or cache arbitrary URLs.
 export type Sync = {
@@ -116,6 +118,43 @@ export type View = {
   // The consumer validates node identity and payload shape before accepting.
   remember?: () => void;
 };
+// Retry only a read whose first response was interrupted by a route change.
+// Never apply this to writes, denials, identity errors or invalid content.
+async function readView(
+  url: string,
+  mode: string,
+  signal: AbortSignal,
+  model: ReturnType<typeof readModel>,
+) {
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(35000)]);
+  for (let attempt = 0; ; attempt++) {
+    bounded.throwIfAborted();
+    if (!model.current()) throw new AccessChanged();
+    try {
+      const response = await fetch(url, {
+        signal: bounded,
+        cache: "no-store",
+        headers: { "X-Lab-View": mode },
+      });
+      bounded.throwIfAborted();
+      if (!model.current()) throw new AccessChanged();
+      if (response.ok) {
+        if (attempt) readEvent(url, "重试后恢复");
+        return response;
+      }
+      readEvent(url, "读取失败 · HTTP " + response.status);
+      if (attempt || ![408, 502, 503, 504].includes(response.status))
+        return response;
+      void response.body?.cancel().catch(() => {});
+    } catch (error) {
+      if (bounded.aborted || !model.current()) throw error;
+      readEvent(url, "读取中断");
+      if (attempt || !(error instanceof TypeError)) throw error;
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 450));
+  }
+}
+
 export async function* readViews(
   url: string,
   signal: AbortSignal,
@@ -137,11 +176,7 @@ export async function* readViews(
   let mode = force ? "refresh" : "first";
   while (!signal.aborted) {
     if (!model.current()) throw new AccessChanged();
-    const response = await fetch(url, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(35000)]),
-      cache: "no-store",
-      headers: { "X-Lab-View": mode },
-    });
+    const response = await readView(url, mode, signal, model);
     if (signal.aborted) return;
     if (!model.current()) throw new AccessChanged();
     if (!response.ok) {
@@ -163,6 +198,11 @@ export async function* readViews(
     if (!Number.isFinite(snapshot) || snapshot < 0) throw Error();
     const refreshing = response.headers.get("X-Lab-Refreshing") === "1";
     if (data.sync?.denied) model.forget();
+    if (!refreshing) {
+      if (snapshot || data.sync?.snapshots) readEvent(url, "使用上次同步记录");
+      else if (data.partial || data.unavailable || data.incomplete)
+        readEvent(url, "部分来源未返回完整记录");
+    }
     const complete =
       !data.sync?.denied &&
       !data.error &&

@@ -128,7 +128,8 @@ const date = new Intl.DateTimeFormat("zh-CN", {
             >上次同步 {{ date.format(c.lastSync * 1000) }}</span
           >
           <span v-if="c.versions">{{ c.versions }} 个版本</span>
-          <span v-if="c.recoverable">{{
+          <span v-if="stale">恢复状态待确认</span>
+          <span v-else-if="c.recoverable">{{
             c.damaged || c.phase !== "current" ? "已有版本可恢复" : "可恢复"
           }}</span>
           <span v-else-if="c.phase === 'offline' && local">恢复状态待确认</span>

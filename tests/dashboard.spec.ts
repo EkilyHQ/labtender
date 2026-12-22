@@ -122,7 +122,7 @@ test("capability-specific details", async ({ page }) => {
   await expect(page.getByText("介质与耗材")).toBeVisible();
   await expect(page.locator(".camera")).toHaveCount(0);
   await page.goto("/#cnc");
-  await expect(page.getByText("设备广播")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "机床状态" })).toBeVisible();
   await expect(page.locator(".camera")).toHaveCount(0);
   await page.goto("/#x2d");
   await expect(page.locator(".camera")).toBeVisible();
@@ -154,7 +154,7 @@ for (const width of [320, 390, 1440]) {
   test("dashboard settings " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
-    await page.getByRole("button", { name: "选项", exact: true }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
     await expect(
       page.getByRole("region", { name: "网络拓扑图" }),
     ).toBeVisible();
@@ -168,7 +168,7 @@ for (const width of [320, 390, 1440]) {
     await expect(page.getByText("已保存")).toBeVisible();
     await page.reload();
     const saved = page
-      .getByRole("tabpanel", { name: "网络拓扑" })
+      .getByRole("tabpanel", { name: "工作室" })
       .getByRole("button", { name: "Lab mill" });
     await expect(saved).toBeVisible();
     if (width > 740)
@@ -200,7 +200,7 @@ test("read-only settings expose health without admin controls", async ({
   await expect(page.locator(".resources")).toBeVisible();
   await expect(page.getByText("局域网地址")).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: "选项" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "设置" })).toHaveCount(1);
   await expect(page.locator("form")).toHaveCount(0);
   await page.getByRole("radio", { name: "深色" }).check();
   await expect(page.locator(".shell")).toHaveClass(/dark/);

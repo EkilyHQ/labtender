@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import ResidentPanel from "./ResidentPanel.vue";
 import ChatSpool from "./ChatSpool.vue";
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from "vue";
 import {
@@ -617,14 +616,9 @@ watch(
     <p role="status" v-if="linkNotice && link !== 'chat'">{{ linkNotice }}</p>
     <div class="flex items-center justify-between gap-3">
       <h1>聊天</h1>
-      <span class="text-xs text-muted-foreground">{{
-        failed
-          ? "本机连接中断"
-          : info?.enabled
-            ? "工作室成员可见"
-            : "等待工作室连接"
-      }}</span>
-      <ResidentPanel v-if="info?.enabled" />
+      <span v-if="info?.enabled" class="text-xs text-muted-foreground"
+        >工作室成员可见</span
+      >
     </div>
     <div
       v-if="!info?.enabled"
@@ -640,7 +634,7 @@ watch(
       <Button
         variant="soft"
         @click="failed ? refresh() : emit('show', 'settings')"
-        >{{ failed ? "重试" : "网络拓扑" }}</Button
+        >{{ failed ? "重试" : "工作室设置" }}</Button
       >
     </div>
     <section
@@ -730,7 +724,7 @@ watch(
         </article>
       </div>
       <div
-        v-if="error || readError"
+        v-if="error || readError === 'older' || (readError && !rows.length)"
         role="alert"
         class="px-4 py-2 text-sm text-destructive"
       >

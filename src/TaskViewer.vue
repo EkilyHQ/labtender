@@ -16,6 +16,7 @@ const props = defineProps<{
   device?: Device;
   eta: string;
   manage: boolean;
+  disconnected: boolean;
 }>();
 const emit = defineEmits<{
   close: [];
@@ -32,7 +33,12 @@ const entry = computed(() => queue.value[position.value]);
 const record = ref<Entry>();
 const error = ref("");
 const review = ref(false);
-const canReprint = computed(() => props.manage && !!props.device?.canReprint);
+const canReprint = computed(
+  () => !props.disconnected && props.manage && !!props.device?.canReprint,
+);
+watch(canReprint, (allowed) => {
+  if (!allowed) review.value = false;
+});
 const live = ref(target.kind === "record" && target.live === true);
 let controller: AbortController | undefined;
 async function load() {
@@ -116,6 +122,7 @@ function added(queue: PrintQueue) {
   <HistoryTaskDialog
     v-else-if="record"
     :r="record"
+    :read-only="disconnected"
     :device-name="
       device?.meshNode
         ? device.name

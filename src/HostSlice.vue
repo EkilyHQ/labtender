@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { logHealth } from "./studioHealth";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -82,7 +83,11 @@ const emit = defineEmits<{
 const originalModel = props.library?.slice?.model?.replace(/^Bambu Lab /, "");
 const printers = computed(() =>
   (props.targets ?? []).filter(
-    (d) => d.canReprint && d.meshOnline !== false && d.kind === "3d",
+    (d) =>
+      !d.alternateOf &&
+      d.canReprint &&
+      d.meshOnline !== false &&
+      d.kind === "3d",
   ),
 );
 const choice = ref(
@@ -192,15 +197,15 @@ const enabled = computed(
 const note = {
   input: "",
   uploading: "正在发送模型",
-  waiting: "等待兼容主机空闲",
-  sending: "正在发送到切片主机",
-  retrying: "主机未能完成，正在重试",
-  reconnecting: "连接中断，正在查询原任务",
+  waiting: "等待切片",
+  sending: "正在准备切片",
+  retrying: "正在准备切片",
+  reconnecting: "正在核对切片进度",
   checking: "正在检查模型和配置",
   slicing: "Bambu Studio 正在切片",
   verifying: "正在校验切片",
   retrieving: "正在取回结果",
-  interrupted: "连接中断",
+  interrupted: "切片结果待确认",
   ready: "切片完成",
 };
 const key = (w: Worker) =>
@@ -239,7 +244,7 @@ async function load() {
   } catch {
     allWorkers.value = [];
     selected.value = "";
-    error.value = "暂时无法读取切片主机，请重新查找。";
+    error.value = "暂时无法读取切片配置，请重试。";
   } finally {
     loading.value = false;
   }
@@ -370,7 +375,8 @@ async function start(resume = false) {
     if (props.library) params.set("material", material.value);
     else params.set("color", color.value.slice(1).toUpperCase());
   }
-  let post = !resume;
+  let post = !resume,
+    readFailures = 0;
   const ends = Date.now() + (auto ? 1240000 : 630000);
   try {
     phase.value = post ? "uploading" : "checking";
@@ -380,38 +386,67 @@ async function start(resume = false) {
         ? "/manage/files/reslice/" + path.split("/").pop()
         : path;
     while (!c.signal.aborted && Date.now() < ends) {
-      const res = await fetch(post ? submit + "?" + params.toString() : path, {
-        method: post ? "POST" : "GET",
-        cache: "no-store",
-        ...(post
-          ? {
-              headers: {
-                "Content-Type": props.library
-                  ? "application/json"
-                  : "application/octet-stream",
-                "X-Labtender": "manage",
-              },
-              body: props.library
-                ? JSON.stringify(
-                    auto
-                      ? { sha256: inputHash }
-                      : { sha256: inputHash, node: target.node },
-                  )
-                : file.value,
-            }
-          : {}),
-        signal: AbortSignal.any([
-          c.signal,
-          AbortSignal.timeout(post ? (props.library ? 145000 : 95000) : 14000),
-        ]),
-      });
-      const data = await res.json();
+      let res: Response, data;
+      try {
+        res = await fetch(post ? submit + "?" + params.toString() : path, {
+          method: post ? "POST" : "GET",
+          cache: "no-store",
+          ...(post
+            ? {
+                headers: {
+                  "Content-Type": props.library
+                    ? "application/json"
+                    : "application/octet-stream",
+                  "X-Labtender": "manage",
+                },
+                body: props.library
+                  ? JSON.stringify(
+                      auto
+                        ? { sha256: inputHash }
+                        : { sha256: inputHash, node: target.node },
+                    )
+                  : file.value,
+              }
+            : {}),
+          signal: AbortSignal.any([
+            c.signal,
+            AbortSignal.timeout(
+              post ? (props.library ? 145000 : 95000) : 14000,
+            ),
+          ]),
+        });
+        if (res.status === 401 || res.status === 403) {
+          logHealth("切片", "访问被拒绝 · HTTP " + res.status);
+          remote.value = "";
+          phase.value = "input";
+          error.value = "当前没有切片权限，请检查工作室权限。";
+          return;
+        }
+        if ([408, 500, 502, 503, 504].includes(res.status)) {
+          logHealth("切片", "读取任务失败 · HTTP " + res.status);
+          void res.body?.cancel().catch(() => {});
+          throw Error();
+        }
+        // A dropped body after receiving headers is also an unknown receipt.
+        data = await res.json();
+      } catch {
+        if (c.signal.aborted) return;
+        // Even if the submit response is lost, only query the original ID.
+        // Never resend the model or treat an ambiguous receipt as a new job.
+        post = false;
+        if (++readFailures > 2) throw Error();
+        logHealth("切片", "正在核对原任务进度");
+        phase.value = "reconnecting";
+        await new Promise((resolve) => setTimeout(resolve, readFailures * 750));
+        continue;
+      }
+      readFailures = 0;
       if (c.signal.aborted) return;
       if (!res.ok || data.phase === "failed" || data.phase === "cancelled") {
         if (res.status >= 500) throw Error();
         phase.value = "input";
         error.value =
-          data.detail || data.message || "切片任务已失效，请检查主机与文件。";
+          data.detail || data.message || "切片任务已失效，请检查文件后重试。";
         release();
         return;
       }
@@ -524,7 +559,7 @@ onBeforeUnmount(() => {
         <NativeSelect v-model="choice" aria-label="重切目标打印机">
           <optgroup v-if="printers.length" label="工作室打印机">
             <option v-for="d in printers" :key="d.id" :value="d.id">
-              {{ d.name }}{{ d.meshHost ? " · " + d.meshHost : "" }}
+              {{ d.name }}
             </option>
           </optgroup>
           <optgroup v-if="models.length" label="仅导出切片">
@@ -534,8 +569,8 @@ onBeforeUnmount(() => {
           </optgroup>
         </NativeSelect>
       </label>
-      <div class="row host-label justify-between">
-        <b>切片主机</b>
+      <div v-if="!workers.length" class="row host-label justify-between">
+        <b>切片配置</b>
         <Button
           variant="link"
           size="inline"
@@ -551,49 +586,70 @@ onBeforeUnmount(() => {
         role="status"
         class="empty grid gap-2 bg-muted rounded-lg px-4.5 py-6 justify-items-center text-center"
       >
-        正在查找可用的切片主机…
+        正在读取切片配置…
       </div>
       <div
         v-else-if="!workers.length"
         class="empty grid gap-2 bg-muted rounded-lg px-4.5 py-6 justify-items-center text-center"
       >
-        <Monitor /><b>没有可为 {{ model || "此模型" }} 切片的主机</b>
+        <Monitor /><b>暂时无法为 {{ model || "此模型" }} 切片</b>
         <p>
           <template v-if="!library && !saved"
             >可以先保存到文件库，稍后再切片。</template
-          >在装有 Bambu Studio 的电脑上，打开「选项 → 网络拓扑 → 本机 →
-          主机插件」启用切片，再与当前主机配对。{{
-            library ? "重切需要支持网格的新版插件。" : ""
-          }}
+          >
         </p>
+        <details>
+          <summary class="cursor-pointer">如何启用切片</summary>
+          <p>
+            在装有 Bambu Studio 的电脑上，打开「设置 → 工作室 → 本机 →
+            主机插件」启用切片，再与当前主机配对。{{
+              library ? "重切需要支持网格的新版插件。" : ""
+            }}
+          </p>
+        </details>
       </div>
       <template v-else>
-        <div
-          class="host-pick relative text-accent-foreground flex items-center"
-        >
-          <Monitor />
-          <NativeSelect v-model="selected" aria-label="切片主机">
-            <option v-if="automatic" value="auto">
-              自动选择 · 按空闲资源分配
-            </option>
-            <option v-for="w in workers" :key="key(w)" :value="key(w)">
-              {{ w.name }} · {{ via(w)
-              }}{{
-                w.busy
-                  ? " · 忙碌"
-                  : w.compute
-                    ? " · CPU " + w.compute.cpu + "%"
-                    : ""
-              }}
-            </option>
-          </NativeSelect>
-          <ChevronDown />
-        </div>
-        <p v-if="selected === 'auto'" class="hint">
-          按机型、喷嘴和主机负载匹配。模型仅发送给已配对或本机启用的切片插件。
-        </p>
-        <p v-else-if="worker?.busy" class="hint">
-          这台主机正在切片，请换一台或稍后重新查找。
+        <details class="advanced text-xs text-muted-foreground">
+          <summary class="cursor-pointer">
+            高级设置{{
+              selected && selected !== "auto" && automatic
+                ? " · 已指定切片主机"
+                : ""
+            }}
+          </summary>
+          <div
+            class="host-pick mt-2 relative text-accent-foreground flex items-center"
+          >
+            <Monitor />
+            <NativeSelect v-model="selected" aria-label="切片主机">
+              <option v-if="automatic" value="auto">
+                自动选择 · 按空闲资源分配
+              </option>
+              <option v-for="w in workers" :key="key(w)" :value="key(w)">
+                {{ w.name }} · {{ via(w)
+                }}{{
+                  w.busy
+                    ? " · 忙碌"
+                    : w.compute
+                      ? " · CPU " + w.compute.cpu + "%"
+                      : ""
+                }}
+              </option>
+            </NativeSelect>
+            <ChevronDown />
+          </div>
+          <p v-if="selected === 'auto'" class="hint">
+            按机型、喷嘴和主机负载匹配。模型仅发送给已配对或本机启用的切片插件。
+          </p>
+          <p v-else-if="worker?.busy" class="hint">
+            这台主机正在切片，请换一台或稍后重新查找。
+          </p>
+          <Button variant="link" size="inline" :disabled="loading" @click="load"
+            ><RefreshCw :class="{ spin: loading }" />重新查找</Button
+          >
+        </details>
+        <p v-if="worker?.busy" class="hint">
+          切片服务繁忙，请稍后重试或在高级设置中调整。
         </p>
         <template v-if="library || (file && isStl)">
           <div class="pair grid grid-cols-2 gap-3">
@@ -664,10 +720,15 @@ onBeforeUnmount(() => {
         v-else-if="phase === 'interrupted'"
       /><LoaderCircle v-else class="spin" />
       <b>{{ note[phase] }}</b>
-      <span
-        >{{ library?.name || file?.name }} · {{ runningOn || worker?.name
-        }}{{ attempts > 1 ? " · 第 " + attempts + " 次" : "" }}</span
+      <span>{{ library?.name || file?.name }}</span>
+      <details
+        v-if="runningOn || worker?.node !== 'auto'"
+        class="text-xs text-muted-foreground"
       >
+        <summary class="cursor-pointer">执行详情</summary>
+        {{ runningOn || worker?.name
+        }}{{ attempts > 1 ? " · 第 " + attempts + " 次" : "" }}
+      </details>
       <progress
         v-if="selected === 'auto' && busy"
         aria-label="切片阶段进度"

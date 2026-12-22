@@ -216,7 +216,7 @@ onBeforeUnmount(() => {
           >
             部分用量未计入。{{
               data.omitted ? data.omitted + " 盘供料记录不完整。" : ""
-            }}{{ data.offline || data.unavailable ? "部分主机未上报。" : "" }}
+            }}{{ data.offline || data.unavailable ? "部分用量待更新。" : "" }}
           </p>
           <form @submit.prevent="save">
             <template v-if="!selected">

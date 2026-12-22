@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import SyncBadge from "./SyncBadge.vue";
 import { Button } from "@/components/ui/button";
 import TimelineDot from "./TimelineDot.vue";
 import { address, route } from "./mesh";
-import { readViews, syncText, AccessChanged } from "./viewCache";
+import { readViews, AccessChanged } from "./viewCache";
 
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { ChevronRight, FileBox, FileImage, ScanLine } from "@lucide/vue";
@@ -38,7 +37,8 @@ const snapshotAt = ref(0),
 const rows = ref<Entry[]>([]),
   busy = ref(false),
   error = ref(""),
-  more = ref(false);
+  more = ref(false),
+  retryPage = ref(false);
 const displayed = computed(() =>
   rows.value.filter((item) =>
     props.picking
@@ -70,7 +70,6 @@ let controller: AbortController | undefined, interval: number;
 let received = 0;
 function readOnly(at: number) {
   snapshotAt.value = at;
-  selected.value = undefined;
   more.value = false;
   rows.value = rows.value.filter((row) => !row.open);
   emit("current");
@@ -79,6 +78,7 @@ async function load(append = false, force = false) {
   controller?.abort();
   const c = (controller = new AbortController());
   busy.value = true;
+  retryPage.value = false;
   const params = new URLSearchParams({
     device: address(props.device).id,
     limit: "10",
@@ -118,10 +118,25 @@ async function load(append = false, force = false) {
       const incoming = origin.node
         ? data.items.map((row: Entry) => ({ ...row, device: props.device }))
         : data.items;
-      snapshotAt.value = snapshot;
-      rows.value = append ? [...rows.value, ...incoming] : incoming;
-      if (snapshot) {
-        readOnly(snapshot);
+      // Keep already browsed, completed entries across a transient outage.
+      // A cached head must neither replace older pages nor revive live jobs.
+      const stale =
+        snapshot || (props.disconnected ? received || Date.now() / 1000 : 0);
+      const existing =
+        stale && !append
+          ? rows.value.filter(
+              (old) =>
+                !old.open &&
+                !incoming.some((row: Entry) => row.id === old.id) &&
+                (!incoming.length || old.id < incoming[incoming.length - 1].id),
+            )
+          : [];
+      rows.value = append
+        ? [...rows.value, ...incoming]
+        : [...incoming, ...existing];
+      snapshotAt.value = stale;
+      if (stale) {
+        readOnly(stale);
         more.value = !!data.localHistory && !!data.more;
         error.value = "";
         continue;
@@ -180,7 +195,15 @@ async function load(append = false, force = false) {
       } else if (!append && (snapshotAt.value || received)) {
         readOnly(snapshotAt.value || received);
       }
-      error.value = "暂时无法读取打印历史";
+      retryPage.value = append && !(cause instanceof AccessChanged);
+      error.value =
+        cause instanceof AccessChanged
+          ? "无法访问这些打印记录，请核对权限。"
+          : append
+            ? "暂时无法读取更早的记录"
+            : rows.value.length
+              ? ""
+              : "暂时无法读取打印历史";
     }
   } finally {
     if (!c.signal.aborted) busy.value = refreshing.value = false;
@@ -189,7 +212,8 @@ async function load(append = false, force = false) {
 watch(
   [() => props.active, () => props.revision, () => props.disconnected],
   () => {
-    if (props.disconnected) selected.value = undefined;
+    if (props.disconnected)
+      readOnly(snapshotAt.value || received || Date.now() / 1000);
     load();
   },
 );
@@ -205,21 +229,6 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <Teleport v-if="!picking" defer to="#history-status">
-    <SyncBadge
-      scope="历史"
-      :label="snapshotAt ? '历史快照' : '历史同步'"
-      :note="syncText({ oldest: snapshotAt, refreshing: refreshing ? 1 : 0 })"
-    >
-      <Button
-        variant="link"
-        size="inline"
-        v-if="!busy && !error"
-        @click="load(false, true)"
-        >刷新</Button
-      >
-    </SyncBadge>
-  </Teleport>
   <template v-for="(r, i) in displayed" :key="r.id">
     <li v-if="periods[i] && periods[i] !== periods[i - 1]" class="period">
       <span>{{ periods[i] }}</span>
@@ -234,7 +243,7 @@ onBeforeUnmount(() => {
         type="button"
         class="history-line"
         :class="{ choice: picking }"
-        :disabled="!picking && (!!snapshotAt || disconnected)"
+        :disabled="picking && (!!snapshotAt || disconnected)"
         aria-haspopup="dialog"
         @click="picking ? emit('pick', r) : (selected = r.id)"
       >
@@ -260,14 +269,15 @@ onBeforeUnmount(() => {
             date(r.ended ?? r.seen)
           }}</time></span
         >
-        <ChevronRight v-if="!snapshotAt && !disconnected" class="arrow" />
+        <ChevronRight class="arrow" />
       </button>
       <HistoryTaskDialog
-        v-if="selected === r.id && !disconnected"
+        v-if="selected === r.id"
+        :read-only="!!snapshotAt || disconnected"
         :r="r"
         :photo="photo"
         :device-name="deviceName"
-        :can-reprint="canReprint"
+        :can-reprint="canReprint && !snapshotAt && !disconnected"
         @reprint="reprint"
         @close="selected = undefined"
       />
@@ -275,14 +285,14 @@ onBeforeUnmount(() => {
   </template>
   <li v-if="error" class="empty error" role="alert">
     {{ error }}
-    <Button variant="link" size="inline" @click="load(false, true)"
+    <Button variant="link" size="inline" @click="load(retryPage, true)"
       >刷新</Button
     >
   </li>
   <li v-else-if="!active && !displayed.length && !refreshing" class="empty">
     {{ busy ? "正在读取任务…" : "暂无打印记录" }}
   </li>
-  <li v-if="more">
+  <li v-if="more && !retryPage">
     <Button
       variant="link"
       size="inline"

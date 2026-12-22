@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import SyncBadge from "./SyncBadge.vue";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Card } from "@/components/ui/card";
-import { lastSnapshot, time } from "./devices";
+import { lastSnapshot, freshness, staleDevice } from "./devices";
 import DeviceConnections from "./DeviceConnections.vue";
 import { computed } from "vue";
 import {
@@ -36,7 +35,6 @@ import {
 } from "./devices";
 const props = defineProps<{
   device: Device;
-  via?: string;
   demo: boolean;
   manage: boolean;
   eta: string;
@@ -62,6 +60,13 @@ function nozzleSpec(device: Device, key: string) {
     .filter(Boolean)
     .join(" ");
 }
+// An offline snapshot has no live panels. Retain a mounted viewer for the
+// same device only. Never open a stream from a historical row.
+const camera = computed<{ id: string; stream?: Device["cameraStream"] } | undefined>((last) => {
+  const d = props.device;
+  if (last?.id === d.id && staleDevice(d)) return last;
+  if (d.panels.includes("camera")) return { id: d.id, stream: d.cameraStream };
+});
 const light = computed(() =>
   props.device.panels.includes("camera")
     ? props.device.readings?.lights?.chamber_light
@@ -74,35 +79,6 @@ const speedMode = computed(() => {
     : null;
 });
 const sound = computed(() => props.device.readings?.promptSound);
-const sync = computed(() => {
-  const d = props.device;
-  if (d.meshOnline === false)
-    return {
-      label: "已断开",
-      note: props.disconnected ? "看板正在重连" : "远程主机已断开",
-    };
-  if (d.meshVia)
-    return {
-      label: "中转连接",
-      note:
-        (props.via ? "经 " + props.via + " 中转" : "经工作室主机中转") +
-        " · 设备和队列仍由 " + (d.meshHost || "来源主机") + " 管理",
-    };
-  const q = d.meshQuality;
-  if (!q) return { label: "待更新", note: "等待远程主机上报" };
-  return {
-    label: q.slow ? "较慢" : "同步正常",
-    note: [
-      q.slow ? "网络较慢" : "远程同步",
-      q.age + " 秒前更新",
-      "最近传输约 " + q.delay + " 秒",
-      "同步间隔超过 12 秒 " + q.gaps + " 次",
-    ].join(" · "),
-  };
-});
-const alternative = computed(() =>
-  props.device.connections?.find((c) => c.id !== props.device.id && c.online),
-);
 const temperatureRows = computed(() => {
   const device = props.device;
   const order = ["tool0", "tool1", "nozzle", "bed", "chamber"];
@@ -143,11 +119,7 @@ const temperatureRows = computed(() => {
             <DeviceBadge :device="device" />
           </button>
           <DeviceBadge v-else :device="device" />
-          <SyncBadge v-if="device.meshNode || device.meshQuality" :key="device.id" scope="设备"
-            :label="sync.label"
-            :warning="device.meshOnline === false || device.meshQuality?.slow"
-            :note="sync.note" />
-          <span id="history-status" class="contents" />
+          <span v-if="freshness(device)" class="text-xs text-muted-foreground">{{ freshness(device) }}</span>
           <small v-if="demo">模拟数据</small>
         </div>
         <NewJobButton
@@ -176,54 +148,31 @@ const temperatureRows = computed(() => {
         {{ err }}
         </p>
       </div>
-      <p v-if="disconnected" class="error device-alert" role="alert">
-        看板正在重连 · 上次同步 {{ time(now)
-        }}<template
-          v-if="
-            device.progress != null &&
-            ['RUNNING', 'PAUSE'].includes(device.lastState || '')
-          "
-        >
-          · 进度 {{ device.progress }}%</template
-        >
-        · 暂不可操作
-      </p>
-      <p v-else-if="!device.online" class="error device-alert" role="alert">
-        {{
-          device.meshOnline === false
-            ? device.lastState
-              ? status(device) +
-                " · 上次同步 " +
-                lastSnapshot(device) +
-                "，暂不可操作"
-              : "共享主机离线，暂时无法操作这台打印机"
-            : device.connection === "offline"
-              ? "设备连接已断开"
-              : "等待新鲜遥测"
-        }}
-        <Button v-if="alternative" variant="link" size="inline"
-          @click="$emit('connect', alternative.id)">切换到 {{ alternative.host }}</Button>
+      <p v-if="!device.online" class="text-muted-foreground text-sm mb-gutter">
+        {{ staleDevice(device) ? lastSnapshot(device) : "设备离线" }}
+        {{ staleDevice(device) && !lastSnapshot(device) ? "" : " · " }}暂不可操作
       </p>
       <div
         class="workspace printer-workspace"
         :class="{
-          'tasks-only': !device.panels.length,
-          'no-camera': !device.panels.includes('camera'),
+          'tasks-only': !device.panels.length && !camera,
+          'no-camera': !camera,
         }"
       >
-        <div class="stack" v-if="device.panels.length">
+        <div class="stack" v-if="device.panels.length || camera">
           <Camera
-            v-if="device.panels.includes('camera')"
+            v-if="camera"
+            :key="device.id + (camera.stream || '')"
             :id="device.id"
             :via="device.meshVia"
-            :stream="device.cameraStream"
+            :stream="camera.stream"
             :open-frame="device.openFrame"
-            :online="device.online"
+            :online="device.online && device.meshOnline !== false && !disconnected"
             :demo="demo"
             :resolution="device.readings?.resolution"
           />
           <div
-            v-if="device.kind === '3d'"
+            v-if="device.kind === '3d' && device.panels.length"
             class="printer-controls @container grid grid-cols-2 gap-3"
           >
             <PrinterSwitch

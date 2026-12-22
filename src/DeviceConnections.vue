@@ -1,36 +1,52 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { Network } from "@lucide/vue";
 import type { Device } from "./devices";
-defineProps<{ device: Device }>();
+const props = defineProps<{ device: Device }>();
+const otherJobs = computed(() =>
+  props.device.connections?.reduce(
+    (count, c) =>
+      count + (c.id === props.device.id || !c.online ? 0 : (c.waiting ?? 0)),
+    0,
+  ),
+);
 defineEmits<{ connect: [id: string] }>();
 </script>
 <template>
-  <div
-    v-if="device.connections"
-    class="connections flex-wrap gap-2 mb-gutter bg-card border border-border text-xs"
-    role="group"
-    :aria-label="
-      device.kind === '3d' || device.kind === 'photo'
-        ? '打印机连接'
-        : '设备连接'
+  <details
+    v-if="
+      device.kind === '3d' &&
+      device.connections &&
+      device.connections.length > 1
     "
+    class="mb-gutter"
   >
-    <b><Network />连接主机</b>
-    <button
-      v-for="c in device.connections"
-      :key="c.id"
-      :aria-pressed="c.id === device.id"
-      @click="c.id !== device.id && $emit('connect', c.id)"
+    <summary class="text-xs text-muted-foreground cursor-pointer">
+      切换队列
+      <span v-if="otherJobs"> · 其他队列有 {{ otherJobs }} 个任务</span>
+    </summary>
+    <div
+      class="connections flex-wrap gap-2 mb-gutter bg-card border border-border text-xs"
+      role="group"
+      aria-label="打印机连接"
     >
-      <i :class="{ online: c.online }" />
-      {{ c.host }}{{ c.local ? " · 本机" : "" }}
-      <small v-if="device.kind === '3d' && c.online">{{
-        c.waiting == null ? "队列未知" : "排队 " + c.waiting
-      }}</small>
-      <small v-else>{{ c.online ? "在线" : "离线" }}</small>
-    </button>
-    <span v-if="device.kind === '3d'">各主机独立管理队列</span>
-  </div>
+      <b><Network />连接主机</b>
+      <button
+        v-for="c in device.connections"
+        :key="c.id"
+        :aria-pressed="c.id === device.id"
+        @click="c.id !== device.id && $emit('connect', c.id)"
+      >
+        <i :class="{ online: c.online }" />
+        {{ c.host }}{{ c.local ? " · 本机" : "" }}
+        <small v-if="c.online">{{
+          c.waiting == null ? "队列未知" : "排队 " + c.waiting
+        }}</small>
+        <small v-else>离线</small>
+      </button>
+      <span>各主机独立管理队列</span>
+    </div>
+  </details>
 </template>
 <style scoped>
 .connections,

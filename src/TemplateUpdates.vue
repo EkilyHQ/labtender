@@ -282,7 +282,7 @@ function checked(time: number) {
                 </NativeSelect></label
               >
               <p v-else>
-                暂无已连接的主机。请先在「网络拓扑」中点开本机完成配对。
+                暂无已连接的主机。请先在「设置 → 工作室」中点开本机完成配对。
               </p>
               <p v-if="peers.length">
                 对方在「管理模板 → 分享模板」发布后即可订阅。

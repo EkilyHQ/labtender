@@ -75,11 +75,15 @@ async function toggle() {
     });
     if (request === controller && !res.ok)
       finish(
-        res.status === 403 ? "当前连接没有控制权限" : "未能切换，请稍后重试",
+        res.status === 403
+          ? "没有设备控制权限"
+          : res.status >= 500
+            ? "设备未确认，请核对" + label.value + "状态"
+            : "未能切换，请稍后重试",
       );
   } catch {
     if (request === controller)
-      finish("连接中断，请核对" + label.value + "状态");
+      finish("设备未确认，请核对" + label.value + "状态");
   }
 }
 </script>

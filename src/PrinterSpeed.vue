@@ -60,11 +60,11 @@ async function send(index: number) {
     if (request === controller && !response.ok)
       reset(
         response.status === 403
-          ? "当前连接没有控制权限"
+          ? "没有设备控制权限"
           : "未能切换，请核对当前任务和速度",
       );
   } catch {
-    if (request === controller) reset("连接中断，请核对打印速度");
+    if (request === controller) reset("设备未确认，请核对打印速度");
   }
 }
 function at(e: PointerEvent) {

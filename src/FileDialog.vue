@@ -25,6 +25,7 @@ import {
   libraryUrl,
   meshLabel,
   backupLabel,
+  printerLabel,
   type SlicedFile,
   type ResliceSource,
   type ReslicePreview,
@@ -51,9 +52,12 @@ const props = defineProps<{
   manage: boolean;
   devices: Device[];
   offline: boolean;
+  directoryOnly?: boolean;
 }>();
 const download = computed(() =>
-  fileDownload(props.file, props.use, props.manage),
+  props.directoryOnly
+    ? undefined
+    : fileDownload(props.file, props.use, props.manage),
 );
 const emit = defineEmits<{
   detected: [];
@@ -101,6 +105,7 @@ const selected = computed(() =>
   options.value.includes(plate.value) ? plate.value : options.value[0],
 );
 const view = computed(() => {
+  if (props.directoryOnly) return;
   if (
     props.file.snapshotOnly &&
     !props.file.cachedOriginal &&
@@ -157,7 +162,7 @@ async function inspectMesh() {
     emit("detected");
   } catch {
     if (number === selected.value)
-      message.value = "无法确认网格，请检查来源主机和原件。";
+      message.value = "暂时无法读取模型，请稍后重试。";
   } finally {
     checking.value = false;
   }
@@ -181,14 +186,16 @@ async function reslice() {
   pane.value?.scrollIntoView({ block: "nearest" });
 }
 const chosen = ref("");
+const needsChoice = ref(false);
 const compatible = computed(() => {
   const model = (
-    props.file.project && props.use.printer !== "STL"
-      ? props.use.printer
+    props.file.project && printerLabel(props.use) !== "STL"
+      ? printerLabel(props.use)
       : spec.value?.model
   )?.replace(/^Bambu Lab /, "");
   return props.devices.filter(
     (d) =>
+      !d.alternateOf &&
       d.canReprint &&
       d.meshOnline !== false &&
       (!model || d.model.replace(/^Bambu Lab /, "") === model),
@@ -197,35 +204,30 @@ const compatible = computed(() => {
 watch(
   [selected, () => compatible.value.map((d) => d.id).join(",")],
   () => {
-    if (!compatible.value.some((d) => d.id === chosen.value))
-      chosen.value =
-        compatible.value.length === 1 ? compatible.value[0].id : "";
+    if (chosen.value && !compatible.value.some((d) => d.id === chosen.value)) {
+      // Switching the target of an open dispatch form needs explicit input.
+      chosen.value = "";
+      needsChoice.value = true;
+    }
+    if (!chosen.value && !needsChoice.value && compatible.value.length === 1)
+      chosen.value = compatible.value[0].id;
   },
   { immediate: true },
 );
 const kind = computed(() =>
   props.file.project
     ? "未切片工程"
-    : props.file.snapshotOnly && !props.file.cachedOriginal
-      ? "目录快照"
-      : props.use.kind === "cached"
-        ? props.use.device === "project"
-          ? "已切片"
-          : "本机缓存"
-        : archive.value
-          ? "已归档"
-          : stored.value.length
-            ? "排队中"
-            : "暂存中",
+    : props.use.kind === "cached"
+      ? "已切片"
+      : archive.value
+        ? "已归档"
+        : stored.value.length
+          ? "排队中"
+          : "暂存中",
 );
 const facts = computed<[string, string][]>(() => {
   const u = props.use;
   const rows: [string, string][] = [["来源", label(u)]];
-  if (props.file.backup)
-    rows.push([
-      "异地副本",
-      [backupLabel(props.file), ...props.file.backup.hosts].join(" · "),
-    ]);
   if (props.alias) rows.push(["原文件", filename(u)]);
   if (props.file.attachment)
     return [
@@ -238,16 +240,14 @@ const facts = computed<[string, string][]>(() => {
       ["文件大小", bytes(props.file.size)],
       [
         "可用内容",
-        props.file.durable
-          ? "完整原件 · 恢复副本"
-          : props.file.cachedOriginal
-            ? "完整原件"
-            : props.file.cachedParts?.[selected.value]?.includes("paths")
-              ? "3D 预览"
-              : props.file.snapshotOnly &&
-                  !props.file.cachedParts?.[selected.value]?.length
-                ? "仅目录快照"
-                : "缩略图",
+        props.file.cachedOriginal
+          ? "完整原件"
+          : props.file.cachedParts?.[selected.value]?.includes("paths")
+            ? "3D 预览"
+            : props.file.snapshotOnly &&
+                !props.file.cachedParts?.[selected.value]?.length
+              ? "文件信息"
+              : "缩略图",
       ],
     );
   } else if (u.kind === "staged") {
@@ -269,7 +269,7 @@ const facts = computed<[string, string][]>(() => {
     :class="{ 'with-slice': !!((spec && view) || redoing) }"
     kind="文件"
     :title="alias || filename(use)"
-    :device="use.printer"
+    :device="printerLabel(use)"
     :state="file.attachment ? '普通文件' : kind"
     :tone="archive ? 'ready' : stored.length ? 'queue' : 'neutral'"
     :facts="facts"
@@ -328,8 +328,14 @@ const facts = computed<[string, string][]>(() => {
             v-if="manage && download"
           >
             <template v-if="compatible.length">
-              <NativeSelect v-model="chosen" aria-label="目标打印机">
-                <option disabled value="">选择打印机</option>
+              <NativeSelect
+                v-model="chosen"
+                aria-label="目标打印机"
+                @change="needsChoice = false"
+              >
+                <option disabled value="">
+                  {{ needsChoice ? "请重新选择打印机" : "选择打印机" }}
+                </option>
                 <option v-for="d in compatible" :key="d.id" :value="d.id">
                   {{ d.name }}
                 </option>
@@ -366,8 +372,11 @@ const facts = computed<[string, string][]>(() => {
             </Button>
           </div>
           <p v-if="message" class="unmatched" role="alert">{{ message }}</p>
-          <p v-if="use.kind === 'cached' && !download" class="staged">
-            本机没有原件，来源主机连接后可下载或新建任务。
+          <p
+            v-if="directoryOnly || (use.kind === 'cached' && !download)"
+            class="staged"
+          >
+            暂时无法读取原件，仍可查看文件信息。
           </p>
           <p
             v-else-if="manage && download && file.mesh?.[selected] === false"
@@ -424,7 +433,7 @@ const facts = computed<[string, string][]>(() => {
             }}</span
           >
           <span v-else
-            >{{ spec?.model || use.printer
+            >{{ spec?.model || printerLabel(use)
             }}{{
               spec?.nozzles?.[0]?.diameter
                 ? " · " + spec.nozzles[0].diameter + " mm"
@@ -433,7 +442,7 @@ const facts = computed<[string, string][]>(() => {
           >
         </div>
         <p v-else class="source-note">
-          原切片 · {{ spec?.model || use.printer
+          原切片 · {{ spec?.model || printerLabel(use)
           }}{{
             spec?.nozzles?.[0]?.diameter
               ? " · " + spec.nozzles[0].diameter + " mm"
@@ -458,7 +467,7 @@ const facts = computed<[string, string][]>(() => {
             alt=""
             @error="($event.target as HTMLImageElement).hidden = true"
           />
-          <p>{{ use.printer }} · 未切片，完成切片后可查看逐层路径。</p>
+          <p>{{ printerLabel(use) }} · 未切片，完成切片后可查看逐层路径。</p>
         </div>
         <JobPreview
           v-else-if="view"
@@ -515,6 +524,7 @@ const facts = computed<[string, string][]>(() => {
             ':' +
             (item.kind === 'queue' ? item.entry : item.record)
           "
+          :disabled="directoryOnly"
           @click="$emit('task', target(item))"
           aria-haspopup="dialog"
         >
@@ -523,7 +533,9 @@ const facts = computed<[string, string][]>(() => {
           />
           <span class="task min-w-0 flex-1"
             ><b>{{ item.task || "未命名任务" }}</b
-            ><span>{{ item.printer }} · 第 {{ item.plate }} 盘</span></span
+            ><span
+              >{{ printerLabel(item) }} · 第 {{ item.plate }} 盘</span
+            ></span
           >
           <span
             class="when tabular-nums shrink-0"
@@ -551,6 +563,15 @@ const facts = computed<[string, string][]>(() => {
         displayingResult ? generated?.info.sha256 : file.sha256
       }}</code>
     </div>
+    <details
+      v-if="manage && file.backup"
+      class="mt-3 text-xs text-muted-foreground"
+    >
+      <summary class="cursor-pointer">副本详情</summary>
+      <p class="mt-2">
+        {{ [backupLabel(file), ...file.backup.hosts].join(" · ") }}
+      </p>
+    </details>
   </TaskDialog>
 </template>
 <style scoped>

@@ -20,8 +20,8 @@ const network = ref<InstanceType<typeof NodePanel>>();
   />
   <template v-else>
     <div class="row title">
-      <h1>选项</h1>
-      <span class="muted">管理连接不可用</span>
+      <h1>设置</h1>
+      <span class="muted">仅可查看</span>
     </div>
     <ThemePicker />
     <NodePanel

@@ -96,12 +96,12 @@ test("one map shows direct ownership; only local host details have sharing contr
 }) => {
   const { map, requests } = await setup(page);
   await expect(page.getByRole("tab")).toHaveText([
-    "网络拓扑",
+    "工作室",
     "看板外观",
     "智能体",
     "关于",
   ]);
-  await expect(page.getByRole("heading", { name: "选项" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "设置" })).toBeVisible();
   const sharing = page.getByRole("region", { name: "共享实验室" });
   await expect(sharing).toHaveCount(0);
   await expect(map.locator(".wires path.vpn")).toHaveCount(1);

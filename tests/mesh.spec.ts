@@ -244,7 +244,8 @@ test("losing the remote host never enables controls on its local namesake", asyn
   const { requests } = await lab(page, "offline");
   await page.goto("/#" + encodeURIComponent(scoped));
   await expect(page.locator(".printer-head h1")).toContainText(peer.name);
-  await expect(page.locator(".printer-head")).toContainText("主机离线");
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+  await expect(page.locator(".printer-head")).not.toContainText("主机离线");
   await expect(page.getByRole("button", { name: "新建任务" })).toHaveCount(0);
   await expect(page.getByRole("slider", { name: "打印速度" })).toHaveCount(0);
   expect(requests.filter((v) => v.body)).toEqual([]);
@@ -309,7 +310,7 @@ test("unified file hashes retain each host’s record and open a content-address
   await hit;
 });
 
-test("unidentified materials with duplicate local keys keep their host name", async ({
+test("unidentified materials with duplicate keys stay distinct and searchable without exposed routing", async ({
   page,
 }) => {
   await lab(page, "paired");
@@ -336,7 +337,7 @@ test("unidentified materials with duplicate local keys keep their host name", as
   await page.getByRole("searchbox").fill("Studio-West");
   await expect(page.locator("button.supply")).toHaveCount(1);
   await page.locator("button.supply").click();
-  await expect(page.getByRole("dialog")).toContainText(peer.name);
+  await expect(page.getByRole("dialog")).not.toContainText(peer.name);
 });
 
 test("Windows discovers all templates and never auto-saves a discovery", async ({
@@ -442,21 +443,14 @@ test("a shared workspace routes photo and CNC cards without any remote 3D printe
   const cards = page.locator("button.device");
   await expect(cards).toHaveCount(2);
   await expect(page.locator(".summary")).toContainText(/2\s*工作中/);
-  await expect(cards.locator(".host")).toHaveText([peer.name, peer.name]);
-  await expect(page.locator(".entry-host").first()).toHaveCSS(
-    "background-color",
-    "rgba(0, 0, 0, 0)",
-  );
+  await expect(cards.locator(".host")).toHaveCount(0);
+  await expect(page.locator(".entry-host")).toHaveCount(0);
   await cards.filter({ hasText: "Makera" }).click();
-  await expect(page.locator("main h1")).toContainText(
-    "Makera CNC · Studio-West",
-  );
+  await expect(page.locator("main h1")).toContainText("Makera CNC");
   await expect(page.getByRole("button", { name: "新建任务" })).toHaveCount(0);
   await page.goto("/");
   await cards.filter({ hasText: "Princiao" }).click();
-  await expect(page.locator("main h1")).toContainText(
-    "Princiao Smart 2 Pro · Studio-West",
-  );
+  await expect(page.locator("main h1")).toContainText("Princiao Smart 2 Pro");
   await expect(page.getByRole("button", { name: "新建任务" })).toBeVisible();
   await expect
     .poll(() => requests.some((v) => v.path === root + "/api/v1/print-history"))
@@ -622,7 +616,10 @@ test("ribbon slots merge by fingerprint and keep price selection across refresh"
   });
   await page.goto("/#materials");
   const cards = page.locator(".supply.ribbon");
-  await expect(cards.filter({ hasText: peer.name })).toHaveCount(1);
+  // Both hosts describe the same printer. Wait for the latest observation,
+  // not just the first response, before pinning the record for an edit.
+  await expect(cards.filter({ hasText: "刚刚" })).toHaveCount(1);
+  await expect(cards.filter({ hasText: peer.name })).toHaveCount(0);
   const old = qa && process.env.BASELINE;
   await expect(cards).toHaveCount(old ? 2 : 1);
   if (qa)
@@ -634,7 +631,8 @@ test("ribbon slots merge by fingerprint and keep price selection across refresh"
   await expect(page.locator(".toggle-group")).toContainText("1 台");
   await cards.click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("当前查看 Studio-West");
+  await dialog.locator("summary").filter({ hasText: "识别记录" }).click();
+  await expect(dialog).toContainText("Studio-West");
   await expect(dialog).toContainText("14 小时前");
   if (qa)
     await page.screenshot({ animations: "disabled", path: qa + "/detail.png" });
@@ -774,7 +772,8 @@ test("identified rolls retain the latest level and original price key across hos
   await search.fill("");
   await cards.filter({ hasText: "32%" }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("线材来源");
+  await dialog.locator("summary").filter({ hasText: "识别记录" }).click();
+  await expect(dialog).toContainText("识别记录");
   await expect(dialog).toContainText("AMS Lite 1");
   await expect(dialog).toContainText("AMS 4");
   if (qa)

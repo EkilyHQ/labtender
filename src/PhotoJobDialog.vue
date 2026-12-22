@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { guardPending } from "./operationNotice";
 import { Button } from "@/components/ui/button";
 import { address, route } from "./mesh";
 
@@ -24,6 +25,8 @@ const busy = ref(false);
 const sending = ref(false);
 const receipt = ref<"accepted" | "uncertain">();
 const error = ref("");
+let submitted = false;
+guardPending(() => (submitted && sending.value ? "print" : undefined));
 const paper = computed(() => props.device.media);
 const unavailable = computed(() => {
   const d = props.device;
@@ -155,7 +158,7 @@ async function start() {
     media = paper.value;
   error.value = "";
   sending.value = true;
-  let submitted = false;
+  submitted = false;
   try {
     const { upload } = await uploadFile(device, photo, c.signal, media);
     if (
@@ -179,13 +182,13 @@ async function start() {
       signal: c.signal,
     });
     if (res.status === 403) {
-      error.value = "当前连接没有打印权限";
+      error.value = "当前没有打印权限";
       return;
     }
     const data = await res.json();
     if (
       !res.ok &&
-      [400, 404, 409, 503].includes(res.status) &&
+      [400, 404, 409].includes(res.status) &&
       typeof data.detail === "string"
     ) {
       error.value = data.detail;
@@ -199,7 +202,7 @@ async function start() {
       error.value =
         e instanceof Error && e.name === "Error"
           ? e.message
-          : "未能上传照片，请检查连接后重试";
+          : "暂时无法上传照片，请稍后重试";
   } finally {
     clearTimeout(timer);
     sending.value = false;

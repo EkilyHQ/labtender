@@ -69,7 +69,9 @@ def check_use(use, link):
     # Expose only file references on the dashboard, never unsolicited node data.
     keep = ("kind", "filename", "task", "source", "original", "at", "plate", "plates", "record",
             "open", "entry", "position", "downloadable", "expires")
-    return {k: use[k] for k in keep if k in use} | dict(device=f'@{link["node"]}:{device}', printer=use["printer"] + " · " + link["name"])
+    return {k: use[k] for k in keep if k in use} | dict(
+        device=f'@{link["node"]}:{device}',
+        printer=use["printer"] + " · " + link["name"], nativePrinter=use["printer"])
 
 
 def addresses(sha, use):
@@ -101,7 +103,7 @@ class Source:
             for n in plates(use):
                 if info and n != plate:
                     continue
-                ref = {k: use[k] for k in ("device", "printer", "filename", "original", "source", "at") if k in use}
+                ref = {k: use[k] for k in ("device", "printer", "nativePrinter", "filename", "original", "source", "at") if k in use}
                 by_plate.setdefault(n, dict(kind="cached", plate=n, **ref))
         slices = {str(n): self.item.get("slices", {}).get(str(n), {}) for n in by_plate}
         if info and info.get("slice"):
@@ -443,6 +445,22 @@ class Library:
     def connected(self, src):
         return self.room.links.get(src.pk) is src.link and self.room.replica_target(src.pk) is not None
 
+    def read_order(self, candidates):
+        """Rank eligible sources, never invent a route from a directory snapshot."""
+        def priority(src):
+            peer = self.room.visible.get(src.pk)
+            rank = (0 if peer and peer.direct and peer.direct.source else 1) if self.room.connected(src.pk) else 2
+            delay = self.room.quality.get(src.pk, {}).get("delay", 0)
+            return self.room.congested(src.pk), rank, delay, src.use["kind"] != "archive"
+
+        # Large libraries frequently have dozens of task references to the
+        # same bytes. Try one per host before another URL on a failing host.
+        seen, first, later = set(), [], []
+        for src in sorted(candidates, key=priority):
+            (later if src.pk in seen else first).append(src)
+            seen.add(src.pk)
+        return first + later
+
     async def info(self, pk, base, *, original=False):
         try:
             data = json.loads(await self.room.file_request(pk, base, MIB))
@@ -570,7 +588,7 @@ class Library:
                                                  top="top" in parts, cachedOnly=True))
             async with self.readers:
                 failure = HTTPException(404, "来源未连接，本机没有所需内容")
-                for src in peers:
+                for src in self.read_order(peers):
                     try:
                         if part != "download":
                             details = info or await self.info(src.pk, src.preview(plate))

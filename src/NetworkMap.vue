@@ -11,6 +11,7 @@ import {
   watch,
 } from "vue";
 import {
+  Activity,
   List,
   Workflow,
   Cpu,
@@ -48,8 +49,10 @@ const emit = defineEmits<{
   device: [owner: string, device: MappedDevice];
   sharing: [];
 }>();
-const center = ref(false);
-const computing = computed(() => props.manage && center.value);
+const section = ref<"map" | "health" | "compute">("map");
+const computing = computed(() => props.manage && section.value === "compute");
+const health = computed(() => props.manage && section.value === "health");
+const mapping = computed(() => !computing.value && !health.value);
 const query = ref(""),
   listMode = ref(false),
   manualScale = ref<number>();
@@ -207,7 +210,7 @@ function showLink(e: PointerEvent, id: string) {
 }
 const hint = computed(() => {
   const pos = pointer.value;
-  if (!pos || listing.value || computing.value) return;
+  if (!pos || listing.value || !mapping.value) return;
   const wire = graph.value.wires.find((w) => w.id === pos.id);
   if (!wire) return;
   const a = graph.value.vertices.find((v) => v.id === wire.from);
@@ -284,9 +287,9 @@ watch(
           variant="segment"
           size="sm"
           type="button"
-          :aria-pressed="!computing && !listing"
+          :aria-pressed="mapping && !listing"
           @click="
-            center = false;
+            section = 'map';
             listMode = false;
             query = '';
           "
@@ -297,9 +300,9 @@ watch(
           variant="segment"
           size="sm"
           type="button"
-          :aria-pressed="!computing && listing"
+          :aria-pressed="mapping && listing"
           @click="
-            center = false;
+            section = 'map';
             listMode = true;
           "
         >
@@ -310,21 +313,31 @@ watch(
           size="sm"
           v-if="manage"
           type="button"
+          :aria-pressed="health"
+          @click="section = 'health'"
+        >
+          <Activity />运行状况
+        </Button>
+        <Button
+          variant="segment"
+          size="sm"
+          v-if="manage"
+          type="button"
           :aria-pressed="computing"
-          @click="center = true"
+          @click="section = 'compute'"
         >
           <Cpu />计算中心
         </Button>
       </div>
       <div
-        v-if="!computing"
+        v-if="mapping"
         class="scope text-muted-foreground text-xs gap-1 whitespace-nowrap"
       >
         <b>{{ hosts.length }}</b> 台主机 <span /> <b>{{ total }}</b> 台设备
       </div>
-      <slot />
+      <slot v-if="mapping" />
       <button
-        v-if="!computing && tailAccess && !stale"
+        v-if="mapping && tailAccess && !stale"
         type="button"
         class="tail-status"
         :title="
@@ -345,7 +358,7 @@ watch(
             : "Tailscale 已连接"
         }}
       </button>
-      <label v-if="!computing" class="filter">
+      <label v-if="mapping" class="filter">
         <Search aria-hidden="true" />
         <Input
           embedded
@@ -366,7 +379,8 @@ watch(
         </Button>
       </label>
     </div>
-    <ComputeCenter v-if="computing" @host="emit('host', $event)" />
+    <slot v-if="health" name="health" :compute="() => (section = 'compute')" />
+    <ComputeCenter v-else-if="computing" @host="emit('host', $event)" />
     <div v-else-if="listing" class="rows">
       <div
         v-for="{ h, devices } in results"
@@ -432,7 +446,7 @@ watch(
       </div>
     </div>
     <div
-      v-show="!computing && !listing"
+      v-show="mapping && !listing"
       ref="board"
       @click.self="pinned = ''"
       class="board relative grid overflow-auto select-none"
@@ -599,7 +613,7 @@ watch(
       </div>
     </div>
     <div
-      v-if="!computing && !listing && graph.wires.length"
+      v-if="mapping && !listing && graph.wires.length"
       class="foot px-5 py-3.5 gap-4 justify-between min-h-14 border-t border-t-hairline"
     >
       <div class="legend text-2xs text-muted-foreground">
@@ -1145,6 +1159,20 @@ small {
     gap: 3px;
   }
   .name span {
+    display: none;
+  }
+}
+@container (max-width:460px) {
+  .switch {
+    display: flex;
+    width: 100%;
+  }
+  .switch button {
+    flex: 1;
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+  .switch button svg {
     display: none;
   }
 }

@@ -323,7 +323,7 @@ test("mobile custom category and expired links do not show other devices", async
   });
   await page.goto("/#type/group-0123456789abcdef");
   await expect(page.locator(".device")).toHaveCount(1);
-  await expect(page.locator(".device .badge")).toHaveText("数据过期");
+  await expect(page.locator(".device .badge")).toHaveText("待更新");
   await page.locator(".device").click();
   await expect(page.getByRole("alert")).toContainText("未匹配到有效字段");
   await expect(page.locator(".readings strong")).toHaveText("—");

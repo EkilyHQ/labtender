@@ -295,7 +295,7 @@ test("small screen, read failure and verified read-only offline photos", async (
   const { shots, control, sources, viewer, openPhotos } = await board(page, {
     fail: true,
   });
-  await expect(page.getByRole("alert")).toContainText("暂时无法读取数据");
+  await expect(page.getByRole("alert")).toContainText("暂时无法读取照片");
   control.fail = false;
   Object.assign(sources[1], {
     status: "offline",
@@ -305,9 +305,11 @@ test("small screen, read failure and verified read-only offline photos", async (
   });
   await page.getByLabel("刷新数据集").click();
   await expect(shots).toHaveCount(4);
-  await expect(page.locator(".photos .warning").first()).toContainText(
-    "显示只读恢复点",
-  );
+  await expect(page.locator(".photos .warning")).toHaveCount(0);
+  await expect(page.locator(".photos .summary")).not.toContainText("在线来源");
+  await page.locator(".photos .health summary").click();
+  await expect(page.locator(".photos .health")).toContainText("只读恢复点");
+  await page.locator(".photos .health summary").click();
   await expect(page.locator(".photos")).toBeInViewport();
   expect(
     await page
@@ -315,7 +317,7 @@ test("small screen, read failure and verified read-only offline photos", async (
       .evaluate((e) => e.scrollWidth - e.clientWidth),
   ).toBeLessThanOrEqual(1);
   await shots.last().click();
-  await expect(viewer).toContainText("当前照片只读");
+  await expect(viewer).toContainText("当前照片仅可查看");
   await expect(viewer.locator(".choices")).toHaveCount(0);
   await expect(viewer.getByText("删除", { exact: true })).toHaveCount(0);
   expect(
@@ -374,10 +376,10 @@ test("a relay can keep the printer online without granting photo edits", async (
     (window as any).studioStream.onmessage({ data: JSON.stringify(value) });
   }, { ...data, timestamp: ++data.timestamp, sharedNodes: [{ ...data.sharedNodes[0], via }] });
   await send("c".repeat(32));
-  await expect(viewer).toContainText("当前照片只读");
+  await expect(viewer).toContainText("当前照片仅可查看");
   await page.keyboard.press("1");
   await send();
-  await expect(viewer).toContainText("当前照片只读");
+  await expect(viewer).toContainText("当前照片仅可查看");
   await page.keyboard.press("1");
   expect(calls.filter((r) => r.path === "edit")).toEqual([]);
 });
@@ -446,7 +448,7 @@ test("read-only dashboard does not list or retrieve any photos", async ({
   page,
 }) => {
   const { calls, nav } = await board(page, { manager: false });
-  await expect(page.getByText("此连接无法访问工作室数据集")).toBeVisible();
+  await expect(page.getByText("暂无权限查看工作室数据集")).toBeVisible();
   await expect(nav.getByText("数据集")).toHaveCount(0);
   expect(calls).toHaveLength(0);
 });
@@ -671,9 +673,7 @@ test("cached photo metadata cannot request images, edit, or survive an access de
     await expect(shots).toHaveCount(4);
     await expect(shots.first()).toBeDisabled();
     await expect(page.locator(".gallery img")).toHaveCount(0);
-    await page.getByRole("button", {name:/^照片同步详情/}).click();
-    await expect(page.getByRole("dialog", {name:"照片同步详情"})).toContainText(/只读快照.*后台更新中/);
-    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", {name:/^照片同步详情/})).toHaveCount(0);
     expect(
       calls.slice(start).filter((r) => /edit|image|thumb|export/.test(r.path)),
     ).toEqual([]);
@@ -681,5 +681,5 @@ test("cached photo metadata cannot request images, edit, or survive an access de
     release();
   }
   await expect(shots).toHaveCount(0);
-  await expect(page.getByRole("alert")).toContainText("当前连接无权访问数据集");
+  await expect(page.getByRole("alert")).toContainText("无法访问照片，请检查权限");
 });

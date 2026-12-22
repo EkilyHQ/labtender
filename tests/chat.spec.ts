@@ -106,8 +106,14 @@ async function setup(page: Page, old = false, rich = false) {
       json: [
         {
           nodeId: me,
+          name: "Mac",
+          local: true,
+          online: true,
+          locationName: "工作室",
           hardware: { model: "MacBook Pro", os: "macOS" },
           sharing: {
+            enabled: true,
+            ready: true,
             peers: [
               { detail: { nodeId: pi, hardware: { model: "Raspberry Pi 3" } } },
             ],
@@ -480,6 +486,11 @@ for (const width of [1440, 390])
         await page.unrouteAll({ behavior: "wait" });
         continue;
       }
+      await expect(page.getByText("常驻服务", { exact: true })).toHaveCount(0);
+      await page.evaluate(() => {
+        location.hash = "settings";
+      });
+      await page.getByRole("button", { name: "运行状况" }).click();
       await page.getByText("常驻服务", { exact: true }).click();
       await expect(page.getByText("运行中 · Mac")).toBeVisible();
       expect(

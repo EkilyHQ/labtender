@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { guardPending } from "./operationNotice";
+import { logHealth, useDelayed } from "./studioHealth";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Button } from "@/components/ui/button";
 import { address, route as nodeRoute } from "./mesh";
@@ -120,7 +122,7 @@ async function saveModel() {
     error.value =
       e instanceof Error && e.name === "Error"
         ? e.message
-        : "保存失败，请检查连接并重试";
+        : "保存结果未确认，请先核对文件列表";
   } finally {
     saving.value = false;
   }
@@ -178,6 +180,12 @@ const canAdd = computed(
     props.device.printQueue &&
     !props.device.queueError &&
     !error.value,
+);
+guardPending(() =>
+  phase.value === "sending" ? "print" : adding.value ? "queue" : undefined,
+);
+const waiting = useDelayed(
+  () => phase.value === "uploading" || phase.value === "checking",
 );
 const locked = computed(() => phase.value === "sending" || adding.value);
 async function enqueue() {
@@ -312,7 +320,7 @@ async function choose(
     const data = await uploadFile(props.device.id, input, c.signal);
     if (data.project) {
       if (c.signal.aborted) return;
-      if (expectedSha) throw Error("主机返回的文件未切片，请重新切片");
+      if (expectedSha) throw Error("文件尚未切片，请重新切片");
       modelInput.value = input;
       modelName.value = data.model;
       firstPlate.value = data.plates[0];
@@ -330,7 +338,7 @@ async function choose(
         !data.plates.includes(expectedPlate))
     ) {
       discard(props.device.id, data.upload);
-      throw Error("取回的切片与主机校验结果不符，请重新切片");
+      throw Error("切片校验结果不符，请重新切片");
     }
     source.value = { url: URL.createObjectURL(input), name: input.name };
     file.value = data;
@@ -343,7 +351,7 @@ async function choose(
     error.value =
       e instanceof Error && e.name === "Error"
         ? e.message
-        : "上传失败，请检查网络后重新选择文件";
+        : "无法上传文件，请稍后重试";
     phase.value = "pick";
   } finally {
     clearTimeout(timer);
@@ -372,15 +380,24 @@ async function post(route: "prepare" | "start", body: unknown) {
         signal: c.signal,
       },
     );
-    if (response.status === 403) {
-      error.value = "当前连接没有打印权限";
+    if (response.status === 401 || response.status === 403) {
+      error.value = "当前没有打印权限";
       return;
+    }
+    if (response.status >= 500 || response.status === 408) {
+      logHealth(
+        "打印",
+        (route === "start" ? "发送" : "核对") +
+          "失败 · HTTP " +
+          response.status,
+      );
+      throw Error();
     }
     const data = await response.json();
     if (response.ok) return data;
     if (
       typeof data.detail === "string" &&
-      [400, 404, 409, 502, 503].includes(response.status)
+      [400, 404, 409].includes(response.status)
     ) {
       error.value = data.detail;
       return;
@@ -484,7 +501,7 @@ async function fromLibrary(input: { sha256: string; plate: number }) {
         libraryUrl(input.sha256, input.plate) + "/download",
         { signal: c.signal },
       );
-      if (!res.ok) throw Error("无法取回模型原件");
+      if (!res.ok) throw Error("暂时无法读取模型原件");
       const blob = await res.blob();
       if (c.signal.aborted) return;
       modelInput.value = new File([blob], props.library.projectName);
@@ -505,6 +522,10 @@ async function fromLibrary(input: { sha256: string; plate: number }) {
         node,
       }),
     });
+    if (response.status >= 500) {
+      logHealth("文件", "读取原件失败 · HTTP " + response.status);
+      throw Error("暂时无法读取原件，请稍后重试");
+    }
     const data = await response.json();
     if (!response.ok)
       throw Error(
@@ -527,7 +548,7 @@ async function fromLibrary(input: { sha256: string; plate: number }) {
     error.value =
       e instanceof Error && e.name === "Error"
         ? e.message
-        : "无法读取原件，请检查节点连接";
+        : "暂时无法读取原件，请稍后重试";
     phase.value = "pick";
   }
 }
@@ -581,6 +602,7 @@ onBeforeUnmount(() => {
       </div>
       <div
         v-if="phase === 'uploading' || phase === 'checking'"
+        v-show="waiting"
         class="feedback"
         role="status"
       >
@@ -595,7 +617,7 @@ onBeforeUnmount(() => {
         <LoaderCircle class="spin" />
         <strong>{{
           record != null && preview?.storage === "internal"
-            ? "正在核验机内文件，必要时上传归档副本…"
+            ? "正在核对打印文件…"
             : "正在传输、校验并发送请求…"
         }}</strong>
         <span>请保持页面打开，等待 {{ device.name }} 确认。</span>

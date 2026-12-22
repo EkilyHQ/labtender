@@ -153,7 +153,7 @@ test("time windows, observed and projected times, drilldown and stable selection
   await expect(dialog).toContainText("松石绿");
   await expect(dialog).toContainText("#AABBCC");
   await expect(dialog).toContainText("合并 5 条重复上报");
-  await expect(dialog).toContainText("无法跨主机去重");
+  await expect(dialog).toContainText("可能包含重复记录");
   await expect(dialog).toContainText("1422.95 g");
   await expect(dialog.locator(".ratio b")).toHaveText("2.34 g");
   await dialog.locator("summary").click();
@@ -202,11 +202,11 @@ test("error, retry and incomplete data preserve ongoing jobs", async ({
   });
   await page.goto("/");
   const card = region(page);
-  await expect(card).toContainText("暂时无法读取");
+  await expect(card).toContainText("正在分析 3 盘");
+  expect(calls).toBe(2);
+  await expect(card).not.toContainText(/暂时无法读取|重试/);
   await expect(page.locator(".printer-card").first()).toBeVisible();
-  await card.getByRole("button", { name: "重试" }).click();
-  await expect(card).toContainText("1 台主机离线");
-  await expect(card).toContainText("1 台主机未返回统计");
+  await expect(card).not.toContainText(/主机离线|未返回统计/);
   await expect(card).toContainText("正在分析 3 盘");
   await expect(card.locator(".meter .unknown")).toHaveCount(1);
   await card.getByRole("button", { name: "战报明细" }).click();
@@ -220,7 +220,8 @@ test("error, retry and incomplete data preserve ongoing jobs", async ({
     (s) => (window as any).reportStream.onmessage({ data: JSON.stringify(s) }),
     snapshot,
   );
-  await expect(card).toContainText("保留上次统计");
+  await expect.poll(() => calls).toBe(3);
+  await expect(card).not.toContainText(/保留上次统计|连接失败/);
   await expect(card).toContainText("1.42 kg");
 });
 

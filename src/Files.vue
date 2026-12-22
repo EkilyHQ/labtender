@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import FileArt from "./FileArt.vue";
-import SyncBadge from "./SyncBadge.vue";
 import { NativeSelect } from "@/components/ui/native-select";
 import {
   Empty,
@@ -58,7 +57,7 @@ import {
   matches,
   matchesMesh,
   meshLabel,
-  backupLabel,
+  printerLabel,
   type SlicedFile,
   plateNumbers,
   findPlate,
@@ -71,7 +70,7 @@ import {
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
 import FileFolders from "./FileFolders.vue";
-import { AccessChanged, readViews, syncText } from "./viewCache";
+import { AccessChanged, readViews } from "./viewCache";
 import FileTabs from "./FileTabs.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import { useExplorer } from "./useExplorer";
@@ -128,8 +127,7 @@ watch(
 );
 const items = shallowRef<PrintFile[]>();
 const waitingForOwner = shallowRef(new Set<string>());
-const memory = ref(false),
-  syncNote = ref("");
+const memory = ref(false);
 const busy = ref(false),
   error = ref(""),
   query = ref(""),
@@ -246,9 +244,9 @@ function switchPane(id: Pane) {
 }
 function openItem(e: Entry) {
   if (e.folder) enter(e.folder.id);
-  else if (!memory.value) {
+  else {
     selected.value = e.key;
-    visited(e.key);
+    if (!memory.value) visited(e.key);
   }
 }
 function gridView(enabled: boolean) {
@@ -428,13 +426,10 @@ async function load(force = false) {
       if (props.manage) updateFolders(data.organization);
       cache.value = props.manage ? data.cache : undefined;
       memory.value = view.memory || (!!waiting.size && !data.items.length);
-      syncNote.value = syncText(
-        view.memory ? { oldest: view.snapshot, refreshing: 1 } : data.sync,
-      );
-      if (data.partial && !syncNote.value)
-        syncNote.value = "部分主机的文件未同步，列表可能包含上次同步的记录";
-      error.value = data.error ? "部分任务尚未同步" : "";
-      if (waiting.size) syncNote.value = "部分文件仅有上次记录 · 后台更新中";
+      error.value =
+        data.error && !listing.length && !view.refreshing
+          ? "暂时无法读取文件列表"
+          : "";
       items.value = listing;
       if (requested && !view.memory) {
         if (
@@ -444,7 +439,7 @@ async function load(force = false) {
           selected.value = requested;
           requested = undefined;
         } else if (!view.refreshing)
-          error.value = "分享的文件暂不可用，请核对来源主机或回收站";
+          error.value = "分享的文件暂不可用，请检查回收站或稍后重试";
       }
       if (selected.value && !detail.value) selected.value = undefined;
     }
@@ -457,12 +452,14 @@ async function load(force = false) {
       selected.value = undefined;
     }
     if (!controller.signal.aborted) {
-      syncNote.value = "";
       memory.value = true;
       clear();
-      error.value = items.value
-        ? "文件列表未更新，当前只读"
-        : "暂时无法读取文件列表";
+      error.value =
+        cause instanceof AccessChanged
+          ? "无法访问文件，请检查权限后重试"
+          : items.value?.length
+            ? ""
+            : "暂时无法读取文件列表";
     }
   } finally {
     busy.value = false;
@@ -489,12 +486,41 @@ onBeforeUnmount(() => {
   controller.abort();
 });
 const devices = computed(() => {
-  const names = new Map<string, string>();
-  for (const f of items.value ?? [])
-    for (const use of f.uses)
-      if (!names.has(use.device)) names.set(use.device, use.printer);
-  return names;
+  // Only the collector can confirm that multiple IDs refer to one physical
+  // printer. Keep all IDs for filtering and keep the original use for actions.
+  const groups = new Map<string, string[]>();
+  for (const d of props.devices) {
+    const key = d.alternateOf ?? d.id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(d.id);
+  }
+  const owners = new Map(props.devices.map((d) => [d.id, d]));
+  const ids = new Map<string, string[]>();
+  for (const group of groups.values()) {
+    group.sort();
+    for (const id of group) ids.set(id, group);
+  }
+  const options = new Map<string, { name: string; ids: Set<string> }>();
+  for (const f of items.value ?? []) {
+    for (const use of f.uses) {
+      const group = ids.get(use.device) ?? [use.device];
+      const key = group[0];
+      if (options.has(key)) continue;
+      const device = owners.get(use.device);
+      const owner = device?.alternateOf
+        ? owners.get(device.alternateOf)
+        : device;
+      options.set(key, {
+        name: owner?.name ?? printerLabel(use),
+        ids: new Set(group),
+      });
+    }
+  }
+  return options;
 });
+const deviceFilter = computed(
+  () => devices.value.get(device.value)?.ids ?? device.value,
+);
 watch(devices, (values) => {
   if (!values.has(device.value)) device.value = "";
 });
@@ -534,7 +560,7 @@ const filtered = computed(() => {
     const use = matches(
       file,
       filter.value,
-      device.value,
+      deviceFilter.value,
       search,
       mesh.value,
       source.value,
@@ -700,11 +726,6 @@ function displayName(use: FileUse) {
 <template>
   <div class="row title">
     <h1>文件</h1>
-    <SyncBadge scope="文件" :note="!error && !offline ? syncNote : ''">
-      <Button v-if="!busy" variant="link" size="inline" @click="retry"
-        >刷新</Button
-      >
-    </SyncBadge>
     <span v-if="items" class="muted" aria-live="polite"
       >{{ filtered.length }} 个文件 · {{ total }}</span
     >
@@ -800,8 +821,8 @@ function displayName(use: FileUse) {
           <label class="picker"
             ><NativeSelect v-model="device" aria-label="筛选设备">
               <option value="">全部设备</option>
-              <option v-for="[id, name] in devices" :value="id" :key="id">
-                {{ name }}
+              <option v-for="[id, option] in devices" :value="id" :key="id">
+                {{ option.name }}
               </option></NativeSelect
             ><ChevronDown aria-hidden="true"
           /></label>
@@ -821,10 +842,10 @@ function displayName(use: FileUse) {
       </div>
       <div
         class="notice text-muted-foreground rounded-xl bg-card border border-border mb-4 gap-3"
-        v-if="error || offline"
+        v-if="error"
         role="alert"
       >
-        {{ error || "看板连接中断，正在重新连接…"
+        {{ error
         }}<Button
           variant="link"
           size="inline"
@@ -1342,9 +1363,8 @@ function displayName(use: FileUse) {
               :aria-pressed="selection?.includes(file.sha256)"
               :disabled="
                 accessPending ||
-                (!picking && memory) ||
-                waitingForOwner.has(file.sha256) ||
-                (file.snapshotOnly && (trash || !!selection)) ||
+                ((memory || file.snapshotOnly) &&
+                  (picking || trash || !!selection)) ||
                 (!!selection &&
                   selection.length >= 512 &&
                   !selection.includes(file.sha256))
@@ -1352,7 +1372,7 @@ function displayName(use: FileUse) {
               @click="
                 picking
                   ? emit('pick', file.sha256, alias || filename(use))
-                  : file.snapshotOnly
+                  : memory || file.snapshotOnly
                     ? openItem({ key: file.sha256, name: filename(use) })
                     : clicked(file.sha256, $event)
               "
@@ -1426,60 +1446,21 @@ function displayName(use: FileUse) {
                   }}</span
                 >
                 <span
-                  class="origin block text-muted-foreground text-2xs truncate"
-                  v-if="waitingForOwner.has(file.sha256)"
-                  >上次记录 · 等待同步</span
-                >
-                <span
-                  class="origin block text-muted-foreground text-2xs truncate"
-                  v-else-if="use.device.startsWith('@')"
-                >
-                  {{ use.printer.split(" · ").at(-1) }} ·
-                  {{
-                    file.durable
-                      ? "恢复副本"
-                      : file.cachedOriginal
-                        ? "原件已缓存"
-                        : use.kind === "cached"
-                          ? file.cachedParts?.[plate]?.includes("paths")
-                            ? "仅预览"
-                            : file.snapshotOnly &&
-                                !file.cachedParts?.[plate]?.length
-                              ? "目录快照"
-                              : "仅缩略图"
-                          : "共享"
-                  }}
-                </span>
-                <span
                   v-if="path && all"
                   class="file-path block text-muted-foreground mt-1 text-2xs truncate"
                   :title="path"
                   ><Folder aria-hidden="true" />{{ path }}</span
                 >
                 <span
-                  v-if="file.backup"
-                  class="origin backup block text-muted-foreground text-2xs truncate"
-                  :title="
-                    [
-                      ...file.backup.hosts,
-                      file.backup.pending
-                        ? file.backup.pending + ' 台主机待核实'
-                        : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')
-                  "
-                >
-                  {{ backupLabel(file) }}
-                </span>
-                <span
                   class="info gap-1.5 mt-1 text-2xs justify-between text-muted-foreground"
                 >
                   <span
                     :title="
-                      slice?.model ? '切片机型 · ' + slice.model : use.printer
+                      slice?.model
+                        ? '切片机型 · ' + slice.model
+                        : printerLabel(use)
                     "
-                    >{{ slice?.model || use.printer }}</span
+                    >{{ slice?.model || printerLabel(use) }}</span
                   >
                   <span>{{ bytes(file.size) }}</span>
                 </span>
@@ -1560,7 +1541,10 @@ function displayName(use: FileUse) {
         :key="detail.sha256"
         :file="detail"
         :devices="props.devices"
-        :offline="offline || memory || !!detail.snapshotOnly"
+        :offline="
+          offline || memory || (!!detail.snapshotOnly && !detail.cachedOriginal)
+        "
+        :directory-only="memory || waitingForOwner.has(detail.sha256)"
         :mesh-filter="mesh"
         @detected="refresh"
         @resliced="
@@ -1586,8 +1570,8 @@ function displayName(use: FileUse) {
         :manage="manage"
         :query="query"
         :use="
-          matches(detail, filter, device, query, mesh, source) ||
-          matches(detail, filter, device, '', mesh, source) ||
+          matches(detail, filter, deviceFilter, query, mesh, source) ||
+          matches(detail, filter, deviceFilter, '', mesh, source) ||
           detail.uses[0]
         "
         @close="
@@ -2404,12 +2388,6 @@ select {
   margin: 0;
 }
 .rows .caption > .file-path,
-.rows .caption > .origin:not(.moment):not(.backup) {
-  margin: 0;
-  grid-column: 1;
-  grid-row: auto;
-  font-size: 11px;
-}
 .rows .mesh-row {
   grid-row: 1;
   grid-column: 4;

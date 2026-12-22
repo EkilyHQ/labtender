@@ -92,8 +92,9 @@ test("a missing delta triggers a full read, retired streams and duplicates canno
   await page.clock.fastForward(7000);
   await frame(page, { seq: 0, full: data });
   await page.clock.fastForward(9000);
-  await expect(page.getByText(/看板正在重连.*上次同步/)).toBeVisible();
-  await expect(page.locator(".camera,.task-line")).toHaveCount(0);
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+  await expect(page.getByText(/看板正在重连.*上次同步/)).toHaveCount(0);
+  await expect(page.locator(".camera video:visible,.task-line")).toHaveCount(0);
   await expect(name).toHaveText("重新读取");
   await frame(page, { seq: 0, full: { ...data, timestamp: stamp + 18 } });
   await expect(page.getByText(/看板正在重连.*上次同步/)).toHaveCount(0);
@@ -113,7 +114,8 @@ test("an ordered but buffered frame cannot reopen a stale dashboard", async ({
   await frame(page, { seq: 0, full: data });
   await expect(page.locator(".task-line")).toBeVisible();
   await page.clock.fastForward(15000);
-  await expect(page.getByText(/看板正在重连.*上次同步/)).toBeVisible();
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+  await expect(page.getByText(/看板正在重连.*上次同步/)).toHaveCount(0);
   await frame(page, {
     seq: 0,
     full: { ...data, timestamp: data.timestamp + 1 },
@@ -200,6 +202,265 @@ test("a fast directory appears while the slow peer is pending, completion is dri
   await expect(tiles).toHaveCount(3);
 });
 
+test("a retained timeline opens a read-only task without its owner, then drops it on revocation", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  const printer = data.devices[0];
+  const now = data.timestamp;
+  data.sharedNodes = [];
+  data.snapshotNodes = [
+    { nodeId: lab, name: "树莓派 3", snapshotAt: now - 200 },
+  ];
+  data.devices = [
+    {
+      ...printer,
+      id: "@" + lab + ":a1",
+      meshNode: lab,
+      meshHost: "树莓派 3",
+      meshQuality: { age: 200, delay: 0, gaps: 0 },
+      meshOnline: false,
+      online: false,
+      panels: [],
+      state: "OFFLINE",
+      task: null,
+      canReprint: false,
+      printQueue: null,
+    },
+  ];
+  let denied = false;
+  const details: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("print-history/") || r.url().includes("/reprint"))
+      details.push(r.url());
+  });
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/print-timeline?days=7", (r) =>
+    r.fulfill({ json: { items: [] } }),
+  );
+  await page.route("**/manage/mesh/peer/**", (r) => {
+    if (!r.request().url().includes("print-timeline"))
+      return r.fulfill({ json: { nodeId: lab, items: [] } });
+    if (denied)
+      return r.fulfill({ status: 403, headers: { "X-Lab-View-Denied": "1" } });
+    const row = {
+      id: 12,
+      device: "a1",
+      first: now - 6500,
+      seen: now - 3000,
+      ended: now - 3000,
+      state: "FINISH",
+      task: "实验量杯",
+      open: false,
+    };
+    return r.fulfill({
+      headers: { "X-Lab-Snapshot": String(now - 200) },
+      json: {
+        nodeId: lab,
+        items: [row, { ...row, id: 13, task: "过时的活动任务", open: true }],
+      },
+    });
+  });
+  await page.goto("/");
+  await frame(page, { seq: 0, full: data });
+  const bar = page.locator(".gantt .bar");
+  await expect(bar).toHaveCount(1);
+  await bar.click();
+  const detail = page.getByRole("dialog", { name: /历史任务详情/ });
+  await expect(detail).toContainText("实验量杯");
+  await expect(detail).toContainText("已完成");
+  await expect(detail.locator("button")).toHaveCount(1);
+  await expect(detail.locator("a,input")).toHaveCount(0);
+  expect(details).toEqual([]);
+  denied = true;
+  data.timestamp++;
+  data.devices[0].lastState = "IDLE";
+  data.devices[0].state = "UNKNOWN";
+  await frame(page, { seq: 0, full: data });
+  await expect(detail).toHaveCount(0);
+  await expect(bar).toHaveCount(0);
+  expect(details).toEqual([]);
+});
+
+function sharedArchive(device: string, index: number) {
+  return {
+    sha256: "abc"[index].repeat(64),
+    size: 2048,
+    cachedOriginal: true,
+    uses: [
+      {
+        kind: "archive",
+        record: 41 + index,
+        open: false,
+        plate: 1,
+        device,
+        printer: "Bambu Lab A1",
+        task: "样品" + index,
+        at: 1797500000,
+        filename: "sample" + index + ".gcode.3mf",
+      },
+    ],
+  };
+}
+
+test("one physical printer has one file filter across failover, and a dispatch never changes target in place", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  const local = data.devices[0],
+    remote = "@" + lab + ":a1";
+  const links = (first: boolean) => {
+    const ids = ["a1", remote];
+    const connections = ids.map((id, i) => ({
+      id,
+      local: !i,
+      host: i ? "树莓派 3" : "Mac",
+      waiting: 0,
+      online: i > 0 || first,
+    }));
+    data.devices = ids.map((id, i) => ({
+      ...local,
+      id,
+      connections,
+      model: "A1",
+      online: connections[i].online,
+      panels: [],
+      canReprint: connections[i].online,
+      alternateOf: i === Number(!first) ? undefined : ids[Number(!first)],
+      ...(i
+        ? {
+            nativeName: local.name,
+            meshHost: "树莓派 3",
+            meshOnline: true,
+            meshNode: lab,
+          }
+        : {}),
+    }));
+    data.timestamp++;
+  };
+  links(true);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/files", (r) =>
+    r.fulfill({
+      json: {
+        items: [
+          sharedArchive("a1", 0),
+          sharedArchive(remote, 1),
+          sharedArchive("other", 2),
+        ],
+      },
+    }),
+  );
+  await page.route("**/cover", (r) => r.abort());
+  await page.goto("/#files");
+  await frame(page, { seq: 0, full: data });
+  const filter = page.getByLabel("筛选设备");
+  const tiles = page.locator(".file-grid .file");
+  await expect(tiles).toHaveCount(3);
+  await expect(filter.locator("option")).toHaveCount(3);
+  const key = await filter.locator("option").nth(1).getAttribute("value");
+  await filter.selectOption(key!);
+  await expect(tiles).toHaveCount(2);
+  await tiles.first().click();
+  const dialog = page.getByRole("dialog", { name: /文件详情/ });
+  const target = dialog.getByLabel("目标打印机");
+  await expect(target).toHaveValue("a1");
+  links(false);
+  await frame(page, { seq: 0, full: data });
+  await expect(target).toHaveValue("");
+  await expect(dialog.getByRole("button", { name: "新建任务" })).toBeDisabled();
+  await target.selectOption(remote);
+  await expect(dialog.getByRole("button", { name: "新建任务" })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue(key!);
+  await expect(tiles).toHaveCount(2);
+  await expect(page.locator(".entry-meta")).toHaveCount(0);
+  await expect(page.locator(".device-heading")).toHaveText("设备");
+});
+
+test("an original retries the first 502 quietly, displays delayed byte progress, and never replays a truncated body", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    let attempts = 0;
+    Object.assign(window, { downloads: () => attempts });
+    window.fetch = async (input, init) => {
+      if (
+        !String(input).includes("/manage/files/library/") ||
+        !String(input).endsWith("/download")
+      )
+        return original(input, init);
+      attempts++;
+      if (attempts === 1) return new Response("bad gateway", { status: 502 });
+      if (attempts === 4) return new Response("forbidden", { status: 403 });
+      if (attempts === 5) return new Response("missing", { status: 404 });
+      if (attempts > 5) return new Response("gateway", { status: 502 });
+      const body = new ReadableStream({
+        start(sink) {
+          sink.enqueue(new Uint8Array(1024));
+          if (attempts === 3) {
+            sink.close();
+            return;
+          }
+          Object.assign(window, {
+            complete: () => {
+              sink.enqueue(new Uint8Array(1024));
+              sink.close();
+            },
+          });
+        },
+      });
+      return new Response(body, {
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": "2048",
+        },
+      });
+    };
+  });
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/files", (r) =>
+    r.fulfill({ json: { items: [sharedArchive("@" + lab + ":a1", 1)] } }),
+  );
+  await page.route("**/cover", (r) => r.abort());
+  await page.goto("/#files");
+  await frame(page, { seq: 0, full: data });
+  await page.locator(".file-grid .file").click();
+  const action = page.locator(".original-download");
+  const download = action.getByRole("link");
+  const progress = action.getByRole("status");
+  await download.click();
+  await expect(download).toHaveAttribute("aria-busy", "true");
+  await expect(progress).toHaveCount(0);
+  await expect(progress).toHaveText("1 KB / 2 KB");
+  await expect(action).not.toContainText(/502|重试/);
+  const file = page.waitForEvent("download");
+  await page.evaluate(() => (window as any).complete());
+  expect((await file).suggestedFilename()).toContain("sample1");
+  await expect(progress).toHaveCount(0);
+  const attempts = () => page.evaluate(() => (window as any).downloads());
+  expect(await attempts()).toBe(2);
+  await download.click();
+  await expect(action.getByRole("alert")).toContainText("暂时无法读取完整原件");
+  expect(await attempts()).toBe(3);
+  await download.click();
+  await expect(action.getByRole("alert")).toContainText("访问权限");
+  await expect(action.locator("details")).not.toHaveAttribute("open", "");
+  await action.locator("summary").click();
+  await expect(action.locator("details")).toContainText("HTTP 403");
+  expect(await attempts()).toBe(4);
+  await download.click();
+  await expect(action.getByRole("alert")).toContainText("暂时没有可读取的原件");
+  await expect(action).not.toContainText(/移除|过期/);
+  expect(await attempts()).toBe(5);
+  await download.click();
+  await expect(action.getByRole("alert")).toContainText("暂时无法读取完整原件");
+  await expect(action.getByRole("alert")).not.toContainText(/502|gateway/);
+  expect(await attempts()).toBe(7);
+});
+
 test("a remembered remote name stays inert without locking freshly confirmed local files", async ({
   page,
 }) => {
@@ -261,15 +522,23 @@ test("a remembered remote name stays inert without locking freshly confirmed loc
   });
   const previous = tiles.filter({ hasText: "等待远端" });
   try {
-    await expect(previous).toContainText("上次记录");
-    await expect(previous).toBeDisabled();
+    await expect(previous).not.toContainText(/上次记录|等待同步/);
+    await expect(previous).toHaveAttribute("draggable", "false");
+    await previous.click();
+    const preview = page.getByRole("dialog", { name: /文件详情/ });
+    await expect(preview).toContainText("暂时无法读取原件");
+    await expect(preview.locator("a[download]")).toHaveCount(0);
+    await expect(preview.getByRole("button", { name: "新建任务" })).toHaveCount(
+      0,
+    );
+    await page.keyboard.press("Escape");
     await tiles.filter({ hasText: "已核对原件" }).click();
     await expect(page.locator(".selected-items")).toContainText("移入回收站");
     await page.keyboard.press("Escape");
   } finally {
     release();
   }
-  await expect(previous).toBeEnabled();
+  await expect(previous).toHaveAttribute("draggable", "true");
   await expect(previous).not.toContainText("上次记录");
 });
 
@@ -366,6 +635,7 @@ test("relay and offline members are distinct, an explicit device never silently 
       meshOnline: true,
       panels: [],
       name: "A1 · 树莓派",
+      nativeName: "A1",
     },
   ];
   await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
@@ -374,24 +644,111 @@ test("relay and offline members are distinct, an explicit device never silently 
   );
   await page.goto("/");
   await frame(page, { seq: 0, full: data });
-  await page.getByRole("button", { name: /工作室同步详情.*3\/4/ }).click();
-  const dialog = page.getByRole("dialog", { name: "工作室同步详情" });
-  await expect(dialog).toContainText("经 工作台 中转");
-  await expect(dialog).toContainText("离线 · 设备快照");
-  await page.keyboard.press("Escape");
+  await expect(page.locator("button.device")).toHaveCount(1);
+  await expect(
+    page.getByRole("button", { name: /工作室同步详情/ }),
+  ).toHaveCount(0);
+  await expect(page.locator(".overview")).not.toContainText(
+    /工作台|树莓派|异地节点|中转/,
+  );
   await page.evaluate(() => {
     location.hash = "a1";
   });
   await expect(page.locator(".printer-head h1")).toHaveText(printer.name);
-  await page.getByRole("button", { name: "切换到 树莓派" }).click();
-  await expect(page.locator(".printer-head h1")).toHaveText("A1 · 树莓派");
-  await page.getByRole("button", { name: /设备同步详情.*中转连接/ }).click();
-  await expect(
-    page.getByRole("dialog", { name: "设备同步详情" }),
-  ).toContainText("队列仍由 树莓派 管理");
+  await expect(page.locator(".printer-head")).not.toContainText(/树莓派|中转/);
+  await page.locator("summary").filter({ hasText: "切换队列" }).click();
+  await page.getByRole("button", { name: /树莓派.*排队 2/ }).click();
+  await expect(page.locator(".printer-head h1")).toHaveText("A1");
+  expect(decodeURIComponent(new URL(page.url()).hash)).toBe("#" + id);
+  await expect(page.getByRole("button", { name: /设备同步详情/ })).toHaveCount(
+    0,
+  );
   expect(
     await page.evaluate(() => document.body.scrollWidth <= innerWidth),
   ).toBeTruthy();
+});
+
+test("overview follows a verified second link but never retargets a manually pinned queue", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  const original = data.devices[0],
+    remote = "@" + lab + ":a1";
+  data.sharedNodes = [{ nodeId: lab, name: "Pi 3" }];
+  const writes: string[] = [];
+  page.on("request", (r) => {
+    // The bed-photo list uses a read-only POST. Any other POST could be a command.
+    if (
+      r.method() !== "GET" &&
+      !(
+        r.method() === "POST" &&
+        new URL(r.url()).pathname === "/manage/bed/list"
+      )
+    )
+      writes.push(r.url());
+  });
+  function update(isLocal: boolean) {
+    data.timestamp++;
+    const connections = [
+      {
+        id: original.id,
+        local: true,
+        host: "Mac",
+        online: isLocal,
+        waiting: 0,
+      },
+      { id: remote, local: false, host: "Pi 3", online: true, waiting: 0 },
+    ];
+    data.devices = [
+      {
+        ...original,
+        online: isLocal,
+        panels: [],
+        state: isLocal ? "IDLE" : "OFFLINE",
+        alternateOf: isLocal ? undefined : remote,
+        connections,
+      },
+      {
+        ...original,
+        id: remote,
+        name: original.name + " · Pi 3",
+        nativeName: original.name,
+        meshNode: lab,
+        meshHost: "Pi 3",
+        meshOnline: true,
+        online: true,
+        panels: [],
+        state: "IDLE",
+        alternateOf: isLocal ? original.id : undefined,
+        connections,
+      },
+    ];
+  }
+  update(true);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/manage/mesh/peer/**", (r) =>
+    r.fulfill({ json: { nodeId: lab, items: [] } }),
+  );
+  await page.goto("/");
+  await frame(page, { seq: 0, full: data });
+  const entry = page.locator(".entry");
+  await expect(entry).toHaveCount(1);
+  await entry.click();
+  await expect(page.locator(".printer-head h1")).toHaveText(original.name);
+  update(false);
+  await frame(page, { seq: 0, full: data });
+  await expect
+    .poll(() => decodeURIComponent(new URL(page.url()).hash))
+    .toBe("#" + remote);
+  await expect(page.locator(".printer-head h1")).toHaveText(original.name);
+  await page.locator("summary").filter({ hasText: "切换队列" }).click();
+  await page.getByRole("button", { name: /Mac.*本机/ }).click();
+  await expect(page).toHaveURL(/#a1$/);
+  update(false);
+  await frame(page, { seq: 0, full: data });
+  await expect(page.locator(".printer-head")).toContainText("离线");
+  await expect(page).toHaveURL(/#a1$/);
+  expect(writes).toEqual([]);
 });
 
 test("the compute center paints completed hosts while a slow one catches up", async ({
@@ -484,6 +841,7 @@ test("a stalled camera marks the last frame and skips buffered JPEGs on recovery
       document.body.dataset.slow =
         new Headers(init?.headers).get("x-lab-slow") ?? "";
       document.body.dataset.starts = String(++requests);
+      if (requests === 3) return new Response(null, { status: 403 });
       const parts: BlobPart[] = [];
       for (const width of [110, 220, 330]) {
         const canvas = document.createElement("canvas");
@@ -522,11 +880,52 @@ test("a stalled camera marks the last frame and skips buffered JPEGs on recovery
       removed: [],
     });
   }
-  await expect(page.locator(".camera .delayed")).toContainText("画面延迟");
+  await expect(page.locator(".camera .delayed")).toContainText(
+    /最后画面.*\d{2}:\d{2}:\d{2}/,
+  );
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(page.locator("body")).toHaveAttribute("data-starts", "2");
   await expect(img).toHaveJSProperty("naturalWidth", 330);
   await expect(page.locator(".camera .delayed")).toHaveCount(0);
+  const saved = await img.getAttribute("src");
+  await page.getByTitle("全屏查看").click();
+  const old = data.devices[0];
+  data.timestamp += 16;
+  data.devices[0] = {
+    ...old,
+    panels: [],
+    connection: "stale",
+    meshOnline: false,
+    online: false,
+    canReprint: false,
+    printQueue: null,
+    state: "OFFLINE",
+  };
+  await frame(page, { seq: 0, full: data });
+  await expect(img).toHaveAttribute("src", saved!);
+  await expect(page.getByRole("dialog", { name: "现场画面" })).toContainText(
+    "最后画面",
+  );
+  await expect(page.locator(".camera .delayed")).toContainText(
+    /最后画面.*\d{2}:\d{2}:\d{2}/,
+  );
+  await page.keyboard.press("Escape");
+  data.timestamp++;
+  data.devices[0] = old;
+  await frame(page, { seq: 0, full: data });
+  await expect(page.locator("body")).toHaveAttribute("data-starts", "3");
+  await expect(page.locator(".camera .frame")).toContainText("请检查权限");
+  await expect(page.locator(".camera img")).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      async (url) =>
+        fetch(url!).then(
+          () => true,
+          () => false,
+        ),
+      saved,
+    ),
+  ).toBe(false);
 });
 
 test("failed settings download leaves the live dashboard reachable", async ({
@@ -540,7 +939,7 @@ test("failed settings download leaves the live dashboard reachable", async ({
   await page.evaluate(() => {
     location.hash = "settings";
   });
-  await expect(page.getByRole("alert")).toContainText("选项未能加载");
+  await expect(page.getByRole("alert")).toContainText("暂时无法打开设置");
   await page.getByRole("button", { name: "总览", exact: true }).click();
   await expect(page.locator(".overview .device").first()).toBeVisible();
   await page.unroute("**/assets/DashboardSettings-*.js");

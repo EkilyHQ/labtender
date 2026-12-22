@@ -35,6 +35,7 @@ export type PreviewInfo = {
 type Base = {
   device: string;
   printer: string;
+  nativePrinter?: string;
   filename: string;
   at: number | null;
   source?: "mcp" | "web";
@@ -219,11 +220,22 @@ export const filters = [
   ["queue", "排队中"],
 ] as const;
 export const filename = (u: FileUse) => u.original || u.filename;
+// Preserve the full owner-qualified identifier for file and task requests.
+// Older retained directories only carried the qualified display name.
+export function printerLabel(u: FileUse) {
+  if (u.nativePrinter) return u.nativePrinter;
+  if (!u.device.startsWith("@")) return u.printer;
+  const end = u.printer.lastIndexOf(" · ");
+  if (end > 0) return u.printer.slice(0, end);
+  return u.kind === "cached" ? "工作室文件" : u.printer;
+}
 export const label = (u: FileUse) =>
   u.kind === "cached"
-    ? u.source === "web" && ["project", "attachment"].includes(u.device)
+    ? u.source === "web"
       ? "网页上传"
-      : "本机缓存"
+      : u.source === "mcp"
+        ? "MCP 上传"
+        : "工作室文件"
     : u.source === "mcp"
       ? "MCP 上传"
       : u.source === "web"
@@ -301,7 +313,7 @@ export function matchesMesh(f: PrintFile, n: number, filter: string) {
 export function matches(
   f: PrintFile,
   filter: string,
-  device: string,
+  device: string | ReadonlySet<string>,
   query: string,
   mesh = "",
   source = "",
@@ -312,13 +324,16 @@ export function matches(
       (!filter || filter === u.kind) &&
       (!source || source === u.source) &&
       plateNumbers(u).some((n) => matchesMesh(f, n, mesh)) &&
-      (!device || device === u.device) &&
+      (!device ||
+        (typeof device === "string"
+          ? device === u.device
+          : device.has(u.device))) &&
       (!search ||
         [
           u.filename,
           u.original,
           u.device,
-          u.printer,
+          printerLabel(u),
           label(u),
           isStored(u) ? u.task : "",
           f.sha256,

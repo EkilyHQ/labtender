@@ -505,7 +505,7 @@ async function upload() {
             <p v-if="selected.retired" class="small">
               已保留整份原模板。{{
                 selected.replacement
-                  ? "可在「网络拓扑」中逐台选择新版，测试连接并保存。"
+                  ? "可在「设置 → 工作室」中逐台选择新版，测试连接并保存。"
                   : "原来源已移除，现有设备仍可使用。"
               }}
             </p>

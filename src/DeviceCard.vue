@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { Progress } from "@/components/ui/progress";
 import { Card } from "@/components/ui/card";
+import { updatedAt } from "./studioHealth";
 import { computed } from "vue";
 import {
   Activity,
-  Network,
   TriangleAlert,
   Clock3,
   Layers3,
@@ -19,6 +19,8 @@ import PhotoArt from "./PhotoArt.vue";
 import PrinterArt from "./PrinterArt.vue";
 import {
   active,
+  freshness,
+  lastSnapshot,
   pauseEta,
   type Device,
   cameraWarning,
@@ -48,16 +50,13 @@ const category = computed(() => {
 });
 const subtitle = computed(() => {
   const p = props.device;
-  if (p.meshOnline === false)
-    return p.updated ? "上次上报 " + time(p.updated) : "暂时无法获取状态";
-  if (p.kind === "cnc") return p.online ? "正在接收广播" : "未收到近期广播";
-  if (!p.online) return "上次上报 " + time(p.updated);
-  if (p.kind === "generic")
-    return p.templateName + " · 上报 " + time(p.updated);
+  if (freshness(p)) return freshness(p);
+  if (!p.online) return updatedAt(p.updated);
+  if (p.kind === "cnc" || p.kind === "generic") return p.templateName;
   if (p.kind === "photo") {
     const availability =
       p.accepting == null
-        ? "等待上报"
+        ? "状态待更新"
         : p.accepting
           ? "可接收任务"
           : "暂停接收任务";
@@ -96,16 +95,8 @@ const subtitle = computed(() => {
             ></span
           >
           <span class="kind">{{ category }}</span>
-          <span
-            v-if="device.meshHost"
-            class="host flex items-center min-w-0 gap-1 text-muted-foreground text-2xs"
-            :title="device.meshHost"
-          >
-            <Network :size="13" aria-hidden="true" />
-            <span>{{ device.meshHost }}</span>
-          </span>
         </div>
-        <h2 :title="device.name">{{ device.nativeName ?? device.name }}</h2>
+        <h2 :title="device.name">{{ device.name }}</h2>
         <div class="sub" v-if="subtitle" :title="subtitle">{{ subtitle }}</div>
       </div>
       <div class="art grid place-items-center w-full relative">
@@ -138,12 +129,9 @@ const subtitle = computed(() => {
       class="facts mt-auto border-t border-t-border grid gap-2 text-muted-foreground text-xs"
     >
       <div>
-        设备上报<strong>{{ device.online ? device.state : "—" }}</strong>
+        最近更新<strong>{{ time(device.updated) }}</strong>
       </div>
-      <div>
-        最近上报<strong>{{ time(device.updated) }}</strong>
-      </div>
-      <div>连接方式<strong>UDP</strong></div>
+      <div>操作权限<strong>仅查看</strong></div>
     </div>
     <div
       v-else-if="device.kind === 'photo'"
@@ -196,7 +184,7 @@ const subtitle = computed(() => {
     >
       <template v-if="!device.online"
         ><Unplug aria-hidden="true" />{{
-          device.meshOnline === false ? "等待主机重新连接" : "等待重新连接"
+          lastSnapshot(device) || "暂不可操作"
         }}</template
       >
       <template v-else><Timer aria-hidden="true" />等待下一次打印</template>
@@ -212,7 +200,7 @@ const subtitle = computed(() => {
   flex-wrap: wrap;
   row-gap: 4px;
 }
-.identity .row:has(.camera-warning, .host) {
+.identity .row:has(.camera-warning) {
   flex-wrap: nowrap;
 }
 .camera-warning {
@@ -225,19 +213,6 @@ const subtitle = computed(() => {
   .camera-warning {
     align-self: stretch;
     padding: 0 6px;
-  }
-}
-.host svg {
-  flex-shrink: 0;
-}
-.host span {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-@container (max-width: 390px) {
-  .identity .row:has(.host) .kind {
-    display: none;
   }
 }
 .kind {

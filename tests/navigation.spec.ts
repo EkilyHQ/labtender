@@ -3,8 +3,23 @@ import { test, expect } from "@playwright/test";
 test("settings tabs support arrows and preserve drafts without replaying page motion", async ({
   page,
 }) => {
+  await page.addInitScript(() => {
+    const live = window.EventSource;
+    Object.assign(window, {
+      framesReceived: 0,
+      EventSource: class extends live {
+        constructor(url: string, init?: EventSourceInit) {
+          super(url, init);
+          this.addEventListener(
+            "message",
+            () => (window as any).framesReceived++,
+          );
+        }
+      },
+    });
+  });
   await page.goto("/#settings");
-  const devices = page.getByRole("tab", { name: "网络拓扑" });
+  const devices = page.getByRole("tab", { name: "工作室" });
   const appearance = page.getByRole("tab", { name: "看板外观" });
   await page.getByRole("button", { name: "添加设备" }).click();
   await page.getByLabel("设备名称").fill("未保存的设备");
@@ -40,15 +55,13 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
       .querySelector("main .content")!
       .setAttribute("data-test-stable", "true");
   });
-  // The CNC heartbeat still changes while the settings draft is open.
-  // Other tests add a second mill while this settings panel is open.
-  const hint = page
-    .locator("#list-cnc")
-    .getByRole("button", { name: /^Makera CNC/ })
-    .locator(".entry-hint");
-  await expect(hint).toContainText("上报");
-  const stamp = await hint.innerText();
-  await expect(hint).not.toHaveText(stamp, { timeout: 7000 });
+  // Real device events must still arrive while the settings draft is open,
+  // without rendering heartbeat text or remounting the settings panel.
+  const count = () =>
+    page.evaluate(() => (window as any).framesReceived as number);
+  const before = await count();
+  await expect.poll(count, { timeout: 7000 }).toBeGreaterThan(before);
+  await expect(page.locator("#list-cnc .entry-hint")).toHaveCount(0);
   await expect(page.locator("main .content")).toHaveAttribute(
     "data-test-stable",
     "true",
@@ -220,12 +233,12 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   const side = page.locator("aside");
   const list = side.locator(".device-nav");
   const selected = side.locator('[aria-current="page"]');
-  const settings = side.getByRole("button", { name: "选项", exact: true });
+  const settings = side.getByRole("button", { name: "设置", exact: true });
   await expect(selected).toHaveCount(1);
   await expect(side.locator(".device-heading")).toContainText("11 / 12 在线");
   await expect(selected.locator(".entry-state")).toContainText("打印中 68%");
   await expect(selected.locator(".entry-hint")).toHaveText("12/13 00:45 完成");
-  await expect(side.locator(".entry.offline")).toContainText("暂无上报");
+  await expect(side.locator(".entry.offline")).toContainText("暂无记录");
   await expect(
     side.locator(".entry.offline .signal, .entry.offline .track"),
   ).toHaveCount(0);
@@ -265,7 +278,7 @@ test("mobile sidebar can close in place and keeps its selected group discoverabl
   await menu.click();
   await side.getByLabel("展开3D 打印机").press("Enter");
   await expect(current).toBeInViewport();
-  await side.getByRole("button", { name: "选项", exact: true }).click();
+  await side.getByRole("button", { name: "设置", exact: true }).click();
   await expect(side).toBeHidden();
   await expect(page).toHaveURL(/#settings$/);
 });

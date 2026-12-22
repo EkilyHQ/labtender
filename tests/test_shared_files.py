@@ -10,6 +10,8 @@ import time
 import unittest
 import zipfile
 from collections import Counter
+from dataclasses import replace
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,6 +80,35 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             if part == "paths":
                 return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
             return Response(obj.cover, media_type="image/png")
+
+    async def test_asset_tries_nearby_verified_content_before_retrying_one_host(self):
+        await self.lib.merged([])
+        room = self.a.room
+        original = self.lib.sources[self.sha]
+        # The second location is an independent, already-authorized copy.
+        lan = replace(original[0], pk="near", link={"node": "d" * 32})
+        relay = replace(original[0], pk="far", link={"node": "e" * 32})
+        candidates = [relay, *original, lan]
+        self.lib.sources[self.sha] = candidates
+        room.links.update(near=lan.link, far=relay.link)
+        room.visible["near"] = replace(B, id="near", direct=SimpleNamespace(source="lan"))
+        hits = []
+
+        async def receive(pk, path, limit):
+            hits.append(pk)
+            return b"invalid" if pk == "near" else self.raw
+
+        with patch.object(room, "connected", side_effect=lambda pk: pk != "far"), \
+             patch.object(room, "replica_target", return_value=B.id), \
+             patch.object(room, "file_request", side_effect=receive):
+            self.assertEqual(self.lib.read_order(candidates), [lan, original[0], relay, *original[1:]])
+            room.writing["near"] = 1
+            self.assertEqual(self.lib.read_order(candidates)[0], original[0])
+            del room.writing["near"]
+            self.assertEqual((await self.lib.asset(self.sha, 2, "download")).body, self.raw)
+            self.assertEqual(hits, ["near", B.id])
+            self.assertEqual((await self.lib.asset(self.sha, 2, "download")).body, self.raw)
+            self.assertEqual(hits, ["near", B.id])
 
     async def test_weak_catalog_is_read_only_and_forgotten(self):
         room = self.a.room

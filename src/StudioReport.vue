@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import SyncBadge from "./SyncBadge.vue";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,7 +19,7 @@ import {
   RotateCw,
   X,
 } from "@lucide/vue";
-import { AccessChanged, readViews, syncText } from "./viewCache";
+import { AccessChanged, readViews } from "./viewCache";
 import HistoryLinks from "./HistoryLinks.vue";
 import ReportInsights from "./ReportInsights.vue";
 import type { Device } from "./devices";
@@ -85,12 +84,10 @@ const coverage = computed(() => {
 });
 const status = computed(() => {
   const r = report.value;
-  if (failed.value) return r ? "未能刷新，保留上次统计" : "暂时无法读取战报";
+  if (failed.value && !r) return "暂时无法读取战报";
   if (!r) return "";
   return [
 
-    r.offline ? r.offline + " 台主机离线" : "",
-    r.unavailable ? r.unavailable + " 台主机未返回统计" : "",
     r.incomplete ? "部分记录不完整" : "",
     stats.value && stats.value.recorded < total.value
       ? "部分任务缺少起止记录"
@@ -205,9 +202,6 @@ onBeforeUnmount(() => {
           />
         </Button>
       </h3>
-      <SyncBadge scope="战报" :note="!report && !failed ? '正在汇总打印记录…' : syncText(report?.sync)" >
-        <Button v-if="report?.sync?.snapshots && !report.sync.refreshing" variant="link" size="inline" @click="refresh(true)">重试</Button>
-      </SyncBadge>
       <span class="count" v-if="stats">完成 {{ stats.finished }} 盘</span>
       <button
         v-if="stats?.palette.count"
@@ -351,11 +345,7 @@ onBeforeUnmount(() => {
         <Button
           variant="link"
           size="inline"
-          v-if="
-            failed ||
-            report?.unavailable ||
-            report?.incomplete
-          "
+          v-if="(failed && !report) || report?.incomplete"
           @click="refresh(true)"
         >
           <RotateCw />重试
@@ -529,11 +519,11 @@ onBeforeUnmount(() => {
             "
           />
           <div class="source border-t border-t-border mt-3.5 pt-3 text-2xs">
-            {{ report.hosts }} 台主机提供记录<span v-if="stats.duplicates">
+            {{ report.offline || report.unavailable || failed || report.sync?.snapshots ? "按已获取的记录统计" : "按任务记录统计" }}<span v-if="stats.duplicates">
               · 合并 {{ stats.duplicates }} 条重复上报</span
             >
             <span v-if="report.hosts > 1 && stats.unverified">
-              · {{ stats.unverified }} 盘缺少设备标识，无法跨主机去重</span
+              · {{ stats.unverified }} 盘缺少设备标识，可能包含重复记录</span
             >
             <div v-if="status">{{ status }}</div>
           </div>

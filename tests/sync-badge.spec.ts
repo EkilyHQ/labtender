@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import fs from "node:fs";
 
 for (const width of [1440, 390])
-  test("stable device sync badge " + width, async ({ page }) => {
+  test("device stays quiet as quality changes " + width, async ({ page }) => {
     const dir = "artifacts/local-qa/sync-badge/";
     const old = !!process.env.SYNC_BASELINE;
     if (old)
@@ -53,11 +53,7 @@ for (const width of [1440, 390])
         .first()
         .evaluate((e) => e.getBoundingClientRect().top);
     const top = await bounds();
-    await chip.click();
-    const dialog = page.getByRole("dialog", { name: "设备同步详情" });
-    await expect(dialog).toContainText("最近传输约 0.7 秒");
-    await expect(dialog).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await snap("dialog");
+    await expect(chip).toHaveCount(0);
     async function update(quality: any) {
       device.meshQuality = quality;
       data.timestamp++;
@@ -68,13 +64,11 @@ for (const width of [1440, 390])
       );
     }
     await update({ slow: true, age: 13, delay: 3, gaps: 2 });
-    await expect(dialog).toContainText("13 秒前更新");
-    await page.keyboard.press("Escape");
-    await expect(chip).toBeFocused();
-    await expect(chip).toHaveText("较慢");
+    await expect(head).toContainText("更新于");
+    await expect(head).not.toContainText(/较慢|重连|缺帧/);
     expect(await bounds()).toBe(top);
     await update(undefined);
-    await expect(chip).toHaveText("待更新");
+    await expect(head).not.toContainText("更新于");
     expect(await bounds()).toBe(top);
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),

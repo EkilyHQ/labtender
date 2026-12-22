@@ -1,10 +1,4 @@
-import {
-  AccessChanged,
-  readModel,
-  readViews,
-  syncText,
-  type View,
-} from "./viewCache";
+import { AccessChanged, readModel, readViews, type View } from "./viewCache";
 // The owning node is part of the UI key, never part of the printer's native ID.
 // A malformed remote key must not fall through to a similarly named local device.
 export function address(device: string) {
@@ -49,7 +43,7 @@ export async function sharedCatalog(
   kind: "materials" | "print-timeline?days=7",
   signal: AbortSignal,
   results: Map<string, Catalog>,
-  changed: (parts: Catalog[], note: string, localFailure: boolean) => void,
+  changed: (parts: Catalog[], localFailure: boolean) => void,
   force = false,
 ) {
   const sources = [
@@ -72,26 +66,11 @@ export async function sharedCatalog(
       invalidated = true;
     }
   }
-  const waiting = new Set(
-    sources.map((n) => n?.nodeId ?? "").filter((key) => !results.has(key)),
-  );
-  const errors = new Set<string>();
+  let localFailure = false;
   function publish() {
     if (signal.aborted) return;
     const parts = sources.flatMap((n) => results.get(n?.nodeId ?? "") ?? []);
-    const times = parts.map((p) => p.snapshot).filter(Boolean);
-    const info = syncText({
-      snapshots: times.length,
-      oldest: times.length ? Math.min(...times) : 0,
-      refreshing: waiting.size + parts.filter((p) => p.refreshing).length,
-    });
-    changed(
-      parts,
-      [info, [...errors].some(Boolean) ? "部分主机未同步" : ""]
-        .filter(Boolean)
-        .join(" · "),
-      errors.has(""),
-    );
+    changed(parts, localFailure);
   }
   if (invalidated) publish();
   await Promise.all(
@@ -106,7 +85,6 @@ export async function sharedCatalog(
           force,
         )) {
           const { data } = view;
-          waiting.delete(key);
           if (node && data.nodeId !== key) throw new AccessChanged();
           if (
             !Array.isArray(data.items) ||
@@ -141,7 +119,7 @@ export async function sharedCatalog(
           }
           if (data.error) {
             if (results.has(key)) throw Error();
-            errors.add(key);
+            if (!key) localFailure = true;
           }
           const { remember, ...accepted } = view;
           const received = Date.now() / 1000;
@@ -156,8 +134,7 @@ export async function sharedCatalog(
         }
       } catch (cause) {
         if (signal.aborted) return;
-        waiting.delete(key);
-        errors.add(key);
+        if (!key) localFailure = true;
         const old = results.get(key);
         if (old && !(cause instanceof AccessChanged))
           results.set(key, {

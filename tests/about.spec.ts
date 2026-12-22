@@ -204,7 +204,7 @@ test("returning to About shows the saved host and waits for a fresh local versio
   await page.getByRole("button", { name: "总览", exact: true }).click();
   await expect(panel).not.toBeVisible();
   defer = true;
-  await page.getByRole("button", { name: "选项", exact: true }).click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("tab", { name: "关于" }).click();
   try {
     await expect(panel).toContainText("上次记录的服务版本v" + version);

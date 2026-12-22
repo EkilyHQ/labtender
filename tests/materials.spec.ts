@@ -133,7 +133,7 @@ test("materials remain accessible to read-only viewers", async ({ page }) => {
   await expect(page.getByText("尚未识别到耗材")).toBeVisible();
   await page.route("**/api/v1/materials", (r) => r.fulfill({ status: 503 }));
   await page.getByLabel("刷新耗材").click();
-  await expect(page.getByRole("alert")).toContainText("无法更新");
+  await expect(page.getByRole("alert")).toContainText("无法读取耗材记录");
 });
 test("tile age follows the last reading or identification and advances", async ({
   page,

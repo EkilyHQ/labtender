@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { interruptedAction } from "./operationNotice";
 import ChatBoard from "./ChatBoard.vue";
 import { useChat } from "./chat";
 import { MessageCircle } from "@lucide/vue";
@@ -7,14 +8,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { lastSnapshot } from "./devices";
+import { staleDevice, freshness } from "./devices";
+import { clearHealth, lostFeed, observeLinks, updatedAt, useDelayed } from "./studioHealth";
 import SoftwareUpdate from "./SoftwareUpdate.vue";
 import { computed, ref, shallowRef, watch, watchEffect } from "vue";
 import {
-  Wifi,
-  WifiHigh,
-  WifiLow,
-  WifiZero,
   Menu,
   X,
   SlidersHorizontal,
@@ -23,8 +21,6 @@ import {
   LoaderCircle,
   LayoutGrid,
   FolderOpen,
-  Radio,
-  WifiOff,
   ListChecks,
   Image as PhotoIcon,
 } from "@lucide/vue";
@@ -41,11 +37,9 @@ import { dark } from "./theme";
 import CncArt from "./CncArt.vue";
 import DeviceCard from "./DeviceCard.vue";
 import StudioReport from "./StudioReport.vue";
-import StudioStatus from "./StudioStatus.vue";
 import TaskGantt from "./TaskGantt.vue";
 import TaskViewer from "./TaskViewer.vue";
 import type { TaskTarget } from "./taskDetails";
-import DeviceConnections from "./DeviceConnections.vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import NewJobButton from "./NewJobButton.vue";
 import PhotoTasks from "./PhotoTasks.vue";
@@ -75,7 +69,6 @@ type Snapshot = {
   snapshotNodes?: SharedNode[];
   viewScope?: string;
   viewPending?: string[];
-  hostName?: string;
   brandingRevision: string;
   system: {
     cpu: number;
@@ -94,8 +87,20 @@ const data = ref<Snapshot>();
 // A cut to the browser's own event stream must not clear the dashboard
 // or leave an old queue, camera or an active control in the component tree.
 const failure = ref(false);
+const denied = ref(false);
+const unavailable = useDelayed(() => failure.value && !data.value, 3500);
 const displayDevices = computed(() => {
-  const devices = data.value?.devices ?? [];
+  // The owner's ID still scopes every operation. Qualify only names which
+  // actually denote multiple distinct physical devices.
+  const all = data.value?.devices ?? [];
+  const names = new Map<string, number>();
+  for (const d of all) {
+    if (d.alternateOf) continue;
+    const label = d.nativeName ?? d.name;
+    names.set(label, (names.get(label) ?? 0) + 1);
+  }
+  const devices = all.map(d => d.nativeName && names.get(d.nativeName) === 1
+    ? { ...d, name: d.nativeName } : d);
   if (!failure.value) return devices;
   return devices.map((d): Device => ({
     id: d.id,
@@ -106,6 +111,7 @@ const displayDevices = computed(() => {
     meshHost: d.meshHost,
     meshNode: d.meshNode,
     meshOnline: d.meshNode ? false : undefined,
+    meshQuality: d.meshQuality,
     nativeName: d.nativeName,
     categoryId: d.categoryId,
     categoryLabel: d.categoryLabel,
@@ -123,7 +129,8 @@ const displayDevices = computed(() => {
     layers: null,
     minutes: null,
     errors: [],
-    panels: [],
+    panels: d.panels?.includes("camera") ? ["camera"] : [],
+    cameraStream: d.cameraStream,
     materials: [],
     temperatures: {},
   }));
@@ -143,6 +150,9 @@ const catalogKey = computed(() =>
     .join(","),
 );
 const selected = ref("");
+// Only a visit from the overview follows the physical device. Shared links,
+// manually selected queues and prepared tasks stay bound to their owner.
+let followDevice = "";
 const task = ref<TaskTarget>();
 const taskDevice = computed(() =>
   displayDevices.value.find((d) => d.id === task.value?.device),
@@ -207,11 +217,13 @@ function update(v: Snapshot) {
     data.value = v;
     syncBrand(v.brandingRevision);
     failure.value = false;
+    denied.value = false;
+    if (manage.value) observeLinks(readable.value);
     if (retryAccess && Date.now() >= retryAccess) void permissions();
   }
 }
 watch(failure, (offline) => {
-  if (offline) task.value = undefined;
+  if (offline && (task.value?.kind !== "record" || task.value.live)) task.value = undefined;
 });
 function eta(p: Device) {
   if (p.minutes == null || p.state !== "RUNNING" || !data.value) return "";
@@ -248,11 +260,13 @@ watch(
   ([next, allowed], [old, prior]) => {
     if ((old && old !== next) || (prior === true && allowed === false)) {
       accessEpoch.value++;
+      clearHealth();
       task.value = undefined;
     }
   },
 );
 window.addEventListener("pagehide", clearViews);
+window.addEventListener("pagehide", clearHealth);
 const dataset = computed(() => selected.value === "dataset");
 const photoFolders = ref(false);
 watch(dataset, () => {
@@ -305,6 +319,8 @@ function reloadDashboard() {
 }
 let accessRequest: AbortController | undefined;
 let retryAccess = 0;
+const accessUncertain = ref(false);
+const readOnly = computed(() => failure.value || accessUncertain.value);
 async function permissions() {
   accessRequest?.abort();
   const request = (accessRequest = new AbortController());
@@ -316,10 +332,16 @@ async function permissions() {
     });
     if (!r.ok && ![401, 403].includes(r.status)) throw Error();
     const allowed = r.ok && (await r.json()).manage === true;
-    if (accessRequest === request) manage.value = allowed;
+    if (accessRequest === request) {
+      manage.value = allowed;
+      accessUncertain.value = false;
+    }
   } catch {
     if (accessRequest === request) {
-      manage.value = false;
+      // A failed refresh is not evidence of revocation. Retain the current
+      // projection but pause controls until the access check succeeds.
+      accessUncertain.value = true;
+      if (manage.value === null) manage.value = false;
       retryAccess = Date.now() + 4000;
     }
   }
@@ -329,12 +351,15 @@ watchDashboard<Snapshot>({
   apply: update,
   disconnected() {
     failure.value = true;
+    if (data.value) lostFeed();
   },
   denied() {
     accessRequest?.abort();
     accessRequest = undefined;
     retryAccess = Date.now();
     data.value = undefined;
+    denied.value = true;
+    clearHealth();
     manage.value = false;
     failure.value = true;
     clearViews();
@@ -355,6 +380,7 @@ function back() {
   show(current.value && category.value ? category.value.path : "");
 }
 function show(id = "", trash = false) {
+  followDevice = "";
   initialTrash.value = trash;
   closeNav();
   location.hash = id ? id.split("/").map(encodeURIComponent).join("/") : "";
@@ -365,7 +391,9 @@ function restore() {
   initialTrash.value = false;
   closeNav();
   try {
-    selected.value = decodeURIComponent(location.hash.slice(1));
+    const target = decodeURIComponent(location.hash.slice(1));
+    if (target !== selected.value) followDevice = "";
+    selected.value = target;
   } catch {
     selected.value = "";
   }
@@ -381,15 +409,6 @@ window.addEventListener("keydown", (e) => {
   )
     back();
 });
-function wifiIcon(dbm: number) {
-  return dbm >= -55
-    ? Wifi
-    : dbm >= -67
-      ? WifiHigh
-      : dbm >= -77
-        ? WifiLow
-        : WifiZero;
-}
 const deviceGroup = (device: Device) => device.categoryId ?? device.kind;
 const categories = computed(() => {
   const labels = new Map([
@@ -442,6 +461,26 @@ const current = computed(() =>
         (category.value ? category.value.path + "/" + p.id : p.id),
   ),
 );
+watch(current, (row) => {
+  if (!row || row.id !== followDevice || readOnly.value ||
+      (row.online && row.meshOnline !== false)) return;
+  // Keep a visit pinned even after the guard or editor disappears on disconnect.
+  if (task.value || document.querySelector("dialog[open], [role='dialog'][data-state='open'], [aria-busy='true'], [data-queue-editing]")) {
+    followDevice = "";
+    return;
+  }
+  if (!row.alternateOf) return;
+  const next = distinct.value.find((d) =>
+    d.id === row.alternateOf && d.kind === row.kind &&
+    d.online && d.meshOnline !== false &&
+    row.connections?.some(c => c.id === d.id && c.online) &&
+    d.connections?.some(c => c.id === row.id));
+  if (!next) return;
+  const target = devicePath(next);
+  history.replaceState(history.state, "", "#" + target.split("/").map(encodeURIComponent).join("/"));
+  followDevice = next.id;
+  selected.value = target;
+});
 const overviewTitle = computed(() =>
   category.value ? category.value.label + "总览" : "总览",
 );
@@ -449,7 +488,7 @@ watchEffect(() => {
   const page = chatting.value
     ? "聊天"
     : settings.value
-      ? "选项"
+      ? "设置"
       : dataset.value
         ? "数据集"
         : files.value
@@ -463,19 +502,21 @@ watchEffect(() => {
     ? brand.value.name + " · " + page
     : page;
 });
-function openDevice(p: Device) {
-  show(
-    category.value && category.value.kind === deviceGroup(p)
+function devicePath(p: Device) {
+  return category.value && category.value.kind === deviceGroup(p)
       ? category.value.path + "/" + p.id
       : p.id === "files" || p.id === "dataset"
         ? "type/" + deviceGroup(p) + "/" + p.id
-        : p.id,
-  );
+        : p.id;
+}
+function openDevice(p: Device) {
+  show(devicePath(p));
+  followDevice = p.id;
 }
 function connectDevice(id: string) {
   const row = data.value?.devices.find((p) => p.id === id);
   if (row && current.value?.connections?.some((c) => c.id === id)) {
-    openDevice(row);
+    show(devicePath(row));
   }
 }
 const folded = ref<Record<string, boolean>>({});
@@ -513,6 +554,7 @@ const overview = computed(
     !files.value &&
     !dataset.value,
 );
+const devicePage = computed(() => !!(overview.value || category.value || current.value));
 const collapsedSections = ref<Record<string, boolean>>({});
 const working = (p: Device) =>
   p.online &&
@@ -530,23 +572,21 @@ const overviewSections = computed(() => {
   ].filter((group) => group.items.length);
 });
 function entryStatus(p: Device) {
-  if (failure.value) return "未知";
+  if (failure.value) return "待更新";
   const label = status(p);
   return p.online && p.kind === "3d" && active(p) && p.progress != null
     ? label + " " + p.progress + "%"
     : label;
 }
 function hint(p: Device) {
-  if (failure.value) return "";
-  if (p.meshOnline === false && p.lastState) return lastSnapshot(p);
-  if (p.meshOnline && p.meshQuality?.slow)
-    return "网络较慢 · " + p.meshQuality.age + " 秒前";
-  if (!p.online) return p.updated ? "上次上报 " + time(p.updated) : "暂无上报";
+  const stamp = freshness(p);
+  if (stamp) return stamp;
+  if (!p.online) return updatedAt(p.updated);
   if (p.kind === "generic") {
     const metric = p.metrics?.find((m) => m.value != null);
     return metric ? metric.label + " " + formatReading(metric) : "";
   }
-  if (p.kind === "cnc") return "上报 " + time(p.updated);
+  if (p.kind === "cnc") return "";
   if (p.kind === "photo")
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
   const finish = eta(p);
@@ -561,9 +601,6 @@ function hint(p: Device) {
         <img :src="brand.logo || '/mark.svg'" width="32" height="32" alt="" />
         <div class="brand-label">
           <span :title="brand.name">{{ brand.name }}</span>
-          <div v-if="data?.hostName" class="brand-host" :title="data.hostName">
-            {{ data.hostName }}
-          </div>
         </div>
         <small v-if="data?.demo && !mobile && current?.kind !== '3d'"
           >模拟数据</small
@@ -619,8 +656,8 @@ function hint(p: Device) {
       </nav>
       <div v-if="data && groups.length" class="device-heading">
         <span>设备</span>
-        <span v-if="failure">看板已断开</span>
-        <span v-else
+        <span v-if="devicePage && failure">{{ updatedAt(data.timestamp) }}</span>
+        <span v-else-if="devicePage"
           >{{ distinct.filter((p) => p.online).length }} /
           {{ distinct.length }} 在线</span
         >
@@ -670,10 +707,10 @@ function hint(p: Device) {
                 v-for="p in group.devices"
                 :key="p.id"
                 class="navlink entry"
-                :data-tone="failure ? 'offline' : deviceTone(p)"
+                :data-tone="devicePage ? (failure ? 'offline' : deviceTone(p)) : undefined"
                 :class="{
                   chosen: (current?.alternateOf ?? current?.id) === p.id,
-                  offline: !p.online || failure,
+                  offline: devicePage && (!p.online || failure),
                 }"
                 :aria-current="
                   (current?.alternateOf ?? current?.id) === p.id
@@ -682,32 +719,8 @@ function hint(p: Device) {
                 "
                 @click="openDevice(p)"
               >
-                <b class="entry-name"
-                  ><span :title="p.name">
-                    <span class="entry-device">{{
-                      p.nativeName ?? p.name
-                    }}</span>
-                    <span
-                      v-if="p.meshHost"
-                      class="entry-host"
-                      :title="p.meshHost"
-                      >{{ p.meshHost }}</span
-                    >
-                  </span>
-                  <span
-                    v-if="p.online && !failure && p.readings?.wifiDbm != null"
-                    class="signal push"
-                    role="img"
-                    :title="'Wi-Fi ' + p.readings.wifiDbm + ' dBm'"
-                    :aria-label="'Wi-Fi ' + p.readings.wifiDbm + ' dBm'"
-                  >
-                    <Wifi aria-hidden="true" class="signal-track" />
-                    <component
-                      :is="wifiIcon(p.readings.wifiDbm)"
-                      aria-hidden="true"
-                    /> </span
-                ></b>
-                <span class="entry-meta">
+                <b class="entry-name"><span :title="p.name"><span class="entry-device">{{ p.name }}</span></span></b>
+                <span v-if="devicePage" class="entry-meta">
                   <span class="entry-state">
                     <i
                       :class="{
@@ -720,7 +733,7 @@ function hint(p: Device) {
                   <span class="entry-hint">{{ hint(p) }}</span>
                 </span>
                 <Progress
-                  v-if="p.kind === '3d' && p.online && active(p) && !failure"
+                  v-if="devicePage && p.kind === '3d' && p.online && active(p) && !failure"
                   class="track"
                   aria-hidden="true"
                   :model-value="p.progress ?? 0"
@@ -737,19 +750,18 @@ function hint(p: Device) {
           :aria-current="settings ? 'page' : undefined"
           @click="show('settings')"
         >
-          <SlidersHorizontal />选项
+          <SlidersHorizontal />设置
         </button>
       </div>
     </aside>
     <PrinterDetail
       v-if="data && current?.kind === '3d'"
       :key="accessEpoch"
-      :disconnected="failure"
+      :disconnected="readOnly"
       :device="current"
-      :via="shared.find((n) => n.nodeId === current?.meshVia)?.name"
       @queue="updateQueue"
       :demo="data.demo"
-      :manage="!failure && manage === true && current.meshOnline !== false"
+      :manage="!readOnly && manage === true && current.meshOnline !== false"
       :eta="eta(current)"
       :now="data.timestamp"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
@@ -777,7 +789,7 @@ function hint(p: Device) {
           /></button
         ><button
           class="icon mobile-settings"
-          :aria-label="settings ? '返回总览' : '选项'"
+          :aria-label="settings ? '返回总览' : '设置'"
           @click="show(settings ? '' : 'settings')"
         >
           <ArrowLeft v-if="settings" /><SlidersHorizontal v-else />
@@ -791,7 +803,7 @@ function hint(p: Device) {
         <ChatBoard
           v-if="chatting"
           :chat="chat"
-          :link="selected" :nodes="readable" :connections="catalogKey" :offline="failure" :catalog-devices="distinct" :eta="eta"
+          :link="selected" :nodes="readable" :connections="catalogKey" :offline="readOnly" :catalog-devices="distinct" :eta="eta"
           :devices="displayDevices"
           @task="task = $event"
           @show="show"
@@ -807,7 +819,7 @@ function hint(p: Device) {
           :manage="manage === true"
           :nodes="readable"
           :connections="catalogKey"
-          :offline="failure"
+          :offline="readOnly"
         />
         <template v-else-if="dataset">
           <template v-if="manage && data && !data.demo">
@@ -825,7 +837,7 @@ function hint(p: Device) {
               :key="photoFolders ? 'folders' : 'studio'"
               :mode="photoFolders ? 'files' : 'studio'"
               :initial="photoFolders ? undefined : requestedPhoto"
-              :offline="failure"
+              :offline="readOnly"
               @folders="photoFolders = true"
               @dataset="showDataset"
               :connections="catalogKey"
@@ -836,8 +848,8 @@ function hint(p: Device) {
               manage === null || (manage && !data && !failure)
                 ? "正在检查管理权限…"
                 : failure && !data
-                  ? "看板正在重连，暂时无法读取数据集"
-                  : "此连接无法访问工作室数据集"
+                  ? "暂时无法读取数据集"
+                  : "暂无权限查看工作室数据集"
             }}
           </Card>
         </template>
@@ -851,7 +863,7 @@ function hint(p: Device) {
           :devices="displayDevices"
           :connections="catalogKey"
           @queue="updateQueue"
-          :offline="failure"
+          :offline="readOnly"
           @task="task = $event"
         />
         <template v-else-if="settings">
@@ -864,16 +876,18 @@ function hint(p: Device) {
             @inspect="show"
           />
           <Card as="section" size="panel" v-else-if="settingsFailed" role="alert">
-            选项未能加载，请检查连接。
+            暂时无法打开设置。
             <Button variant="link" @click="reloadDashboard">重新加载看板</Button>
           </Card>
           <Card as="section" size="panel" v-else role="status">
-            {{ manage === null ? "正在检查管理权限…" : "正在加载选项…" }}
+            {{ manage === null ? "正在检查管理权限…" : "正在加载设置…" }}
           </Card>
         </template>
-        <Alert v-else-if="failure && !data" class="device-note border-border">
-          <WifiOff aria-hidden="true" />
-          <AlertDescription>看板连接中断，正在尝试重新连接…</AlertDescription>
+        <Alert v-else-if="!data && (denied || unavailable)" class="device-note border-border">
+          <AlertDescription>
+            {{ denied ? "访问权限已失效，请重新授权。" : "暂时无法读取设备状态。" }}
+            <Button variant="link" size="inline" @click="reloadDashboard">重新加载</Button>
+          </AlertDescription>
         </Alert>
         <Card as="section" size="panel" v-else-if="!data" role="status">
           <div class="device-note">
@@ -885,13 +899,6 @@ function hint(p: Device) {
           </div>
         </Card>
         <template v-else>
-          <Alert v-if="failure" class="device-note border-border">
-            <WifiOff aria-hidden="true" />
-            <AlertDescription
-              >看板正在重连 · 上次同步 {{ time(data.timestamp) }} ·
-              暂不可操作</AlertDescription
-            >
-          </Alert>
           <template v-if="!current">
             <div class="row title">
               <Button
@@ -905,11 +912,7 @@ function hint(p: Device) {
                 <ArrowLeft />
               </Button>
               <h1>{{ overviewTitle }}</h1>
-              <StudioStatus
-                v-if="overview && !failure && manage && readable.length"
-                :nodes="readable"
-                :local="data.hostName || '本机'"
-              />
+              <small v-if="failure" class="muted">{{ updatedAt(data.timestamp) }}</small>
               <div v-if="visibleDevices.length && !failure" class="summary">
                 <span data-tone="ready"
                   ><b
@@ -946,13 +949,13 @@ function hint(p: Device) {
               <LayoutGrid aria-hidden="true" />
               <span>{{ category ? "该类型暂无设备" : "还没有配置设备" }}</span>
               <Button variant="soft" v-if="manage" @click="show('settings')">
-                前往网络拓扑
+                前往工作室设置
               </Button>
             </Card>
             <SoftwareUpdate v-if="overview && manage && !failure" summary />
             <TaskGantt
               v-if="overview"
-              :disconnected="failure"
+              :disconnected="readOnly"
               :devices="visibleDevices"
               :now="data.timestamp"
               @select="openDevice"
@@ -960,7 +963,7 @@ function hint(p: Device) {
             />
             <template v-if="overview">
               <StudioReport
-                :manage="!failure && manage === true && !data.demo"
+                :manage="!readOnly && manage === true && !data.demo"
                 :devices="displayDevices"
                 :now="data.timestamp"
               />
@@ -1018,7 +1021,6 @@ function hint(p: Device) {
               <div v-if="current.kind === 'photo'" class="row photo-identity">
                 <h1>{{ current.name }}</h1>
                 <DeviceBadge :device="current" />
-                <span id="history-status" class="contents" />
               </div>
               <template v-else>
                 <h1>{{ current.name }}</h1>
@@ -1036,10 +1038,12 @@ function hint(p: Device) {
                 :device="current"
               />
               <span v-if="current.kind === 'generic'" class="push muted"
-                >上次上报 {{ time(current.updated) }}</span
+                >{{ updatedAt(current.updated) }}</span
               >
             </div>
-            <DeviceConnections :device="current" @connect="connectDevice" />
+            <div v-if="staleDevice(current)" class="text-sm text-muted-foreground mb-gutter">
+              {{ freshness(current) }} · 暂不可操作
+            </div>
             <Card
               as="section"
               size="panel"
@@ -1051,8 +1055,8 @@ function hint(p: Device) {
                 {{ current.categoryLabel }} · 每
                 {{ current.interval }} 秒读取一次
               </p>
-              <p v-if="!current.online" class="error" role="alert">
-                {{ current.errors[0] ?? "未收到有效读数，正在等待下次上报" }}
+              <p v-if="!current.online && current.errors.length" class="error" role="alert">
+                {{ current.errors[0] }}
               </p>
               <MetricList :items="current.metrics ?? []" />
             </Card>
@@ -1064,22 +1068,18 @@ function hint(p: Device) {
             >
               <div>
                 <div>
-                  <h3 class="row"><Radio aria-hidden="true" />设备广播</h3>
+                  <h3 class="row"><Activity aria-hidden="true" />机床状态</h3>
                   <p class="muted">
-                    {{ current.templateName }} · 仅读取局域网状态广播。
+                    {{ current.templateName }} · 仅供查看
                   </p>
                 </div>
                 <dl>
                   <div>
-                    <dt>连接</dt>
-                    <dd>{{ current.online ? "在线" : "离线" }}</dd>
+                    <dt>状态</dt>
+                    <dd>{{ status(current) }}</dd>
                   </div>
                   <div>
-                    <dt>设备上报</dt>
-                    <dd>{{ current.online ? current.state : "—" }}</dd>
-                  </div>
-                  <div>
-                    <dt>最近上报</dt>
+                    <dt>最近更新</dt>
                     <dd>{{ time(current.updated) }}</dd>
                   </div>
                 </dl>
@@ -1107,7 +1107,7 @@ function hint(p: Device) {
                   v-if="current.panels.includes('queue')"
                 >
                   <h3 class="row"><ListChecks aria-hidden="true" />打印队列</h3>
-                  <p v-if="!current.online" class="error">设备未连接</p>
+                  <p v-if="!current.online && !staleDevice(current)" class="error">设备未连接</p>
                   <p
                     v-else-if="
                       current.message &&
@@ -1159,12 +1159,18 @@ function hint(p: Device) {
         </template>
       </div>
     </main>
+    <div v-if="interruptedAction" role="alert"
+      class="fixed z-50 bottom-4 left-1/2 -translate-x-1/2 w-[min(92vw,31rem)] rounded-xl p-4 bg-card border border-border shadow-lg flex items-center gap-3 text-sm">
+      <span class="flex-1">{{ interruptedAction }}</span>
+      <Button size="sm" variant="outline" @click="interruptedAction = ''">已核对</Button>
+    </div>
     <TaskViewer
       v-if="task"
       :target="task"
+      :disconnected="readOnly || taskDevice?.meshOnline === false"
       :device="taskDevice"
       :eta="taskDevice ? eta(taskDevice) : ''"
-      :manage="!!manage && !failure && !!data && !data.demo"
+      :manage="!!manage && !readOnly && !!data && !data.demo"
       @queue="updateQueue"
       @close="task = undefined"
     />

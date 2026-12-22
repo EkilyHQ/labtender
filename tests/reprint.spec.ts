@@ -281,6 +281,60 @@ test("small screen: busy and nozzle blockers, manual remap, stale submission, un
   await expect(modal.getByRole("button", { name: "开始打印" })).toHaveCount(0);
   expect(sends).toBe(2);
 });
+for (const outcome of ["lost", "gateway"]) {
+  test("a missing start receipt is never replayed: " + outcome, async ({page}) => {
+    let sends = 0;
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/manage/reprint/prepare", r => r.fulfill({json:plan}));
+    await page.route("**/manage/reprint/start", async r => {
+      sends++;
+      if (outcome === "lost") await hold;
+      await r.fulfill({status:502,json:{detail:"proxy 502 private-host"}}).catch(()=>{});
+    });
+    const open = await viewArchive(page);
+    await open.click();
+    const modal = page.getByRole("dialog");
+    await onsiteCheck(page);
+    await modal.getByRole("checkbox").check();
+    await modal.getByRole("button",{ name:"开始打印" }).click();
+    await expect.poll(()=>sends).toBe(1);
+    try {
+      if(outcome === "lost"){
+        await page.evaluate(()=>{
+          const {testData,testEvents} = window as any;
+          const printer=testData.devices[0];
+          printer.canReprint=false;
+          printer.online=false;
+          printer.meshOnline=false;
+          printer.state="OFFLINE";
+          testData.timestamp++;
+          testEvents.onmessage({data:JSON.stringify(testData)});
+        });
+        await expect(modal).toHaveCount(0);
+        await expect(page.getByRole("alert").filter({hasText:"尚未确认是否开印"})).toBeVisible();
+        await page.evaluate(()=>{
+          const {testData,testEvents} = window as any;
+          const printer=testData.devices[0];
+          printer.canReprint=true;
+          printer.online=true;
+          printer.meshOnline=true;
+          printer.state="IDLE";
+          testData.timestamp++;
+          testEvents.onmessage({data:JSON.stringify(testData)});
+        });
+        await page.getByRole("button",{name:"已核对",exact:true}).click();
+        await expect(modal).toHaveCount(0);
+      } else {
+        await expect(modal).toContainText("尚未确认是否开印");
+        await expect(modal).not.toContainText(/proxy 502|private-host/);
+      }
+      await expect(page.getByRole("button",{name:"开始打印"})).toHaveCount(0);
+      expect(sends).toBe(1);
+    } finally {release();}
+  });
+}
+
 test("live changes invalidate the confirmation and Escape stays on the same print", async ({
   page,
 }) => {

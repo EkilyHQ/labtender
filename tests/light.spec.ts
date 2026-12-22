@@ -129,7 +129,7 @@ test("prompt sound is separate from light, follows confirmed telemetry and hides
   await expect(sound).toBeEnabled();
   await expect(sound.locator(".state")).toHaveText("开");
   await sound.press("Space");
-  await expect(sound).toContainText("没有控制权限");
+  await expect(sound).toContainText("没有设备控制权限");
   await expect(sound).toHaveAttribute("aria-checked", "true");
   await expect(light.locator(".state")).toHaveText("开");
   await state(null);

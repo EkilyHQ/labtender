@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { ref, onMounted, onBeforeUnmount } from "vue";
+import { ref, watch, onMounted, onBeforeUnmount } from "vue";
 const props = defineProps<{ id: string; locked?: boolean }>();
 const emit = defineEmits<{ saved: [pricePerGram: number | null] }>();
 const price = ref<number | string>(""),
@@ -9,8 +9,11 @@ const price = ref<number | string>(""),
   busy = ref(false),
   saving = ref(false),
   ready = ref(false),
+  verify = ref(false),
   message = ref("");
-let revision = "",
+let generation = 0,
+  retired = false,
+  revision = "",
   dirty = false,
   timer = 0;
 function markDirty() {
@@ -18,7 +21,14 @@ function markDirty() {
   message.value = "";
 }
 async function request(save = false) {
-  if (busy.value || (save && (props.locked || !ready.value))) return;
+  if (
+    retired ||
+    busy.value ||
+    props.locked ||
+    (save && (!ready.value || verify.value))
+  )
+    return;
+  const started = generation;
   saving.value = save;
   busy.value = true;
   try {
@@ -39,8 +49,13 @@ async function request(save = false) {
               revision,
             }),
           }
-        : { cache: "no-store" },
+        : { cache: "no-store", signal: AbortSignal.timeout(6500) },
     );
+    if (r.status === 401 || r.status === 403) {
+      message.value = "没有修改价格的权限";
+      ready.value = false;
+      return;
+    }
     if (r.status === 409) {
       message.value = "价格已变动或无法保存，请重新打开核对";
       ready.value = false;
@@ -49,6 +64,8 @@ async function request(save = false) {
     if (!r.ok) throw Error();
     const result = await r.json();
     if (typeof result.revision !== "string") throw Error();
+    if (!save && (props.locked || started !== generation)) return;
+    if (!save) verify.value = false;
     if (!save && dirty) {
       if (result.revision !== revision) {
         message.value = "其他成员已改价，请重新打开核对";
@@ -61,9 +78,7 @@ async function request(save = false) {
         ? result.amount === null
           ? "已清除"
           : "已保存"
-        : ready.value
-          ? "已同步最新价格"
-          : "";
+        : "";
       revision = result.revision;
       grams.value = result.netGrams ?? 1000;
       price.value = result.rollPrice ?? result.amount ?? "";
@@ -73,19 +88,38 @@ async function request(save = false) {
       ready.value = true;
     }
   } catch {
-    message.value = save ? "未确认保存，请重新打开核对" : "暂时无法刷新价格";
+    if (save) {
+      message.value = "未确认保存，请重新打开核对";
+      ready.value = false;
+    } else if (!ready.value && !props.locked && !dirty) {
+      message.value = "暂时无法读取价格";
+    }
   } finally {
     saving.value = false;
     busy.value = false;
+    // A read that started before disconnection cannot authorize the draft.
+    // If it blocked the reconnect check, do that check now, never a write.
+    if (started !== generation && !props.locked && !retired) void request();
   }
 }
+watch(
+  () => props.locked,
+  (locked) => {
+    generation++;
+    verify.value = true;
+    if (!locked) void request();
+  },
+);
 onMounted(() => {
   request();
   timer = window.setInterval(() => {
     if (!document.hidden) request();
   }, 8000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  retired = true;
+  clearInterval(timer);
+});
 </script>
 <template>
   <form @submit.prevent="request(true)">
@@ -97,7 +131,7 @@ onBeforeUnmount(() => clearInterval(timer));
         min="0"
         :max="Number(grams) * 100"
         step="any"
-        :disabled="!ready || saving"
+        :disabled="!ready || saving || locked"
         @input="markDirty"
       />
     </label>
@@ -110,12 +144,18 @@ onBeforeUnmount(() => clearInterval(timer));
         max="100000"
         step="1"
         required
-        :disabled="!ready || saving"
+        :disabled="!ready || saving || locked"
         @input="markDirty"
       />
     </label>
-    <Button type="submit" :disabled="!ready || busy || locked">保存</Button>
-    <small>留空保存可清除价格。{{ message }}</small>
+    <Button type="submit" :disabled="!ready || busy || locked || verify"
+      >保存</Button
+    >
+    <small
+      >留空保存可清除价格。{{
+        message || (verify && !locked && !busy ? "核对最新价格后才能保存" : "")
+      }}</small
+    >
   </form>
 </template>
 <style scoped>
