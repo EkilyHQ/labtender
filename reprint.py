@@ -417,6 +417,7 @@ class Reprints:
         self.lock = lock
         self.tickets = {}
         self.uploads = new_jobs.Uploads()
+        self.library_saved = None
         self.shared = None
         self.busy = set()
         self.dispatching = {}
@@ -960,6 +961,8 @@ def register(admin, printers, history, lock, demo, photos):
                 raise HTTPException(409, "文件已在回收站，请先恢复") from None
             except sqlite3.Error:
                 raise HTTPException(503, "未能保存文件，请检查存储空间") from None
+            if added and service.library_saved:
+                service.library_saved(info)
             return dict(added=added, sha256=info["sha256"], project=info["project"], attachment=bool(info.get("attachment")))
 
     @admin.post("/manage/jobs/paths")

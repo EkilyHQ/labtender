@@ -121,7 +121,7 @@ function queued(queue: PrintQueue) {
 watch(
   () => props.connections,
   () => {
-    if (busy.value) reloadPending = true;
+    if (busy.value) linksChanged = true;
     else refresh();
   },
 );
@@ -310,6 +310,7 @@ const picker = ref<HTMLInputElement>();
 const uploading = ref("");
 const results = ref<string[]>([]);
 let reloadPending = false;
+let linksChanged = false;
 async function importFiles() {
   const input = picker.value;
   if (!input?.files?.length || uploading.value || !props.manage || trash.value)
@@ -384,6 +385,11 @@ async function load(force = false) {
       controller.signal,
       !items.value,
       force,
+      () => {
+        // The retry reads the current routes. Keep upload invalidations
+        // and any route changes that arrive after the new request starts.
+        linksChanged = false;
+      },
     )) {
       const { data } = view;
       if (
@@ -463,8 +469,9 @@ async function load(force = false) {
     }
   } finally {
     busy.value = false;
-    if (reloadPending) {
+    if (reloadPending || linksChanged) {
       reloadPending = false;
+      linksChanged = false;
       void load();
     } else scheduleCheck();
   }

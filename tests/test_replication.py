@@ -333,6 +333,42 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await third.get(url+"/download")).content, raw)
         self.a.printer.client.publish.assert_not_called()
 
+    async def test_late_folder_recovers_exact_previous_queue_content_only(self):
+        # The original job was removed before its folder edit reached the source.
+        raw = sliced(extra={"Metadata/plate_2.png": PNG})
+        key = sha(raw)
+        self.b.db.edit_queue("test", 1, add=dict(plate=2, record=None, task="temporary"),
+                             upload=jobs.Archive(io.BytesIO(raw), "part.gcode.3mf", 2))
+        await self.rescan()
+        self.b.db.edit_queue("test", 2, entry=2)
+        await self.rescan()
+        self.assertNotIn(key, self.store.index())
+        with self.b.db.db as db:
+            db.execute("INSERT INTO file_placements VALUES (?,2)", (key,))
+        await self.rescan()
+        self.assertNotIn(key, self.sender.snapshot.spec["slices"])
+        self.assertNotIn(key, self.left.files.verified_copies())
+        self.assertEqual(self.store.original(key)[0], raw)
+        self.assertEqual(len(self.b.db.queue_details("test")["items"]), 1)
+        self.assertIsNone(self.a.db.original(key))
+        self.store.refresh()
+        self.assertEqual(self.store.index()[key]["uses"][0]["kind"], "cached")
+        self.assertEqual(self.store.original(key)[0], raw)
+        with patch.object(self.store, "authorized", return_value=False):
+            self.assertIsNone(self.store.original(key))
+        with self.b.db.db as db:
+            db.execute("INSERT INTO hidden_folders VALUES(2,?)", (int(time.time()),))
+        await self.rescan()
+        self.assertIsNone(self.store.original(key))
+        with self.b.db.db as db:
+            db.execute("DELETE FROM hidden_folders")
+        await self.rescan()
+        self.assertIsNotNone(self.store.original(key))
+        self.store.blob(key).write_bytes(b"corrupt")
+        self.assertIsNone(self.store.original(key))
+        self.store.refresh()
+        self.assertNotIn(key, self.store.index())
+
     async def test_deleted_original_has_a_full_week_even_during_heavy_churn(self):
         with self.b.db.db as db:
             extra = b"prior-only"

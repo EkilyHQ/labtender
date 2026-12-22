@@ -36,6 +36,11 @@ class FileCache:
         self.path = path
         self.lock = Lock()
         self.initialized = False
+        self.authorized = None
+
+    def readable(self, meta):
+        return (isinstance(meta, dict) and
+                ("pairing" not in meta or bool(self.authorized and self.authorized(meta["pairing"]))))
 
     @contextmanager
     def connection(self):
@@ -103,7 +108,8 @@ class FileCache:
                 except (TypeError, ValueError, RecursionError):
                     log.warning("Skipping damaged shared file metadata")
                     continue
-                items.append((sha, plate, part, item))
+                if self.readable(item):
+                    items.append((sha, plate, part, item))
             return stats, items
         except STORAGE_ERRORS:
             log.warning("Shared file cache index unavailable")
@@ -139,14 +145,17 @@ class FileCache:
                             (part == "download" and digest.hex() != sha)):
                         db.execute("DELETE FROM copies WHERE rowid=?", (rid,))
                         return None
+                    item = json.loads(meta)
+                    if not self.readable(item):
+                        return None
                     if touch:
                         db.execute("UPDATE copies SET used=? WHERE rowid=?", (time.time_ns(), rid))
-                    return json.loads(meta), data
+                    return item, data
         except STORAGE_ERRORS:
             log.warning("Shared file cache miss after read failure")
         return None
 
-    def put(self, sha, plate, part, meta, data):
+    def put(self, sha, plate, part, meta, data, *, background=False):
         digest = hashlib.sha256(data).digest()
         if part == "download" and digest.hex() != sha:
             raise ValueError("3MF digest mismatch")
@@ -157,6 +166,8 @@ class FileCache:
                 db.execute("BEGIN IMMEDIATE")
                 stats = self.stats(db)
                 limit = stats["limitMiB"] * MIB
+                if background and (size + stats["used"] > limit or not self.readable(meta)):
+                    return False
                 if (size > limit or len(packed) > MIB or
                         shutil.disk_usage(self.path.parent).free < RESERVE + 2 * size):
                     return False
@@ -174,8 +185,9 @@ class FileCache:
                 rows = db.execute("""SELECT part,meta FROM copies
                     WHERE sha=? AND plate=? AND version=? ORDER BY used DESC""",
                                   (sha, plate, VERSION)).fetchall()
-                if rows:
-                    return json.loads(rows[0][1])["info"], {part for part, _ in rows}
+                visible = [(part, m) for part, raw in rows if self.readable(m := json.loads(raw))]
+                if visible:
+                    return visible[0][1]["info"], {part for part, _ in visible}
         except STORAGE_ERRORS:
             log.warning("Shared preview metadata unavailable")
         return None, set()

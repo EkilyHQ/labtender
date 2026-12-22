@@ -78,6 +78,35 @@ class Protection(unittest.TestCase):
         self.assertEqual(self.one("purge")["cleanup"]["deleted"], 1)
         self.assertIsNone(self.history.original(self.sha))
 
+    def test_organized_upload_outlives_queue_but_has_no_launch_authority(self):
+        self.enqueue()
+        self.edit("create", parent=0, name="Parts")
+        self.edit("move", parent=1, files=[self.sha])
+        self.history.edit_queue("test", 1, entry=1)
+        self.assertEqual(self.history.original(self.sha), self.raw)
+        self.assertFalse(self.history.queue_details("test")["items"])
+        with self.assertRaises(QueueConflict):
+            self.history.queued_upload("test", 1)
+        self.assertEqual(self.history.files(self.names), [])
+        item, = self.history.files(self.names, retained=True)
+        self.assertTrue(item["cachedOriginal"])
+        self.assertEqual(item["uses"][0]["plate"], 2)
+        self.assertEqual(self.read()["placements"], {self.sha: 1})
+        self.one("trash")
+        self.assertEqual(self.one("purge")["cleanup"]["deleted"], 1)
+        self.assertIsNone(self.history.original(self.sha))
+
+    def test_unfiled_or_corrupt_upload_is_not_promoted(self):
+        self.enqueue()
+        self.history.edit_queue("test", 1, entry=1)
+        self.assertIsNone(self.history.original(self.sha))
+        self.enqueue(2)
+        self.edit("rename", sha=self.sha, name="Sample")
+        with self.history.connection() as db:
+            db.execute("UPDATE queued_uploads SET content=?", (b"not the same slice",))
+        self.history.edit_queue("test", 3, entry=3)
+        self.assertFalse(self.history.files(self.names, retained=True))
+
     def test_folder_is_atomic_and_empty_skips_protected_only(self):
         self.enqueue()
         self.edit("create", parent=0, name="Outer")

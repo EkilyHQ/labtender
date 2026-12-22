@@ -9,6 +9,9 @@ DOMAIN = b"resident"
 TERM = 60
 FRESH = 24
 GUARD = 3
+# Prepare a renewal while the current owner still has time to propagate it
+# over a slow, multi-hop link. Old readers ignore the extra signed fields.
+RENEW = 18
 PAGE = 72000
 
 
@@ -78,6 +81,7 @@ class Records:
             data=row["data"]
             sm.require(isinstance(data,dict) and type(data.get("time")) in (float,int)
                        and type(data.get("term")) is int and isinstance(data.get("choice"),str)
+                       and all(isinstance(data.get(field, ""), str) for field in ("previous", "following"))
                        and isinstance(data.get("acks"),list) and len(data["acks"])<=64
                        and type(data.get("since")) in (float,int) and type(data.get("ok")) is bool
                        and isinstance(data.get("version"),str))
@@ -150,35 +154,86 @@ class Lease:
             if p and -2<=now-p["time"]<FRESH and p["version"]==cfg["version"]:
                 yield k,p
 
-    def winner(self,cfg,now):
+    @staticmethod
+    def tally(cfg, current, term):
+        votes = Counter()
+        for k, p in current.items():
+            if k not in cfg["voters"]:
+                continue
+            field = {0: "choice", -1: "previous", 1: "following"}.get(term - p["term"])
+            choice = p.get(field) if field else None
+            if choice in cfg["priority"]:
+                votes[choice] += 1
+        return votes
+
+    def winner(self,cfg,now,offset=0):
         current=dict(self.members(cfg,now))
-        votes=Counter(p["choice"] for k,p in current.items() if k in cfg["voters"] and p["term"]==int(now//TERM))
+        votes=self.tally(cfg, current, int(now//TERM) + offset)
         for k,count in votes.items():
             if count>len(cfg["voters"])//2 and current.get(k,{}).get("ok") and k in cfg["priority"]:
                 return k
+
+    def _ballots(self, cfg, term, choice, renew):
+        # "terms" remains the highest durable promise, including on downgrade:
+        # the old binary abstains until that slot and then repeats our vote.
+        # Keep the preceding slot so a restart cannot double-vote or forget
+        # the current authority while publishing its successor.
+        prefix = cfg["version"] + "/"
+        previous = self.service + "/previous"
+        with self.r.board.db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = dict(db.execute("SELECT term,choice FROM terms WHERE service IN (?,?)",
+                                   (self.service, previous)))
+            latest = max(rows, default=-1)
+
+            def record(slot):
+                nonlocal latest
+                if slot <= latest or not choice:
+                    return
+                if latest in rows:
+                    db.execute("INSERT OR REPLACE INTO terms VALUES(?,?,?)",
+                               (previous, latest, rows[latest]))
+                rows[slot] = prefix + choice
+                db.execute("INSERT OR REPLACE INTO terms VALUES(?,?,?)",
+                           (self.service, slot, rows[slot]))
+                latest = slot
+
+            record(term)
+            if renew:
+                record(term + 1)
+            return tuple(rows[t][len(prefix):] if rows.get(t, "").startswith(prefix) else ""
+                         for t in (term - 1, term, term + 1))
 
     def pulse(self,cfg,now,acks):
         r=self.r
         term=int(now//TERM)
         current=dict(self.members(cfg,now))
-        eligible=[k for k,p in current.items() if p["ok"] and k in cfg["priority"]]
+        eligible=[k for k,p in current.items() if p["ok"] and k in cfg["priority"]
+                  and (k != r.me or self.healthy and now-self.last<FRESH)]
         choice=""
         if eligible:
             stable=[k for k in eligible if now-current[k]["since"]>=90]
-            incumbent=next((p["choice"] for p in current.values() if p["choice"] in eligible),None)
+            votes = self.tally(cfg, current, term)
+            incumbent = min((k for k in eligible if votes[k]),
+                            key=lambda k:(-votes[k], -cfg["priority"][k], k), default=None)
             pool=stable or ([incumbent] if incumbent else eligible)
             choice=min(pool,key=lambda k:(-cfg["priority"][k],current[k]["since"],k))
-        with r.board.db() as db,db:
-            db.execute("BEGIN IMMEDIATE")
-            old=db.execute("SELECT term,choice FROM terms WHERE service=?",(self.service,)).fetchone()
-            token=cfg["version"]+"/"+choice
-            if old and old[0]>=term:
-                choice=old[1].split("/")[-1] if old[0]==term and old[1].startswith(cfg["version"]+"/") else ""
-            elif choice:
-                db.execute("INSERT OR REPLACE INTO terms VALUES(?,?,?)",(self.service,term,token))
+        renew = (now % TERM >= TERM - RENEW and choice and now-current[choice]["time"] < FRESH/2
+                 and self.winner(cfg,now) == choice)
+        previous,choice,following = self._ballots(cfg,term,choice,renew)
         r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,
+              previous=previous,following=following,
               ok=self.healthy and now-self.last<FRESH,since=self.since,failures=self.failures,acks=acks))
 
+    def covers(self, cfg, now, owner, seconds=0):
+        # Only the *same* owner with independent majorities on both sides
+        # may cross a boundary. A real handover keeps both clock guards.
+        if not owner or self.winner(cfg,now) != owner or not 0 <= seconds < TERM-GUARD:
+            return False
+        phase = now % TERM
+        return ((phase >= GUARD or self.winner(cfg,now,-1) == owner)
+                and (phase + seconds < TERM-GUARD or self.winner(cfg,now,1) == owner))
+
     def allowed(self,cfg,now,seconds=0):
-        return (self.healthy and now-self.last<FRESH and GUARD<=now%TERM<TERM-GUARD-seconds
-                and self.winner(cfg,now)==self.r.me)
+        return (self.healthy and -2 <= now-self.last<FRESH
+                and self.covers(cfg, now, self.r.me, seconds))

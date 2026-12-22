@@ -645,6 +645,7 @@ def management(
         room.shared.install(admin)
         admin.state.reprints.shared = room.shared
         room.files = shared_files.Library(home, room, history, admin.state.reprints)
+        admin.state.reprints.library_saved = room.files.saved
         room.files.install(admin)
         import history_match
         room.plugins.matcher = history_match.Matcher(room.plugins, history)

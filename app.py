@@ -669,7 +669,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.30",
+    version="0.31.31",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -1023,6 +1023,8 @@ async def files(request: Request, response: Response):
         items = await asyncio.to_thread(history.files, names, staged, retained=manager)
         if peer:
             items = await asyncio.to_thread(history_match.visible, history, items)
+            if not request.scope.get("labtender.mcp"):
+                extra["filedSlices"] = await asyncio.to_thread(file_folders.filed_slices, history)
             if room.files and getattr(room, "replication", None):
                 extra["verifiedCopies"] = room.files.verified_copies()
             extra["studioPins"] = await asyncio.to_thread(file_folders.pin_catalog, history)

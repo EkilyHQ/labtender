@@ -468,6 +468,8 @@ for (const width of [1440, 390])
                   owner: "0",
                   term: 247,
                   votes: 4,
+                  ballots: 4,
+                  phase: "running",
                   quorum: 3,
                   routes: {},
                   uncertain: [],
@@ -493,6 +495,7 @@ for (const width of [1440, 390])
       await page.getByRole("button", { name: "运行状况" }).click();
       await page.getByText("常驻服务", { exact: true }).click();
       await expect(page.getByText("运行中 · Mac")).toBeVisible();
+      await expect(page.getByText("本机收到 4 票，需 3 票")).toBeVisible();
       expect(
         await page
           .locator(".resident")

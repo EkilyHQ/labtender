@@ -202,6 +202,35 @@ test("a fast directory appears while the slow peer is pending, completion is dri
   await expect(tiles).toHaveCount(3);
 });
 
+test("a file retry includes links discovered since the first attempt", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  data.sharedNodes = [{ nodeId: lab, name: "实验室" }];
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/cover", (r) => r.abort());
+  let reads = 0;
+  await page.route("**/api/v1/files", async (r) => {
+    if (++reads === 1) {
+      await frame(page, { seq: 0, full: data });
+      await expect(page.locator(".device-heading")).toBeAttached();
+      return r.fulfill({ status: 502 });
+    }
+    return r.fulfill({ json: { items: [sharedArchive("a1", 0)] } });
+  });
+  await page.goto("/#files");
+  await expect(page.locator(".file-grid .file")).toHaveCount(1);
+  await expect(page.getByRole("searchbox")).toBeEnabled();
+  expect(reads).toBe(2);
+  // A link learned after the successful request still requires a read.
+  await frame(page, {
+    seq: 1,
+    changes: { timestamp: data.timestamp + 1, sharedNodes: [] },
+    removed: [],
+  });
+  await expect.poll(() => reads).toBe(3);
+});
+
 test("a retained timeline opens a read-only task without its owner, then drops it on revocation", async ({
   page,
 }) => {

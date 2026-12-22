@@ -16,6 +16,15 @@ const channels: Record<string, string> = {
   events: "设备动态",
   board: "公告板",
 };
+function serviceStatus(data: any) {
+  if (!data.enabled) return "未启用";
+  if (data.phase === "quorum") return "本机暂未收到足够确认";
+  if (data.phase === "unreachable") return "暂未检测到可连接 Telegram 的主机";
+  if (data.phase === "handoff") return "正在交接";
+  if (!data.owner) return "正在确认接管主机";
+  const name = data.members.find((m: any) => m.key === data.owner)?.name;
+  return name ? "运行中 · " + name : "运行中";
+}
 const candidates = ref<Record<string, { selected: boolean; priority: number }>>(
   {},
 );
@@ -137,21 +146,25 @@ function confirmAction(action: string, body = {}) {
           />
           <div>
             <strong>Telegram Bot</strong>
-            <p>
-              {{
-                !state.enabled
-                  ? "未启用"
-                  : state.owner
-                    ? "运行中 · " +
-                      state.members.find((m: any) => m.key === state.owner)
-                        ?.name
-                    : "等待多数确认或交接"
-              }}
-            </p>
-            <small v-if="state.enabled"
-              >任期 {{ state.term }} · 已获 {{ state.votes }} 票，需
-              {{ state.quorum }} 票</small
+            <p>{{ serviceStatus(state) }}</p>
+            <small v-if="state.enabled" class="text-muted-foreground">
+              <template v-if="state.ballots == null">
+                需要 {{ state.quorum }} 票确认
+              </template>
+              <template v-else-if="state.ballots === state.votes">
+                本机收到 {{ state.votes }} 票，需 {{ state.quorum }} 票
+              </template>
+              <template v-else>
+                共 {{ state.ballots }} 票 · 最高 {{ state.votes }} 票，需
+                {{ state.quorum }} 票
+              </template>
+            </small>
+            <p
+              v-if="state.phase === 'quorum'"
+              class="mt-1 text-xs text-muted-foreground"
             >
+              服务可能仍在其他主机运行。
+            </p>
           </div>
         </section>
         <p v-if="state.error" class="text-destructive">{{ state.error }}</p>

@@ -81,6 +81,18 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 return Response(b"broken" if self.bad else obj.paths(), headers={"Content-Encoding":"gzip"})
             return Response(obj.cover, media_type="image/png")
 
+    async def test_new_original_is_readable_without_reloading_directory(self):
+        self.assertNotIn(self.sha, self.lib.names)
+        async with self.a.browser() as client:
+            res = await client.post("/manage/files/upload", content=self.raw,
+                                    headers={"X-Labtender-Filename": "part.gcode.3mf",
+                                             "Content-Type": "application/octet-stream"})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["added"])
+            download = await client.get(f"/manage/files/library/{self.sha}/2/download")
+            self.assertEqual(download.content, self.raw)
+        self.assertFalse(self.calls["download"])
+
     async def test_asset_tries_nearby_verified_content_before_retrying_one_host(self):
         await self.lib.merged([])
         room = self.a.room

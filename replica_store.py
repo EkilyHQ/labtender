@@ -100,6 +100,9 @@ class Store:
         self.verified = {}
         self.checked_images = {}
         self.library = {}
+        # Historical queue originals are local reads, never a current backup
+        # receipt, a new replication source, or a queue that can be resumed.
+        self.held_uploads = {}
         self.pending_catalog = {}
         self.authorized = None
         self.catalog_path = self.root / "catalog.sqlite3"
@@ -352,7 +355,7 @@ class Store:
         data["purged"].update(deleted)
         return data
 
-    def inspect(self, spec, *, force=False):
+    def inspect(self, spec, *, force=False, placed=None):
         for key, size in spec["sizes"].items():
             require(self.check(key, size, force=force))
         doc = spec["documents"]
@@ -361,8 +364,9 @@ class Store:
         check_materials(json.loads(self.read(spec, doc["materials"])))
         if "supply" in doc:
             supply_backup.check(json.loads(self.read(spec, doc["supply"])), history)
+        organization = {}
         if "organization" in doc:
-            studio_data.organization(json.loads(self.read(spec, doc["organization"])), history)
+            organization = studio_data.organization(json.loads(self.read(spec, doc["organization"])), history)
         if "dataset" in doc:
             data = self.dataset(spec)
             deleted = self.deleted(spec["node"])
@@ -371,7 +375,49 @@ class Store:
                 if force or digest not in self.checked_images or self.checked_images[digest] != self.verified.get(digest):
                     studio_data.check_image(self.read(spec, digest))
                     self.checked_images[digest] = self.verified[digest]
+        if placed is not None:
+            # A directory can arrive *after* the queue has released its last
+            # reference. Only the latest, verified owner's active folders count.
+            hidden = {f for f, _ in organization.get("folders", [])}
+            trashed = {k for k, _, stamp in organization.get("files", []) if stamp}
+            parents = {i: p for i, p, _ in history["file_folders"]}
+            visible = {0}
+            for _ in range(len(parents)):
+                added = {i for i, p in parents.items() if p in visible} - hidden - visible
+                if not added:
+                    break
+                visible.update(added)
+            placed.update(k for k, f in history["file_placements"] if f and f in visible and k not in trashed)
+            placed.difference_update(spec["slices"])
         return catalog(history, spec)
+
+    def previous_uploads(self, paths, placed):
+        """Resolve only missing, organized queue files from this same node and owner.
+
+        Older recovery points remain subject to normal retention. Never enumerate
+        old archives, unplaced uploads, pending manifests, or arbitrary objects.
+        """
+        found = {}
+        for path in paths:
+            if not placed - found.keys():
+                break
+            try:
+                spec = stored_spec(path)
+                wanted = (placed - found.keys()).intersection(spec["slices"])
+                if not wanted:
+                    continue
+                rows = check_tables(json.loads(self.read(spec, spec["documents"]["history"])), spec)
+                wanted.intersection_update(k for _, _, _, _, k in rows["queued_uploads"])
+                if not wanted:
+                    continue
+                for item in catalog(rows, spec):
+                    k = item["sha256"]
+                    if k in wanted and self.check(k, item["size"]):
+                        found[k] = item
+            except INDEX_ERRORS:
+                # One damaged older version must not invalidate the new one.
+                continue
+        return list(found.values())
 
     @staticmethod
     def _receipt(path, spec, count, damaged=False):
@@ -459,10 +505,11 @@ class Store:
 
     def index(self):
         result = {}
-        for key, items in self.library.items():
-            if self.authorized is None or self.authorized(key):
-                for item in items:
-                    result.setdefault(item["sha256"], item)
+        for library in (self.library, self.held_uploads):
+            for key, items in library.items():
+                if self.authorized is None or self.authorized(key):
+                    for item in items:
+                        result.setdefault(item["sha256"], item)
         return result
 
     def original(self, key):
@@ -483,18 +530,21 @@ class Store:
         by_source = {}
         for path in self.manifest_paths():
             by_source.setdefault(SNAP.fullmatch(path.name).groups()[:2], []).append(path)
-        library, copies, datasets = {}, {}, {}
+        library, copies, datasets, held = {}, {}, {}, {}
         for key, paths in by_source.items():
             for i, path in enumerate(paths):
                 try:
                     spec = stored_spec(path)
-                    items = self.inspect(spec)
+                    placed = set()
+                    items = self.inspect(spec, placed=placed)
                     receipt = self._receipt(path, spec, len(paths), i > 0)
                     last = self.copies.get(key, {})
                     if last.get("version") == receipt["version"]:
                         receipt["lastSync"] = max(last["lastSync"], receipt["lastSync"])
                     copies[key] = receipt
                     library[key] = items
+                    if not i and placed:
+                        held[key] = self.previous_uploads(paths[1:], placed)
                     if "dataset" in spec["documents"]:
                         datasets[key] = spec
                     break
@@ -504,11 +554,13 @@ class Store:
                 copies[key] = dict(recoverable=False, damaged=True, versions=len(paths))
         # Readers keep the previous catalog throughout a potentially long disk scan.
         self.library, self.copies, self.datasets = library, copies, datasets
+        self.held_uploads = held
         self.pending_catalog = {}
         self._save_catalog()
 
     def commit(self, spec, owner):
-        items = self.inspect(spec)
+        placed = set()
+        items = self.inspect(spec, placed=placed)
         pending = self.pending(spec, owner)
         require(encode(spec) == pending.read_bytes())
         path = pending.with_suffix("." + sha(encode(spec)) + ".json")
@@ -541,11 +593,14 @@ class Store:
                     continue
                 old.unlink()
                 hold.unlink(missing_ok=True)
+        kept = self.manifest_paths(*key)
+        uploads = self.previous_uploads([p for p in kept if p != path], placed)
+        self.held_uploads = {**self.held_uploads, key: uploads}
         self.library = {**self.library, key: items}
         if "dataset" in spec["documents"]:
             self.datasets[key] = spec
         else:
             self.datasets.pop(key, None)
-        self.copies[key] = self._receipt(path, spec, len(self.manifest_paths(*key)))
+        self.copies[key] = self._receipt(path, spec, len(kept))
         self._save_catalog()
         self.collect()

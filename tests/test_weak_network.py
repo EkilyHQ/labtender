@@ -13,6 +13,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 
 import jobs
+import file_folders
 import mesh
 import reprint
 import shared_devices
@@ -197,6 +198,71 @@ class WeakNetwork(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(room.reachable["b"], seen)
         with patch.object(room.workspace, "receive", side_effect=lambda *_: room.links.pop("b")):
             self.assertFalse(await update(stamp, "revoked"))
+
+    async def test_live_offers_do_not_starve_the_second_owner_or_keep_replaced_links(self):
+        library = self.a.files
+        self.addAsyncCleanup(library.close)
+        b, c = self.a.links["b"], self.a.links["c"]
+        calls = []
+
+        async def fill(pk, link, offers):
+            calls.append((pk, offers))
+            if len(calls) == 1:
+                library.offer("c", c, ["superseded"])
+                library.offer("b", b, ["later"])
+                library.offer("c", c, ["current"])
+                library.offer("removed", {}, ["stale"])
+                await asyncio.sleep(0)
+                self.assertEqual(len(calls), 1)
+
+        with patch.object(library, "fill_folders", fill):
+            library.offer("b", b, ["first"])
+            await library.filling
+        self.assertEqual(calls, [("b", ["first"]), ("c", ["current"]), ("b", ["later"])])
+        self.assertFalse(library.offers)
+
+    async def test_organized_original_fills_over_relay_and_respects_revocation(self):
+        raw = sliced(extra={"Metadata/extra.txt": b"filed"})
+        key = hashlib.sha256(raw).hexdigest()
+        owner = self.hosts["c"]
+        for h in (owner, self.hosts["a"]):
+            with h.db.connection() as db:
+                db.execute("INSERT INTO file_folders VALUES(3,0,'Filed')")
+                db.execute("INSERT INTO file_placements VALUES(?,3)",(key,))
+        owner.db.save_project(raw, dict(sha256=key, filename="part.gcode.3mf", project=False,
+                                        plates=[1,2], model="A1"),3)
+        @owner.dashboard.get("/api/v1/files")
+        async def files(req: Request):
+            return await view_cache.respond(req, dict(nodeId=owner.local["nodeId"], items=[],
+                                                       filedSlices=file_folders.filed_slices(owner.db)))
+        lib = self.a.files
+        self.addAsyncCleanup(lib.close)
+        # A read must follow the live, authenticated member route. The
+        # existing full recovery protocol stays restricted to adjacent peers.
+        self.interrupt(httpx.ConnectError("path lost"))
+        link = self.a.links["c"]
+        await lib.catalog("c",link,"sync")
+        self.assertIsNotNone(lib.filling)
+        await lib.filling
+        self.assertFalse(self.a.connected("c"))
+        self.assertIsNone(self.hosts["a"].db.original(key))
+        self.assertEqual((await lib.asset(key,2,"download")).body,raw)
+        self.assertEqual(file_folders.filed_slices(self.hosts["a"].db),[])
+        path = "/manage/files/filed/"+key+"/download"
+        async with owner.browser() as browser:
+            self.assertEqual((await browser.get(path)).status_code,403)
+        with owner.db.connection() as db:
+            db.execute("INSERT INTO hidden_folders VALUES(3,?)",(int(time.time()),))
+        self.assertFalse(file_folders.filed_slices(owner.db))
+        with self.assertRaises(HTTPException):
+            await self.a.file_request("c",path,len(raw))
+        self.wire("a","")
+        self.assertEqual((await lib.asset(key,2,"download")).body,raw)
+        with patch.object(self.a,"can_snapshot",return_value=False):
+            self.assertIsNone(lib.cache.get(key,2,"download"))
+            self.assertFalse(lib.cache.index()[1])
+            with self.assertRaises(HTTPException):
+                await lib.asset(key,2,"download")
 
     async def test_relay_services_live_library_and_reports_then_demotes_to_snapshot(self):
         raw = sliced()

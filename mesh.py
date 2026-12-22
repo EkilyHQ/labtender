@@ -70,7 +70,7 @@ READ = re.compile(
     r"/api/v1/(?:overview|files|materials|print-timeline|print-history(?:/[0-9]+(?:/archive(?:/(?:info|cover|top|paths|download))?)?)?"
     r"|devices/[a-zA-Z0-9_-]+/(?:live|job/[0-9a-f]{24}/timeline|(?:job/[0-9a-f]{24}|queue/[0-9]+)(?:/(?:info|cover|top|paths))?))"
 )
-FILE_DOWNLOAD = re.compile(r"/manage/files/(?:job/[a-zA-Z0-9_-]+/[a-f0-9]{24}|queue/[a-zA-Z0-9_-]+/[0-9]+|staged/[a-f0-9]{64})/download")
+FILE_DOWNLOAD = re.compile(r"/manage/files/(?:job/[a-zA-Z0-9_-]+/[a-f0-9]{24}|queue/[a-zA-Z0-9_-]+/[0-9]+|(?:staged|filed)/[a-f0-9]{64})/download")
 WRITE = re.compile(
     r"/manage/(?:light|sound|speed|jobs/(?:upload|discard|paths|photo/start)"
     r"|reprint/(?:queue|prepare|start|bed(?:/(?:label|discard))?))"

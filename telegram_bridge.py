@@ -209,7 +209,14 @@ class Bridge:
             return
         if item["status"]!="reserved":
             return
-        if item["owner"]!=self.r.me or item["term"]!=int(time.time()//TERM):
+        now = time.time()
+        term = int(now//TERM)
+        # A reservation has never hit Telegram. It may finish across a
+        # continuous renewal on the same installation only. The pre-send
+        # "unknown" write below is still terminal under every handover.
+        continuous = (item["term"] == term-1 and self.lease.winner(cfg, now, -1) == self.r.me
+                      and self.live(cfg, 8))
+        if item["owner"]!=self.r.me or (item["term"]!=term and not continuous):
             self.r.put(key,dict(status="unknown",dest=dest,reason="reservation_expired"))
             return
         if not self.committed(cfg,key) or not self.live(cfg,8):
@@ -302,37 +309,56 @@ class Bridge:
             await self.deliver(cfg,key,dest,text,row["image"],row["card"])
             return
 
-    async def tick(self):
+    def current(self):
         cfg=self.config()
-        r=self.r
         if not cfg or not cfg["enabled"]:
             return
         if cfg["version"]!=self.version:
-            self.lease=Lease(r,"telegram")
+            self.lease=Lease(self.r,"telegram")
             self.version=cfg["version"]
             self.io_failures=0
             self.retry_after=0
             self.error=""
-        if r.me in cfg["priority"] and time.time()>=self.retry_after and time.time()-self.lease.last>6:
-            try:
-                info=await self.api(cfg,"getMe",{})
-                sm.require(str(info["id"])==cfg["bot"])
-                self.lease.health(True,time.time())
-            except Exception:
-                self.lease.health(False,time.time())
-        if cfg!=self.config():
+        return cfg
+
+    async def probe(self):
+        cfg = self.current()
+        lease = self.lease
+        now = time.time()
+        if (not cfg or self.r.me not in cfg["priority"] or now < self.retry_after
+                or -2 <= now - lease.last < 6):
             return
-        self.lease.pulse(cfg,time.time(),self.acks(cfg))
+        try:
+            info = await self.api(cfg, "getMe", {})
+            ok = str(info["id"]) == cfg["bot"]
+        except Exception:
+            ok = False
+        if cfg == self.config() and self.lease is lease and time.time() >= self.retry_after:
+            lease.health(ok, time.time())
+
+    async def heartbeat(self):
+        cfg = self.current()
+        if cfg:
+            self.lease.pulse(cfg, time.time(), self.acks(cfg))
+
+    async def tick(self):
+        cfg=self.current()
+        if not cfg:
+            return
         if self.live(cfg,8):
             try:
                 await self.outbound(cfg)
                 if self.live(cfg,8):
                     await self.poll(cfg)
+                if cfg != self.config():
+                    return
                 self.io_failures=0
                 self.error=""
             except PermissionError:
                 return
             except Exception:
+                if cfg != self.config():
+                    return
                 self.error="Telegram 请求失败，请检查网络与权限"
                 self.io_failures+=1
                 if self.io_failures>=3:
@@ -343,13 +369,19 @@ class Bridge:
                     if cfg==self.config():
                         self.lease.pulse(cfg,time.time(),self.acks(cfg))
 
-    async def run(self):
+    async def _repeat(self, operation, interval):
         while True:
             try:
-                await self.tick()
+                await operation()
             except Exception:
                 self.error="服务暂停，请检查成员和本地存储"
-            await asyncio.sleep(3)
+            await asyncio.sleep(interval)
+
+    async def run(self):
+        # A slow network probe or long poll cannot hold up voting and durable
+        # acknowledgements. Only one worker ever issues delivery/poll requests.
+        await asyncio.gather(self._repeat(self.heartbeat, 2), self._repeat(self.probe, 2),
+                             self._repeat(self.tick, 2))
 
     def status(self):
         cfg=self.config()
@@ -360,6 +392,15 @@ class Bridge:
         pulses=dict(self.lease.members(cfg,now)) if cfg else {}
         online={h["node"]:h["name"] for h in self.board.room.topology()["peers"] if h.get("connected")}
         winner=self.lease.winner(cfg,now) if cfg and cfg["enabled"] else None
+        voters = cfg["voters"] if cfg else list(r.active)
+        quorum = len(voters)//2+1
+        fresh = len(pulses.keys() & set(voters))
+        votes = self.lease.tally(cfg, pulses, int(now//TERM)) if cfg else {}
+        candidates = sum(k in cfg["priority"] and p["ok"] for k,p in pulses.items())
+        serving = bool(winner and self.lease.covers(cfg, now, winner, 8))
+        phase = ("disabled" if not cfg or not cfg["enabled"] else
+                 "running" if serving else "quorum" if fresh < quorum else
+                 "unreachable" if not candidates else "handoff" if winner else "election")
         binding=r.get(self.prefix(cfg)+"binding",{}) if cfg else {}
         members=[]
         for k,c in r.active.items():
@@ -368,8 +409,9 @@ class Bridge:
                 priority=cfg["priority"].get(k) if cfg else None,voter=not cfg or k in cfg["voters"],
                 online=k==r.me or c["node"] in online,reachable=pulse.get("ok"),failures=pulse.get("failures",0)))
         return dict(enabled=bool(cfg and cfg["enabled"]),daily=bool(cfg and cfg["daily"]),members=members,
-            owner=winner,term=int(now//TERM),quorum=len(cfg["voters"] if cfg else members)//2+1,
-            votes=sum(k in cfg["voters"] and p["term"]==int(now//TERM) and p["choice"]==winner for k,p in pulses.items()),
+            owner=winner,term=int(now//TERM),quorum=quorum,phase=phase,serving=serving,
+            voters=len(voters),fresh=fresh,ballots=sum(votes.values()),candidates=candidates,
+            votes=max(votes.values(),default=0),
             binding=binding if binding.get("expires",0)>now and "dest" in binding else None,
             routes=self.routes(cfg) if cfg else {},error=self.error,
             deliveryErrors={k:v["data"].get("reason","unknown") for k,v in r.rows.items()

@@ -86,6 +86,91 @@ class Service(unittest.IsolatedAsyncioTestCase):
         restarted.lease.pulse(self.cfg,self.base+66,[])
         self.assertEqual(restarted.r.get("pulse/"+restarted.r.me)["choice"],self.ids[1])
 
+    async def test_continuous_renewal_requires_two_majorities_and_survives_restart(self):
+        for dt in (0,5,10,20,29,35,38,44,48):
+            await self.step(dt)
+        s = self.ubuntu
+        boundary = self.base + 50
+        for dt in (-4, -1, 0, 1, 4):
+            self.assertTrue(s.lease.allowed(self.cfg,boundary+dt,8))
+            self.assertFalse(self.mac.lease.allowed(self.cfg,boundary+dt,8))
+        # Old binaries see the future durable promise and cannot vote again.
+        with s.board.db() as db:
+            slot, token = db.execute("SELECT term,choice FROM terms WHERE service='telegram'").fetchone()
+            self.assertEqual(slot, boundary//60)
+            self.assertEqual(token, self.cfg["version"]+"/"+s.r.me)
+        restarted = tg.Bridge(self.b.chat)
+        restarted.config()
+        restarted.lease.pulse(self.cfg,boundary-1,[])
+        row = restarted.r.get("pulse/"+s.r.me)
+        self.assertEqual(row["choice"],s.r.me)
+        self.assertEqual(row["following"],s.r.me)
+        self.assertFalse(restarted.lease.allowed(self.cfg,boundary,8))
+        # Members cross the boundary at different times. Count one ballot
+        # per voter whether it was published before or after the boundary.
+        await self.step(51,alive={0,1})
+        self.assertTrue(s.lease.allowed(self.cfg,boundary+1,8))
+        self.assertFalse(s.lease.allowed(self.cfg,boundary+30,8))
+
+    async def test_split_and_missing_votes_are_not_zero_or_authority(self):
+        for dt in (0,5,10):
+            await self.step(dt)
+        s = self.mac
+        for k in self.ids[2:]:
+            s.r.rows.pop("pulse/"+k)
+        with patch("time.time", return_value=self.base+11):
+            status = s.status()
+            self.assertEqual((status["ballots"],status["votes"],status["quorum"]),(2,2,3))
+            self.assertEqual(status["phase"],"quorum")
+            self.assertIsNone(status["owner"])
+            self.assertFalse(status["serving"])
+        # Legacy peers do not sign a renewal. A current majority cannot
+        # authorize an operation whose deadline crosses the term boundary.
+        await self.step(27)
+        await self.step(35,alive={0,1})
+        self.assertFalse(self.ubuntu.lease.allowed(self.cfg,self.base+42,8))
+
+    async def test_slow_telegram_probe_does_not_block_voter_or_revive_old_health(self):
+        s = self.mac
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async def slow(*args):
+            entered.set()
+            await release.wait()
+            return {"id":self.cfg["bot"]}
+        with patch.object(s,"api",side_effect=slow):
+            pending = asyncio.create_task(s.probe())
+            try:
+                await asyncio.wait_for(entered.wait(),2)
+                await s.heartbeat()
+                pulse = s.r.get("pulse/"+s.r.me)
+                self.assertFalse(pulse["ok"])
+                self.assertFalse(pending.done())
+                s.retry_after = time.time()+90
+            finally:
+                release.set()
+                await pending
+        self.assertFalse(s.lease.healthy)
+
+    async def test_reserved_send_across_renewal_and_lost_reply_do_not_repeat(self):
+        for dt in (0,5,10,20,28,35,38):
+            await self.step(dt)
+        s = self.ubuntu
+        key = s.prefix(self.cfg)+"out/boundary"
+        dest = dict(chat_id=-10)
+        with patch("time.time",return_value=self.base+39):
+            await s.deliver(self.cfg,key,dest,"fixture",None)
+            self.assertEqual(s.receipt(key)["status"],"reserved")
+        for dt in (41,44,48,51):
+            await self.step(dt)
+        with patch("time.time",return_value=self.base+52), patch.object(
+                s,"api",new=AsyncMock(side_effect=TimeoutError)) as send:
+            with self.assertRaises(TimeoutError):
+                await s.deliver(self.cfg,key,dest,"fixture",None)
+            await s.deliver(self.cfg,key,dest,"fixture",None)
+            self.assertEqual(send.call_count,1)
+            self.assertEqual(s.receipt(key)["status"],"unknown")
+
     async def test_messages(self):
         s=self.ubuntu
         cfg=self.cfg

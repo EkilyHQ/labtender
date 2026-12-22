@@ -279,6 +279,28 @@ def trashed_files(db):
     return set(_roots(db, folders)[0])
 
 
+def filed_slices(history, requested=None):
+    """Only explicitly filed, owned slices. No queue, archive, project or cache proxy."""
+    with history.lock:
+        db = history.connection()
+        hidden = trashed_files(db)
+        sql = """SELECT m.sha, m.filename, length(s.content) FROM file_placements
+                 JOIN model_projects m USING(sha) JOIN library_slices USING(sha)
+                 JOIN slice_files s USING(sha)"""
+        if requested is not None:
+            sql += " WHERE m.sha=?"
+        return [[k, name, size] for k,name,size in db.execute(
+            sql, (requested,) if requested is not None else ()) if k not in hidden]
+
+
+def missing_originals(history):
+    with history.lock:
+        db = history.connection()
+        keys = {k for k, in db.execute("""SELECT sha FROM file_placements
+                EXCEPT SELECT sha FROM slice_files EXCEPT SELECT sha FROM queued_uploads""")}
+        return keys - trashed_files(db)
+
+
 def _roots(db, folders):
     """Each independently trashed child keeps its own retention clock."""
     stamps = dict(db.execute("SELECT id,trashed FROM hidden_folders"))

@@ -25,6 +25,7 @@ import view_cache
 import jobs
 import mesh
 import model_mesh
+import new_jobs
 import reprint
 from file_cache import FileCache, MAX_MIB, MIB, cache_path
 from path_cache import VERSION
@@ -159,6 +160,9 @@ class Library:
     def __init__(self, home, room, history, service):
         self.cache = FileCache(cache_path(home))
         self.room, self.history, self.service = room, history, service
+        self.cache.authorized = self.authorized
+        self.filling = None
+        self.offers = {}
         self.sources = {}
         self.names = {}
         self.projects = set()
@@ -176,8 +180,113 @@ class Library:
 
     async def close(self):
         self.pending.clear()
+        self.offers.clear()
+        if self.filling:
+            self.filling.cancel()
+            await asyncio.gather(self.filling, return_exceptions=True)
         if self.scanner:
             await self.scanner
+
+    def saved(self, info):
+        # The upload response promises immediate local access, even before
+        # the next directory refresh or the next periodic backup scan.
+        sha = info["sha256"]
+        self.names[sha] = info["filename"]
+        if info.get("attachment"):
+            self.attachments.add(sha)
+        if info["project"]:
+            self.projects.add(sha)
+        if replicas := getattr(self.room, "replication", None):
+            replicas.invalidate()
+
+    def authorized(self, pairing):
+        if not (isinstance(pairing, list) and len(pairing) == 2 and isinstance(pairing[0], str)):
+            return False
+        key = self.room.views.key(pairing[0])
+        return bool(key and hashlib.sha256(key).hexdigest() == pairing[1])
+
+    def offer(self, pk, link, offered):
+        # Keep only the newest live offer per member. Serialize large reads
+        # without letting the first peer to answer starve slower owners.
+        self.offers[pk] = (link, offered)
+        if not self.filling or self.filling.done():
+            self.filling = asyncio.create_task(self.drain_offers())
+
+    async def drain_offers(self):
+        while self.offers:
+            pk = next(iter(self.offers))
+            link, offered = self.offers.pop(pk)
+            if self.room.links.get(pk) is link:
+                await self.fill_folders(pk, link, offered)
+
+    async def fill_folders(self, pk, link, offered):
+        """Fill an existing folder from its owner even behind a studio relay.
+
+        This is a bounded read cache, not a recovery point. Do not evict
+        foreground reads, follow a snapshot, fetch temporary jobs, or
+        redistribute another member's backup.
+        """
+        key = self.room.views.key(pk)
+        if not key or not isinstance(offered, list):
+            return
+        pairing = [pk, hashlib.sha256(key).hexdigest()]
+
+        def live():
+            if self.room.links.get(pk) is not link or not self.authorized(pairing):
+                return False
+            route = self.room.replica_target(pk)
+            if not route:
+                return False
+            hop = pk if route == pk else self.room.studio.gateway(route)
+            return bool(hop and not self.room.congested(hop))
+
+        try:
+            wanted = await asyncio.to_thread(file_folders.missing_originals, self.history)
+            if not wanted or not live():
+                return
+            if replica := getattr(self.room, "replication", None):
+                wanted.difference_update(replica.store.index())
+            stats, index = await asyncio.to_thread(self.cache.index)
+            if not stats:
+                return
+            wanted.difference_update(k for k, _, part, _ in index if part == "download")
+            budget = stats["limitMiB"]*MIB - stats["used"]
+            count = 0
+            for row in offered:
+                if not wanted or not live() or count >= 8:
+                    break
+                if not isinstance(row, list) or len(row) != 3:
+                    continue
+                sha, name, size = row
+                if not (isinstance(sha, str) and mesh.KEY.fullmatch(sha) and sha in wanted
+                        and number(size, min(jobs.LIMIT, budget)) and isinstance(name, str)
+                        and name.lower().endswith(".3mf") and len(name) <= 255):
+                    continue
+                count += 1
+                wanted.remove(sha)
+                async with self.locks[int(sha[:4], 16) % len(self.locks)]:
+                    if not live():
+                        break
+                    try:
+                        raw = await self.room.file_request(pk, f"/manage/files/filed/{sha}/download", size)
+                        if not live() or not await asyncio.to_thread(valid_data, "download", raw, sha, size):
+                            continue
+                        info = await asyncio.to_thread(new_jobs.inspect_library, raw, quote(name))
+                        if (info["sha256"] != sha or info["project"] or not info["plates"]
+                                or sha not in await asyncio.to_thread(file_folders.missing_originals, self.history)
+                                or not live()):
+                            continue
+                        uses = [dict(kind="cached", device=f'@{link["node"]}:project', plate=n,
+                                     filename=name, printer=info["model"]) for n in info["plates"]]
+                        meta = dict(size=size, uses=uses, slices={}, pairing=pairing)
+                        if await asyncio.to_thread(self.cache.put, sha, 0, "download", meta, raw, background=True):
+                            budget -= size
+                    except HTTPException:
+                        continue
+                await asyncio.sleep(.1)
+        except (OSError, sqlite3.Error, *INVALID):
+            # A later live directory exchange retries the remaining entries.
+            return
 
     async def local_model(self, sha):
         raw = await asyncio.to_thread(self.history.original, sha)
@@ -314,13 +423,14 @@ class Library:
                               mesh=geometry(item, {p for use in uses for p in plates(use)})))
         keys = data.get("verifiedCopies")
         valid = isinstance(keys, list) and all(isinstance(k, str) and mesh.KEY.fullmatch(k) for k in keys)
-        return items, bool(data.get("error") or data.get("partial")), set(keys) if valid else None, data.get("studioPins")
+        return (items, bool(data.get("error") or data.get("partial")), set(keys) if valid else None,
+                data.get("studioPins"), data.get("filedSlices"))
 
     async def catalog(self, pk, link, mode):
         async def receive(previous):
             raw = (await self.room.file_request(pk, INDEX, 12*MIB, compact=True, previous=previous)
                    if mode else await self.room.file_request(pk, INDEX, 12*MIB))
-            items, failed, copies, pins = await asyncio.to_thread(self.decode_catalog, raw, link)
+            items, failed, copies, pins, _ = await asyncio.to_thread(self.decode_catalog, raw, link)
             if failed and mode:
                 raise ValueError("Incomplete file index")
             if pins and self.room.links.get(pk) is link and self.room.connected(pk):
@@ -332,7 +442,12 @@ class Library:
             view = await self.room.views.read(pk, "files", receive, 24, mode)
             if not view.record:
                 return [], True, None, view
-            items, _, copies, _ = await asyncio.to_thread(self.decode_catalog, view.record.data, link)
+            items, _, copies, _, offered = await asyncio.to_thread(self.decode_catalog, view.record.data, link)
+            if mode == "sync" and not view.stale and view.record.live:
+                if offered:
+                    self.offer(pk, link, offered)
+                else:
+                    self.offers.pop(pk, None)
             return items, False, copies, view
         except (HTTPException, *INVALID):
             return [], True, None, None
@@ -672,6 +787,22 @@ class Library:
             self.directory_checks[pk] = time.monotonic() + 10
 
     def install(self, admin):
+        @admin.get("/manage/files/filed/{sha}/download")
+        async def filed_slice(req: Request, sha: str):
+            if (req.scope.get("labtender.mcp") or mesh.CALLER not in req.scope
+                    or not req.scope.get(mesh.TUNNEL, lambda: False)()):
+                raise HTTPException(403)
+            if not mesh.KEY.fullmatch(sha):
+                raise HTTPException(404)
+            rows = await asyncio.to_thread(file_folders.filed_slices, self.history, sha)
+            if not rows:
+                raise HTTPException(404)
+            raw = await asyncio.to_thread(self.history.original, sha)
+            if (not raw or not req.scope[mesh.TUNNEL]()
+                    or rows != await asyncio.to_thread(file_folders.filed_slices, self.history, sha)):
+                raise HTTPException(404)
+            return reprint.download(raw, rows[0][1])
+
         @admin.get(studio_folders.PATH)
         async def directories(req: Request):
             if (req.scope.get("labtender.mcp") or mesh.CALLER not in req.scope

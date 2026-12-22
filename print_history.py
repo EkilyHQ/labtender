@@ -622,6 +622,29 @@ class History:
             db.execute("INSERT INTO queued_file_info VALUES(?,?,?)",
                        (device, entry, json.dumps(upload.upload_info)))
 
+    def _release_upload(self, db, device, entry):
+        """A user's filing decision outlives a queue entry, never its authority."""
+        from file_folders import trashed_files
+        row = db.execute("""SELECT q.*, i.info FROM queued_uploads q
+                 LEFT JOIN queued_file_info i USING(device,entry)
+                 WHERE q.device=? AND q.entry=?
+                   AND (EXISTS(SELECT 1 FROM file_placements WHERE sha=q.sha)
+                     OR EXISTS(SELECT 1 FROM file_info WHERE sha=q.sha AND name<>''))
+                   AND NOT EXISTS(SELECT 1 FROM slice_files WHERE sha=q.sha)""",
+                         (device, entry)).fetchone()
+        if (row and row["sha"] not in trashed_files(db)
+                and hashlib.sha256(row["content"]).hexdigest() == row["sha"]):
+            # Preserve only validated content. Never extend a temporary upload
+            # or manufacture a historical print, queue id or dispatch ticket.
+            info = json.loads(row["info"] or "{}")
+            filename = info.get("original") or row["filename"]
+            db.execute("INSERT INTO slice_files VALUES(?,?)", (row["sha"], row["content"]))
+            db.execute("INSERT INTO model_projects VALUES(?,?,?,?,?)",
+                       (row["sha"], filename, "3MF", json.dumps([row["plate"]]), info.get("uploaded") or time.time()))
+            db.execute("INSERT INTO library_slices VALUES(?)", (row["sha"],))
+            self.match_revision += 1
+        db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+
     @staticmethod
     def _queue_item(db, device, item, *, content=False):
         # No transfer of actual bytes when reporting queue state to an agent.
@@ -704,7 +727,7 @@ class History:
                     raise QueueConflict("未知队列操作")
                 # Space is reclaimed inside the same transaction. Even an I/O
                 # error on the last write restores the original and its metadata.
-                db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+                self._release_upload(db, device, entry)
                 if action in ("replaced", "moved"):
                     if upload is not None:
                         self._store_upload(db, target, new["id"], upload)
@@ -741,7 +764,7 @@ class History:
                 if position is not None:
                     items.insert(position, item)
                 else:
-                    db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+                    self._release_upload(db, device, entry)
             result = self._save_queue(db, device, current, items)
         if add is not None and upload is not None and upload.info["paths"]:
             self.previews.append((current + 1, device))
@@ -767,7 +790,7 @@ class History:
                 return dict(revision=revision, items=items)
             if status in ("accepted", "started"):
                 items.pop(0)
-                db.execute("DELETE FROM queued_uploads WHERE device=? AND entry=?", (device, entry))
+                self._release_upload(db, device, entry)
             else:
                 items[0].pop("review", None)
             return self._save_queue(db, device, revision, items)

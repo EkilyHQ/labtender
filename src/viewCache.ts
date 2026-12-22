@@ -125,11 +125,13 @@ async function readView(
   mode: string,
   signal: AbortSignal,
   model: ReturnType<typeof readModel>,
+  onRetry?: () => void,
 ) {
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(35000)]);
   for (let attempt = 0; ; attempt++) {
     bounded.throwIfAborted();
     if (!model.current()) throw new AccessChanged();
+    if (attempt) onRetry?.();
     try {
       const response = await fetch(url, {
         signal: bounded,
@@ -160,6 +162,7 @@ export async function* readViews(
   signal: AbortSignal,
   restore: boolean,
   force = false,
+  onInitialRetry?: () => void,
 ): AsyncGenerator<View> {
   const model = readModel(url);
   const cached = restore && !force && model.previous();
@@ -176,7 +179,13 @@ export async function* readViews(
   let mode = force ? "refresh" : "first";
   while (!signal.aborted) {
     if (!model.current()) throw new AccessChanged();
-    const response = await readView(url, mode, signal, model);
+    const response = await readView(
+      url,
+      mode,
+      signal,
+      model,
+      mode === "first" || mode === "refresh" ? onInitialRetry : undefined,
+    );
     if (signal.aborted) return;
     if (!model.current()) throw new AccessChanged();
     if (!response.ok) {
