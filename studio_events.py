@@ -13,6 +13,10 @@ import studio_members as sm
 from studio_plans import BUSINESS, Conflict, ID, SHA, require
 
 FEATURE = b"studio-data-capability/v1"
+ROLLOUT = b"studio-protocol-capabilities/v1"
+# This profile is part of the signed history. A future envelope must keep
+# this validator for v1 decisions even if it no longer emits them.
+PROTOCOLS = {"streams": 2, "retire": 1, "recovery": 1}
 EVENT = b"studio-data-page/v1"
 LIMIT = 410 * 1024
 EMPTY = (0, "", 0)
@@ -24,9 +28,40 @@ def capability(secret, consent):
 
 
 def check_capability(who, consent, proof):
-    require(proof.get("consent") == sm.digest(consent) and proof.get("version") == 1
+    require(isinstance(proof, dict) and proof.get("consent") == sm.digest(consent)
+            and type(proof.get("version")) is int and proof["version"] == 1
             and set(proof) == {"consent", "version", "signature"})
     sm.verify(who, FEATURE, proof)
+
+
+def rollout(secret, consent, membership, index):
+    """A separate offer keeps the original all-member certificate replayable."""
+    return sm.signed(secret, ROLLOUT, dict(consent=sm.digest(consent), membership=membership,
+                                         position=[index.slot, index.head], epoch=index.epoch,
+                                         protocols=PROTOCOLS.copy(), version=1))
+
+
+def supports(proof, features):
+    return isinstance(proof.get("protocols"), dict) and all(
+        name in PROTOCOLS and type(proof["protocols"].get(name)) is int
+        and proof["protocols"][name] == PROTOCOLS[name] for name in features)
+
+
+def check_rollout(who, consent, proof, membership, *, index=None, features=("streams",)):
+    # A joiner can still be at genesis. A voter enabling this protocol must
+    # have actually reached the exact pre-transition configuration and head.
+    require(isinstance(proof, dict)
+            and set(proof) == {"consent", "membership", "position", "epoch", "protocols", "version", "signature"}
+            and proof["consent"] == sm.digest(consent) and proof["membership"] == membership
+            and type(proof["version"]) is int and proof["version"] == 1
+            and supports(proof, features)
+            and type(proof["epoch"]) is int and proof["epoch"] >= 0
+            and isinstance(proof["position"], list) and len(proof["position"]) == 2
+            and type(proof["position"][0]) is int and proof["position"][0] >= 0
+            and isinstance(proof["position"][1], str) and SHA.fullmatch(proof["position"][1]))
+    if index is not None:
+        require(proof["epoch"] == index.epoch and proof["position"] == [index.slot, index.head])
+    sm.verify(who, ROLLOUT, proof)
 
 
 def order(doc):

@@ -16,6 +16,7 @@ from device_templates import catalog, normalize
 from discovery import Announcements, ipp_hosts, usable
 import mesh
 from photo import printer_uuid
+from print_history import ACTIVE, identifier
 from shared_devices import fingerprint
 import studio_members as sm
 from studio_plans import Conflict, SHA, require
@@ -56,15 +57,19 @@ def leaf(device):
         return hashlib.sha256(client.chain[0]).hexdigest()
 
 
+def fresh_report(device, row, now):
+    """Check identity and report times while holding the printer lock."""
+    return (device.connected and device.client.serial == row["serial"] and
+            leaf(device) == row["certificate_sha256"] and device.code == row["code"]
+            and "gcode_state" in device.data and 0 <= now - device.updated < 45
+            and 0 <= now - device.state_updated < 45)
+
+
 def fresh(device, row):
     """Even a working TCP connection and an old cached MQTT report do not suffice."""
     if row.get("serial"):
-        now = time.time()
         with device.lock:
-            return (device.connected and device.client.serial == row["serial"] and
-                    leaf(device) == row["certificate_sha256"] and device.code == row["code"]
-                    and "gcode_state" in device.data and 0 <= now - device.updated < 45
-                    and 0 <= now - device.state_updated < 45)
+            return fresh_report(device, row, time.time())
     return (device.ipp_uuid == row["ipp_uuid"] and device.snapshot()["online"] is True)
 
 
@@ -93,6 +98,27 @@ class Devices:
 
     def identities(self):
         return {p.info["id"]: key for key, p in self.dynamic.items()}
+
+    def observed_runs(self):
+        """Capture current, authenticated jobs before taking the history lock."""
+        result = {}
+        for p in tuple(self.center.printers):
+            name = p.info["id"]
+            key = self.local_key(name)
+            body = self.profile(key) if key else None
+            if not body or body["template"]["driver"] != "bambu":
+                continue
+            if key in self.dynamic and (p is not self.dynamic[key] or not self.allowed(str(p.host))):
+                continue
+            with p.lock:
+                if not fresh_report(p, body["row"], time.time()) or p.data["gcode_state"] not in ACTIVE:
+                    continue
+                task = p.data.get("subtask_name") or p.data.get("gcode_file")
+                if task and isinstance(task, str):
+                    result[name] = dict(task=task, identity=identifier(p.data), state=p.data["gcode_state"],
+                                        seen=min(p.updated, p.state_updated), layer=p.data.get("layer_num"),
+                                        layers=p.data.get("total_layer_num"))
+        return result
 
     def local_key(self, device):
         return self.identities().get(device) or next((k for k, row in self.configured().items()
@@ -132,7 +158,7 @@ class Devices:
                 self.detach(key)
 
     def committed(self, cmd):
-        if cmd["kind"] in ("admit", "council", "revoke"):
+        if cmd["kind"] in ("admit", "council", "revoke", "retire"):
             self.changed()
             for key, desc in self.center.state.devices.items():
                 if desc["rotate"]:

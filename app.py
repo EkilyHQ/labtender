@@ -675,7 +675,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.36",
+    version="0.31.37",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -787,6 +787,7 @@ def dashboard_sample(request):
                                               room.shared.identities() if room.shared else {},
                                               identity.get("name", "本机"))),
             studioTasks=bool(room.center and room.center.ready()),
+            libraryScope=room.center.library_scope() if room.center else None,
             sharedNodes=room.shared_nodes(dashboard=True), snapshotNodes=room.snapshot_nodes(),
             viewScope=room.views.scope(), viewPending=room.views.pending_ids(),
         )
@@ -1049,6 +1050,7 @@ async def files(request: Request, response: Response):
     uploads = getattr(admin.state, "job_uploads", None) if admin else None
     peer = mesh.TUNNEL in request.scope and request.scope[mesh.TUNNEL]()
     manager = not peer and can_manage(request)
+    library_scope = room.center.library_scope() if manager and room.center else None
     staged = uploads.staged_files() if uploads and (manager or peer) else ()
     extra = {}
     try:
@@ -1078,6 +1080,33 @@ async def files(request: Request, response: Response):
                 extra["filedSlices"] = [f for f in extra.get("filedSlices", []) if f[0] not in retired]
         if room.files:
             await room.files.annotate(items)
+        if manager and (not can_manage(request) or
+                        library_scope != (room.center.library_scope() if room.center else None)):
+            raise HTTPException(403, "工作室授权已变化，请重新读取文件")
+        if library_scope and not request.scope.get("labtender.mcp"):
+            # Never accept titles from a merged row. A local draft or a peer
+            # can have the same digest but a private name or a different URL.
+            extra["libraryScope"] = library_scope
+            titles = extra["studioTitles"] = {}
+            owned = room.center.catalog.files()
+            tree = room.center.state.directory
+            org = extra["organization"]
+            for item in items:
+                sha = item["sha256"]
+                record = owned.get(sha)
+                if (not record or record["scope"] != "studio" or record.get("deleted")
+                        or record["value"].get("trash") or sha in tree.retired or sha in tree.trash
+                        or sha in org.get("trash", {}) or tree.hidden_by(tree.placements.get(sha))):
+                    continue
+                # Before the directory is seeded a local hidden folder has
+                # no corresponding studio path to validate.
+                if org.get("hidden") and org["placements"].get(sha) != tree.placements.get(sha):
+                    continue
+                uses = record["value"]["file"].get("uses", [])
+                if uses:
+                    title = tree.names.get(sha) or uses[0].get("original") or uses[0].get("filename")
+                    if isinstance(title, str) and title:
+                        titles[sha] = title
     except (sqlite3.Error, ValueError, KeyError):
         raise HTTPException(503, "暂时无法读取文件列表") from None
     return await view_cache.respond(request, dict(items=items, error=history.error, **extra) | nodes.source(identity))

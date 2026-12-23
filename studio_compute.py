@@ -71,7 +71,7 @@ class Work:
             self.stop()
 
     def committed(self, cmd):
-        if cmd["kind"] in ("compute", "pin", "revoke", "catalog", "annotate", "organize", "seed"):
+        if cmd["kind"] in ("compute", "pin", "revoke", "retire", "catalog", "annotate", "organize", "seed"):
             for uid, t in list(self.active.items()):
                 row = self.c.state.compute.get(uid, {})
                 if (row.get("status") != "running" or not self.c.content.visible(row) or row.get("attempt") != t.id

@@ -93,6 +93,24 @@ def resolve(r, grant):
                 version=sm.digest([grant["version"], parent]))
 
 
+def draining_retired(r, parent, old, new):
+    """Finish a signed stop that raced a controlled retirement.
+
+    The earlier successor is immutable. Its missing seats still count in
+    both denominators, but only current members can contribute a stop.
+    Never start this transition on the strength of a stale request alone.
+    """
+    c = getattr(r.board.room, "center", None)
+    missing = set(new) - r.active.keys()
+    if (not missing or not target(r) or not missing <= c.state.retirements.keys()
+            or not joint(old, new, r.active.keys())):
+        return False
+    successor = sm.digest([parent, new])
+    base = suffix(parent) + "stop/"
+    return any((stop := r.get(base + k)) and stop["next"] == successor
+               for k in set(old + new) & r.active.keys())
+
+
 def plan(r, cfg):
     if not cfg:
         return
@@ -106,7 +124,8 @@ def plan(r, cfg):
         row = r.rows.get(base+"request/"+who)
         if row and who in r.active and row["data"]["version"] == (cfg.get("pausedElection") or cfg["version"]):
             voters = row["data"]["voters"]
-            if set(voters) <= r.active.keys() and voters != old:
+            if voters != old and (set(voters) <= r.active.keys()
+                                  or draining_retired(r, parent, old, voters)):
                 requests.append(voters)
     if not requests and not locked:
         return
@@ -167,15 +186,25 @@ def follow(r, cfg):
     c = r.board.room.center
     if not c.can_edit() or c.journal.pending() or not c.placement.settled():
         return
+    parent, old = election(r, r.rows["telegram"]["data"])
+    base = suffix(parent) + "request/"
     ready = participants(r, cfg)
+    # A replication page can end after an obsolete request but before its
+    # immutable stop. Require fresh pulses *after* that request on both
+    # sides before another candidate can propose a different successor.
+    obsolete = [row["at"] for k in cfg["priority"].keys() & r.active.keys()
+                if (row := r.rows.get(base+k)) and row["data"]["version"] == cfg["version"]]
+    if obsolete:
+        cutoff = max(obsolete) + GUARD * 10**9
+        ready = {k for k in ready if r.rows["pulse/"+k]["at"] > cutoff}
     if not joint(cfg["voters"], new, ready) or r.me not in ready:
         return
-    candidates = sorted(ready & cfg["priority"].keys())
-    if r.me != candidates[0]:
-        return
-    parent, old = election(r, r.rows["telegram"]["data"])
-    if old == cfg["voters"]:
-        r.put(suffix(parent)+"request/"+r.me, dict(version=cfg["version"], voters=new))
+    # Each candidate can sign exactly one request for this parent. An
+    # obsolete proposal without any stops may have consumed that slot.
+    # Let another granted candidate propose the committed successor.
+    candidates = sorted(k for k in ready & cfg["priority"].keys() if base+k not in r.rows)
+    if candidates and r.me == candidates[0] and old == cfg["voters"]:
+        r.put(base+r.me, dict(version=cfg["version"], voters=new))
 
 
 def participants(r, cfg):

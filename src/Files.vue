@@ -66,6 +66,7 @@ import {
   preview,
   stagedPreview,
   type PrintFile,
+  type LibrarySession,
   type FileUse,
 } from "./fileLibrary";
 import type { TaskTarget } from "./taskDetails";
@@ -86,6 +87,7 @@ import ReprintDialog from "./ReprintDialog.vue";
 import { maxFile } from "./jobUpload";
 import CacheSettings, { type CacheStats } from "./CacheSettings.vue";
 const props = defineProps<{
+  session?: LibrarySession;
   picking?: boolean;
   requestedFile?: string;
   initialTrash?: boolean;
@@ -126,11 +128,12 @@ watch(
   },
 );
 const items = shallowRef<PrintFile[]>();
+const retained = shallowRef(props.session?.titles);
 const waitingForOwner = shallowRef(new Set<string>());
-const memory = ref(false);
+const memory = ref(!!retained.value?.length);
 const busy = ref(false),
   error = ref(""),
-  query = ref(""),
+  query = ref(props.session?.query ?? ""),
   filter = ref(""),
   source = ref(""),
   mesh = ref(""),
@@ -146,6 +149,21 @@ const grid = ref(true);
 const feedback = ref("");
 const album = ref<InstanceType<typeof StudioPhotos>>();
 const trash = computed(() => pane.value === "trash");
+watch(
+  [query, () => props.session, trash],
+  ([value, session, inTrash]) => {
+    if (session) session.query = inTrash ? "" : value;
+  },
+  { flush: "sync" },
+);
+const titles = computed(() => {
+  if (
+    !props.manage || !props.session || items.value || !retained.value ||
+    trash.value || device.value || mesh.value || source.value || filter.value
+  ) return [];
+  const text = query.value.trim().toLowerCase();
+  return retained.value.filter((title) => title.toLowerCase().includes(text)).slice(0, pageSize);
+});
 const byId = computed(
   () => new Map((organization.value?.folders ?? []).map((f) => [f.id, f])),
 );
@@ -274,6 +292,8 @@ function updateFolders(data?: Organization) {
   // A refresh can race the response to a local edit.
   if (data && organization.value && data.revision < organization.value.revision)
     return;
+  if (props.session && data?.revision !== organization.value?.revision)
+    props.session.titles = undefined;
   organization.value = data;
   if (
     !data ||
@@ -299,6 +319,31 @@ watch(
 const limit = ref(pageSize);
 const unavailable = ref(new Set<string>());
 const controller = new AbortController();
+function discardLibrary() {
+  initialDirectory = undefined;
+  retained.value = undefined;
+  if (props.session) props.session.titles = undefined;
+  reset();
+  clear();
+  requested = selected.value = draft.value = undefined;
+  items.value = cache.value = undefined;
+  updateFolders();
+}
+// A deep link can return the manager's list before either the overview or
+// access check. Never expose a scoped response until both have matched.
+function waitForGrant() {
+  return new Promise<void>((resolve) => {
+    function done() {
+      stop();
+      controller.signal.removeEventListener("abort", done);
+      window.removeEventListener("pagehide", done);
+      resolve();
+    }
+    const stop = watch(() => props.accessPending, done);
+    controller.signal.addEventListener("abort", done);
+    window.addEventListener("pagehide", done);
+  });
+}
 let timer: number, progressTimer: number;
 const detecting = computed(() => items.value?.some((f) => f.meshPending));
 function scheduleCheck() {
@@ -404,6 +449,12 @@ async function load(force = false) {
         )
       )
         throw Error();
+      if (!props.picking && (data.libraryScope || props.session)) {
+        if (props.accessPending) await waitForGrant();
+        if (controller.signal.aborted) return;
+        if (!props.manage || !props.session || props.session.scope !== data.libraryScope)
+          throw new AccessChanged();
+      }
       let listing: PrintFile[] = data.items;
       const waiting = new Set<string>();
       if (
@@ -432,6 +483,20 @@ async function load(force = false) {
         ? { organization: data.organization, cache: data.cache }
         : undefined;
       if (props.manage) updateFolders(data.organization);
+      // Keep only the local catalogue's titles. No file row, URL, hash,
+      // plate or peer metadata survives a change of routes.
+      retained.value = undefined;
+      if (props.session && !view.memory) {
+        const org = organization.value;
+        props.session.titles = org && data.organization?.revision === org.revision &&
+          !data.sync?.denied && !view.snapshot && !data.error
+          ? data.items.flatMap(({ sha256 }: PrintFile) => {
+              const title = data.studioTitles?.[sha256];
+              return typeof title === "string" && title && !org.trash?.[sha256] &&
+                !hidden(org.placements[sha256] ?? 0) ? [title] : [];
+            })
+          : undefined;
+      }
       cache.value = props.manage ? data.cache : undefined;
       memory.value = view.memory || (!!waiting.size && !data.items.length);
       error.value =
@@ -452,23 +517,17 @@ async function load(force = false) {
       if (selected.value && !detail.value) selected.value = undefined;
     }
   } catch (cause) {
+    if (controller.signal.aborted) return;
     initialDirectory = undefined;
-    if (cause instanceof AccessChanged) {
-      items.value = undefined;
-      cache.value = undefined;
-      updateFolders();
-      selected.value = undefined;
-    }
-    if (!controller.signal.aborted) {
-      memory.value = true;
-      clear();
-      error.value =
-        cause instanceof AccessChanged
-          ? "无法访问文件，请检查权限后重试"
-          : items.value?.length
-            ? ""
-            : "暂时无法读取文件列表";
-    }
+    if (cause instanceof AccessChanged) discardLibrary();
+    memory.value = true;
+    clear();
+    error.value =
+      cause instanceof AccessChanged
+        ? "无法访问文件，请检查权限后重试"
+        : items.value?.length
+          ? ""
+          : "暂时无法读取文件列表";
   } finally {
     busy.value = false;
     if (reloadPending || linksChanged) {
@@ -481,17 +540,24 @@ async function load(force = false) {
 function refresh() {
   if (!document.hidden) load();
 }
+function restorePage(event: PageTransitionEvent) {
+  if (event.persisted) refresh();
+}
 onMounted(() => {
   load();
   timer = window.setInterval(refresh, 30000);
   document.addEventListener("visibilitychange", refresh);
   window.addEventListener("online", refresh);
+  window.addEventListener("pagehide", discardLibrary);
+  window.addEventListener("pageshow", restorePage);
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
   clearTimeout(progressTimer);
   document.removeEventListener("visibilitychange", refresh);
   window.removeEventListener("online", refresh);
+  window.removeEventListener("pagehide", discardLibrary);
+  window.removeEventListener("pageshow", restorePage);
   controller.abort();
 });
 const devices = computed(() => {
@@ -1214,8 +1280,20 @@ function displayName(use: FileUse) {
           </div>
         </Teleport>
       </template>
+      <div v-if="titles.length" class="file-grid grid" role="list" aria-label="工作室文件">
+        <div v-for="(title, index) in titles" :key="index" role="listitem">
+          <button class="file" disabled draggable="false" :title="title">
+            <span class="picture w-full relative grid place-items-center text-ring">
+              <Box aria-hidden="true" />
+            </span>
+            <span class="caption w-full flex flex-col">
+              <b>{{ title.replace(/(?:\.gcode)?\.3mf$/i, "") || title }}</b>
+            </span>
+          </button>
+        </div>
+      </div>
       <Empty
-        v-if="busy && !items?.length && !children.length"
+        v-else-if="busy && !items?.length && !children.length"
         role="status"
         class="surface min-h-48 gap-2 text-muted-foreground"
       >

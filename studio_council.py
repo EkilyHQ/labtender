@@ -103,6 +103,9 @@ class Observation:
     capacity: int = 0
     storage: bool = True
 
+    def score(self):
+        return 1 + min(self.capacity, 8) + int(self.health*5)*4 - int(self.latency/1.5)
+
 
 class Council:
     def __init__(self, center):
@@ -189,11 +192,19 @@ class Council:
         self.current = {k for k in self.aligned if k == c.me or indexes is None or indexes.get(k) == digest}
 
     def settled(self):
-        # Avoid replacing a healthy service roster twice during an upgrade.
-        # Only the initial automatic roster needs the observation window.
+        # The initial survey ends before a missing voter can be replaced.
+        # Do not interrupt a healthy service to follow that interim slate
+        # while a caught-up spare is available. No spare means the normal
+        # joint majorities suffice even if one seat is unavailable.
         state = self.c.state
-        return (not state.automatic or bool(state.placed_at) or len(state.active(self.c.log)) <= SIZE
-                or (self.choice is None and time.monotonic() - self.born >= QUALIFY + SETTLE))
+        active = state.active(self.c.log)
+        if not state.automatic or len(active) <= SIZE:
+            return True
+        if self.choice or (not state.placed_at and time.monotonic() - self.born < QUALIFY + SETTLE):
+            return False
+        voters = set(state.voters)
+        return voters <= self.aligned or not any(
+            self.samples[k].storage for k in (active & self.current) - voters if k in self.samples)
 
     def initial(self, excluded=None):
         c = self.c
@@ -209,8 +220,25 @@ class Council:
                 break
             possible = [p for p in c.state.joined if p in keys and p not in order]
             occupied = {domains[p] for p in order}
-            order.append(max(possible, key=lambda p: (domains[p] not in occupied, p in self.samples)))
+            # Prefer peers that have proven protocol support and caught up
+            # before optimizing placement across independent failure domains.
+            order.append(max(possible, key=lambda p: (p in self.current, domains[p] not in occupied,
+                                                       p in self.samples)))
         return sorted(order)
+
+    def withdrawal(self, target, qualified):
+        """Choose the full successor slate before joint majority acceptance."""
+        c = self.c
+        peers = c.state.active(c.log) - {target}
+        old = set(c.state.voters)
+        if len(peers) <= max(SIZE, len(old)):
+            return sorted(peers)
+        now = time.monotonic()
+        scores = {k: sample.score() for k, sample in self.samples.items()
+                  if k in qualified and sample.storage and now - sample.last < QUALIFY}
+        unavailable = peers - qualified
+        unavailable.update(k for k in peers if k in self.samples and not self.samples[k].storage)
+        return choose(peers, old, self.domains(peers, now), scores, unavailable)
 
     def replacement(self, now):
         c = self.c
@@ -233,7 +261,7 @@ class Council:
                     lost.add(k)
                 continue
             # Low-resolution scores avoid churn on small latency changes.
-            scores[k] = 1 + min(obs.capacity, 8) + int(obs.health*5)*4 - int(obs.latency/1.5)
+            scores[k] = obs.score()
             if (k in self.current and now - obs.first >= QUALIFY and obs.replies >= 4
                     and obs.health >= .7 and now - obs.last < 12):
                 candidates.add(k)

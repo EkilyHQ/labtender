@@ -20,7 +20,7 @@ import reprint
 import studio_members as sm
 import studio_queue_view
 from studio_content import MISSING
-from studio_plans import FROZEN, Conflict, HOLD, LOCKED, SHA, expected, public_queue, require
+from studio_plans import FROZEN, Conflict, HOLD, LOCKED, SHA, expected, majority, public_queue, require
 
 CHANGED = "原队列或成员已变化，请重新核对"
 CHECK = "需要核对工作室执行记录，请勿重复发送"
@@ -50,7 +50,7 @@ def exact_entry(plan, entry):
 
 
 class Tasks:
-    methods = {"scan", "freeze"}
+    methods = {"scan", "freeze", "frozen-copy", "restore-frozen"}
 
     def __init__(self, center):
         self.c = center
@@ -105,7 +105,7 @@ class Tasks:
                 p.studio_guarded = True
 
     def committed(self, cmd):
-        if cmd["kind"] in ("profile", "revoke", "admit", "council", "migrate"):
+        if cmd["kind"] in ("profile", "revoke", "retire", "admit", "council", "migrate"):
             self.changed()
 
     def key(self, device):
@@ -178,13 +178,25 @@ class Tasks:
         require(c.clean() and key in c.state.devices)
         configured = c.devices.configured()
         device = configured.get(key, {}).get("id", "")
-        mapped = {row["id"] for k, row in configured.items() if k in c.state.devices}
-        mapped.update(g["device"] for k, g in self.guards.items()
-                      if g["group"] == c.log.group and c.state.plans.get(k, {}).get("migrated"))
-        gen, queue, pending = c.history.studio_source(device, mapped=mapped)
+        names = studio_queue_view.legacy_bindings(c, configured)
+        # Another endpoint of this same printer can still owe a receipt.
+        # Only unrelated, uniquely identified paths can be excluded.
+        mapped = {name for name, owner in names.items() if owner and (owner != key or name == device)}
+        gen, queue, pending = c.history.studio_source(device, mapped=mapped, observations=c.devices.observed_runs())
+        if device and names.get(device) != key:
+            pending.append(dict(kind="unmapped"))
+        if c.state.devices[key]["kind"] == "photo":
+            pending.extend(c.history.pending_photo(key))
         if not device and c.me in c.state.devices[key].get("aliases", {}):
             pending.append(dict(kind="unreported"))
-        prior = c.state.records.get(sm.digest([c.log.group, "queue-directory", c.me, key]))
+        prior = studio_queue_view.inventory_record(c.state, c.me, key)
+        if prior and "photoReceipts" in prior["value"]:
+            evidence = prior["value"]
+            pending.extend(studio_queue_view.unsettled_photos(c.state, c.me, evidence, pending))
+            if (evidence["generation"], evidence["device"]) != (gen, device) and (
+                    evidence["photoReceipts"] or evidence["dispatching"]):
+                pending.append(dict(kind="unreported"))
+            prior = None
         originals = {}
         if prior:
             evidence = prior["value"]
@@ -192,7 +204,7 @@ class Tasks:
             same = previous["generation"] == gen and evidence["device"] == device
             if same:
                 originals = evidence["originals"]
-            if (not same and (previous["items"] or evidence.get("pending") or evidence.get("dispatching"))
+            if (not same and (previous["items"] or evidence.get("pending") != [] or evidence.get("dispatching"))
                     or same and (queue["revision"] < previous["revision"] or
                        queue["revision"] == previous["revision"] and
                        studio_queue_view.clean_queue(dict(queue, generation=gen)) != previous)):
@@ -258,6 +270,11 @@ class Tasks:
 
     async def receive(self, who, method, body):
         require(body["epoch"] == self.c.state.epoch)
+        if method == "frozen-copy":
+            self.remember_freeze(body)
+            return dict(saved=True)
+        if method == "restore-frozen":
+            return await self.restore_frozen(who, body)
         if method == "freeze":
             require(body["confirmed"] is True and SHA.fullmatch(body["snapshot"]))
         return await self.inventory(body["physical"], body.get("snapshot") if method == "freeze" else None)
@@ -267,12 +284,20 @@ class Tasks:
         c = self.c
         channel, epoch = c.channel, c.state.epoch
         rows = []
-        for who, source in studio_queue_view.departed(c.state, key).items():
+        archives = studio_queue_view.departed(c.state, key)
+        for who in sorted(c.state.banned.intersection(c.state.legacy_actors.get(key, set()))):
+            proof = c.vault.get("queue-freeze", key + "/" + who)
+            if studio_queue_view.freeze_conflict(c.state, key, who, proof):
+                row = archives.setdefault(who, dict(by=who, generation=None, revision=0,
+                                                    device="", archive=None, pending=[], items=[]))
+                row["pending"].append(dict(kind="freeze-conflict"))
+        for who, source in archives.items():
             items, missing = [], []
             for entry in source["items"]:
                 try:
                     require(entry["file"] and entry["filename"], MISSING)
                     raw = await c.content.read(entry["file"]["sha"])
+                    require(len(raw) == entry["file"]["size"], MISSING)
                     def inspect_slice():
                         obj = jobs.Archive(io.BytesIO(raw), entry["filename"], entry["plate"])
                         require(obj.info["sha256"] == entry["file"]["sha"] and obj.info["plate"] == entry["plate"])
@@ -281,16 +306,85 @@ class Tasks:
                     item = await asyncio.to_thread(inspect_slice)
                     items.append(dict(id=entry["id"], taskId=entry["taskId"], item=item))
                 except INVALID:
-                    missing.append(dict(id=entry["id"], name=entry["task"], taskId=entry["taskId"]))
+                    missing.append(dict(id=entry["id"], name=entry["task"], taskId=entry["taskId"],
+                                        sha=(entry["file"] or {}).get("sha")))
             row = dict(source, items=items, missing=missing, group=c.log.group, membership=c.log.version,
                        physical=key, epoch=epoch)
             require(c.channel is channel and c.clean() and c.state.epoch == epoch, CHANGED)
             if stamps is not None:
                 require(not missing and not row["pending"] and stamps.get(who) == snapshot(row), CHANGED)
                 for entry in items:
-                    await c.content.protect(entry["item"]["file"])
+                    owners = await c.content.protect(entry["item"]["file"])
+                    require(len(owners) >= 2, "已移除主机的排队原件还需要第二份已验证副本")
             rows.append(row)
         return rows
+
+    def frozen_receipt(self, key, who):
+        """Reuse only a completed signed freeze, never a previous read."""
+        c = self.c
+        row = c.vault.get("queue-freeze", key + "/" + who)
+        if (not row or row["membership"] != c.log.version or row["epoch"] != c.state.epoch
+                or row["group"] != c.log.group or row["physical"] != key or row["by"] != who):
+            return
+        sm.verify(who, FROZEN, row)
+        require(row["frozen"] is True and not row["pending"] and not row["missing"]
+                and c.state.authorized(who) and who in c.log.active, CHANGED)
+        return row
+
+    def remember_freeze(self, row):
+        """Keep evidence for this physical queue, without granting execution."""
+        c, key, who = self.c, row["physical"], row["by"]
+        require(c.clean() and row["group"] == c.log.group and row["membership"] == c.log.version
+                and row["epoch"] == c.state.epoch and key in c.state.devices
+                and not c.state.plans.get(key, {}).get("migrated")
+                and c.state.authorized(who) and who in c.log.active and row["frozen"] is True
+                and not row["pending"] and not row["missing"], CHANGED)
+        sm.verify(who, FROZEN, row)
+        previous = self.frozen_receipt(key, who)
+        require(not previous or snapshot(previous) == snapshot(row), CHANGED)
+        c.vault.put("queue-freeze", key + "/" + who, row)
+
+    async def copy_freeze(self, row):
+        # The requester itself can be lost before the journal decision.
+        # Survivors retain the original signer's statement, never a new vote.
+        self.remember_freeze(row)
+        c = self.c
+        peers = c.state.active(c.log) - {c.me, row["by"]}
+        await asyncio.gather(*(c.call(k, "frozen-copy", row, timeout=2) for k in peers))
+
+    async def restore_frozen(self, who, body):
+        # A queue upload need not have reached the public file index yet.
+        # Only push the named frozen file back to the authenticated requester.
+        c, key = self.c, body["physical"]
+        require(key in c.state.devices and not c.state.plans.get(key, {}).get("migrated"), CHANGED)
+        proof = self.frozen_receipt(key, body["source"])
+        require(proof and snapshot(proof) == body["snapshot"], CHANGED)
+        ref = body["ref"]
+        require(ref["sha"] not in c.state.directory.retired and any(
+            ref in (entry["item"]["file"], *entry["item"]["attachments"])
+            for entry in proof["items"]), MISSING)
+        return dict(restored=c.vault.has(ref["sha"]) and await c.content.send(who, ref))
+
+    async def recheck_originals(self, row):
+        """A previous freeze proves the old writer stopped, not that the bytes survived."""
+        c = self.c
+        for entry in row["items"]:
+            item = entry["item"]
+            for ref in (item["file"], *item["attachments"]):
+                require(ref["sha"] not in c.state.directory.retired, MISSING)
+                if not c.vault.has(ref["sha"]) and c.content.entries().get(ref["sha"]) == ref:
+                    with contextlib.suppress(Conflict):
+                        await c.content.fetch(ref)
+                if not c.vault.has(ref["sha"]):
+                    body = dict(source=row["by"], physical=row["physical"], epoch=row["epoch"],
+                                snapshot=snapshot(row), ref=ref)
+                    for k in c.state.active(c.log) - {c.me, row["by"]}:
+                        await c.call(k, "restore-frozen", body, timeout=180)
+                        if c.vault.has(ref["sha"]):
+                            break
+                require(c.vault.has(ref["sha"]), MISSING)
+                await c.content.check(ref)
+                await c.content.protect(ref)
 
     async def sources(self, key, stamps=None, *, inspect=False):
         c = self.c
@@ -300,7 +394,10 @@ class Tasks:
         epoch = c.state.epoch
         async def fetch(who):
             stamp = stamps.get(who) if stamps else None
-            if who == c.me:
+            frozen = self.frozen_receipt(key, who) if who != c.me else None
+            if frozen:
+                result = frozen
+            elif who == c.me:
                 result = await self.inventory(key, stamp)
             else:
                 data = dict(physical=key, epoch=epoch, snapshot=stamp, confirmed=bool(stamp))
@@ -310,7 +407,12 @@ class Tasks:
                     and result["group"] == c.log.group, NO_ORIGIN)
             sm.verify(who, FROZEN, result)
             if stamp:
-                require(snapshot(result) == stamp and result["frozen"] is True, CHANGED)
+                require(snapshot(result) == stamp and result["frozen"] is True
+                        and not result["missing"] and not result["pending"], CHANGED)
+                if frozen:
+                    await self.recheck_originals(result)
+                else:
+                    await self.copy_freeze(result)
             return result
         async def one(who):
             if not inspect:
@@ -323,7 +425,13 @@ class Tasks:
 
         members = sorted(c.log.active, key=lambda who: c.log.active[who]["node"])
         archives = await self.archived(key, stamps)
-        rows = await asyncio.gather(*(one(who) for who in members))
+        # Keep receipts from reachable writers even when a different source
+        # disconnects mid-cutover. Do not leave background freezes running
+        # after reporting an error to the owner.
+        rows = await asyncio.gather(*(one(who) for who in members), return_exceptions=True)
+        for row in rows:
+            if isinstance(row, BaseException):
+                raise row
         require(channel is c.channel and c.clean() and epoch == c.state.epoch, CHANGED)
         return sorted([r for r in rows if r] + archives, key=lambda r: c.log.cards[r["by"]]["node"])
 
@@ -362,6 +470,10 @@ class Tasks:
     async def prepare_cutover(self, key, token, order):
         require(self.views.get(key, (None,))[0] == token and token, CHANGED)
         stamps = self.views[key][1]
+        state = self.c.state
+        if state.banned.intersection(state.legacy_actors.get(key, set())):
+            voters = await self.c.qualified_voters(state.voters, feature="recovery")
+            require(majority(state.voters, voters), "暂时没有足够的成员可以核对离线原队列，旧入口未切换")
         preview = await self.sources(key)
         require(set(stamps) == {r["by"] for r in preview} and
                 all(stamps.get(r["by"]) == snapshot(r) and not r["pending"] and not r["missing"]

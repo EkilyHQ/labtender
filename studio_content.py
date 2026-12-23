@@ -144,12 +144,12 @@ class Content:
 
     def committed(self, cmd):
         self.not_before = 0
-        if cmd["kind"] in ("catalog", "pin", "annotate", "revoke", "organize", "migrate"):
+        if cmd["kind"] in ("catalog", "pin", "annotate", "revoke", "retire", "organize", "migrate"):
             self.purge()
-        if cmd["kind"] in ("council", "admit", "revoke", "domains"):
+        if cmd["kind"] in ("council", "admit", "revoke", "retire", "domains"):
             self.peers.clear()
             self.reconnected()
-        if cmd["kind"] == "revoke":
+        if cmd["kind"] in ("revoke", "retire"):
             self.audit = None
 
     async def check(self, ref):

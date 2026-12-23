@@ -289,6 +289,10 @@ class History:
                 sha TEXT PRIMARY KEY,last_print INTEGER NOT NULL,device TEXT,filename TEXT,plate INTEGER,stamp INTEGER);
              CREATE TABLE IF NOT EXISTS reprint_sends (
                 device TEXT PRIMARY KEY, sent REAL NOT NULL);
+             CREATE TABLE IF NOT EXISTS photo_sends (
+                attempt TEXT PRIMARY KEY, physical TEXT NOT NULL, sha TEXT NOT NULL,
+                media TEXT NOT NULL, sent INTEGER NOT NULL, job INTEGER);
+             CREATE UNIQUE INDEX IF NOT EXISTS pending_photo ON photo_sends(physical) WHERE job IS NULL;
              CREATE INDEX IF NOT EXISTS printer_order ON prints(device,id);
             """)
             db.executescript(feed_tracker.DDL)
@@ -579,6 +583,27 @@ class History:
         except Exception as exc:
             logging.getLogger("uvicorn.error").warning("Preview skipped: %s", type(exc).__name__)
 
+    def reserve_photo(self, physical, sha, media):
+        """Fence a standalone IPP call by physical UUID, even across a restart."""
+        attempt = secrets.token_hex(16)
+        with self.lock, self.connection() as db:
+            if db.execute("""INSERT OR IGNORE INTO photo_sends(attempt,physical,sha,media,sent)
+                             VALUES (?,?,?,?,?)""", (attempt, physical, sha, media, int(time.time()))).rowcount:
+                return attempt
+        raise QueueConflict("上一张照片的接收情况尚未确认，请先核对打印机")
+
+    def photo_result(self, attempt, job):
+        with self.lock, self.connection() as db:
+            # NULL remains unresolved. Zero is only a known pre-submission
+            # failure and must never be presented as a printer job ID.
+            if job is None or type(job) is int and 0 < job <= 2147483647:
+                db.execute("UPDATE photo_sends SET job=? WHERE attempt=? AND job IS NULL", (job or 0, attempt))
+
+    def pending_photo(self, physical):
+        with self.lock:
+            return [dict(kind="photo", **r) for r in self.connection().execute(
+                "SELECT attempt,sha,media,sent FROM photo_sends WHERE physical=? AND job IS NULL", (physical,))]
+
     @staticmethod
     def legacy_sources(db):
         """Include unresolved direct sends even when no queue row exists."""
@@ -587,7 +612,26 @@ class History:
             UNION SELECT device FROM reprint_sends WHERE sent>?
             UNION SELECT device FROM prints WHERE open=1""", (time.time() - 120,))}
 
-    def studio_source(self, device, *, mapped=None):
+    @staticmethod
+    def unverified_runs(db, device, observations):
+        # Watching a job started on the control panel is not an outstanding
+        # send. Never infer this from a cached status or a filename alone.
+        live = (observations or {}).get(device)
+        now = time.time()
+        for row in db.execute("""SELECT id,task,state,seen,identity,format,layer,layers
+                                 FROM prints WHERE device=? AND open=1""", (device,)):
+            if (live and row["format"] is None and row["state"] in ACTIVE and
+                    live["state"] == row["state"] and live["task"] == row["task"] and
+                    0 <= now - live["seen"] < 45 and 0 <= now - row["seen"] < 105):
+                if live["identity"] or row["identity"]:
+                    if live["identity"] == row["identity"]:
+                        continue
+                elif (row["layer"] and row["layers"] and live["layer"] == row["layer"]
+                      and live["layers"] == row["layers"]):
+                    continue
+            yield dict(kind="running", **{k: row[k] for k in ("id", "task", "state", "seen")})
+
+    def studio_source(self, device, *, mapped=None, observations=None):
         """A read-only view of local queue provenance, even after cutover."""
         with self.lock:
             db = self.connection()
@@ -601,8 +645,7 @@ class History:
                     i["sha256"] = None
             pending.extend(dict(kind="sent", **dict(r)) for r in db.execute(
                 "SELECT task,sha,sent,entry FROM dispatched_files WHERE device=?", (device,)))
-            pending.extend(dict(kind="running", **dict(r)) for r in db.execute(
-                "SELECT id,task,state,seen FROM prints WHERE device=? AND open=1", (device,)))
+            pending.extend(self.unverified_runs(db, device, observations))
             if db.execute("SELECT 1 FROM reprint_sends WHERE device=? AND sent>?",
                           (device, time.time() - 120)).fetchone():
                 pending.append(dict(kind="sending"))
@@ -610,11 +653,11 @@ class History:
                 # Do not sign an empty inventory for a removed or renamed
                 # connection with work still in its original database.
                 for unknown in self.legacy_sources(db) - mapped:
-                    if (self._queue(db, unknown)[1] or db.execute("""
+                    if (self._queue(db, unknown)[1] or any(self.unverified_runs(db, unknown, observations))
+                            or db.execute("""
                         SELECT 1 FROM dispatched_files WHERE device=?
-                        UNION ALL SELECT 1 FROM prints WHERE device=? AND open=1
                         UNION ALL SELECT 1 FROM reprint_sends WHERE device=? AND sent>?""",
-                        (unknown, unknown, unknown, time.time() - 120)).fetchone()):
+                        (unknown, unknown, time.time() - 120)).fetchone()):
                         pending.append(dict(kind="unmapped"))
                         break
             return gen, dict(revision=rev, items=items), pending

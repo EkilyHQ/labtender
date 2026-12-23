@@ -51,7 +51,7 @@ def summary(row):
             ("at", "timestamp", "lastSeen", "remainingAt", "seen", "updated")}
 
 
-def source_rows(history, identities, names, photos, configured=()):
+def source_rows(history, identities, names, photos, configured=(), observations=None):
     """A failed read aborts the scan. Never issue an empty replacement."""
     with history.lock:
         db = history.connection()
@@ -64,6 +64,7 @@ def source_rows(history, identities, names, photos, configured=()):
         # A direct send may have no queue row. An unbound receipt must not
         # become an assertion that this installation has nothing to review.
         queue_devices = history.legacy_sources(db) | set(configured)
+        photos_sent = [dict(r) for r in db.execute("SELECT * FROM photo_sends ORDER BY attempt")]
     index, before = [], 0
     while True:
         page = history.page(set(names), before=before, limit=200)
@@ -75,7 +76,7 @@ def source_rows(history, identities, names, photos, configured=()):
     files = history.files(names, retained=True, describe=False)
     queues, pending = {}, {}
     for device in queue_devices:
-        gen, queue, evidence = history.studio_source(device)
+        gen, queue, evidence = history.studio_source(device, observations=observations)
         require(gen == generation)
         queues[device] = dict(queue, generation=gen)
         pending[device] = evidence
@@ -90,7 +91,8 @@ def source_rows(history, identities, names, photos, configured=()):
     organized = file_folders.read(history, references=True)
     samples = photos.catalog(shared=True) if photos.path else dict(items=[], purged={})
     return dict(generation=generation, identities=events, rows=index, files=files, queues=queues, pending=pending, report=stats,
-                labels=notes, feeds=feeds, removed=removed, stamps=stamps, organization=organized, samples=samples)
+                labels=notes, feeds=feeds, removed=removed, stamps=stamps, organization=organized, samples=samples,
+                photos_sent=photos_sent)
 
 
 def published(row):
@@ -164,7 +166,7 @@ class Catalog:
             self.retry_at = 0
         if cmd["kind"] == "compute":
             self.usage_cache = None
-        if cmd["kind"] in ("catalog", "pin", "annotate", "correct", "revoke", "admit", "seed", "organize", "migrate"):
+        if cmd["kind"] in ("catalog", "pin", "annotate", "correct", "revoke", "retire", "admit", "seed", "organize", "migrate"):
             self.cache.clear()
             self.history_cache = self.usage_cache = None
 
@@ -379,7 +381,9 @@ class Catalog:
             if not coverage:
                 return
             prior = c.state.coverage.get(stream)
-            if not prior and not coverage["devices"] or prior == dict(coverage, complete=True, source=c.me):
+            # A signed empty scan distinguishes a data-only installation
+            # from an installation whose catalogue was never received.
+            if prior == dict(coverage, complete=True, source=c.me):
                 return
         def page():
             pending, n = [], 0
@@ -417,7 +421,8 @@ class Catalog:
         if photos.path:
             await asyncio.to_thread(photos.project, self.samples(c.me))
             require(channel is c.channel and c.clean())
-        scan = await asyncio.to_thread(source_rows, c.history, identities, names, photos, configured_ids)
+        scan = await asyncio.to_thread(source_rows, c.history, identities, names, photos, configured_ids,
+                                       c.devices.observed_runs())
         require(channel is c.channel and c.clean())
         goods = self.inventory.response() if self.inventory else {}
         changes = self.changes(scan, identities, goods)

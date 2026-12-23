@@ -117,6 +117,13 @@ export type PrintFile = {
   slices?: Record<number, SliceInfo>;
 };
 
+// One open library in one document. A permission change drops this object.
+export type LibrarySession = {
+  scope: string;
+  query: string;
+  titles?: string[];
+};
+
 // Mesh outputs live only as long as the file drawer. They must not appear
 // in the archive, upload pool or persistent browser path cache.
 export type ReslicePreview = { info: PreviewInfo; motion: Blob; image?: never };

@@ -112,8 +112,8 @@ class TestTransition(TaskLab):
         self.assertEqual(c.catalog.queued_asset(uid)["file"]["sha"], obj.info["sha256"])
         self.assertEqual((await c.tasks.preview(self.key))["snapshot"], before)
         source = a.history.studio_source
-        def retarget(device):
-            gen, q, pending = source(device)
+        def retarget(device, **kwargs):
+            gen, q, pending = source(device, **kwargs)
             q["items"][0]["sha256"] = "a"*64
             return gen, q, pending
         with patch.object(a.history, "studio_source", retarget):
@@ -245,8 +245,8 @@ class TestTransition(TaskLab):
         obj = example_slice()
         a.history.edit_queue("test", 0, add=dict(record=None, task="review", plate=2, seconds=35), upload=obj)
         actual = a.history.studio_source
-        def pending(device):
-            gen, queue, _ = actual(device)
+        def pending(device, **kwargs):
+            gen, queue, _ = actual(device, **kwargs)
             return gen, queue, [dict(kind="sent", entry=1, sha=obj.info["sha256"])]
         with patch.object(a.history, "studio_source", pending):
             await a.catalog.tick()

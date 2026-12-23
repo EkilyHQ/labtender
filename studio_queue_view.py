@@ -224,6 +224,41 @@ def project(rows, local, *, task_key=None, evidence=None):
     return rows
 
 
+def legacy_bindings(center, configured):
+    """Resolve old endpoint IDs for isolation only, never to grant a route."""
+    names = {}
+    def bind(device, key):
+        if device and key in center.state.devices and names.setdefault(device, key) != key:
+            names[device] = None  # A reused identifier cannot prove ownership.
+
+    for key, desc in center.state.devices.items():
+        bind(configured.get(key, {}).get("id"), key)
+        bind(desc.get("aliases", {}).get(center.me), key)
+        bind("studio_" + key[:32], key)
+        guard = center.tasks.guards.get(key)
+        if guard and guard["group"] == center.log.group:
+            bind(guard.get("device"), key)
+    for device, key in center.devices.identities().items():
+        bind(device, key)
+    return names
+
+
+def unsettled_photos(index, who, prior, pending, completed=None):
+    """A restored, older database cannot withdraw a known uncertain IPP send."""
+    import studio_members as sm
+    for receipt in prior["photoReceipts"]:
+        if receipt["kind"] != "photo" or receipt in pending:
+            continue
+        uid = sm.digest([index.group, "photo-send", who, prior["generation"], receipt["attempt"]])
+        row = index.records.get(uid)
+        terminal = (completed or {}).get(uid)
+        if row and row["source"] == who and not row["deleted"]:
+            terminal = row["value"].get("photoSubmission")
+        if (not terminal or terminal["physical"] != prior["physical"]
+                or any(terminal[k] != receipt[k] for k in ("attempt", "sha", "media", "sent"))):
+            yield receipt
+
+
 def index_queues(center, scan, add):
     """Persist the workspace's read-only queue directory until cutover.
 
@@ -236,39 +271,87 @@ def index_queues(center, scan, add):
     files = {(u["device"], u["entry"]): (item, u)
              for item in scan["files"] for u in item["uses"] if u["kind"] == "queue"}
     configured = center.devices.configured()
-    mapped = {d["id"] for d in configured.values()}
-    unresolved = any(device not in mapped and (q["items"] or scan.get("pending", {}).get(device))
-                     for device, q in scan.get("queues", {}).items())
-    for key, desc in center.state.devices.items():
-        if desc["kind"] != "3d" or center.state.plans.get(key, {}).get("migrated"):
+    names = legacy_bindings(center, configured)
+    uncertain, completed = {}, {}
+    for row in scan.get("photos_sent", []):
+        key = row["physical"]
+        if center.state.devices.get(key, {}).get("kind") != "photo":
             continue
-        uid = sm.digest([center.log.group, "queue-directory", center.me, key])
+        if row["job"] is None:
+            uncertain[key] = dict(kind="photo", **{k: row[k] for k in ("attempt", "sha", "media", "sent")})
+        else:
+            uid = sm.digest([center.log.group, "photo-send", center.me, scan["generation"], row["attempt"]])
+            if row["job"] == 0:
+                row = dict(row, job=None, status="not-sent")
+            completed[uid] = row
+            add("directory", uid, dict(physical=key, photoSubmission=row, generation=scan["generation"]),
+                observed=row["sent"])
+    busy = {device for device, q in scan.get("queues", {}).items()
+            if q["items"] or scan.get("pending", {}).get(device)}
+    busy.update(center.reprints.dispatching)
+    unresolved = {names.get(d) for d in busy if configured.get(names.get(d), {}).get("id") != d}
+    for key, desc in center.state.devices.items():
+        if center.state.plans.get(key, {}).get("migrated"):
+            continue
+        photo = desc["kind"] == "photo"
+        uid = sm.digest([center.log.group, "photo-receipts" if photo else "queue-directory", center.me, key])
         prior = center.state.records.get(uid)
+        def incomplete():
+            # A stale empty observation cannot stand in for a later failed
+            # scan. Preserve the last identities, order and evidence in place.
+            if prior and not any(r["sha"] in center.state.directory.retired for r in prior["files"]):
+                add("directory", uid, dict(prior["value"], incomplete=True), files=prior["files"])
         device = configured.get(key, {}).get("id", "")
         raw = scan.get("queues", {}).get(device)
         pending = scan.get("pending", {}).get(device)
+        blocked = None in unresolved or key in unresolved or device and names.get(device) != key
         if not device:
             # Only a completed read of an installation with no unmapped
             # jobs can certify the absence of a local queue. Losing a device
             # configuration never erases an earlier signed observation.
-            if (unresolved or "queues" not in scan or center.me in desc.get("aliases", {})
+            if (blocked or "queues" not in scan or center.me in desc.get("aliases", {})
                     or prior and prior["value"]["device"]):
+                incomplete()
                 continue
             raw = dict(generation=scan["generation"], revision=0, items=[])
             pending = []
+        elif blocked and pending is not None:
+            pending = [*pending, dict(kind="unmapped")]
+            for alias in sorted(busy):
+                if alias != device and names.get(alias) == key:
+                    pending.extend(dict(receipt, sourceDevice=alias)
+                                   for receipt in scan["pending"].get(alias) or [])
         q = clean_queue(raw)
         if pending:
             # Telemetry time is already recorded in history. It must not
             # cause a fresh catalog decision on every printer heartbeat.
             pending = [{k: v for k, v in item.items() if k != "seen"} for item in pending]
         if not q:
+            incomplete()
+            continue
+        dispatching = device in center.reprints.dispatching
+        if photo:
+            # IPP has no legacy queue. Use a distinct, backwards-readable
+            # directory entry so old peers never expose it as a 3D task.
+            if (q["items"] or pending is None or prior and prior["value"]["photoReceipts"] and
+                    (prior["value"]["generation"], prior["value"]["device"]) != (q["generation"], device)):
+                incomplete()
+                continue
+            if key in uncertain:
+                pending.append(uncertain[key])
+            if prior:
+                pending.extend(unsettled_photos(center.state, center.me, prior["value"], pending, completed))
+            add("directory", uid, dict(physical=key, device=device, generation=q["generation"],
+                                       photoReceipts=pending, dispatching=dispatching))
             continue
         old = prior and prior["value"].get("queue")
         if old and (q["generation"] != old["generation"] or prior["value"]["device"] != device):
-            if old["items"] or prior["value"].get("pending") or prior["value"].get("dispatching"):
+            if old["items"] or prior["value"].get("pending") != [] or prior["value"].get("dispatching"):
+                incomplete()
                 continue
         if old and old["generation"] == q["generation"] and (q["revision"] < old["revision"] or
                 q["revision"] == old["revision"] and q != old):
+            incomplete()
             continue
         originals, refs = {}, {}
         for row in raw["items"]:
@@ -285,20 +368,21 @@ def index_queues(center, scan, add):
         if old and old["generation"] == q["generation"] and prior["value"]["device"] == device:
             # A disappearing legacy upload is not an edit. Keep the proven
             # binding so repair can still use a surviving encrypted copy.
-            surviving = {str(item["id"]) for item in q["items"]}
+            surviving = {str(item["id"]): item for item in raw["items"]}
             known = {r["sha"]: r for r in prior["files"]}
             for entry, asset in prior["value"]["originals"].items():
                 sha = asset["sha"]
                 if entry not in surviving or sha in center.state.directory.retired:
                     continue
-                if entry in originals and originals[entry]["sha"] != sha:
+                if (surviving[entry].get("sha256") not in (None, sha)
+                        or entry in originals and originals[entry]["sha"] != sha):
                     pending = [*(pending or []), dict(kind="review", entry=int(entry))]
                 originals[entry] = asset
                 refs[sha] = known[sha]
             used = {asset["sha"] for asset in originals.values()}
             refs = {sha: ref for sha, ref in refs.items() if sha in used}
         add("directory", uid, dict(physical=key, device=device, queue=q, originals=originals,
-                                   pending=pending, dispatching=bool(center.reprints.dispatching)),
+                                   pending=pending, dispatching=dispatching),
             files=refs.values())
 
 
@@ -312,6 +396,37 @@ def validate_directory(index, who, entry, old):
     from studio_plans import require
 
     value = entry["value"]
+    if "photoSubmission" in value:
+        receipt = value["photoSubmission"]
+        require(not old and not entry["deleted"] and entry["scope"] == "studio" and not entry["files"]
+                and entry["id"] == sm.digest([index.group, "photo-send", who, value["generation"], receipt["attempt"]])
+                and index.devices[value["physical"]]["kind"] == "photo" and receipt["physical"] == value["physical"]
+                and GEN.fullmatch(value["generation"]) and GEN.fullmatch(receipt["attempt"])
+                and (number(receipt["job"]) or receipt["job"] is None and receipt["status"] == "not-sent")
+                and HEX.fullmatch(receipt["sha"])
+                and number(receipt["sent"]) and isinstance(receipt["media"], str)
+                and "queue" not in value and "photoReceipts" not in value)
+        return
+    require(not old or "photoSubmission" not in old["value"])
+    if "photoReceipts" in value:
+        key = value["physical"]
+        require(entry["id"] == sm.digest([index.group, "photo-receipts", who, key])
+                and entry["scope"] == "studio" and not entry["deleted"] and not entry["files"]
+                and index.devices[key]["kind"] == "photo" and GEN.fullmatch(value["generation"])
+                and "queue" not in value and type(value["dispatching"]) is bool
+                and isinstance(value["photoReceipts"], list)
+                and all(isinstance(r, dict) and isinstance(r.get("kind"), str) for r in value["photoReceipts"])
+                and all(GEN.fullmatch(r["attempt"]) and HEX.fullmatch(r["sha"]) and number(r["sent"])
+                        and isinstance(r["media"], str) for r in value["photoReceipts"] if r["kind"] == "photo")
+                and (re.fullmatch("[A-Za-z0-9_-]{1,96}", value["device"])
+                     or not value["device"] and all(r["kind"] == "photo" for r in value["photoReceipts"])))
+        if old:
+            previous = old["value"]
+            require(who == old["source"] and not any(unsettled_photos(index, who, previous, value["photoReceipts"]))
+                    and (not previous["photoReceipts"] or
+                    (previous["generation"], previous["device"]) == (value["generation"], value["device"])))
+        return
+    require(not old or "photoReceipts" not in old["value"])
     if "queueHolders" in value:
         holders = value["queueHolders"]
         require(entry["id"] == sm.digest([index.group, "holds", who, value["generation"]])
@@ -387,7 +502,88 @@ def directory(center, records):
     return entries
 
 
-def departed(index, key):
+def inventory_record(index, who, key):
+    import studio_members as sm
+    kind = "photo-receipts" if index.devices[key]["kind"] == "photo" else "queue-directory"
+    uid = sm.digest([index.group, kind, who, key])
+    record = index.records.get(uid)
+    if (record and not record["deleted"] and record["source"] == record["author"] == who
+            and record["scope"] == "studio" and record["type"] == "directory"
+            and record["value"].get("physical") == key
+            and ("photoReceipts" if kind == "photo-receipts" else "queue") in record["value"]):
+        return record
+
+
+def issues(index, who, key, value, *, strict=True):
+    """Check a signed observation against its own database and history."""
+    import studio_members as sm
+
+    q = value.get("queue")
+    receipts = value.get("pending") if q else value["photoReceipts"]
+    pending = [r if isinstance(r, dict) and isinstance(r.get("kind"), str) else dict(kind="review")
+               for r in receipts or []]
+    if receipts is None or value.get("dispatching") is not False or any(
+            row.get("review") for row in (q["items"] if q else [])):
+        pending.append(dict(kind="review"))
+    if not strict:
+        return pending
+    gen = q["generation"] if q else value["generation"]
+    page = index.coverage.get(sm.digest([index.group, "catalog", who, gen]))
+    if (value.get("incomplete") or not page or not page["complete"] or page["source"] != who
+            or value["device"] and key not in page["devices"]
+            or not value["device"] and who in index.devices[key].get("aliases", {})):
+        pending.append(dict(kind="incomplete"))
+    for item in q["items"] if q else []:
+        if not item["record"]:
+            continue
+        uid = sm.digest([index.group, "history", who, gen, item["record"]])
+        record = index.records.get(uid)
+        history = record["value"] if record and record["type"] == "history" else {}
+        original = value["originals"].get(str(item["id"]))
+        row = history.get("row", {})
+        if (not history or record["deleted"] or record["scope"] != "studio" or record["source"] != who
+                or history["physical"] != key or history["origin"] != who or history["generation"] != gen
+                or row.get("id") != item["record"] or row.get("device") != value["device"]
+                or history["status"] == "review" or not original
+                or (row.get("slice") or {}).get("sha256") != original["sha"]):
+            pending.append(dict(kind="history", entry=item["id"], record=item["record"]))
+    return pending
+
+
+def freeze_conflict(index, key, who, proof):
+    """A later authentic stop receipt can veto an older directory, never replace it."""
+    import studio_members as sm
+    from studio_plans import FROZEN
+
+    if (not proof or proof.get("by") != who or proof.get("group") != index.group
+            or proof.get("physical") != key or proof.get("frozen") is not True):
+        return False
+    try:
+        sm.verify(who, FROZEN, proof)
+    except sm.INVALID:
+        return False
+    record = inventory_record(index, who, key)
+    if not record or proof["missing"] or proof["pending"]:
+        return True
+    value = record["value"]
+    q = value.get("queue") or dict(generation=value["generation"], revision=0, items=[])
+    if (proof["generation"] != q["generation"] or proof["revision"] != q["revision"]
+            or proof["device"] != value["device"] or len(proof["items"]) != len(q["items"])):
+        return True
+    refs = {r["sha"]: r for r in record["files"]}
+    for row, signed in zip(q["items"], proof["items"]):
+        item = signed["item"]
+        uid = sm.digest([index.group, who, q["generation"], key, value["device"], row["id"]])
+        history = [who, q["generation"], row["record"]] if row["record"] else None
+        original = value["originals"].get(str(row["id"]))
+        if (not original or row["id"] != signed["id"] or uid != signed["taskId"] or item["attachments"]
+                or row["task"] != item["task"] or row["plate"] != item["plate"] or item["history"] != history
+                or refs.get(original["sha"]) != item["file"] or original["filename"] != item["filename"]):
+            return True
+    return False
+
+
+def departed(index, key, *, strict=True):
     """Recover the last certified inventory of a removed installation.
 
     No member can sign on its behalf. The original journal decision is
@@ -398,22 +594,21 @@ def departed(index, key):
     from studio_plans import require
 
     result = {}
+    photo = index.devices[key]["kind"] == "photo"
+    if photo and not strict:
+        return result  # Historic IPP cutovers used only live freeze proofs.
     for who in sorted(index.banned.intersection(index.legacy_actors.get(key, set()))):
-        uid = sm.digest([index.group, "queue-directory", who, key])
-        record = index.records.get(uid)
-        if not record or record["deleted"]:
+        record = inventory_record(index, who, key)
+        if not record:
             result[who] = dict(by=who, device="", generation=None, revision=0, archive=None,
                                pending=[dict(kind="unreported")], items=[])
             continue
         value = record["value"]
-        q = clean_queue(value.get("queue"))
-        require(record["source"] == who == record["author"] and record["type"] == "directory"
-                and record["scope"] == "studio" and value["physical"] == key and q
-                and "generation" in q and "planId" not in q and isinstance(value.get("originals"), dict))
-        pending = list(value.get("pending") or [])
-        if value.get("pending") is None or value.get("dispatching") is not False or any(
-                row.get("review") for row in q["items"]):
-            pending.append(dict(kind="review"))
+        q = (dict(items=[], revision=0, generation=value["generation"]) if photo else
+             clean_queue(value.get("queue")))
+        require(q and "generation" in q and "planId" not in q
+                and (photo or isinstance(value.get("originals"), dict)))
+        pending = issues(index, who, key, value, strict=strict)
         if not q["items"] and not pending:
             continue
         files = {ref["sha"]: ref for ref in record["files"] if ref["sha"] not in index.directory.retired}

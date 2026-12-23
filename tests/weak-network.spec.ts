@@ -740,6 +740,135 @@ test("a remembered remote name stays inert without locking freshly confirmed loc
   await expect(previous).not.toContainText("上次记录");
 });
 
+test("membership refresh keeps only studio titles and search within the same local grant", async ({ page }) => {
+  const data = await prepare(page);
+  data.studioTasks = true;
+  data.libraryScope = "scope-a";
+  let block!: () => void;
+  const slow = new Promise<void>((resolve) => { block = resolve; });
+  let hold = false;
+  let reads = 0;
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/files", async (r) => {
+    ++reads;
+    const scope = data.libraryScope;
+    if (hold) await slow;
+    await r.fulfill({ json: {
+      libraryScope: scope,
+      studioTitles: {
+        ["a".repeat(64)]: "plate-studio.gcode.3mf",
+        ["c".repeat(64)]: "plate-recycled.gcode.3mf",
+        ["d".repeat(64)]: "plate-hidden.gcode.3mf",
+      },
+      items: ["plate-studio", "plate-private", "plate-recycled", "plate-hidden"].map((name, n) => ({
+        sha256: "abcd"[n].repeat(64), size: 200,
+        studioTitle: "plate-forged.gcode.3mf",
+        uses: [{ kind: "cached", plate: 3, device: "source", printer: "A1",
+          filename: name + ".gcode.3mf", at: 1797500000 }],
+      })),
+      organization: {
+        revision: 1,
+        folders: [{ id: 1, parent: 0, name: "已移除" }, { id: 2, parent: 1, name: "子目录" }],
+        placements: { ["d".repeat(64)]: 2 },
+        trash: { ["c".repeat(64)]: 1 },
+        hidden: { 1: 1 },
+      },
+    } });
+  });
+  await page.goto("/");
+  await frame(page, { seq: 0, full: data });
+  await page.locator("#navigation").getByRole("button", {name: "文件", exact: true}).click();
+  const search = page.getByRole("searchbox");
+  const tiles = page.locator(".file-grid .file");
+  await expect(tiles).toHaveCount(2);
+  await search.fill("plate");
+  const before = reads;
+  hold = true;
+  try {
+    data.viewScope = "studio-2";
+    await frame(page, { seq: 21, full: { ...data, timestamp: data.timestamp + 1 } });
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(search).toHaveValue("plate");
+    await expect(tiles).toHaveCount(1);
+    await expect(tiles).toContainText("plate-studio");
+    await expect(tiles).toHaveAttribute("draggable", "false");
+    await expect(tiles).toBeDisabled();
+    await expect(tiles).not.toContainText(/盘|主机|private|forged|recycled|hidden/);
+    await expect(tiles.locator("img, a, [href], [src]")).toHaveCount(0);
+    await tiles.dispatchEvent("dblclick");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    data.libraryScope = "scope-b";
+    await frame(page, { seq: 22, full: { ...data, timestamp: data.timestamp + 2 } });
+    await expect(search).toHaveValue("");
+    await expect(tiles).toHaveCount(0);
+  } finally {
+    block();
+  }
+});
+
+test("an early studio list waits for the matching grant and forgets it on denial", async ({ page }) => {
+  const data = await prepare(page);
+  data.studioTasks = true;
+  data.libraryScope = "scope-a";
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let deny = false;
+  let mismatch = false;
+  const sha = "a".repeat(64);
+  await page.route("**/api/v1/access", async (route) => {
+    await gate;
+    await route.fulfill({ json: { manage: true } });
+  });
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/files", (r) => deny
+    ? r.fulfill({ status: 403 })
+    : r.fulfill({ json: {
+        libraryScope: mismatch ? "scope-b" : data.libraryScope,
+        studioTitles: { [sha]: "plate-early.gcode.3mf" },
+        items: [{ sha256: sha, size: 200, uses: [{ kind: "cached", plate: 3, device: "source",
+          printer: "A1", filename: "plate-early.gcode.3mf", at: 1797500000 }] }],
+        organization: { revision: 1, folders: [], placements: {} },
+      } }));
+  const response = page.waitForResponse("**/api/v1/files");
+  await page.goto("/#files");
+  const search = page.getByRole("searchbox");
+  const tiles = page.locator(".file-grid .file");
+  try {
+    await frame(page, { seq: 0, full: data });
+    await (await response).finished();
+    await search.fill("plate");
+    await expect(tiles).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(tiles).toBeEnabled();
+  await expect(tiles).toContainText("plate-early");
+  deny = true;
+  await page.getByRole("button", { name: "刷新文件" }).click();
+  await expect(tiles).toHaveCount(0);
+  await expect(search).toHaveValue("");
+  deny = false;
+  mismatch = true;
+  await search.fill("plate");
+  await page.getByRole("button", { name: "刷新文件" }).click();
+  await expect(search).toHaveValue("");
+  await expect(tiles).toHaveCount(0);
+  mismatch = false;
+  await page.getByRole("button", { name: "刷新文件" }).click();
+  await expect(tiles).toBeEnabled();
+  await search.fill("plate");
+  const nav = page.locator("#navigation");
+  await nav.getByRole("button", { name: "总览", exact: true }).click();
+  await expect(search).toHaveCount(0);
+  await nav.getByRole("button", { name: "文件", exact: true }).click();
+  await expect(search).toHaveValue("");
+  await expect(tiles).toBeEnabled();
+  await search.fill("plate");
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  await expect(tiles).toHaveCount(0);
+  await expect(search).toHaveValue("");
+});
+
 test("the file list can arrive before permissions without changing the first click", async ({
   page,
 }) => {

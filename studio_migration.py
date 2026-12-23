@@ -13,6 +13,7 @@ from contextlib import closing
 
 import studio_chat
 import studio_members as sm
+import studio_queue_view
 from studio_plans import require
 
 
@@ -95,24 +96,40 @@ def report(c):
         plan = state.plans.get(key, {})
         legacy = queues.get(key, {})
         ids = [r["taskId"] for r in (plan.get("items", []) if plan.get("migrated") else legacy.get("items", []))]
-        receipts = [len(r["value"].get("pending") or []) for r in visible
-                    if r["type"] == "directory" and "queue" in r["value"] and r["value"]["physical"] == key]
-        survey = Counter()
-        if state.devices[key]["kind"] == "3d" and not plan.get("migrated"):
-            for who in state.legacy_actors.get(key, set()) | set(c.log.active):
-                row = state.records.get(sm.digest([state.group, "queue-directory", who, key]))
-                if not row or row["deleted"]:
-                    survey["lost" if who in state.banned else "unknown"] += 1
+        survey, problems = Counter(), []
+        if not plan.get("migrated"):
+            for who in sorted(state.legacy_actors.get(key, set()) | set(c.log.active)):
+                node = c.log.cards[who]["node"]
+                row = studio_queue_view.inventory_record(state, who, key)
+                if not row:
+                    reason = "lost" if who in state.banned else "unknown"
+                    survey[reason] += 1
+                    problems.append(dict(node=node, kind=reason))
                     continue
                 value = row["value"]
-                if value.get("pending") or value.get("dispatching") is not False:
-                    survey["review"] += 1
-                elif value["queue"]["items"]:
+                issues = studio_queue_view.issues(state, who, key, value)
+                if who in state.banned and studio_queue_view.freeze_conflict(
+                        state, key, who, c.vault.get("queue-freeze", key + "/" + who)):
+                    issues.append(dict(kind="freeze-conflict"))
+                queue = value.get("queue", {})
+                for issue in issues:
+                    problems.append(dict(node=node, **{k: issue[k] for k in (
+                        "kind", "attempt", "id", "entry", "record", "sha") if k in issue}))
+                if issues:
+                    survey["incomplete" if any(i["kind"] == "incomplete" for i in issues) else "review"] += 1
+                elif queue.get("items"):
                     survey["nonempty"] += 1
                 else:
                     survey["empty" if value["device"] else "unconfigured"] += 1
+                for item in queue.get("items", []):
+                    sha = value["originals"].get(str(item["id"]), {}).get("sha")
+                    if not sha or sha in state.directory.retired or sha not in c.content.checked:
+                        uid = sm.digest([state.group, who, queue["generation"], key, value["device"], item["id"]])
+                        problems.append(dict(node=node, kind="unbound" if not sha else
+                                             "removed" if sha in state.directory.retired else "unverified",
+                                             taskId=uid, entry=item["id"], sha=sha))
         return dict(physical=key, taskIds=ids, migrated=bool(plan.get("migrated")), revision=plan.get("revision"),
-                    legacy=dict(survey), pending=bool(plan.get("active")) or any(receipts) or bool(survey["review"]),
+                    legacy=dict(survey), legacyIssues=problems, pending=bool(plan.get("active") or problems),
                     needsOrder=bool(legacy.get("needsOrder")),
                     rotation=state.devices[key]["rotate"], partialHistory=catalog.partial(key))
 

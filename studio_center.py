@@ -21,7 +21,8 @@ from studio_tasks import Tasks
 from studio_catalog import Catalog
 from studio_compute import Work
 from studio_consensus import Journal, Unavailable, NO_QUORUM, valid_position
-from studio_plans import Conflict, SCOPE, check_consent, enrollment, majority, require
+from studio_plans import (Conflict, SCOPE, RETIRE, RETIRE_CHECK, check_consent, enrollment,
+                          majority, require, retirement, verify_retirement)
 
 ERRORS = sm.INVALID + (OSError, sqlite3.Error, InvalidTag, IndexError, StopIteration, HTTPException)
 OFF = "请先在工作室设置中确认共享范围"
@@ -89,6 +90,11 @@ class Center:
     def sharing(self):
         return dict(scope=SCOPE, enabled=bool(self.consent), ready=self.ready(), problem=self.problem,
                     rotation=sum(1 for d in self.state.devices.values() if d["rotate"]) if self.ready() else 0)
+
+    def library_scope(self):
+        """A tab-local continuity hint. It grants no access to a file or a host."""
+        if self.ready():
+            return sm.digest(["library", self.log.group, self.me, self.consent])
 
     def disconnect(self, revoke=False):
         self.placement.reset()
@@ -167,7 +173,7 @@ class Center:
             self.last_majority = 0
             self.progress.clear()
             self.offers = {k: c for k, c in self.offers.items() if k in log.active}
-            self.catalog_formats = {k: v for k, v in self.catalog_formats.items() if k in log.active}
+            self.catalog_formats.clear()
             self.offers[me] = consent
             for service in self.services:
                 service.changed()
@@ -361,6 +367,8 @@ class Center:
             admitted = self.ready() and self.state.authorized(who)
             return dict(consent=self.consent, position=self.journal.position() if admitted else None,
                         supports=self.capabilities.get(self.me),
+                        rollout=events.rollout(self.channel.signer, self.consent, self.log.version,
+                                               self.journal.state),
                         frontier=self.journal.events.frontier() if admitted and self.state.streams else {},
                         index=self.journal.events.digest() if admitted else None,
                         catalogFormat=2, placement=self.placement.local() if admitted else None)
@@ -373,6 +381,8 @@ class Center:
             require(self.me in self.state.voters and not self.journal.pending())
             return dict(position=self.journal.position(), epoch=self.state.epoch)
         require(self.clean())
+        if method == "retirement-receipt":
+            return await self.retirement_receipt(who, body)
         if method in ("data-page", "data-push"):
             require(self.state.streams)
             if method == "data-page":
@@ -460,18 +470,31 @@ class Center:
     async def submit(self, kind, data, *, op=None):
         require(self.journal and not self.problem and self.room.workspace.log is self.log, OFF)
         require(kind in ("admit", "revoke") or self.clean(), INVALID)
-        archives = kind == "migrate" and any(plan.get("archives") for plan in data.get("plans", [data]))
-        if (archives or
-                (kind == "annotate" and data.get("source") in self.state.banned)):
-            require(not any(self.catalog_formats.get(key) == 1 for key in self.state.active(self.log)),
-                    "请先完成工作室成员升级，再修改已移出主机留下的记录")
         journal = self.journal
+        if kind == "council" and data.get("automatic") is False:
+            additions = set(data["voters"]) - set(self.state.voters)
+            require(not additions or additions == await self.qualified_voters(additions),
+                    "新增投票成员尚未完成同步，请稍后重试")
+        raw = data["recovery"] if kind == "migrate" and set(data) == {"recovery"} else data
+        plans = raw.get("plans", [raw]) if kind == "migrate" else []
+        archives = any(plan.get("archives") for plan in plans)
+        recovery = any(self.state.banned & self.state.legacy_actors.get(p["physical"], set()) for p in plans)
+        if not recovery and (archives or kind == "annotate" and data.get("source") in self.state.banned):
+            voters = self.state.voters
+            require(majority(voters, await self.qualified_voters(voters, feature="catalog")),
+                    "暂时无法核对已移出主机留下的记录，请稍后重试")
         if self.state.streams:
             if kind in events.KINDS:
                 return await self.publish(kind, data, op)
-            if (archives or kind in ("correct", "annotate", "revoke") or
+            if (archives or recovery or kind in ("correct", "annotate", "revoke") or
                     kind == "organize" and data["body"]["action"] in ("empty", "purge", "trash")):
                 await self.checkpoint()
+        if recovery:
+            voters = self.state.voters
+            require(majority(voters, await self.qualified_voters(voters, feature="recovery")),
+                    "暂时无法安全核对已移出主机的旧队列，请稍后重试")
+            data = dict(recovery=raw)
+        require(self.journal is journal, INVALID)
         result = await journal.propose(self.call, self.broadcast, kind, data, op=op)
         require(self.journal is journal and self.ready(), INVALID)
         self.last_majority = time.monotonic()
@@ -483,12 +506,105 @@ class Center:
     async def revoke(self, key):
         await self.submit("revoke", dict(target=key, voters=self.council(key)))
 
+    async def retirement_receipt(self, who, request):
+        """Prove this survivor can use the profiles and read the frozen plans."""
+        target, voters = request["target"], request["voters"]
+        channel = self.channel
+
+        def verify():
+            require(self.channel is channel and self.clean() and target != self.me
+                    and self.state.authorized(who) and not self.tasks.corrupt
+                    and not self.reprints.dispatching
+                    and request == retirement(self.state, who, target, self.log.version, voters), RETIRE_CHECK)
+            pk = self.peer(target)
+            require(not pk or not self.room.connected(pk), "请先停用退役主机上的服务并等待断开")
+            for key in self.state.devices:
+                require(self.tasks.guards.get(key, {}).get("group") == self.log.group and
+                        self.devices.profile(key), RETIRE_CHECK)
+
+        verify()
+        # Independently reopen the encrypted store and replay the journal.
+        # Download availability or a catalogue row alone is not a copy.
+        index = self.journal.events.digest()
+        required = set(self.content.entries()) | {index}
+        required.update(d["profile"] for d in self.state.devices.values())
+        required.update(r["sha"] for p in self.state.plans.values() for i in p["items"]
+                        for r in [i["file"], *i["attachments"]])
+        await self.content.verify_recovery()
+        verify()
+        require(required <= (self.content.audit or {}).get("restored", set())
+                and not self.catalog.gaps.keys() - self.content.checked, RETIRE_CHECK)
+        return sm.signed(channel.signer, RETIRE, dict(request=sm.digest(request), at=int(time.time())))
+
+    async def retire(self, data):
+        """Separate, opt-in operation for hardware still under the owner's control."""
+        require(self.clean() and set(data) == {"node", "group", "version", "fingerprint", "epoch",
+                                               "custody", "stopped", "keepDeviceCodes"}
+                and all(data[k] is True for k in ("custody", "stopped", "keepDeviceCodes"))
+                and data["group"] == self.log.group and data["version"] == self.log.version, INVALID)
+        target = next((k for k, v in self.log.active.items() if v["node"] == data["node"]), None)
+        require(target and target != self.me and sm.fingerprint(self.log.active[target]) == data["fingerprint"],
+                INVALID)
+        if target not in self.state.retirements:
+            require(data["epoch"] == self.state.epoch, INVALID)
+            pk = self.peer(target)
+            require(not pk or not self.room.connected(pk), "请先停用退役主机上的服务并等待断开")
+            await self.barrier()
+            if self.state.streams:
+                await self.checkpoint()
+            survivors = self.state.active(self.log) - {target}
+            qualified = await self.qualified_voters(survivors, feature="retire")
+            voters = self.placement.withdrawal(target, qualified)
+            require(majority(self.state.voters, qualified) and majority(voters, qualified), NO_QUORUM)
+            request = retirement(self.state, self.me, target, data["version"], voters)
+            peers = sorted(qualified)
+            domains = self.placement.domains(qualified, time.monotonic())
+            preferred = min(2, len(set(domains.values())))
+
+            async def collect(k):
+                try:
+                    if k == self.me:
+                        receipt = await self.retirement_receipt(self.me, request)
+                    else:
+                        receipt = await self.call(k, "retirement-receipt", request, timeout=180)
+                    require(receipt and receipt["request"] == sm.digest(request))
+                    sm.verify(k, RETIRE, receipt)
+                    return k, receipt
+                except ERRORS:
+                    return None
+
+            receipts = {}
+            tasks = [asyncio.create_task(collect(k)) for k in peers]
+            try:
+                for future in asyncio.as_completed(tasks):
+                    if reply := await future:
+                        receipts[reply[0]] = reply[1]
+                    if len(receipts) >= 2 and len({domains[k] for k in receipts}) >= preferred:
+                        break
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            payload = dict(target=target, voters=voters, custody=True, receipts=receipts)
+            require(self.clean() and self.log.version == data["version"], INVALID)
+            verify_retirement(self.state, dict(data=payload, by=self.me, membership=self.log.version,
+                                               at=int(time.time())))
+            await self.submit("retire", payload)
+        # A lost reply or interrupted membership save must not repeat the
+        # electorate transition or turn an unrelated removal into retirement.
+        require(self.state.retirements.get(target) == data["version"] and target in self.state.banned, INVALID)
+        return self.room.workspace.change(dict(action="remove", **{
+            k: data[k] for k in ("node", "group", "version", "fingerprint")}))
+
     async def catch_up(self, who, target):
         journal = self.journal
         while journal is self.journal and target[0] > journal.state.slot:
             position = journal.position()
             result = await self.call(who, "page", dict(position=position), timeout=12)
-            if not result or not result.get("rows") or journal is not self.journal:
+            if (not isinstance(result, dict) or not isinstance(result.get("rows"), list)
+                    or not result["rows"] or not valid_position(result.get("position"))
+                    or journal is not self.journal):
                 break
             if journal.position() != position:
                 continue
@@ -499,24 +615,108 @@ class Center:
             target = result["position"]
             await asyncio.sleep(0)
 
+    def check_offer(self, who, result):
+        require(isinstance(result, dict) and check_consent(result["consent"], self.log) == who)
+        consent, proof = result["consent"], result.get("supports")
+        if proof is not None:
+            events.check_capability(who, consent, proof)
+        return consent, proof
+
+    async def qualified_voters(self, members, *, feature=None):
+        """Probe only candidates. Neither cached evidence nor this check grants a vote."""
+        if not self.clean() or feature not in (None, "catalog", *events.PROTOCOLS):
+            return set()
+        channel, journal = self.channel, self.journal
+        position, digest = journal.position(), journal.events.digest()
+        candidates = set(members) & self.state.active(self.log)
+
+        async def qualified(who):
+            if who == self.me:
+                return who
+            result = await self.call(who, "offer", self.consent, timeout=3)
+            if self.channel is not channel:
+                return
+            try:
+                consent, proof = self.check_offer(who, result)
+                require(consent == self.state.joined[who] and valid_position(result.get("position"))
+                        and position == result["position"])
+                if feature in ("catalog", "recovery"):
+                    # The authenticated v1 reply already carried this field.
+                    require(type(result.get("catalogFormat")) is int and result["catalogFormat"] == 2)
+                if self.state.streams:
+                    require(proof)
+                if feature != "catalog":
+                    require(proof and result.get("index") == digest)
+                required = self.state.required_protocols
+                if feature not in (None, "catalog"):
+                    required.add(feature)
+                if required:
+                    events.check_rollout(who, consent, result.get("rollout"), self.log.version,
+                                         index=journal.state, features=required)
+                return who
+            except sm.INVALID:
+                return
+
+        checked = await asyncio.gather(*(qualified(k) for k in candidates))
+        if (self.channel is not channel or not self.clean()
+                or journal.position() != position or journal.events.digest() != digest):
+            return set()
+        return {k for k in checked if k}
+
+    async def enable_streams(self, sponsor, offers, fresh):
+        """Prefer the original certificate, including for mixed compatible builds."""
+        state = self.state
+        active = state.active(self.log)
+        if (state.streams or len(state.voters) < min(len(active), 3) or self.journal.pending()
+                or not majority(state.voters, fresh & self.placement.aligned)):
+            return
+        if active <= self.capabilities.keys():
+            # An original sponsor may itself still wait for a non-participating
+            # workspace member. Keep the original wire format in that case.
+            if sponsor not in offers and active != set(self.log.active):
+                sponsor = next((k for k in state.joined if k in offers and k in active), None)
+            if sponsor == self.me:
+                await self.submit("streams", {k: self.capabilities[k] for k in active})
+            return
+        # Only a current voter at this exact position can sponsor a partial
+        # rollout. An older sponsor may continue ordinary housekeeping.
+        support = {k: p for k, p in offers.items() if k in state.voters and k in self.placement.aligned
+                   and p["epoch"] == state.epoch and p["position"] == self.journal.position()}
+        if (majority(state.voters, support)
+                and next(k for k in state.joined if k in support) == self.me):
+            await self.submit("streams", {"rolling": support})
+
     async def sync(self):
         if self.problem or not self.channel or self.room.paused:
             return
         channel = self.channel
         surveys, frontiers, indexes = {}, {}, {}
+        fresh = {self.me}
+        rollout = {}
+
         async def hello(who):
             start = time.monotonic()
             result = await self.call(who, "offer", self.consent, timeout=3)
-            if result and self.channel is channel and check_consent(result["consent"], self.log) == who:
-                self.offers[who] = result["consent"]
-                # Capability is carried inside the authenticated reply. It
-                # never grants membership, a vote or a device permission.
-                self.catalog_formats[who] = 2 if result.get("catalogFormat") == 2 else 1
-                if proof := result.get("supports"):
-                    events.check_capability(who, result["consent"], proof)
+            if result is None or self.channel is not channel:
+                return
+            # A downgrade or malformed reply invalidates prior observations.
+            # Never read a rolling activation proof from an earlier survey.
+            self.capabilities.pop(who, None)
+            self.catalog_formats.pop(who, None)
+            try:
+                consent, proof = self.check_offer(who, result)
+                if proof is not None:
                     self.capabilities[who] = proof
-                else:
-                    self.capabilities.pop(who, None)
+                    fresh.add(who)
+                    if result.get("rollout") is not None:
+                        # Another membership revision may still serve a valid
+                        # control prefix. Negotiate again after it catches up.
+                        with contextlib.suppress(*sm.INVALID):
+                            events.check_rollout(who, consent, result["rollout"], self.log.version)
+                            rollout[who] = result["rollout"]
+                self.offers[who] = consent
+                fmt = result.get("catalogFormat")
+                self.catalog_formats[who] = 2 if type(fmt) is int and fmt == 2 else 1
                 frontiers[who] = result.get("frontier", {})
                 indexes[who] = result.get("index")
                 position = result.get("position")
@@ -529,6 +729,8 @@ class Center:
                         and self.channel is channel):
                     position = self.journal.position()
                 return who, position
+            except sm.INVALID:
+                return
 
         replies = await asyncio.gather(*(hello(w) for w in self.log.active if self.peer(w)))
         if self.channel is not channel:
@@ -538,7 +740,8 @@ class Center:
             if self.channel is not channel:
                 return
             if self.state.slot < position[0]:
-                await self.catch_up(who, position)
+                with contextlib.suppress(*sm.INVALID):
+                    await self.catch_up(who, position)
         if self.channel is not channel:
             return
         if self.journal.eligible(self.me):
@@ -549,7 +752,16 @@ class Center:
             await self.submit("admit", self.consent)
         if not self.ready():
             return
+        rollout[self.me] = events.rollout(channel.signer, self.consent, self.log.version, self.journal.state)
         self.placement.observe(surveys, heads, time.monotonic(), indexes)
+        # Never promote a paused/downgraded replica on the strength of an
+        # old data digest. Existing seats still count until joint consensus.
+        required = self.state.required_protocols
+        rollout = {k: p for k, p in rollout.items() if events.supports(p, required)}
+        compatible = fresh if not required else {
+            k for k, p in rollout.items() if p["position"] == self.journal.position()
+            and p["epoch"] == self.state.epoch}
+        self.placement.current.intersection_update(compatible)
         # Prefer one sponsor for routine housekeeping. This preference never
         # counts as a vote. Any remaining member can still propose a change.
         peers = self.state.active(self.log)
@@ -560,9 +772,11 @@ class Center:
                 await self.revoke(key)
             for who, consent in list(self.offers.items()):
                 if who in self.log.active and who not in self.state.joined and who not in self.state.banned:
-                    if self.state.streams and who not in self.capabilities:
+                    supports = rollout if required else self.capabilities
+                    if (self.state.streams or required) and (who not in fresh or who not in supports):
                         continue
-                    data = dict(consent=consent, supports=self.capabilities[who]) if self.state.streams else consent
+                    data = (dict(consent=consent, supports=supports[who])
+                            if self.state.streams or required else consent)
                     # A reconnect and the background survey can observe the
                     # same enrollment. Reuse only this exact signed consent.
                     op = sm.digest([self.log.group, self.me, "admit", data])[:32]
@@ -575,15 +789,15 @@ class Center:
             target = self.council()
             if target == self.state.voters and self.state.streams:
                 target = self.placement.replacement(time.monotonic()) or target
-            if target != self.state.voters and all(
-                    k == self.me or heads.get(k) == self.journal.position() for k in set(target) - set(self.state.voters)):
+            additions = set(target) - set(self.state.voters)
+            if (target != self.state.voters and (not self.state.streams or additions <= self.placement.current)
+                    and all(k == self.me or heads.get(k) == self.journal.position() for k in additions)):
                 await self.submit("council", dict(voters=target))
                 self.placement.choice = None
-            active = self.state.active(self.log)
-            if (not self.state.streams and self.clean() and active == set(self.log.active)
-                    and active <= self.capabilities.keys() and len(self.state.voters) >= min(len(active), 3)):
-                await self.submit("streams", {k: self.capabilities[k] for k in active})
-        if not self.clean():
+        if self.channel is not channel or not self.clean():
+            return
+        await self.enable_streams(sponsor, rollout, fresh)
+        if self.channel is not channel or not self.clean():
             return
         self.progress = {k: p[0] for k, p in heads.items() if k in self.state.active(self.log)}
         matched = {k for k, p in heads.items() if p == self.journal.position()}
@@ -604,7 +818,8 @@ class Center:
                 if not any(type(n) is int and n > local.get(k, 0) for k, n in frontier.items()):
                     break
                 answer = await self.call(who, "data-page", local, timeout=3)
-                if not answer or not answer.get("pages") or self.channel is not channel or not self.clean():
+                if (not isinstance(answer, dict) or not answer.get("pages")
+                        or self.channel is not channel or not self.clean()):
                     break
                 try:
                     self.journal.events.ingest(answer["pages"], witness=who)
@@ -710,7 +925,7 @@ class Center:
 
     @staticmethod
     def local(request):
-        if (mesh.TUNNEL in request.scope or request.scope.get("labtender.mcp")
+        if (request.client is None or mesh.TUNNEL in request.scope or request.scope.get("labtender.mcp")
                 or (request.client.host != "127.0.0.1" and not request.scope.get("labtender.remote"))):
             raise HTTPException(403)
 
@@ -723,6 +938,21 @@ class Center:
         async def health(request: Request):
             self.local(request)
             return self.diagnostics()
+
+        @admin.post("/manage/studio/retire")
+        async def retire(request: Request):
+            self.local(request)
+            if (not request.client or request.client.host != "127.0.0.1" or request.scope.get("labtender.remote")
+                    or request.scope.get("labtender.shortcut")):
+                raise HTTPException(403)
+            try:
+                return await self.retire(await mesh.settings_body(request))
+            except Conflict as exc:
+                raise HTTPException(409, str(exc)) from None
+            except HTTPException:
+                raise
+            except ERRORS:
+                raise HTTPException(409, INVALID) from None
 
         @admin.post("/manage/studio/domains")
         async def domains(request: Request):

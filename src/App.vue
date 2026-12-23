@@ -66,6 +66,7 @@ import { clearViews, setViewScope } from "./viewCache";
 import { watchDashboard } from "./dashboardStream";
 type Snapshot = {
   studioTasks?: boolean;
+  libraryScope?: string;
   sharedNodes?: SharedNode[];
   snapshotNodes?: SharedNode[];
   viewScope?: string;
@@ -269,6 +270,7 @@ watch(
       : [
           manage.value,
           data.value.viewScope,
+          data.value.libraryScope,
           readable.value
             .map((n) => n.nodeId)
             .sort()
@@ -280,11 +282,17 @@ watch(
 // Keep the same components across a transient link loss. Reset displayed
 // projections as well as memory on revocation or an identity change.
 const accessEpoch = ref(0);
+const requestedFile = ref<string>();
 watch(
-  [() => data.value?.viewScope, manage],
-  ([next, allowed], [old, prior]) => {
-    if ((old && old !== next) || (prior === true && allowed === false)) {
+  [() => data.value?.viewScope, manage, () => data.value?.libraryScope],
+  ([next, allowed, studio], [old, prior, previous]) => {
+    if (
+      (old && old !== next) ||
+      (prior !== null && prior !== allowed) ||
+      ((old || previous) && previous !== studio)
+    ) {
       accessEpoch.value++;
+      requestedFile.value = undefined;
       resetAlerts();
       clearHealth();
       task.value = undefined;
@@ -311,13 +319,24 @@ const chatting = computed(
       /^(task|device|file|material)\//.test(selected.value)) &&
     manage.value === true,
 );
-const requestedFile = ref<string>();
 watch(selected, (value) => {
   if (value !== "files") requestedFile.value = undefined;
 });
 const initialTrash = ref(false);
 const taskCenter = computed(() => selected.value === "tasks" && manage.value === true);
 const files = computed(() => selected.value === "files");
+// Invalidate eagerly when leaving Files. A lazy computed could otherwise
+// see the same grant on return and restore a previous search.
+const librarySession = shallowRef<import("./fileLibrary").LibrarySession>();
+watch(
+  () => files.value && manage.value === true && data.value?.studioTasks && !data.value.demo
+    ? data.value.libraryScope
+    : undefined,
+  (scope) => {
+    librarySession.value = scope ? { scope, query: "" } : undefined;
+  },
+  { flush: "sync", immediate: true },
+);
 const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
 // Keep the topology, installers and template editor off the first device
@@ -901,6 +920,7 @@ function hint(p: Device) {
         </template>
         <Files
           v-else-if="files"
+          :session="librarySession"
           :access-pending="!failure && (!data || manage === null)"
           :requested-file="requestedFile"
           :initial-trash="initialTrash"

@@ -435,6 +435,34 @@ class Reprints:
             raise HTTPException(404, "找不到目标设备")
         return printer
 
+    def standalone_photo(self, doc):
+        """Keep the send fence if the process dies or the IPP reply is lost."""
+        from shared_devices import fingerprint
+        physical = fingerprint(dict(ipp_uuid=doc.identity[1]))
+        if not physical or not self.history or self.history.error:
+            raise HTTPException(503, "暂时无法核验照片打印机或保存发送记录，未发送照片")
+        try:
+            attempt = self.history.reserve_photo(physical, hashlib.sha256(doc.data).hexdigest(), doc.media)
+        except QueueConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(503, "暂时无法保存发送记录，未发送照片") from None
+        try:
+            reply = photo_print.start(doc)
+        except HTTPException:
+            # start raises only before submission. Uncertain outcomes are
+            # normal return values; never clear their durable fence.
+            self.history.photo_result(attempt, None)
+            raise
+        if reply.get("status") == "accepted":
+            if type(reply.get("job")) is not int or not 0 < reply["job"] <= 2147483647:
+                return dict(status="uncertain")
+            try:
+                self.history.photo_result(attempt, reply["job"])
+            except (sqlite3.Error, OSError):
+                return dict(status="uncertain")
+        return reply
+
     def check_device(self, device):
         if not self.history or self.history.error:
             raise HTTPException(503, "历史记录暂不可用")
@@ -1125,7 +1153,7 @@ def register(admin, printers, history, lock, demo, photos):
                     return await service.studio.photo(doc)
                 except (QueueConflict, StudioConflict) as exc:
                     raise HTTPException(409, str(exc)) from None
-            return await asyncio.to_thread(photo_print.start, doc)
+            return await asyncio.to_thread(service.standalone_photo, doc)
 
     @admin.post("/manage/reprint/queue")
     async def edit_queue(req: Request):

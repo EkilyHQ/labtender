@@ -320,6 +320,70 @@ class ReplicaSafety(Lab):
 
 
 class BatchCutover(StudioLab):
+    @staticmethod
+    def panel_job(node, p, state="RUNNING", uid="LOCAL-133"):
+        from print_history import identifier
+        stamp = p.updated = p.state_updated = time.time()
+        p.data.update(gcode_state=state, subtask_name="From panel", lan_task_id=uid,
+                      layer_num=3, total_layer_num=12)
+        node.history.record([dict(device=p.info["id"], printer="Printer", task="From panel",
+                                  state=state, identity=identifier(p.data), seen=stamp, first=stamp,
+                                  layer=3, layers=12, progress=25, errors=[])])
+
+    async def test_panel_print_does_not_block_its_queue_or_a_different_machine(self):
+        a, b, c = await self.setup_batch()
+        self.panel_job(a, self.primary)
+        other = b.devices.dynamic[self.key]
+        self.panel_job(b, other)
+        self.assertTrue(b.history.studio_source(other.info["id"])[2])
+        orders = self.orders(await c.tasks.review_all())
+        self.assertEqual(len(orders), 2)
+        self.assertTrue(all(o["snapshot"] for o in orders))
+        await c.tasks.migrate_all(orders, True)
+        self.assertEqual(len(c.state.tasks), 2)
+        self.assertEqual(self.primary.data["gcode_state"], "RUNNING")
+        self.assertFalse(c.state.attempts)
+        for p in (self.primary, other):
+            p.client.publish.assert_not_called()
+
+    async def test_monitoring_does_not_hide_stale_or_unconfirmed_sends(self):
+        a, b, c = await self.setup_batch()
+        p = b.devices.dynamic[self.key]
+        self.panel_job(b, p, "PAUSE")
+        def pending():
+            return b.tasks.scan_local(self.key)[0]["pending"]
+        self.assertFalse(pending())
+        with patch.object(p, "state_updated", time.time()-90):
+            self.assertTrue(pending())
+        with patch.object(p.client, "verified", False):
+            self.assertTrue(pending())
+        with patch.dict(p.data, lan_task_id="different"):
+            self.assertTrue(pending())
+        db = b.history.connection()
+        with db:
+            db.execute("INSERT INTO reprint_sends VALUES (?,?)", (p.info["id"], time.time()))
+        self.assertTrue(pending())
+        with db:
+            db.execute("DELETE FROM reprint_sends")
+            db.execute("INSERT INTO dispatched_files VALUES (?,?,?,NULL,?)",
+                       (p.info["id"], "5"*64, "From panel", time.time()-300))
+        self.assertTrue(pending())
+        review = await c.tasks.review_all()
+        snapshots = {r["physical"]: r["snapshot"] for r in review["plans"]}
+        self.assertFalse(snapshots[self.key])
+        self.assertTrue(all(token for key, token in snapshots.items() if key != self.key))
+        with self.assertRaises(Conflict):
+            await c.tasks.migrate_all(self.orders(review), True)
+        self.assertFalse(any(n.tasks.guards for n in (a, b, c)))
+        self.assertFalse(c.state.attempts)
+
+    async def test_run_without_identifier_needs_matching_progress(self):
+        a, b, c = await self.setup_batch()
+        self.panel_job(a, self.primary, uid=None)
+        self.assertFalse(a.tasks.scan_local(self.key)[0]["pending"])
+        with patch.dict(self.primary.data, layer_num=2):
+            self.assertTrue(a.tasks.scan_local(self.key)[0]["pending"])
+
     async def setup_batch(self):
         a, b, c = await self.devices()
         extra = hardware("other", "ISOLATED02", "192.168.30.13")

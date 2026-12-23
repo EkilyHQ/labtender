@@ -43,6 +43,59 @@ def majority(voters, signers):
     return len(set(voters).intersection(signers)) * 2 > len(voters)
 
 
+RETIRE = b"studio-controlled-retirement/v1"
+RETIRE_CHECK = "请核对旧入口已冻结、至少两台保留主机各有完整可读的资料和队列，且没有待确认的执行"
+
+
+def retirement(state, by, target, version, voters):
+    """Bind independent recovery receipts to one certified handover.
+
+    This is a planned withdrawal under the operator's physical custody. It cannot
+    clear a prior rotation, settle a lost acknowledgement or imply custody on
+    ordinary removal. Unrelated telemetry must not invalidate these receipts.
+    """
+    survivors = set(state.joined) - state.banned - {target}
+    require(by in survivors and state.authorized(target) and len(survivors) >= 2
+            and state.automatic and len(voters) == min(len(survivors), max(3, len(state.voters)))
+            and set(voters) <= survivors and voters == sorted(set(voters))
+            and set(state.devices) == set(state.plans), RETIRE_CHECK)
+    profiles = {}
+    pages = [p for p in state.coverage.values() if p["source"] == target]
+    require(pages and all(p["complete"] for p in pages), RETIRE_CHECK)
+    for key, desc in state.devices.items():
+        plan = state.plans[key]
+        require(plan["migrated"] and not plan["active"] and not desc["rotate"], RETIRE_CHECK)
+        frozen = state.frozen_sources.get(key, {})
+        # A source that held an old database must have certified the exact
+        # generation, even when its final signed queue was empty.
+        if target in desc.get("aliases", {}) or (target in frozen and frozen[target][1]):
+            require(target in frozen and frozen[target][1] and any(
+                p["generation"] == frozen[target][0] and key in p["devices"] for p in pages), RETIRE_CHECK)
+        profiles[key] = [desc["profile"], desc["revision"], plan["planId"], plan["revision"],
+                         sm.digest(plan["items"])]
+    # The head commits to every pinned business page, ordering and receipt.
+    # Local writes after that checkpoint can still be repaired on reconnect.
+    return dict(group=state.group, membership=version, epoch=state.epoch, by=by, target=target,
+                custody=True, voters=voters, snapshot=sm.digest([state.head, state.pinned, profiles]))
+
+
+def verify_retirement(state, cmd):
+    data = cmd["data"]
+    require(set(data) == {"target", "voters", "receipts", "custody"} and data["custody"] is True)
+    target, receipts = data["target"], data["receipts"]
+    request = retirement(state, cmd["by"], target, cmd["membership"], data["voters"])
+    # Storage and voting are distinct. The journal still needs the original
+    # and successor majorities, regardless of which peers supplied copies.
+    require(isinstance(receipts, dict) and len(receipts) >= 2
+            and set(receipts) <= set(state.joined) - state.banned - {target},
+            RETIRE_CHECK)
+    for peer, proof in receipts.items():
+        require(isinstance(proof, dict) and set(proof) == {"request", "at", "signature"}
+                and proof["request"] == sm.digest(request) and type(proof["at"]) is int
+                and -60 <= cmd["at"] - proof["at"] <= 300, RETIRE_CHECK)
+        sm.verify(peer, RETIRE, proof)
+
+
 def enrollment(secret, ledger):
     who = sm.raw(secret).hex()
     card = ledger.active[who]
@@ -111,6 +164,8 @@ class Index:
         self.voters = [self.founder]
         self.automatic = True
         self.streams = False
+        self.rolling_streams = False
+        self.recovery_protocol = False
         self.pinned = {}
         self.placed_at = 0
         self.policy_revision = 0
@@ -119,10 +174,12 @@ class Index:
         self.banned = set()
         self.admitted_at = {}
         self.retired_at = {}
+        self.retirements = {}
         self.devices = {}
         # Installations that could have had a legacy plan for each device.
         # Removal cannot certify that the legacy queue had been empty.
         self.legacy_actors = {}
+        self.frozen_sources = {}
         self.domains = {}
         self.domain_revision = 0
         self.plans = {}
@@ -139,6 +196,12 @@ class Index:
         self.queue_ops = {}
         self.head = log.group
         self.slot = self.updated = 0
+
+    @property
+    def required_protocols(self):
+        """An admitted node must be able to replay the entire certified prefix."""
+        return {name for name, used in (("streams", self.rolling_streams), ("retire", self.retirements),
+                                         ("recovery", self.recovery_protocol)) if used}
 
     def authorized(self, who):
         return who in self.joined and who not in self.banned
@@ -175,12 +238,15 @@ class Index:
         new.head = sm.digest([self.head, new.slot, cmd])
         result = {"slot": new.slot}
         if kind == "admit":
-            if self.streams:
-                from studio_events import check_capability
+            required = self.required_protocols
+            if self.streams or required:
+                from studio_events import check_capability, check_rollout
                 require(set(data) == {"consent", "supports"})
                 data, proof = data["consent"], data["supports"]
             key = check_consent(data, log, live=live)
-            if self.streams:
+            if required:
+                check_rollout(key, data, proof, cmd["membership"], features=required | {"streams"})
+            elif self.streams:
                 check_capability(key, data, proof)
             require(key not in self.joined and key not in self.banned and (not boot or key == who))
             new.joined = self.joined | {key: data}
@@ -188,16 +254,30 @@ class Index:
             new.legacy_actors = {k: v | {key} for k, v in self.legacy_actors.items()}
             new.epoch += 1
         elif kind == "streams":
-            from studio_events import check_capability
-            require(not self.streams and set(data) == set(self.joined)-self.banned)
-            for member, proof in data.items():
-                check_capability(member, self.joined[member], proof)
+            from studio_events import check_capability, check_rollout
+            require(not self.streams)
+            if set(data) == {"rolling"}:
+                # Feature declarations never substitute for the journal's
+                # independent majority certificate. No voter is removed here.
+                proofs = data["rolling"]
+                require(isinstance(proofs, dict) and who in proofs
+                        and len(self.voters) >= min(3, len(self.joined) - len(self.banned))
+                        and set(proofs) <= set(self.voters) and majority(self.voters, proofs))
+                for member, proof in proofs.items():
+                    require(self.authorized(member) and (not live or member in log.active))
+                    check_rollout(member, self.joined[member], proof, cmd["membership"], index=self,
+                                  features=self.required_protocols | {"streams"})
+                new.rolling_streams = True
+            else:
+                require(set(data) == set(self.joined)-self.banned)
+                for member, proof in data.items():
+                    check_capability(member, self.joined[member], proof)
             new.streams = new.slot
         elif kind == "pin":
             from studio_events import pin
             require(self.streams and set(data) == {"pages"})
             pin(new, data["pages"])
-        elif kind in ("council", "revoke"):
+        elif kind in ("council", "revoke", "retire"):
             voters = data["voters"]
             if "automatic" in data:
                 require(kind == "council" and type(data["automatic"]) is bool
@@ -206,20 +286,24 @@ class Index:
                 new.policy_revision += 1
             require(isinstance(voters, list) and voters == sorted(set(voters))
                     and 1 <= len(voters) <= 13 and all(self.authorized(k) for k in voters))
-            if kind == "revoke":
+            if kind in ("revoke", "retire"):
                 target = data["target"]
                 require(self.authorized(target) and target not in voters and target != who)
                 new.banned = self.banned | {target}
                 new.retired_at = self.retired_at | {target: new.slot}
                 # No password (nor a password verifier) in this log. The old
                 # profile stays quarantined until an independent rotation.
-                new.devices = {k: dict(v, rotate=True) if v["credential"] else v
-                               for k, v in self.devices.items()}
+                if kind == "retire":
+                    verify_retirement(self, cmd)
+                    new.retirements = self.retirements | {target: cmd["membership"]}
+                else:
+                    new.devices = {k: dict(v, rotate=True) if v["credential"] else v
+                                   for k, v in self.devices.items()}
             if self.streams:
                 require(len(voters) >= min(3, len(self.voters), len(new.joined)-len(new.banned)))
             if live:
                 require(set(voters) <= self.active(log))
-            require(voters != self.voters or kind == "revoke" or new.automatic != self.automatic)
+            require(voters != self.voters or kind in ("revoke", "retire") or new.automatic != self.automatic)
             new.voters = voters
             new.placed_at = cmd["at"] if len(self.voters) >= 3 else 0
             new.epoch += 1
@@ -258,9 +342,18 @@ class Index:
                 aliases[who] = data["device"]
             new.devices = self.devices | {key: dict(data, rotate=False, aliases=aliases,
                 rotated=bool(prior.get("rotate") or prior.get("rotated")))}
-            if not prior and data["kind"] == "3d":
+            if not prior:
                 new.legacy_actors = self.legacy_actors | {key: set(self.joined) - self.banned}
         elif kind == "migrate":
+            # Only voters which understand the additional evidence may
+            # certify this first cutover. An older reader sees neither a
+            # top-level physical key nor plans and refuses the proposal.
+            recovery = set(data) == {"recovery"}
+            if recovery:
+                data = data["recovery"]
+                require(isinstance(data, dict) and any(self.banned.intersection(
+                    self.legacy_actors.get(p["physical"], set())) for p in data.get("plans", [data])))
+                new.recovery_protocol = True
             if "plans" in data:
                 plans = data["plans"]
                 remaining = sorted(k for k in self.devices if not self.plans.get(k, {}).get("migrated"))
@@ -272,9 +365,9 @@ class Index:
                 for row in plans:
                     key = row["physical"]
                     sub = dict(cmd, data=row, op=sm.digest([cmd["op"], key])[:32])
-                    result["plans"][key] = new.migrate(sub, log, live)
+                    result["plans"][key] = new.migrate(sub, log, live, recovery=recovery)
             else:
-                result = new.migrate(cmd, log, live)
+                result = new.migrate(dict(cmd, data=data), log, live, recovery=recovery)
         elif kind == "queue":
             result = new.queue(cmd)
         elif kind in ("claim", "consume", "release", "withdraw", "receipt"):
@@ -309,7 +402,7 @@ class Index:
                                created=old.get("created", cmd["at"]), changed=cmd["at"], status="queued")
         return task
 
-    def migrate(self, cmd, log, live):
+    def migrate(self, cmd, log, live, *, recovery=False):
         data = cmd["data"]
         key = data["physical"]
         plan = self.edit_plan(key)
@@ -337,13 +430,17 @@ class Index:
                 queues.append(ids)
         require(origins == set(self.joined) - self.banned and
                 (not live or origins == set(log.active)), "请先核对所有成员上的旧队列，完成升级并冻结旧入口")
+        self.frozen_sources = self.frozen_sources | {key: {
+            p["by"]: (p["generation"], p["device"], p["revision"]) for p in data["sources"]}}
         # A removed source cannot sign a new freeze. Its last certified
         # inventory must still appear in full, with matching files and no
         # unresolved sends. Never silently lose it on a later cutover.
         from studio_queue_view import departed
         # Already committed v1 cutovers predate archived inventories. Never
         # invalidate their original signed decisions during a cold open.
-        archived = departed(self, key) if live or "archives" in data else {}
+        require(not live or recovery or not self.banned.intersection(self.legacy_actors.get(key, set())),
+                "请使用支持核对离线原队列的成员完成切换")
+        archived = departed(self, key, strict=live or recovery) if live or recovery or "archives" in data else {}
         supplied = data.get("archives", [])
         require(isinstance(supplied, list) and len(supplied) == len(archived)
                 and {r["by"] for r in supplied} == set(archived))
@@ -359,6 +456,7 @@ class Index:
             for src, entry in zip(row["items"], proof["items"]):
                 uid, item = src["taskId"], entry["item"]
                 require(uid not in items and uid == entry["taskId"] and src["id"] == entry["id"]
+                        and src["file"] and src["filename"]
                         and all(item[k] == src[k] for k in ("file", "plate", "task", "history", "filename"))
                         and not item["attachments"])
                 ids.append(uid)
