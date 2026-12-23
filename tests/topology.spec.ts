@@ -134,7 +134,8 @@ test("one map shows direct ownership; only local host details have sharing contr
   await expect(dialog).toContainText("仅查看");
   await expect(dialog.getByRole("button", { name: "编辑名称" })).toHaveCount(0);
   await expect(sharing).toHaveCount(0);
-  expect(requests).toEqual(["/manage/discover"]);
+  // Viewing a host must not launch a workspace-wide device survey.
+  expect(requests).toEqual([]);
   await dialog.getByRole("button", { name: "管理本机共享" }).click();
   await expect(sharing).toBeVisible();
   await expect(dialog.locator(".resources")).toBeVisible();
@@ -144,9 +145,7 @@ test("one map shows direct ownership; only local host details have sharing contr
   await expect(sharing).toBeVisible();
   await expect(dialog).toContainText("本地主机");
   expect(requests).toContain("/manage/mesh");
-  expect(
-    requests.every((v) => v === "/manage/mesh" || v === "/manage/discover"),
-  ).toBe(true);
+  expect(requests.every((v) => v === "/manage/mesh")).toBe(true);
 });
 test("matching printer IDs on different hosts target the correct dashboard and editor", async ({
   page,
@@ -165,7 +164,7 @@ test("matching printer IDs on different hosts target the correct dashboard and e
     new RegExp("#" + encodeURIComponent(scoped) + "$"),
   );
   await expect(page.locator(".task-progress")).toContainText("23%");
-  expect(requests).toEqual(["/manage/discover"]);
+  expect(requests).toEqual([]);
 });
 test("stale peers lose live actions and changed identities lose their device lists", async ({
   page,

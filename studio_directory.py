@@ -22,17 +22,29 @@ ACTIONS = dict(create={"parent", "name"}, edit={"id", "parent", "name"}, remove=
 
 def references(index):
     totals = defaultdict(Counter)
+    archived = Counter()
     for row in index.records.values():
         if row["deleted"]:
             continue
         if row["type"] == "directory" and "holds" in row["value"]:
             for sha, flags in row["value"]["holds"].items():
                 for k, n in flags.items():
-                    totals[sha][k] = max(totals[sha][k], n)
+                    if k == "queue":
+                        owners = row["value"].get("queueHolders", {}).get(sha, {})
+                        n -= sum(count for key, count in owners.items()
+                                 if index.plans.get(key, {}).get("migrated"))
+                    if n > 0:
+                        totals[sha][k] = max(totals[sha][k], n)
+        if row["type"] == "directory" and "queue" in row["value"]:
+            value = row["value"]
+            if not index.plans.get(value["physical"], {}).get("migrated"):
+                archived.update(obj["sha"] for obj in value["originals"].values())
         if row["type"] == "history" and row["value"]["row"]["open"]:
             meta = row["value"]["row"].get("slice") or {}
             if sha := meta.get("sha256"):
                 totals[sha]["printing"] = 1
+    for sha, count in archived.items():
+        totals[sha]["queue"] = max(totals[sha]["queue"], count)
     for task in index.tasks.values():
         if task["status"] not in ("queued", "confirmed", "uncertain"):
             continue

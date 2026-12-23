@@ -1,4 +1,4 @@
-"""Surviving members can label opt-in samples but never revive revoked media."""
+"""The studio retains shared media and labels, never private or purged media."""
 import asyncio
 import io
 import time
@@ -13,7 +13,19 @@ from test_studio_devices import StudioLab
 
 
 class TestSamples(StudioLab):
-    async def prepare(self):
+    async def test_legacy_member_during_rollout_can_replay_the_shared_sample(self):
+        a, b, _ = await self.prepare()
+        proposal = dict(type="sample", scope="studio", id="e"*64)
+        a.catalog_formats[b.me] = 1
+        legacy = a.catalog.for_wire(proposal)
+        self.assertEqual(legacy["scope"], "borrowed")
+        self.assertEqual(legacy["ownership"], "studio")
+        self.assertEqual(proposal["scope"], "studio")
+        a.catalog_formats[b.me] = 2
+        self.assertEqual(a.catalog.for_wire(proposal), proposal)
+        self.assertEqual(b.catalog.records("sample")[0]["scope"], "studio")
+
+    async def prepare(self, *, legacy=False):
         a, b, c = await self.devices()
         self.photos = a.reprints.photos
         self.node = self.photos.dataset.node
@@ -26,7 +38,16 @@ class TestSamples(StudioLab):
         sample, = self.photos.catalog(shared=True)["items"]
         self.id, self.private = sample["id"], private["id"]
         self.sha = sample["sha256"]
-        await a.catalog.tick()
+        if legacy:
+            from unittest.mock import patch
+            source = a.catalog.changes
+            def old_wire(*args):
+                return [dict(row, scope="borrowed") if row["type"] == "sample" else row
+                        for row in source(*args)]
+            with patch.object(a.catalog, "changes", old_wire):
+                await a.catalog.tick()
+        else:
+            await a.catalog.tick()
         for member in (b, c):
             await member.content.tick()
             self.assertEqual(len(member.catalog.records("sample")), 1)
@@ -76,20 +97,44 @@ class TestSamples(StudioLab):
         self.assertIn(self.id, self.photos.tombstones())
         self.assertFalse(a.catalog.records("sample"))
 
-    async def test_revocation_discards_bytes_and_previews_across_restart(self):
-        a, b, c = await self.prepare()
+    async def test_legacy_revocation_removes_transport_not_signed_samples_or_history(self):
+        a, b, c = await self.prepare(legacy=True)
+        source = a.me
+        sample, = b.catalog.records("sample")
+        self.assertEqual(sample["scope"], "studio")
+        self.assertEqual(b.state.imported[sample["id"]]["source"], source)
         await c.revoke(a.me)
+        position = b.journal.position()
         b.disconnect()
         b = membership.reboot(self, "b").center
         self.wire("b", "b")
-        self.assertFalse(b.vault.has(self.sha))
+        self.assertEqual(b.journal.position(), position)
+        self.assertEqual(b.catalog.records("sample"), [sample])
+        self.assertTrue(b.vault.has(self.sha))
+        self.assertIsNone(b.peer(source))
         dataset = b.reprints.photos.dataset
-        for small in (True, False):
-            with self.assertRaises(HTTPException):
-                await dataset.image(self.node, self.id, small)
+        self.assertEqual(dataset.scope(self.node), (None, None))
+        self.assertEqual(dataset.archive(self.node), (b, source))
         with self.assertRaises(HTTPException):
-            await dataset.export([dict(id=self.id, revision=0, node=self.node)], True)
-        self.assertFalse(b.catalog.records("sample"))
+            dataset.peer(self.node)
+        listing = await dataset.index()
+        archive, = [r for r in listing["sources"] if r["node"] == self.node]
+        self.assertEqual([v["id"] for v in archive["items"]], [self.id])
+        self.assertFalse(archive["online"])
+        self.assertFalse(archive["writable"])
+        for small in (True, False):
+            self.assertTrue(await dataset.image(self.node, self.id, small))
+        self.assertEqual(await dataset.image(self.node, self.id), self.raw)
+        export = await dataset.export([dict(id=self.id, revision=0, node=self.node)], True)
+        self.assertEqual(export.status_code, 200)
+        await export.background()
+        with self.assertRaises(HTTPException):
+            await dataset.image(self.node, self.private)
+        self.wire("b", "bc")
+        await self.poll("bc")
+        await dataset.edit(self.node, [dict(id=self.id, revision=0)], "clear")
+        self.assertEqual(c.catalog.samples(source)[self.id]["value"]["label"], "clear")
+        self.assertEqual(c.catalog.samples(source)[self.id]["source"], source)
 
 
     async def test_version_does_not_install_driver_or_activate(self):

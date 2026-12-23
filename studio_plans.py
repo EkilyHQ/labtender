@@ -23,6 +23,11 @@ CONFLICT = "任务已变化，请核对最新顺序后重试"
 HOLD = "上次操作的设备回执尚未确认，请先核对设备。不会自动重发。"
 LOCKED = "这台设备还需要核对原队列，暂时只能查看"
 SUBJECTS = {"start", "pause", "resume", "stop", "cancel", "photo", "light", "sound", "speed", "unload"}
+# Only business records already accepted into this group's signed journal
+# participate in the upgrade. Never turn a host service, permission, local
+# cache, private sample or another group's recovery store into shared data.
+BUSINESS = frozenset({"history", "material", "slot", "usage", "correction", "file", "attachment",
+                      "sample", "template", "model", "directory", "device", "draft", "trash"})
 
 
 class Conflict(ValueError):
@@ -108,6 +113,9 @@ class Index:
         self.joined = {}
         self.banned = set()
         self.devices = {}
+        # Installations that could have had a legacy plan for each device.
+        # Removal cannot certify that the legacy queue had been empty.
+        self.legacy_actors = {}
         self.domains = {}
         self.domain_revision = 0
         self.plans = {}
@@ -115,6 +123,7 @@ class Index:
         self.attempts = {}
         self.compute = {}
         self.records = {}
+        self.imported = {}
         from studio_directory import Directory
         self.directory = Directory()
         self.revisions = {}
@@ -157,6 +166,7 @@ class Index:
             key = check_consent(data, log, live=live)
             require(key not in self.joined and key not in self.banned and (not boot or key == who))
             new.joined = self.joined | {key: data}
+            new.legacy_actors = {k: v | {key} for k, v in self.legacy_actors.items()}
             new.epoch += 1
         elif kind in ("council", "revoke"):
             voters = data["voters"]
@@ -210,6 +220,8 @@ class Index:
                 aliases[who] = data["device"]
             new.devices = self.devices | {key: dict(data, rotate=False, aliases=aliases,
                 rotated=bool(prior.get("rotate") or prior.get("rotated")))}
+            if not prior and data["kind"] == "3d":
+                new.legacy_actors = self.legacy_actors | {key: set(self.joined) - self.banned}
         elif kind == "migrate":
             result = new.migrate(cmd, log, live)
         elif kind == "queue":
@@ -272,6 +284,35 @@ class Index:
                 queues.append(ids)
         require(origins == set(self.joined) - self.banned and
                 (not live or origins == set(log.active)), "请先核对所有成员上的旧队列，完成升级并冻结旧入口")
+        # A removed source cannot sign a new freeze. Its last certified
+        # inventory must still appear in full, with matching files and no
+        # unresolved sends. Never silently lose it on a later cutover.
+        from studio_queue_view import departed
+        # Already committed v1 cutovers predate archived inventories. Never
+        # invalidate their original signed decisions during a cold open.
+        archived = departed(self, key) if live or "archives" in data else {}
+        supplied = data.get("archives", [])
+        require(isinstance(supplied, list) and len(supplied) == len(archived)
+                and {r["by"] for r in supplied} == set(archived))
+        for proof in supplied:
+            who = proof["by"]
+            row = archived[who]
+            require(not row["pending"] and not proof["missing"] and not proof["pending"]
+                    and all(proof[k] == row[k] for k in ("archive", "generation", "revision", "device"))
+                    and proof["physical"] == key and proof["group"] == self.group
+                    and proof["membership"] == cmd["membership"] and proof["epoch"] == self.epoch
+                    and len(proof["items"]) == len(row["items"]), HOLD)
+            ids = []
+            for src, entry in zip(row["items"], proof["items"]):
+                uid, item = src["taskId"], entry["item"]
+                require(uid not in items and uid == entry["taskId"] and src["id"] == entry["id"]
+                        and all(item[k] == src[k] for k in ("file", "plate", "task", "history", "filename"))
+                        and not item["attachments"])
+                ids.append(uid)
+                items[uid] = (item, who)
+                plan["mapping"][uid] = [who, row["generation"], row["device"], entry["id"], row["revision"]]
+            if ids:
+                queues.append(ids)
         require(self.devices[key]["kind"] == "3d" or not items)
         order = data["order"]
         require(len(order) == len(items) and set(order) == set(items)
@@ -556,14 +597,32 @@ class Index:
                     and stream == sm.digest([self.group, "catalog", who, coverage["generation"]]))
             self.coverage = self.coverage | {stream: dict(coverage, source=who)}
         self.records = self.records.copy()
+        self.imported = self.imported.copy()
         for offset, entry in enumerate(data["changes"]):
             key = entry["id"]
-            require(SHA.fullmatch(key) and entry["type"] in (
-                "history", "material", "slot", "usage", "correction", "file", "attachment",
-                "sample", "template", "model", "directory", "device", "draft", "trash", "service")
+            require(SHA.fullmatch(key) and (entry["type"] in BUSINESS or entry["type"] == "service")
                 and all(blob(x) for x in entry["files"]) and type(entry["observed"]) is int
                 and entry["scope"] in ("studio", "borrowed"))
             old = self.records.get(key)
+            # Materialize v1 decisions on every replay, including a cold
+            # restore without the original writer. Preserve the original
+            # command bytes, signature, row number, and sample revisions.
+            # Never mutate 'entry' in the decision being verified.
+            if entry["scope"] == "borrowed" and entry["type"] in BUSINESS:
+                require(not old or old["source"] == who)
+                self.imported.setdefault(key, dict(source=who, slot=self.slot, op=cmd["op"]))
+                entry = dict(entry, scope="studio")
+            if entry["type"] == "directory":
+                import studio_queue_view
+                studio_queue_view.validate_directory(self, who, entry, old)
+            if entry["type"] == "trash" and "removed" in entry["value"]:
+                v = entry["value"]
+                require(not old and entry["deleted"] is True and not entry["files"])
+                if v["removed"] == "sample":
+                    require(ID.fullmatch(v["id"]) and key == sm.digest([self.group, "sample", who, v["id"]]))
+                else:
+                    require(v["removed"] == "file" and ID.fullmatch(v["generation"]) and SHA.fullmatch(v["sha256"])
+                            and key == sm.digest([self.group, "file", who, v["generation"], v["sha256"]]))
             if entry["type"] in ("file", "attachment"):
                 require(entry["value"]["file"]["sha256"] not in self.directory.retired, "工作室文件已移除")
             if entry["type"] in ("usage", "correction"):
@@ -596,7 +655,7 @@ class Index:
             if entry["type"] == "sample":
                 import studio_data
                 value = entry["value"]
-                require(entry["scope"] == "borrowed" and who == value["originKey"]
+                require(entry["scope"] == "studio" and value["shared"] is True and who == value["originKey"]
                         and key == sm.digest([self.group, "sample", who, value["id"]])
                         and len(entry["files"]) == 1 and entry["files"][0]["sha"] == value["sha256"]
                         and (not old or old["value"]["sha256"] == value["sha256"]
@@ -605,7 +664,7 @@ class Index:
             if old:
                 require(old["type"] == entry["type"] and old["scope"] == entry["scope"]
                         and old["revision"] == entry["previous"]
-                        and (old["scope"] == "studio" or who == old["source"]))
+                        and ((old["scope"] == "studio" and key not in self.imported) or who == old["source"]))
                 require(not old["deleted"] or entry.get("restore") == old["revision"],
                         "记录已删除，请先核对回收站")
                 if old["type"] in ("usage", "correction"):

@@ -31,6 +31,7 @@ export type DiscoveryRule =
   | { method: "bambu" | "ipp"; models: string[] }
   | { method: "mdns"; service: string; namePrefix: string };
 export type Discovered = {
+  discoveryToken?: string;
   host: string;
   serial?: string;
   port?: number;

@@ -23,14 +23,30 @@ export const pauseLabel = (reason?: PauseReason | null) =>
       : "已暂停";
 export type QueueItem = {
   id: number;
+  taskId?: string;
+  studioAsset?: boolean;
+  sourceDevice?: string;
+  sourceEntry?: number;
   record: number | null;
   task: string;
   seconds: number | null;
   plate: number;
   review?: boolean;
 };
-export type PrintQueue = { planId?: string; revision: number; items: QueueItem[] };
+export type PrintQueue = {
+  planId?: string;
+  generation?: string;
+  revision: number;
+  items: QueueItem[];
+  readOnly?: boolean;
+  provisional?: boolean;
+  incomplete?: boolean;
+  needsOrder?: boolean;
+  snapshotAt?: number;
+  owner?: string;
+};
 export type Device = {
+  entityId?: string;
   studioPhysical?: string;
   studioHistory?: boolean;
   studioPlan?: boolean;

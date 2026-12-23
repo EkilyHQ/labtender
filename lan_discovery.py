@@ -100,6 +100,11 @@ def suggestions(notices, templates, devices):
         )
         if driver == "bambu":
             row["serial"] = n.identity
+        if driver == "ipp" and n.identity:
+            # Group sightings without returning the printer UUID. Only an
+            # independent IPP read can confirm the advertised identity.
+            from shared_devices import fingerprint
+            row["physicalHint"] = fingerprint(dict(ipp_uuid=n.identity))
         if driver == "http-json":
             row.update(port=port, service=n.service)
         result.append(row)

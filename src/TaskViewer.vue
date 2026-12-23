@@ -26,7 +26,8 @@ const target = props.target;
 const queue = computed(() => props.device?.printQueue?.items ?? []);
 const position = computed(() =>
   target.kind === "queue"
-    ? queue.value.findIndex((item) => item.id === target.entry)
+    ? queue.value.findIndex((item) => (!target.taskId || item.taskId === target.taskId) &&
+        (item.id === target.entry || (item.sourceDevice === target.device && item.sourceEntry === target.entry)))
     : -1,
 );
 const entry = computed(() => queue.value[position.value]);

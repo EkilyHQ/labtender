@@ -59,7 +59,7 @@ import {
 import { LayoutDashboard, ArrowLeft } from "@lucide/vue";
 import "./style.css";
 import "./sidebar.css";
-import { observeAlerts } from "./browserAlerts";
+import { observeAlerts, resetAlerts } from "./browserAlerts";
 import { studioReady } from "./studioRequest";
 import { registerStudioDevices, type SharedNode } from "./mesh";
 import { clearViews, setViewScope } from "./viewCache";
@@ -109,7 +109,9 @@ const displayDevices = computed(() => {
     model: d.model,
     kind: d.kind,
     alternateOf: d.alternateOf,
-    printQueue: d.studioPlan ? d.printQueue : undefined,
+    entityId: d.entityId,
+    printQueue: d.printQueue ? { ...d.printQueue, readOnly: true } : undefined,
+    studioHistory: d.studioHistory,
     studioPhysical: d.studioPhysical,
     studioPlan: d.studioPlan,
     meshHost: d.meshHost,
@@ -155,13 +157,17 @@ const catalogKey = computed(() =>
     .join(","),
 );
 const selected = ref("");
-// Only a visit from the overview follows the physical device. Shared links,
-// manually selected queues and prepared tasks stay bound to their owner.
+// Follow the physical device, but never retarget an open editor or preflight.
 let followDevice = "";
 const task = ref<TaskTarget>();
-const taskDevice = computed(() =>
-  displayDevices.value.find((d) => d.id === task.value?.device),
-);
+const taskDevice = computed(() => {
+  const t = task.value;
+  if (t?.kind === "queue" && t.taskId && t.physical)
+    return distinct.value.find(d => d.studioPhysical === t.physical &&
+      d.printQueue?.items.some(item => (d.studioPlan || item.studioAsset)
+        && item.taskId === t.taskId && item.id === t.entry));
+  return displayDevices.value.find((d) => d.id === t?.device);
+});
 watch(selected, () => {
   task.value = undefined;
 });
@@ -194,12 +200,12 @@ async function syncBrand(revision: string) {
 }
 function updateQueue(id: string, queue: PrintQueue) {
   const device = data.value?.devices.find((d) => d.id === id);
-  if (!device || device.printQueue?.planId !== queue.planId) return;
+  if (!device || device.printQueue?.readOnly || device.printQueue?.planId !== queue.planId) return;
   const changed = new Set<string>();
   for (const row of data.value?.devices ?? []) {
     if (row.id !== id && (!queue.planId || row.printQueue?.planId !== queue.planId)) continue;
     if (queue.revision <= (row.printQueue?.revision ?? -1)) continue;
-    row.printQueue = queue;
+    row.printQueue = { ...queue, generation: row.printQueue?.generation };
     changed.add(row.id);
   }
   for (const row of data.value?.devices ?? [])
@@ -214,12 +220,16 @@ function update(v: Snapshot) {
     const previous =
       v.viewScope === data.value?.viewScope ? data.value : undefined;
     for (const device of v.devices) {
-      const prior = previous?.devices.find(
-        (d) => d.id === device.id,
-      )?.printQueue;
+      const prior = previous?.devices.find((d) =>
+        device.printQueue?.planId
+          ? d.printQueue?.planId === device.printQueue.planId
+          : d.id === device.id && d.entityId === device.entityId)?.printQueue;
       if (
         prior &&
         device.printQueue &&
+        !prior.readOnly &&
+        !device.printQueue.readOnly &&
+        prior.generation === device.printQueue.generation &&
         prior.planId === device.printQueue.planId &&
         prior.revision > device.printQueue.revision
       )
@@ -227,6 +237,7 @@ function update(v: Snapshot) {
     }
     studioReady.value = !!v.studioTasks;
     registerStudioDevices(v.studioTasks ? v.devices : []);
+    if (!previous) resetAlerts();
     observeAlerts(v.devices);
     data.value = v;
     syncBrand(v.brandingRevision);
@@ -274,6 +285,7 @@ watch(
   ([next, allowed], [old, prior]) => {
     if ((old && old !== next) || (prior === true && allowed === false)) {
       accessEpoch.value++;
+      resetAlerts();
       clearHealth();
       task.value = undefined;
     }
@@ -480,16 +492,18 @@ const current = computed(() =>
 );
 watch(current, (row, previous) => {
   const origin = row ?? previous;
-  if (!origin || origin.id !== followDevice || readOnly.value ||
-      (row?.online && row.meshOnline !== false)) return;
-  // Keep a visit pinned even after the guard or editor disappears on disconnect.
+  if (!origin || (!row && selected.value !== devicePath(origin)) || readOnly.value ||
+      (origin.id !== followDevice && !row?.alternateOf && !origin.entityId) ||
+      (row?.online && row.meshOnline !== false && !row.alternateOf)) return;
+  // Changing a path must not change the destination of an ongoing operation.
   if (task.value || document.querySelector("dialog[open], [role='dialog'][data-state='open'], [aria-busy='true'], [data-queue-editing]")) {
     followDevice = "";
     return;
   }
   const next = distinct.value.find((d) =>
     d.kind === origin.kind && d.id !== origin.id && d.online && d.meshOnline !== false &&
-    (origin.studioPhysical ? d.studioPhysical === origin.studioPhysical :
+    (origin.entityId ? d.entityId === origin.entityId :
+      origin.studioPhysical ? d.studioPhysical === origin.studioPhysical :
       row?.alternateOf === d.id && row.connections?.some(c => c.id === d.id && c.online) &&
       d.connections?.some(c => c.id === row.id)));
   if (!next) return;
@@ -529,12 +543,6 @@ function devicePath(p: Device) {
 function openDevice(p: Device) {
   show(devicePath(p));
   followDevice = p.id;
-}
-function connectDevice(id: string) {
-  const row = data.value?.devices.find((p) => p.id === id);
-  if (row && current.value?.connections?.some((c) => c.id === id)) {
-    show(devicePath(row));
-  }
 }
 const folded = ref<Record<string, boolean>>({});
 watch(
@@ -648,7 +656,7 @@ function hint(p: Device) {
           <LayoutDashboard />总览
         </button>
         <button
-          v-if="manage && data?.studioTasks"
+          v-if="manage && (data?.studioTasks || (!data?.demo && distinct.some(d => d.kind === '3d')))"
           class="navlink"
           :class="{ chosen: taskCenter }"
           :aria-current="taskCenter ? 'page' : undefined"
@@ -738,7 +746,7 @@ function hint(p: Device) {
             <div>
               <button
                 v-for="p in group.devices"
-                :key="p.id"
+                :key="p.entityId ?? p.id"
                 class="navlink entry"
                 :data-tone="outdated(p) ? 'neutral' : deviceTone(p)"
                 :class="{
@@ -802,7 +810,7 @@ function hint(p: Device) {
       :now="data.timestamp"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
       @back="back"
-      @connect="connectDevice"
+      @tasks="show('tasks')"
     />
     <main v-else>
       <header v-if="mobile" class="row">

@@ -791,7 +791,7 @@ test("the file list can arrive before permissions without changing the first cli
   await expect(page.locator(".selected-items")).toContainText("移入回收站");
 });
 
-test("relay and offline members are distinct, an explicit device never silently switches queues", async ({
+test("a direct link to an offline path opens the physical printer over an available relay", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -852,10 +852,8 @@ test("relay and offline members are distinct, an explicit device never silently 
   await page.evaluate(() => {
     location.hash = "a1";
   });
-  await expect(page.locator(".printer-head h1")).toHaveText(printer.name);
   await expect(page.locator(".printer-head")).not.toContainText(/树莓派|中转/);
-  await page.locator("summary").filter({ hasText: "切换队列" }).click();
-  await page.getByRole("button", { name: /树莓派.*排队 2/ }).click();
+  await expect(page.getByText("切换队列")).toHaveCount(0);
   await expect(page.locator(".printer-head h1")).toHaveText("A1");
   expect(decodeURIComponent(new URL(page.url()).hash)).toBe("#" + id);
   await expect(page.getByRole("button", { name: /设备同步详情/ })).toHaveCount(
@@ -866,7 +864,7 @@ test("relay and offline members are distinct, an explicit device never silently 
   ).toBeTruthy();
 });
 
-test("overview follows a verified second link but never retargets a manually pinned queue", async ({
+test("overview follows one physical printer across repeated changes without issuing a command", async ({
   page,
 }) => {
   const data = await prepare(page);
@@ -939,13 +937,13 @@ test("overview follows a verified second link but never retargets a manually pin
     .poll(() => decodeURIComponent(new URL(page.url()).hash))
     .toBe("#" + remote);
   await expect(page.locator(".printer-head h1")).toHaveText(original.name);
-  await page.locator("summary").filter({ hasText: "切换队列" }).click();
-  await page.getByRole("button", { name: /Mac.*本机/ }).click();
+  update(true);
+  await frame(page, { seq: 0, full: data });
   await expect(page).toHaveURL(/#a1$/);
   update(false);
   await frame(page, { seq: 0, full: data });
-  await expect(page.locator(".printer-head")).toContainText("离线");
-  await expect(page).toHaveURL(/#a1$/);
+  await expect(page.locator(".printer-head")).not.toContainText("离线");
+  await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toBe("#" + remote);
   expect(writes).toEqual([]);
 });
 

@@ -3,7 +3,6 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Card } from "@/components/ui/card";
 import { lastSnapshot, freshness, staleDevice } from "./devices";
-import DeviceConnections from "./DeviceConnections.vue";
 import { computed } from "vue";
 import {
   ChevronLeft,
@@ -16,7 +15,7 @@ import {
 import DeviceBadge from "./DeviceBadge.vue";
 import NewJobButton from "./NewJobButton.vue";
 import { BellRing } from "@lucide/vue";
-import { enabled, blocked, toggle } from "./browserAlerts";
+import { enabled, blocked, toggle, alertKey } from "./browserAlerts";
 import PrinterSwitch from "./PrinterSwitch.vue";
 import PrinterSpeed from "./PrinterSpeed.vue";
 import Camera from "./Camera.vue";
@@ -42,9 +41,13 @@ const props = defineProps<{
   backLabel: string;
   disconnected?: boolean;
 }>();
+// Preserve the browsed pages only if both paths use the same local index.
+// Streams and physical controls keep their individual connection keys.
+const historyKey = computed(() => props.device.studioHistory && props.device.studioPhysical
+  ? props.device.studioPhysical : props.device.id);
 defineEmits<{
   back: [];
-  connect: [id: string];
+  tasks: [];
   queue: [device: string, queue: PrintQueue];
 }>();
 function nozzleSpec(device: Device, key: string) {
@@ -130,8 +133,7 @@ const temperatureRows = computed(() => {
         />
       </div>
     </header>
-    <div class="content" :key="device.id">
-      <DeviceConnections :device="device" @connect="$emit('connect', $event)" />
+    <div class="content" :key="historyKey">
       <div id="printer-alerts" popover="auto" role="dialog" aria-label="设备提醒">
         <div class="flex items-center justify-between mb-3">
           <strong>设备提醒</strong>
@@ -173,6 +175,7 @@ const temperatureRows = computed(() => {
           />
           <div
             v-if="device.kind === '3d' && device.panels.length"
+            :key="device.id"
             class="printer-controls @container grid grid-cols-2 gap-3"
           >
             <PrinterSwitch
@@ -207,7 +210,7 @@ const temperatureRows = computed(() => {
               <BellRing :size="18" />
               <span
                 >浏览器提醒<small>{{
-                  enabled.has(device.id) && blocked
+                  enabled.has(alertKey(device)) && blocked
                     ? "请允许此页面播放声音"
                     : "暂停或打印完成时响铃"
                 }}</small></span
@@ -215,8 +218,8 @@ const temperatureRows = computed(() => {
               <Switch
                 aria-label="浏览器提醒"
                 class="ms-auto"
-                :model-value="enabled.has(device.id)"
-                @update:model-value="toggle(device.id)"
+                :model-value="enabled.has(alertKey(device))"
+                @update:model-value="toggle(alertKey(device))"
               />
             </label>
           </div>
@@ -308,7 +311,8 @@ const temperatureRows = computed(() => {
           </Card>
         </div>
         <PrintTask
-          :key="device.id"
+          :key="historyKey"
+          @tasks="$emit('tasks')"
           @queue="$emit('queue', device.id, $event)"
           :device="device"
           :eta="eta"

@@ -1,7 +1,10 @@
 """Complete, encrypted studio index, byte recovery, retention and page identity."""
+import asyncio
 import hashlib
+import json
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from test_studio_devices import StudioLab
 from studio_catalog import row_id
@@ -28,16 +31,68 @@ def goods():
 
 
 class TestCatalog(StudioLab):
+    async def test_preexisting_deletions_survive_sync_and_do_not_hide_an_independent_upload(self):
+        a, b, c = await self.devices()
+        sha = next(iter(models(b.history.connection())))
+        db = a.history.connection()
+        db.execute("INSERT INTO studio_tombstones VALUES(?,100)", (sha,))
+        db.commit()
+        removed = "c" * 32
+        with a.reprints.photos.database(create=True) as photos:
+            photos.execute("INSERT INTO sample_tombstones VALUES(?,100)", (removed,))
+        await a.catalog.tick()
+        self.assertTrue(c.catalog.samples(a.me)[removed]["deleted"])
+        self.assertNotIn(sha, c.content.entries())
+        self.assertEqual(sum(r["type"] == "trash" and r["deleted"] for r in c.state.records.values()), 2)
+        await b.catalog.tick()
+        self.assertIn(sha, c.content.entries())
+        self.assertEqual(c.catalog.files()[sha]["source"], b.me)
+        previous = c.state.slot
+        a.catalog.retry_at = 0
+        await a.catalog.tick()
+        self.assertEqual(c.state.slot, previous)
+
+    async def test_retired_connections_preserve_rolls_events_and_cards_without_duplicating_reports(self):
+        import studio_report
+        a, b, _ = await self.devices()
+        db = a.history.connection()
+        db.execute("UPDATE prints SET device='retired'")
+        db.commit()
+        legacy = goods()
+        for roll in legacy["items"]:
+            roll["deviceId"] = "retired"
+        a.catalog.inventory = SimpleNamespace(response=lambda: legacy)
+        await a.catalog.tick()
+        rows = b.catalog.materials(dict(items=[], ribbons=[]))["items"]
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(any(r["loaded"] for r in rows))
+        self.assertFalse(b.catalog.records("slot"))
+        self.assertFalse(b.catalog.physical(rows[0]["deviceId"]))
+        node = a.log.cards[a.me]["node"]
+        event = b.catalog.resolve(node, "retired", 1)
+        self.assertTrue(event)
+        self.assertFalse(b.catalog.resolve(node, "other", 1))
+        self.assertFalse(b.catalog.resolve(node, "retired"))
+        local = a.history.timeline({"retired"}, 0)
+        self.assertEqual([r["id"] for r in a.catalog.timeline(local, 0)["items"]], [event["id"]])
+        self.wire("a", "a")
+        sources, _ = await studio_report.sources_for(a.history, {}, a.room)
+        self.assertEqual(sum(len(s.rows) for s in sources), 1)
+
     async def test_lost_poll_hides_control_before_membership_expires(self):
         a, b, c = await self.devices()
         self.assertTrue(a.printers[0].studio_guarded)
         stamp = int(time.time()) - 5
-        row = dict(id="@other:test", name="A1", kind="3d", meshNode="other", meshOnline=True,
+        node = a.room.identity["nodeId"]
+        row = dict(id="@"+node+":test", name="A1", kind="3d", meshNode=node, meshOnline=True,
+                   studioRevision=c.state.devices[self.key]["revision"],
                    online=True, updated=stamp, state="RUNNING", canReprint=True, physical=self.key)
         def read(age, interrupted=False):
             item = dict(row, meshQuality=dict(age=age, interrupted=interrupted))
             return c.catalog.dashboard([], [item], "Mac")[0]
         self.assertTrue(read(0)["online"])
+        for wrong in [dict(meshNode="other"), dict(studioRevision=0), dict(state=None)]:
+            self.assertFalse(c.catalog.dashboard([], [row | wrong], "Mac")[0]["online"])
         self.assertFalse(read(0)["canReprint"])  # no cutover yet
         row.update(updated=stamp + 3)
         self.assertTrue(read(0)["online"])
@@ -77,6 +132,98 @@ class TestCatalog(StudioLab):
         await a.catalog.tick()
         self.assertEqual(a.state.slot, rev)
 
+    async def test_diagnostics_and_inventory_do_not_require_a_route_to_the_author(self):
+        a, b, c = await self.devices()
+        models(a.history.connection())
+        a.catalog.inventory = SimpleNamespace(response=goods)
+        await a.catalog.tick()
+        for node in (b, c):
+            await node.content.tick()
+        self.wire("a", "a")
+        self.wire("b", "bc")
+        self.wire("c", "bc")
+        await c.revoke(a.me)
+        async with self.hosts["b"].browser() as browser:
+            before = (await browser.get("/manage/studio/migration")).json()
+            self.assertEqual(before["admitted"], 2)
+            self.assertEqual(before["history"], 1)
+            self.assertEqual(before["counts"]["material"], 2)
+            self.assertEqual(before["files"], 4)
+            self.assertEqual(before["trash"], 1)
+            self.assertTrue(before["devices"][0]["rotation"])
+            self.assertEqual({x["type"] for x in before["missing"]}, {"device"})
+            self.assertNotIn(self.row["code"], json.dumps(before))
+            self.assertNotIn(self.row["serial"], json.dumps(before))
+            after = (await browser.get("/manage/studio/migration")).json()
+            self.assertEqual(before, after)
+        self.assertIn(a.log.cards[a.me]["node"], b.catalog.covered_inventories())
+        self.assertEqual(b.catalog.physical("@" + a.log.cards[a.me]["node"] + ":studio_" + self.key[:32]), self.key)
+        self.assertIsNone(b.peer(a.me))
+
+    async def test_approved_local_backup_repairs_a_missing_original_with_both_peers_offline(self):
+        from replication import identity
+        a, b, c = await self.devices()
+        expected = models(a.history.connection())
+        sha = next(iter(expected))
+        await a.catalog.tick()
+        ref = b.content.entries()[sha]
+        link = b.room.links[b.peer(a.me)]
+        source = identity(link)
+        self.wire("b", "b")
+        store = SimpleNamespace(authorized=lambda k: k == source, held_uploads={}, datasets={},
+            library={source: [dict(sha256=sha, size=ref["size"])]}, read=lambda spec, key: b"bad")
+        with patch.object(b.room, "replication", SimpleNamespace(store=store)), patch.object(b, "call", AsyncMock()) as calls:
+            with self.assertRaises(Conflict):
+                await b.content.fetch(ref)
+            self.assertFalse(b.vault.has(sha))
+            store.read = lambda spec, key: expected[key]
+            store.authorized = lambda k: False
+            with self.assertRaises(Conflict):
+                await b.content.fetch(ref)
+            store.authorized = lambda k: k == source
+            self.assertEqual(await b.content.read(sha), expected[sha])
+            self.assertTrue(b.vault.has(sha))
+            calls.assert_not_awaited()
+
+    async def test_slow_original_does_not_stall_healthy_replica_or_mix_partial_blocks(self):
+        a, b, c = await self.devices()
+        expected = models(a.history.connection())
+        sha = list(expected)[1]
+        await a.catalog.tick()
+        await c.content.tick()
+        b.content.peers = {a.me: {"checked": {sha}}}
+        original = b.call
+        requests = []
+        cancelled = asyncio.Event()
+        async def stalled(who, method, data, **kw):
+            if method == "read":
+                requests.append((who, data["index"]))
+                if who == a.me:
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cancelled.set()
+            return await original(who, method, data, **kw)
+        with patch.object(b, "call", stalled):
+            raw = await asyncio.wait_for(b.content.read(sha), 4)
+        self.assertEqual(raw, expected[sha])
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(requests, [(a.me, 0), (c.me, 0), (c.me, 1)])
+
+    async def test_retired_printer_history_is_archived_without_creating_a_control_path(self):
+        a, b, c = await self.devices()
+        db = a.history.connection()
+        db.execute("UPDATE prints SET device='retired-unit'")
+        db.commit()
+        await a.catalog.tick()
+        self.assertEqual(len(c.state.devices), 1)
+        row, = c.catalog.page()["items"]
+        self.assertNotEqual(row["physical"], self.key)
+        self.assertIsNone(c.devices.local_key(row["device"]))
+        self.assertEqual(len(c.catalog.timeline({"items": []}, 0)["items"]), 1)
+        self.assertEqual(len(c.catalog.reports().rows), 1)
+        self.assertFalse(c.state.attempts)
+
     async def test_partial_repair_retries_without_a_foreground_read(self):
         from unittest.mock import patch
         a,b,c=await self.devices()
@@ -107,7 +254,7 @@ class TestCatalog(StudioLab):
         await a.catalog.tick()
         self.assertFalse(c.catalog.covered_inventories())
 
-    async def test_borrowed_removed_and_corruption_repaired(self):
+    async def test_legacy_attachment_retains_origin_and_repaired_bytes(self):
         a, b, c = await self.devices()
         ref = await a.content.save(b"Q" * 500000)
         uid = row_id(a.log.group, "old-document", a.me)
@@ -127,10 +274,13 @@ class TestCatalog(StudioLab):
         await c.content.fetch(ref)
         self.assertTrue(c.vault.has(sha))
         await c.revoke(a.me)
-        self.assertFalse(c.vault.has(sha))
-        self.assertFalse(c.catalog.records("attachment"))
-        with self.assertRaises(Conflict):
-            await c.content.read(sha)
+        self.assertTrue(c.vault.has(sha))
+        imported, = c.catalog.records("attachment")
+        self.assertEqual(imported["scope"], "studio")
+        self.assertEqual(imported["source"], a.me)
+        self.assertEqual(c.state.imported[uid]["source"], a.me)
+        self.assertEqual(entry["scope"], "borrowed")
+        self.assertEqual(await c.content.read(sha), b"Q" * 500000)
 
 
     async def test_partial_history_and_timeline_use_same_ids_after_resume(self):

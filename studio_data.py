@@ -112,7 +112,7 @@ def annotate(index, cmd, actor):
     from studio_plans import require as check
     data, at = cmd["data"], cmd["at"]
     source, action, changes = data["source"], data["action"], data["changes"]
-    check(index.authorized(source) and action in (*bed_check.LABELS, *bed_check.ACTIONS)
+    check(source in index.joined and action in (*bed_check.LABELS, *bed_check.ACTIONS)
           and isinstance(changes, list) and 1 <= len(changes) <= 100)
     rows = index.records.copy()
     seen = set()
@@ -120,7 +120,7 @@ def annotate(index, cmd, actor):
         key = change["ref"]
         old = rows.get(key)
         check(key not in seen and old and old["type"] == "sample" and old["source"] == source
-              and old["scope"] == "borrowed" and not old["deleted"], "照片已移除，请刷新")
+              and old["scope"] == "studio" and not old["deleted"], "照片已移除，请刷新")
         seen.add(key)
         item = old["value"]
         check(item["shared"] and item["revision"] == change["revision"], "照片已更新，请刷新后核对")

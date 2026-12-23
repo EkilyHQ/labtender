@@ -25,6 +25,9 @@ ERRORS = sm.INVALID + (OSError, sqlite3.Error, InvalidTag, IndexError, StopItera
 OFF = "请先在工作室设置中确认共享范围"
 INVALID = "内容或授权已变化，请重新核对"
 DEGRADED = "本机副本需要核对，已暂停写入和接管"
+# Only idempotent reads may have overlapping requests. Never duplicate a
+# vote, grant, file staging write, device operation or an enrollment intent.
+READS = frozenset({"offer", "page", "probe", "inventory", "read", "scan", "profile", "find-devices"})
 
 
 class Center:
@@ -37,12 +40,17 @@ class Center:
         self.problem = ""
         self.wake = asyncio.Event()
         self.offers, self.progress = {}, {}
+        self.catalog_formats = {}
+        self.preferred_rpc = {}
+        self.slow_rpc = {}
+        self.vote_paths = {}
         self.maintenance = asyncio.Lock()
         self.running = {}
         self.deferred = set()
         self.channels = asyncio.Semaphore(8)
         self.last_majority = 0
         self.last_full = 0
+        self.discovery = None
         self.devices = Devices(self, recovery)
         self.content = Content(self)
         self.tasks = Tasks(self)
@@ -79,6 +87,11 @@ class Center:
                     rotation=sum(1 for d in self.state.devices.values() if d["rotate"]) if self.ready() else 0)
 
     def disconnect(self, revoke=False):
+        self.preferred_rpc.clear()
+        self.slow_rpc.clear()
+        self.vote_paths.clear()
+        if self.discovery:
+            self.discovery.clear()
         self.deferred.clear()
         for worker in self.running.values():
             if not worker.done() and worker is not asyncio.current_task():
@@ -92,11 +105,14 @@ class Center:
                 self.vault.close()
         self.journal = self.channel = self.consent = None
         self.offers.clear()
+        self.catalog_formats.clear()
         self.progress.clear()
         self.last_majority = self.last_full = 0
 
     def refresh(self):
         """Called immediately after a verified membership or identity change."""
+        if self.discovery:
+            self.discovery.clear()
         log, key = self.room.workspace.log, self.room.key
         self.wake.set()
         try:
@@ -139,9 +155,11 @@ class Center:
                     vault.close()
                     raise
             self.channel, self.consent = channel, consent
+            self.vote_paths.clear()
             self.last_majority = 0
             self.progress.clear()
             self.offers = {k: c for k, c in self.offers.items() if k in log.active}
+            self.catalog_formats = {k: v for k, v in self.catalog_formats.items() if k in log.active}
             self.offers[me] = consent
             for service in self.services:
                 service.changed()
@@ -212,18 +230,101 @@ class Center:
         if pk and self.room.links[pk]["key"] == card["key"]:
             return pk
 
+    def vote_continuation(self, pk, purpose, value):
+        """A just-authenticated direct response can finish this ballot only.
+
+        This is a transport hint, never a vote or a dashboard heartbeat.
+        Match the exact peer, ballot, log position and next protocol phase.
+        """
+        path = self.vote_paths.get(pk)
+        if not path or self.problem or not self.channel:
+            return
+        until, channel, link, here, peer, who, phase, position, ballot = path
+        if not (time.monotonic() < until and channel is self.channel and self.peer(who) == pk
+                and self.room.trusted(pk) and self.room.links.get(pk) is link
+                and self.room.here == here and self.room.visible.get(pk) == peer):
+            self.vote_paths.pop(pk, None)
+            return
+        if (purpose == phase and value.get("position") == position and
+                (value if phase == "accept" else value["decision"]).get("ballot") == ballot):
+            return path
+
     async def call(self, who, purpose, value, timeout=5):
         channel, pk = self.channel, self.peer(who)
-        if not pk or not self.room.replica_target(pk) or self.problem:
+        if not pk or self.problem:
             return
-        try:
+        target = self.room.replica_target(pk)
+        continuation = self.vote_continuation(pk, purpose, value) if purpose in ("accept", "commit") else None
+        if not target and not continuation:
+            return
+
+        async def request(route):
             packet, nonce = channel.packet(who, purpose, value)
-            async with asyncio.timeout(timeout):
-                raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet)
+            link, here, peer = self.room.links.get(pk), self.room.here, self.room.visible.get(pk)
+            options = dict(continuation=continuation) if continuation and route == pk else {}
+            try:
+                raw = await self.room.file_request(route, store.RPC, store.LIMIT, body=packet, **options)
+            except HTTPException as exc:
+                if exc.status_code in (401, 403):
+                    self.vote_paths.pop(pk, None)
+                raise
             if channel is self.channel and self.peer(who) == pk and self.room.workspace.log is self.log:
-                return channel.open(who, raw, reply=nonce, purpose=purpose)[1]
+                result = channel.open(who, raw, reply=nonce, purpose=purpose)[1]
+                if (route == pk and purpose in ("prepare", "accept") and isinstance(result, dict)
+                        and result.get("proof", {}).get("voter") == who and self.room.trusted(pk)
+                        and self.room.links.get(pk) is link and self.room.here == here and self.room.visible.get(pk) == peer):
+                    self.vote_paths[pk] = (time.monotonic()+5, channel, link, here, peer, who,
+                                           "accept" if purpose == "prepare" else "commit",
+                                           value["position"], value["ballot"])
+                if route != pk:
+                    self.preferred_rpc[who] = route, time.monotonic() + 15
+                elif purpose in ("offer", "probe"):
+                    self.preferred_rpc.pop(who, None)
+                    self.slow_rpc.pop(pk, None)
+                return result
+
+        running = []
+        try:
+            async with asyncio.timeout(timeout):
+                preferred, until = self.preferred_rpc.get(who, (None, 0))
+                prefer_relay = (preferred and until > time.monotonic() and purpose not in ("offer", "probe")
+                                and self.room.rpc_relay(pk) == preferred)
+                if purpose not in READS or not self.room.connected(pk):
+                    return await request(preferred if prefer_relay else target or pk)
+                # A streaming overview may be healthy while a new connection
+                # to that member stalls. Keep the passive subscription alive.
+                first = asyncio.create_task(request(preferred if prefer_relay else pk))
+                running.append(first)
+                done, _ = await asyncio.wait(running, timeout=min(0.8, timeout / 3))
+                if done and not isinstance(first.exception(), mesh.RpcInterrupted):
+                    return first.result()
+                if self.channel is not channel or self.peer(who) != pk or not self.room.connected(pk):
+                    return await first
+                if prefer_relay:
+                    self.preferred_rpc.pop(who, None)
+                    route = pk
+                else:
+                    self.slow_rpc[pk] = time.monotonic() + 15
+                    route = self.room.rpc_relay(pk)
+                if not route:
+                    return await first
+                running.append(asyncio.create_task(request(route)))
+                for completed in asyncio.as_completed(running):
+                    try:
+                        result = await completed
+                    except mesh.RpcInterrupted:
+                        continue
+                    else:
+                        if result is not None:
+                            return result
         except ERRORS:
             return
+        finally:
+            for task in running:
+                if not task.done():
+                    task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
 
     async def exchange(self, request):
         try:
@@ -250,7 +351,8 @@ class Center:
                 self.wake.set()
             self.offers[who] = body
             admitted = self.ready() and self.state.authorized(who)
-            return dict(consent=self.consent, position=self.journal.position() if admitted else None)
+            return dict(consent=self.consent, position=self.journal.position() if admitted else None,
+                        catalogFormat=2)
         require(self.ready() and self.state.authorized(who))
         if method == "page":
             return self.journal.page(body["position"])
@@ -260,6 +362,8 @@ class Center:
             require(self.me in self.state.voters and not self.journal.pending())
             return dict(position=self.journal.position(), epoch=self.state.epoch)
         require(self.clean())
+        if self.discovery and method in self.discovery.methods:
+            return await self.discovery.receive(who, method, body)
         for service in self.services:
             if method in service.methods:
                 return await service.receive(who, method, body)
@@ -316,6 +420,10 @@ class Center:
     async def submit(self, kind, data, *, op=None):
         require(self.journal and not self.problem and self.room.workspace.log is self.log, OFF)
         require(kind in ("admit", "revoke") or self.clean(), INVALID)
+        if ((kind == "migrate" and data.get("archives")) or
+                (kind == "annotate" and data.get("source") in self.state.banned)):
+            require(not any(self.catalog_formats.get(key) == 1 for key in self.state.active(self.log)),
+                    "请先完成工作室成员升级，再修改已移出主机留下的记录")
         journal = self.journal
         result = await journal.propose(self.call, self.broadcast, kind, data, op=op)
         require(self.journal is journal and self.ready(), INVALID)
@@ -354,6 +462,9 @@ class Center:
             result = await self.call(who, "offer", self.consent, timeout=3)
             if result and self.channel is channel and check_consent(result["consent"], self.log) == who:
                 self.offers[who] = result["consent"]
+                # Capability is carried inside the authenticated reply. It
+                # never grants membership, a vote or a device permission.
+                self.catalog_formats[who] = 2 if result.get("catalogFormat") == 2 else 1
                 position = result.get("position")
                 if not valid_position(position):
                     return
@@ -470,6 +581,16 @@ class Center:
     def diagnostics(self):
         out = self.sharing()
         out["deferred"] = sorted(self.deferred)
+        # Enrollment is not a quorum. Expose no other member's data or
+        # inferred reachability while waiting for the first signed decisions.
+        if self.channel and self.journal and not self.problem and self.room.workspace.log is self.log:
+            stage = ("initializing" if not self.state.joined and self.me == self.state.founder else
+                     "awaiting-admission" if not self.ready() else
+                     "single-voter" if len(self.state.voters) == 1 else
+                     "two-voters" if len(self.state.voters) == 2 else "replicated")
+            count = len(self.state.voters)
+            out["continuity"] = dict(stage=stage, voterLossBudget=(count - (count // 2 + 1)
+                                     if self.ready() else 0))
         if not self.ready():
             return out
         state = self.state

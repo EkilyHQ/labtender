@@ -78,12 +78,14 @@ const addressModes = {
   manual: { icon: Pencil, label: "手动设置 IP" },
 };
 type Device = {
+  discoveryToken?: string;
   address?: {
     mode: keyof typeof addressModes;
     previous?: string;
     status?: keyof typeof addressStates;
   };
   id?: string;
+  studioRevision?: number;
   name: string;
   host: string;
   serial: string;
@@ -103,6 +105,7 @@ const templates = ref<DeviceTemplate[]>([]);
 const studioTemplates = ref<DeviceTemplate[]>([]);
 const updates = ref<UpdateState>();
 const discoveryVersion = ref("");
+const studioDiscovery = ref(false);
 const profiles = ref<Protocol[]>([]);
 const template = (key: string) => templates.value.find((t) => t.id === key);
 const profile = (key: string) =>
@@ -215,6 +218,7 @@ function fillConnection(hint: Discovered, key: string) {
   openEditor();
   form.value = {
     ...blank(key),
+    discoveryToken: hint.discoveryToken,
     host: hint.host,
     name: hint.name || t.definition.name,
     serial: hint.serial || "",
@@ -223,6 +227,10 @@ function fillConnection(hint: Discovered, key: string) {
 }
 function chooseTemplate(key: string) {
   const old = form.value;
+  if (old.discoveryToken && old.templateId !== key) {
+    form.value = blank(key);
+    return;
+  }
   if (
     !old.id &&
     !sameIdentity(
@@ -256,7 +264,7 @@ function closeEditor() {
   catalogOpen.value = false;
   viewingSamples.value = false;
   // Do not keep a typed access code while the panel is closed.
-  if (form.value.id) select();
+  if (form.value.id || form.value.discoveryToken) select();
   else form.value.code = undefined;
 }
 const certificateReview = ref<HTMLElement>();
@@ -271,6 +279,7 @@ function confirmCertificate() {
 watch(
   () => [
     form.value.id,
+    form.value.discoveryToken,
     form.value.host,
     form.value.serial,
     form.value.templateId,
@@ -310,12 +319,21 @@ function select(d?: Device) {
   message.value = error.value = "";
   checks.value = {};
 }
+function invalidateDiscovery() {
+  if (!form.value.discoveryToken) return;
+  select();
+  error.value = "设备信息已变化，请重新查找并选择设备。";
+}
 async function load(initial = false) {
   const request = ++requestId;
   const r = await fetch(api + "devices");
-  if (!r.ok) throw Error("无法读取设备列表");
+  if (!r.ok) {
+    if (request === requestId && [401, 403, 409].includes(r.status)) invalidateDiscovery();
+    throw Error("无法读取设备列表");
+  }
   const v = await r.json();
   if (request !== requestId || (!initial && busy.value)) return;
+  if (!v.studioDiscovery || version !== v.version) invalidateDiscovery();
   if (
     !initial &&
     version &&
@@ -346,6 +364,7 @@ async function load(initial = false) {
     form.value.host = next.host;
   }
   editVersion = v.editVersion;
+  studioDiscovery.value = !props.target && !!v.studioDiscovery;
   profiles.value = v.profiles;
   updates.value = v.templateUpdates;
   discoveryVersion.value = v.version;
@@ -404,6 +423,8 @@ function devicePayload() {
   );
   return {
     id: d.id,
+    studioRevision: d.studioRevision,
+    discoveryToken: d.discoveryToken,
     name: d.name,
     templateId: d.templateId,
     ...(hasInput("serial") && !demo.value
@@ -464,11 +485,21 @@ async function action(a: string) {
         certificateReview.value?.scrollIntoView({ block: "nearest" });
         return;
       }
+      if (requestedForm === form.value && [401, 403, 409].includes(r.status))
+        invalidateDiscovery();
       checks.value = v.checks || {};
       throw Error(v.detail);
     }
+    if (a === "test" && requestedForm !== form.value) return;
     if (a === "test") {
       checks.value = v;
+      return;
+    }
+    if (a === "save" && v.studio) {
+      select();
+      closeEditor();
+      message.value = "已添加到工作室";
+      await load(true);
       return;
     }
     await load(true);
@@ -544,7 +575,7 @@ onUnmounted(() => clearInterval(timer));
           <span
             v-if="found"
             class="new-count inline-block rounded-full text-2xs px-1.5 py-0"
-            :title="'局域网发现 ' + found + ' 台新设备'"
+            :title="'发现 ' + found + ' 台新设备'"
             >{{ found }}</span
           >
         </Button>
@@ -592,7 +623,7 @@ onUnmounted(() => clearInterval(timer));
         >
           <h3>{{ windows ? "连接你的设备" : "还没有添加设备" }}</h3>
           <p>
-            通过「添加设备」选择局域网内的设备或手动配置。也可以点开本机，创建或加入工作室。
+            通过「添加设备」选择发现的设备或手动配置。也可以点开本机，创建或加入工作室。
           </p>
           <Button
             variant="link"
@@ -637,13 +668,15 @@ onUnmounted(() => clearInterval(timer));
                 class="nearby min-w-0 bg-muted border-r border-r-border"
               >
                 <DeviceDiscovery
-                  v-if="!target && tab === 0 && profiles.length && !demo"
-                  :key="discoveryVersion"
+                  v-if="!target && editing && !form.id && tab === 0 && profiles.length && !demo"
+                  :key="discoveryVersion + studioDiscovery"
+                  :studio="studioDiscovery"
                   :templates="templates"
                   :profiles="profiles"
                   :busy="busy"
-                  :selected="form.id ? '' : form.host"
+                  :selected="form.id ? '' : (form.discoveryToken ?? form.host)"
                   @choose="fillConnection"
+                  @invalidate="invalidateDiscovery"
                   @count="found = $event"
                 />
               </div>
@@ -652,14 +685,11 @@ onUnmounted(() => clearInterval(timer));
                   <div class="row heading min-h-8.5 flex-wrap">
                     <h2>{{ form.id ? "编辑设备" : "设备信息" }}</h2>
                     <span
-                      v-if="!form.id"
+                      v-if="!form.id && (target || studioDiscovery)"
                       class="owner push text-2xs text-muted-foreground flex items-center min-w-0 gap-1 whitespace-nowrap"
-                      :title="network?.localName"
                       ><Server />{{
-                        target ? "添加到 " + target.name : "添加到本机"
-                      }}<span v-if="network?.localName">
-                        · {{ network.localName }}</span
-                      ></span
+                        target ? "添加到 " + target.name : "添加到工作室"
+                      }}</span
                     >
                     <span
                       v-if="hasInput('code') && activeDevice?.enabled"
@@ -673,6 +703,8 @@ onUnmounted(() => clearInterval(timer));
                       }}</span
                     >
                   </div>
+                  <Button v-if="form.discoveryToken" type="button" variant="link" size="inline"
+                    :disabled="busy" @click="select()">改为手动填写</Button>
                   <fieldset :disabled="busy">
                     <div class="fields grid grid-cols-2">
                       <label
@@ -685,7 +717,7 @@ onUnmounted(() => clearInterval(timer));
                       <label
                         >设备模板<NativeSelect
                           :model-value="form.templateId"
-                          :disabled="!!form.id && availableTemplates.length < 2"
+                          :disabled="!!form.discoveryToken || (!!form.id && availableTemplates.length < 2)"
                           @change="
                             chooseTemplate(
                               ($event.target as HTMLSelectElement).value,
@@ -752,8 +784,17 @@ onUnmounted(() => clearInterval(timer));
                           </details>
                         </template>
                       </div>
+                      <details v-if="form.discoveryToken && selectedProfile" class="wide">
+                        <summary>设备详情{{ form.serial ? " · 尾号 " + form.serial.slice(-4) : "" }}</summary>
+                        <div class="fields grid grid-cols-2 mt-3">
+                          <label>IP 地址<Input :model-value="form.host" readonly /></label>
+                          <label v-if="hasInput('serial')">序列号<Input :model-value="form.serial" readonly /></label>
+                          <label v-if="hasInput('port')">端口<Input :model-value="form.port" readonly /></label>
+                          <p class="wide muted">{{ selectedProfile.protocol }}</p>
+                        </div>
+                      </details>
                       <div
-                        v-if="selectedProfile"
+                        v-else-if="selectedProfile"
                         class="wide profile-hint bg-muted rounded-lg grid items-center gap-x-3 gap-y-1 text-muted-foreground text-xs"
                       >
                         <span>{{ selectedProfile.protocol }}</span>
@@ -784,6 +825,7 @@ onUnmounted(() => clearInterval(timer));
                         </Button>
                       </div>
                       <div
+                        v-if="!form.discoveryToken"
                         class="wide connection-heading flex items-center justify-between flex-wrap gap-x-3 gap-y-2"
                       >
                         <h3>连接信息</h3>
@@ -800,7 +842,7 @@ onUnmounted(() => clearInterval(timer));
                       >
                         {{ addressStates[address.status] }}
                       </p>
-                      <label
+                      <label v-if="!form.discoveryToken"
                         :class="{
                           wide: !hasInput('serial') && !hasInput('port'),
                         }"
@@ -819,7 +861,7 @@ onUnmounted(() => clearInterval(timer));
                         ></label
                       >
                       <template v-if="hasInput('serial')"
-                        ><label
+                        ><label v-if="!form.discoveryToken"
                           >序列号<Input
                             v-model.trim="form.serial"
                             required
@@ -853,7 +895,7 @@ onUnmounted(() => clearInterval(timer));
                           /></label></details
                       ></template>
                       <template v-else-if="hasInput('path')">
-                        <label
+                        <label v-if="!form.discoveryToken"
                           >端口<Input
                             type="number"
                             v-model.number="form.port"

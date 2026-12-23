@@ -7,7 +7,7 @@ export function operationId() {
 
 // A missing reply only triggers a read. Never stage the bytes or submit the
 // mutation again, even after switching from one connection to another.
-export async function queueReceipt(op: string, physical: string, revision: number, signal?: AbortSignal) {
+export async function queueReceipt(op: string, physical: string, revision: number, planId?: string, signal?: AbortSignal) {
   for (const delay of [0, 650, 1800]) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     if (signal?.aborted) return;
@@ -19,7 +19,8 @@ export async function queueReceipt(op: string, physical: string, revision: numbe
       if (result.status === 401 || result.status === 403) return;
       if (result.ok) {
         const value = await result.json();
-        if (value.queue?.revision === revision + 1 && Array.isArray(value.queue.items)) return value.queue as PrintQueue;
+        if (value.queue?.revision === revision + 1 && value.queue.planId === planId &&
+            Array.isArray(value.queue.items)) return value.queue as PrintQueue;
         return;
       }
     } catch {
@@ -38,34 +39,45 @@ export async function editQueue(
   change: Edit,
 ): Promise<PrintQueue> {
   const revision = device.printQueue?.revision;
-  if (revision == null || device.queueError)
+  if (revision == null || revision < 0 || device.printQueue?.readOnly || device.queueError)
     throw Error("队列暂不可用，请稍后重试");
   const controller = new AbortController();
   const op = device.studioPlan && device.studioPhysical ? operationId() : undefined;
   let uncertain = true;
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch(route(device.id, "/manage/reprint/queue"), {
+    // Ordering and removal belong to the plan. Only a transient upload or
+    // a historic slice still needs validation on its preparation endpoint.
+    const item = "entry" in change && op
+      ? device.printQueue?.items.find(i => i.id === change.entry)
+      : undefined;
+    const direct = !!item?.taskId && "entry" in change;
+    const payload = direct ? {
+      action: change.position == null ? "removed" : "position",
+      physical: device.studioPhysical, taskId: item.taskId, revision, op, ...change,
+    } : { device: address(device.id).id, revision, op, ...change };
+    const response = await fetch(direct ? "/manage/studio/tasks" : route(device.id, "/manage/reprint/queue"), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ device: address(device.id).id, revision, op, ...change }),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
     uncertain = response.ok || response.status === 408 || response.status >= 500;
     if ([401, 403].includes(response.status)) throw Error("当前没有队列管理权限");
     if (response.status >= 500 || response.status === 408)
       throw Error("未收到更新结果，请先核对队列");
-    const data = await response.json();
+    const body = await response.json();
+    const data = direct && response.ok ? body.queue : body;
     if (!response.ok)
       throw Error(
         typeof data.detail === "string" ? data.detail : "队列更新失败",
       );
-    if (data.revision !== revision + 1 || !Array.isArray(data.items))
+    if (data.revision !== revision + 1 || data.planId !== device.printQueue?.planId || !Array.isArray(data.items))
       throw new TypeError();
     return data;
   } catch (e) {
     if (op && uncertain && device.studioPhysical) {
-      const receipt = await queueReceipt(op, device.studioPhysical, revision);
+      const receipt = await queueReceipt(op, device.studioPhysical, revision, device.printQueue?.planId);
       if (receipt) return receipt;
     }
     if (e instanceof Error && e.name === "Error") throw e;

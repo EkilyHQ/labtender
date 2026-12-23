@@ -200,6 +200,31 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(db)) as store:
             self.assertEqual(store.execute("SELECT count(*) FROM views").fetchone()[0], 0)
 
+    async def test_offline_queue_is_scoped_read_only_and_never_contains_a_transfer_handle(self):
+        from studio_queue_view import project
+        room, pk = self.left, self.pk
+        q = dict(generation="f"*32, revision=2, items=[dict(
+            id=3, record=None, task="persist me", plate=1, seconds=42,
+            upload="do not persist", token="do not persist", sourceDevice="bad")])
+        self.b.extra.update(kind="3d", physical="b"*64, state="IDLE")
+        with patch.object(self.b.db, "print_queues", return_value={"test": q}) as read:
+            self.assertTrue(await room.pull(pk))
+            read.return_value = {"test": dict(q, revision=1, items=[])}
+            self.assertTrue(await room.pull(pk))
+        await self.cache.close()
+        self.assertNotIn(b"persist me", self.cache.store.path.read_bytes())
+        fresh = mesh.Mesh(room.path, room.identity.copy(), room.persist)
+        await fresh.views.start()
+        self.addAsyncCleanup(fresh.views.close)
+        row, = project(fresh.devices(dashboard=True), fresh.identity["nodeId"])
+        view = row["printQueue"]
+        self.assertTrue(view["readOnly"] and view["snapshotAt"])
+        self.assertEqual(view["items"][0]["task"], "persist me")
+        self.assertEqual(view["items"][0]["sourceDevice"], row["id"])
+        self.assertNotIn("do not persist", json.dumps(view))
+        fresh.studio.revoked.add(fresh.links[pk]["node"])
+        self.assertFalse(fresh.devices(dashboard=True))
+
     async def test_revoked_while_waiting_never_repopulates(self):
         pending, release = asyncio.Event(), asyncio.Event()
         async def work(_):

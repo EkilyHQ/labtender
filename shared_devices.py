@@ -1,4 +1,4 @@
-"""One physical printer may have several independent, host-local connections."""
+"""Project physical devices separately from their transport endpoints."""
 
 import asyncio
 import hashlib
@@ -29,8 +29,13 @@ def shared_rows(rows, identities):
     return [row | ({"physical": identities[row["id"]]} if row["id"] in identities else {}) for row in rows]
 
 
+def entity_id(kind, key):
+    # A read alias is never the key accepted by the legacy start lock.
+    return hashlib.sha256(f"labtender-view/v1/{kind}/{key}".encode()).hexdigest()
+
+
 def aggregate(local, others, identities, name):
-    """Keep every address reachable, but offer a single, local-first default."""
+    """Keep endpoint identifiers for I/O, with one routing-independent identity."""
     rows = []
     groups = {}
     for source in (*local, *others):
@@ -38,14 +43,18 @@ def aggregate(local, others, identities, name):
         key = row.pop("physical", None) if row.get("meshNode") else identities.get(row["id"])
         row.pop("alternateOf", None)
         row.pop("connections", None)
+        # Derived authority is local. A peer cannot select a plan, an edit
+        # endpoint or a history binding on the viewing installation.
+        for field in ("entityId", "studioPhysical", "studioPlan", "studioHistory", "studioPending"):
+            row.pop(field, None)
         rows.append(row)
         if isinstance(key, str) and HEX.fullmatch(key):
+            row["entityId"] = entity_id(row.get("kind"), key)
             groups.setdefault((row.get("kind"), key), []).append(row)
     for entries in groups.values():
         if len(entries) <= 1:
             continue
-        # Pick an available path for the overview. Explicit device URLs and
-        # queues always remain pinned to the installation the user opened.
+        # Reads may change path. Never rebind an in-flight physical operation.
         entries.sort(key=lambda d: (d.get("online") is False or d.get("meshOnline") is False,
                                     bool(d.get("meshNode")), bool((d.get("meshQuality") or {}).get("slow")),
                                     bool(d.get("meshVia")), d["id"]))
@@ -70,9 +79,9 @@ def aggregate(local, others, identities, name):
 
 
 class SharedDevices:
-    """Coordinate only the short start window, never delegate a printer connection.
+    """Legacy guard, used only outside a certified workspace plan.
 
-    No union of queues and no queue mutation. A connected duplicate must acknowledge
+    A connected duplicate must acknowledge
     before transfer and again before publish. Lost acknowledgements stop the start.
     A host that is entirely offline cannot participate in a distributed lock.
     """

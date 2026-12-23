@@ -37,7 +37,7 @@ const diy = {
   },
 };
 
-async function fixture(page: Page, pinned = false) {
+async function fixture(page: Page, pinned = false, studio = false) {
   let catalog: UpdateState = {
     revision: 1,
     checking: false,
@@ -49,7 +49,7 @@ async function fixture(page: Page, pinned = false) {
     published: [],
   };
   let result: { devices: unknown[]; scanning: boolean; unavailable: string[] } =
-    { devices: [a1, meter], scanning: false, unavailable: [] };
+    { devices: studio ? [{ ...a1, discoveryToken: "e".repeat(64) }] : [a1, meter], scanning: false, unavailable: [] };
   const requests: string[] = [];
   const changes: Record<string, unknown>[] = [];
   const checks: unknown[] = [];
@@ -76,6 +76,7 @@ async function fixture(page: Page, pinned = false) {
       json: {
         ...res,
         demo: false,
+        studioDiscovery: studio,
         windows: false,
         devices: pinned
           ? [
@@ -104,7 +105,7 @@ async function fixture(page: Page, pinned = false) {
   });
   await page.route("**/manage/discover", async (route) => {
     checks.push(route.request().postDataJSON());
-    return route.fulfill({ json: result });
+    return route.fulfill({ json: { ...result, studio } });
   });
   await page.route("**/manage/template-updates", async (route) => {
     const body = route.request().postDataJSON();
@@ -159,7 +160,7 @@ async function fixture(page: Page, pinned = false) {
   else {
     await page.getByRole("button", { name: "添加设备", exact: true }).click();
     await expect(
-      page.getByRole("region", { name: "局域网发现" }),
+      page.getByRole("region", { name: studio ? "工作室发现" : "局域网发现" }),
     ).toBeVisible();
   }
   return {
@@ -174,6 +175,58 @@ async function fixture(page: Page, pinned = false) {
     },
   };
 }
+
+test("a remote hint is tested and saved with its discovery ticket and no manual host choice", async ({page}) => {
+  const posts: Record<string, unknown>[] = [];
+  await page.route(/\/manage\/(test|save)$/, r => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: r.request().url().endsWith("/test")
+      ? { identity:true, mqtt:true, telemetry:true, camera:null } : { ok:true, studio:true } });
+  });
+  await fixture(page, false, true);
+  const section = page.getByRole("region", { name: "工作室发现" });
+  await section.getByText("Bambu Lab A1", {exact:true}).click();
+  await expect(page.getByText("添加到工作室", {exact:true})).toBeVisible();
+  await expect(section).not.toContainText(a1.host);
+  await expect(page.getByLabel("IP 地址", { exact: true })).not.toBeVisible();
+  await page.locator("summary").filter({ hasText:"设备详情" }).click();
+  await expect(page.getByLabel("IP 地址", { exact:true })).toHaveValue(a1.host);
+  await expect(page.getByLabel("IP 地址", { exact:true })).not.toBeEditable();
+  await expect(page.getByLabel("序列号", { exact:true })).not.toBeEditable();
+  await expect(page.getByRole("combobox", { name: "设备模板", exact:true })).toBeDisabled();
+  expect(posts).toHaveLength(0);
+  await page.locator("input[type=password]").fill("example1");
+  await page.getByRole("button", { name: "测试连接" }).click();
+  await expect(page.locator(".checks")).toContainText("通过");
+  await page.getByRole("button", { name: "保存配置" }).click();
+  await expect(section).toHaveCount(0);
+  expect(posts).toHaveLength(2);
+  for (const post of posts) {
+    expect(post).toMatchObject({ discoveryToken: "e".repeat(64), host: a1.host, serial: a1.serial, code: "example1" });
+    expect(post.nodeId).toBeUndefined();
+    expect(post.id).toBeUndefined();
+  }
+});
+
+test("a survey interruption keeps the selection, but loss of permission clears it and its code", async ({ page }) => {
+  await fixture(page, false, true);
+  const section = page.getByRole("region", { name: "工作室发现" });
+  await section.getByText("Bambu Lab A1", { exact:true }).click();
+  const code = page.locator("input[type=password]");
+  await code.fill("example1");
+  let status = 503;
+  await page.route("**/manage/discover", r => r.fulfill({ status, json: {} }));
+  await section.getByRole("button", { name:"重新查找设备" }).click();
+  await expect(section).toContainText("暂时无法查找");
+  await expect(code).toHaveValue("example1");
+  await expect(section.getByText("Bambu Lab A1", { exact:true })).toBeVisible();
+  status = 403;
+  await section.getByRole("button", { name:"重新查找设备" }).click();
+  await expect(section.getByText("Bambu Lab A1", { exact:true })).toHaveCount(0);
+  await expect(code).toHaveValue("");
+  await expect(page.getByLabel("IP 地址", { exact:true })).toHaveValue("");
+  await expect(page.getByRole("button", {name:"改为手动填写"})).toHaveCount(0);
+});
 
 test("Pi onboarding handles conflicting and unidentified models without choosing a default", async ({
   page,

@@ -15,12 +15,13 @@ SYNC = "/manage/chat/exchange"
 LIMIT = 480 * 1024
 CHANNELS = ("studio", "events", "board")
 DOMAIN = b"chat"
+ARCHIVE = b"studio-chat-history"
 INVALID = sm.INVALID + (sqlite3.Error, OSError, HTTPException, AttributeError)
 
 
-def valid(row, log):
+def valid(row, log, *, archived=False):
     sm.require(set(row) == {"group","author","name","nonce","at","channel","text","card","image","signature"})
-    sm.require(row["group"] == log.group and row["author"] in log.active)
+    sm.require(row["group"] == log.group and row["author"] in (log.cards if archived else log.active))
     sm.require(re.fullmatch("[a-f0-9]{32}",row["nonce"]) and row["channel"] in CHANNELS)
     sm.require(isinstance(row["name"],str) and 0 < len(row["name"]) <= 128 and row["name"].isprintable())
     sm.require(type(row["at"]) is int and 0 < row["at"] < 10**13)
@@ -66,7 +67,7 @@ class Board:
                 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, author TEXT, nonce TEXT,
                   channel TEXT, doc BLOB, UNIQUE(author,nonce));
                 CREATE INDEX IF NOT EXISTS timeline ON messages(channel,seq);
-                CREATE TABLE IF NOT EXISTS cursors(peer TEXT PRIMARY KEY, epoch TEXT, pos INTEGER);
+                CREATE TABLE IF NOT EXISTS history_cursors(peer TEXT PRIMARY KEY, epoch TEXT, pos INTEGER);
                 CREATE TABLE IF NOT EXISTS meta(id INTEGER PRIMARY KEY, epoch TEXT);
                 """)
                 db.execute("INSERT OR IGNORE INTO meta VALUES(1,?)",(secrets.token_hex(16),))
@@ -83,8 +84,8 @@ class Board:
     def db(self):
         return closing(sqlite3.connect(self.path,timeout=.2))
 
-    def store(self,db,row):
-        valid(row,self.room.workspace.log)
+    def store(self,db,row, *, archived=False):
+        valid(row,self.room.workspace.log, archived=archived)
         db.execute("INSERT OR IGNORE INTO messages(author,nonce,channel,doc) VALUES(?,?,?,?)",
                    (row["author"],row["nonce"],row["channel"],sm.canonical(row)))
 
@@ -129,7 +130,9 @@ class Board:
         try:
             if self.active(pk) and self.bridge.r.ready():
                 with self.db() as db:
-                    seen=db.execute("SELECT epoch,pos FROM cursors WHERE peer=?",(pk,)).fetchone()
+                    # A v1 cursor may have skipped an entire departed author's
+                    # history. Replay once per peer with the existing nonce keys.
+                    seen=db.execute("SELECT epoch,pos FROM history_cursors WHERE peer=?",(pk,)).fetchone()
                     return dict(service=self.bridge.r.status(db,pk),epoch=self.epoch,last=db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0],
                                 seen=list(seen or ("",0)))
         except INVALID:
@@ -141,26 +144,55 @@ class Board:
         pos=pos if epoch==self.epoch else 0
         rows=[]
         size=0
+        log=self.room.workspace.log
+        archived=[]
         for seq,author,doc in db.execute("SELECT seq,author,doc FROM messages WHERE seq>? ORDER BY seq LIMIT 48",(pos,)):
             if size+len(doc)>LIMIT-80000:
                 break
             pos=seq
-            if author in self.room.workspace.log.active:
-                rows.append(json.loads(doc))
+            if author in log.cards:
+                row=json.loads(doc)
+                if author not in log.active:
+                    valid(row, log, archived=True)
+                    sm.require(author == row["author"])
+                    archived.append(sm.digest(row))
+                rows.append(row)
                 size+=len(doc)
-        return dict(epoch=self.epoch,end=pos,rows=rows)
+        result=dict(epoch=self.epoch,end=pos,rows=rows)
+        if archived:
+            result["archive"]=sm.signed(self.secret,ARCHIVE,dict(
+                group=self.group, membership=log.version, by=self.me, epoch=self.epoch,
+                end=pos, digests=archived))
+        return result
 
     def ingest(self,db,pk,data):
         epoch,end,rows=data["epoch"],data["end"],data["rows"]
         sm.require(re.fullmatch("[a-f0-9]{32}",epoch) and type(end) is int and 0<=end<2**63)
         sm.require(isinstance(rows,list) and len(rows)<=48)
+        # A departed author's signature alone cannot introduce a new
+        # message. Require an attestation by this exact, still-authorized
+        # neighbor over its previously accepted local rows.
+        log=self.room.workspace.log
+        witness=data.get("archive")
+        if witness is not None:
+            sm.require(self.active(pk))
+            author=witness["by"]
+            link=self.room.links[pk]
+            sm.require(author in log.active and log.active[author]["key"] == link["key"]
+                       and log.active[author]["node"] == link["node"])
+            sm.verify(author, ARCHIVE, witness)
+            sm.require(witness["group"] == self.group and witness["membership"] == log.version
+                       and witness["epoch"] == epoch and witness["end"] == end
+                       and witness["digests"] == [sm.digest(r) for r in rows if r["author"] not in log.active])
         for row in rows:
-            if isinstance(row,dict) and row.get("author") in self.room.workspace.log.bans.values():
+            if isinstance(row,dict) and row.get("author") in log.cards and row["author"] not in log.active:
+                if witness is not None:
+                    self.store(db,row,archived=True)
                 continue
             self.store(db,row)
         if "service" in data:
             self.bridge.r.ingest(db,pk,epoch,data["service"])
-        db.execute("""INSERT INTO cursors VALUES(?,?,?) ON CONFLICT(peer) DO UPDATE SET
+        db.execute("""INSERT INTO history_cursors VALUES(?,?,?) ON CONFLICT(peer) DO UPDATE SET
           pos=CASE WHEN epoch=excluded.epoch THEN max(pos,excluded.pos) ELSE excluded.pos END,
           epoch=excluded.epoch""",(pk,epoch,end))
 
@@ -220,7 +252,7 @@ class Board:
             if not self.active():
                 return {"enabled":False}
             with self.db() as db:
-                active = tuple(self.room.workspace.log.active)
+                active = tuple(self.room.workspace.log.cards)
                 authors = "author IN (" + ",".join("?" for _ in active) + ")"
                 result=dict(enabled=True,group=self.group,epoch=self.epoch,node=self.room.identity["nodeId"],
                             channels={},unread={},items=[])
@@ -250,7 +282,7 @@ class Board:
             if self.active() and epoch==self.epoch and 0<seq<2**63:
                 with self.db() as db:
                     row=db.execute("SELECT doc FROM messages WHERE seq=?",(seq,)).fetchone()
-                    if row and (doc:=json.loads(row[0]))["author"] in self.room.workspace.log.active and (pic:=doc["image"]):
+                    if row and (doc:=json.loads(row[0]))["author"] in self.room.workspace.log.cards and (pic:=doc["image"]):
                         return Response(base64.b64decode(pic),media_type="image/jpeg",headers={"X-Content-Type-Options":"nosniff"})
             raise HTTPException(404)
 

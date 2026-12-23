@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 
 import mesh
 import studio_members as sm
+import studio_migration
 from studio_plans import Conflict, blob, majority, require
 from studio_store import BLOCK, Store, decode, encode
 
@@ -88,6 +89,11 @@ class Content:
 
     def visible(self, row, *, retained=False):
         c = self.c
+        if row.get("type") == "directory" and isinstance(row.get("value"), dict):
+            value = row["value"]
+            if ("queue" in value and isinstance(value.get("physical"), str)
+                    and c.state.plans.get(value["physical"], {}).get("migrated")):
+                return False
         if row.get("kind") in ("train", "analysis"):
             from studio_workloads import inputs_current
             return (inputs_current(c.state, row, retained=retained) and
@@ -107,7 +113,7 @@ class Content:
             # while hiding it from work and report APIs until restoration.
             if self.visible(item, retained=True):
                 for ref in refs(item):
-                    if ref["sha"] in s.directory.retired and "taskId" in item:
+                    if ref["sha"] in s.directory.retired and ("taskId" in item or item.get("type") == "directory"):
                         continue
                     index[ref["sha"]] = ref
         return index
@@ -137,7 +143,7 @@ class Content:
 
     def committed(self, cmd):
         self.not_before = 0
-        if cmd["kind"] in ("catalog", "annotate", "revoke", "organize"):
+        if cmd["kind"] in ("catalog", "annotate", "revoke", "organize", "migrate"):
             self.purge()
         if cmd["kind"] in ("council", "admit", "revoke", "domains"):
             self.peers.clear()
@@ -283,28 +289,71 @@ class Content:
             if sha not in self.checked:
                 await self.check(ref)
             return
+        if await studio_migration.repair(c, ref):
+            return
+        require(c.channel is channel and c.ready() and self.entries().get(sha) == ref, MISSING)
         parts = set(c.vault.parts(sha))
         peers = c.state.active(c.log) - {c.me}
         def cost(k):
             pk = c.peer(k)
             return (sha not in self.peers.get(k, {}).get("checked", ()), not pk or not c.room.connected(pk),
                     (c.room.quality.get(pk) or {}).get("delay", 999))
-        candidates = sorted(peers, key=cost)
+        candidates = sorted((k for k in peers if (pk := c.peer(k)) and c.room.replica_target(pk)), key=cost)
         epoch = c.state.epoch
         for i in range((ref["size"] + BLOCK - 1) // BLOCK):
             if i in parts:
                 continue
-            for who in candidates:
-                got = await c.call(who, "read", dict(ref=ref, index=i, epoch=epoch), timeout=30)
-                require(c.channel is channel and c.state.epoch == epoch and self.entries().get(sha) == ref, MISSING)
-                if got and got.get("block"):
-                    block = decode(got["block"])
-                    require(len(block) == min(BLOCK, ref["size"] - i * BLOCK), MISSING)
-                    c.vault.stage(sha, i, block)
-                    break
-            else:
-                raise Conflict(MISSING)
+            winner, block = await self.read_block(candidates, ref, i, epoch, channel)
+            require(c.channel is channel and c.state.epoch == epoch and self.entries().get(sha) == ref
+                    and winner in c.state.active(c.log), MISSING)
+            c.vault.stage(sha, i, block)
+            if candidates[0] != winner:
+                candidates.remove(winner)
+                candidates.insert(0, winner)
         await self.check(ref)
+
+    async def read_block(self, candidates, ref, index, epoch, channel):
+        """Allow one other authorized copy to answer a slow read.
+
+        Only the selected block is staged. Subsequent blocks start with the
+        responding member. The full digest is verified before any use.
+        """
+        c = self.c
+        waiting = {}
+        remaining = iter(candidates)
+        length = min(BLOCK, ref["size"] - index * BLOCK)
+        async def read(who):
+            return await c.call(who, "read", dict(ref=ref, index=index, epoch=epoch), timeout=30)
+        try:
+            exhausted = False
+            while waiting or not exhausted:
+                require(c.channel is channel and c.state.epoch == epoch and c.ready(), MISSING)
+                if len(waiting) < 2 and not exhausted:
+                    peer = next(remaining, None)
+                    if peer is None:
+                        exhausted = True
+                    else:
+                        waiting[asyncio.create_task(read(peer))] = peer
+                if not waiting:
+                    break
+                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
+                                             timeout=1.2 if len(waiting) == 1 and not exhausted else None)
+                for task in done:
+                    who = waiting.pop(task)
+                    try:
+                        got = task.result()
+                        if isinstance(got, dict) and isinstance(got.get("block"), str):
+                            block = decode(got["block"])
+                            if len(block) == length:
+                                return who, block
+                    except (ValueError, TypeError, OSError, HTTPException):
+                        continue
+            raise Conflict(MISSING)
+        finally:
+            for job in waiting:
+                job.cancel()
+            if waiting:
+                await asyncio.gather(*waiting, return_exceptions=True)
 
     async def read(self, sha):
         c, channel = self.c, self.c.channel
@@ -370,7 +419,16 @@ class Content:
                         self.retries[sha] = time.monotonic() + delay, delay
 
         start = self.cursor % max(1, len(todo))
-        batch = (todo[start:] + todo[:start])[:12]
+        # Verify already present bytes first on cold boot. The download
+        # budget goes first to queue files, then to the rotating backlog.
+        queued = {r["sha"] for t in c.state.tasks.values() if t["status"] in ("queued", "uncertain")
+                  for r in refs(t)}
+        queued.update(r["sha"] for row in c.state.records.values()
+                      if row["type"] == "directory" and "queue" in row["value"] and self.visible(row)
+                      for r in row["files"])
+        local = c.vault.local_candidates() if len(todo) > 12 else set()
+        batch = sorted(todo[start:] + todo[:start],
+                       key=lambda r: (r["sha"] not in local, r["sha"] not in queued))[:12]
         await asyncio.gather(self.audit_peers(entries), *(repair(r) for r in batch))
         if c.channel is not channel:
             return
@@ -398,8 +456,9 @@ class Content:
             restored = await asyncio.to_thread(cold_check, c.home, c.room.key, log, position, entries)
             require(c.channel is channel and c.clean() and c.state.epoch == state.epoch)
             self.audit = dict(at=int(time.time()), revision=position[0], restored=restored)
+            current = self.entries()
             for sha, ref in entries.items():
-                if self.entries().get(sha) != ref:
+                if current.get(sha) != ref:
                     continue
                 if sha in restored:
                     self.checked.add(sha)
@@ -410,6 +469,8 @@ class Content:
                     except Conflict:
                         self.not_before = 0
                         c.wake.set()
+                    require(c.channel is channel and c.clean() and c.state.epoch == state.epoch)
+                    current = self.entries()
             return self.diagnostics()["replicas"]
 
     def manifest(self):
@@ -452,6 +513,13 @@ class Content:
                     protected=sum(r["protected"] for r in rows), missing=[r["digest"] for r in missing]))
 
     def install(self, admin):
+        @admin.get("/manage/studio/migration")
+        async def migration(request: Request):
+            self.c.local(request)
+            if not self.c.ready():
+                raise HTTPException(404)
+            return await studio_migration.inventory(self.c)
+
         @admin.post("/manage/studio/audit")
         async def verify(request: Request):
             self.c.local(request)

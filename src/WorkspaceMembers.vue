@@ -101,7 +101,9 @@ function routeText(h: Member) {
 }
 async function open(view: Mode, person?: Identity) {
   mode.value = view;
-  share.value = false;
+  // Creation and joining are the single, roster-bound authorization.
+  // The explicit upgrade dialog still requires a decision on older installs.
+  share.value = view === "create" || view === "join" || view === "review";
   subject.value = person;
   preview.value = undefined;
   version.value = { group: props.scope.group, version: props.scope.version };
@@ -438,7 +440,7 @@ function join() {
           若对方还未加入，可重新获取专属邀请。已有成员无需重复加入。
         </p>
         <p v-if="mode === 'remove'">
-          移出后该主机不能再接收工作室资料，离线成员重连后同步这次变更。已解密的访问码无法远程收回，请在打印机更换访问码并重新核验。完成前自动接管暂停。
+          移出后该主机将失去访问权，已迁入的任务、文件和历史仍留在工作室。离线成员重连后同步这次变更。已解密的访问码无法远程收回，请在打印机更换访问码并重新核验。完成前自动接管暂停。
         </p>
         <template v-if="mode === 'ticket'">
           <p>
@@ -471,7 +473,7 @@ function join() {
         <label class="share-choice">
           <input type="checkbox" v-model="share" :disabled="working || changed" />
           <span><b>向受信成员共享设备与工作室数据</b><br />
-            允许当前和后续授权成员加密同步设备访问码、配置、任务、文件、耗材和历史，并自动接管监控。成员能解密设备访问码。旧队列切换和每次开印仍需单独确认。
+            当前和后续授权成员能解密设备访问码，自动接管监控。设备配置、任务、文件、耗材、历史和已共享的清床照片会加密同步。移出主机后，已迁入的数据仍留在工作室。旧队列切换和每次开印仍需单独确认。
           </span>
         </label>
       </template>

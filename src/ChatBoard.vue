@@ -412,7 +412,10 @@ function resolveDevice(c?: LinkCard) {
   if (!c || c.type === "file") return;
   const id =
     c.node === info.value?.node ? c.device : scopedId(c.node, c.device);
-  return props.devices.find((d) => d.id === id);
+  const match = props.devices.find((d) => d.id === id);
+  if (match?.alternateOf && match.entityId && c.type === "device")
+    return props.catalogDevices.find((d) => d.entityId === match.entityId) ?? match;
+  return match;
 }
 const current = computed(() => resolveDevice(target.value));
 const editor = ref<HTMLTextAreaElement>();

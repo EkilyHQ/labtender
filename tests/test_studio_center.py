@@ -36,6 +36,56 @@ class Lab(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCenter(Lab):
+    async def test_creator_lost_before_admission_never_bootstraps_another_history(self):
+        membership.create(self.a)
+        membership.enroll(self.a, self.b)
+        await self.poll("ab")
+        b = self.b.center
+        b.enable()
+        self.wire("b", "b")
+        await b.sync()
+        self.assertFalse(b.ready())
+        self.assertEqual(b.diagnostics()["continuity"], dict(stage="awaiting-admission", voterLossBudget=0))
+        self.assertNotIn("members", b.diagnostics())
+        self.assertEqual(b.state.slot, 0)
+        with self.assertRaises(Conflict):
+            await b.barrier()
+
+    async def test_enrolled_without_voter_expansion_is_read_only_after_creator_loss(self):
+        membership.create(self.a)
+        membership.enroll(self.a, self.b)
+        await self.poll("ab")
+        a, b = self.a.center, self.b.center
+        a.enable()
+        b.enable()
+        self.assertEqual(a.diagnostics()["continuity"]["stage"], "initializing")
+        await a.submit("admit", a.consent)
+        await b.sync()
+        self.assertEqual(b.diagnostics()["continuity"]["stage"], "awaiting-admission")
+        await a.submit("admit", b.consent)
+        await b.sync()
+        self.assertTrue(b.ready())
+        self.assertEqual(b.diagnostics()["continuity"], dict(stage="single-voter", voterLossBudget=0))
+        self.wire("b", "b")
+        before = b.state.head
+        with self.assertRaises(Conflict):
+            await b.barrier()
+        self.assertFalse(b.can_edit())
+        self.assertEqual(b.state.head, before)
+        self.assertEqual(b.state.voters, [a.me])
+
+    async def test_two_voters_cannot_promote_a_lone_survivor(self):
+        a, b = await self.start("ab")
+        self.assertEqual(b.diagnostics()["continuity"], dict(stage="two-voters", voterLossBudget=0))
+        self.wire("b", "b")
+        before = b.state.head
+        with self.assertRaises(Conflict):
+            await b.revoke(a.me)
+        with self.assertRaises(Conflict):
+            await b.barrier()
+        self.assertEqual(b.state.head, before)
+        self.assertEqual(set(b.state.voters), {a.me, b.me})
+
     async def test_enroll(self):
         a, b, c = await self.start()
         self.assertTrue(all(n.ready() for n in (a, b, c)))
@@ -46,6 +96,7 @@ class TestCenter(Lab):
             self.assertEqual((await browser.post(path, json={})).status_code, 404)
             health = (await browser.get("/manage/studio/health")).json()
             self.assertEqual(health["majority"], 2)
+            self.assertEqual(health["continuity"], dict(stage="replicated", voterLossBudget=1))
             self.assertNotIn("signature", json.dumps(health))
 
     async def test_join_consent_and_revocation(self):

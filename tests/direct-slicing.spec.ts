@@ -41,7 +41,7 @@ const result = {
 };
 const api = "/manage/mesh/peer/" + node + "/manage/slicing/jobs/";
 const jobUrl = "**" + api + "**";
-async function fixture(page: Page, location = "a1") {
+async function fixture(page: Page, location = "a1", merged = false) {
   await page.addInitScript(() =>
     Object.assign(window, { EventSource: class {} }),
   );
@@ -90,6 +90,16 @@ async function fixture(page: Page, location = "a1") {
         },
       },
     ];
+    if (merged) {
+      // The collector, not the browser, establishes identity and ordering.
+      const item = data.devices[1].printQueue.items[0];
+      for (const d of data.devices) {
+        d.entityId = "e".repeat(64);
+        d.printQueue = { readOnly: true, provisional: true, revision: -1,
+          items: [{...item, sourceDevice: remote, sourceEntry: item.id,
+            id: -91, taskId: "4".repeat(64)}] };
+      }
+    }
     data.demo = false;
     await r.fulfill({ json: data });
   });
@@ -104,50 +114,33 @@ async function open(page: Page, workers = [worker]) {
     0,
   );
 }
-test("a duplicated printer defaults to this host and switches queues without mutating either", async ({
+test("a second installation's queue is visible from the first without switching or editing", async ({
   page,
 }) => {
   const writes: string[] = [];
   page.on("request", (r) => {
     if (r.method() === "POST") writes.push(r.url());
   });
-  await fixture(page);
-  const routes = page.getByRole("group", { name: "打印机连接" });
-  await expect(routes).toBeHidden();
-  await page.locator("summary").filter({hasText: "切换队列"}).click();
-  const here = routes.getByRole("button", { name: /工作室 Pi/ }),
-    other = routes.getByRole("button", { name: /设计工作站/ });
-  await expect(here).toHaveAttribute("aria-pressed", "true");
-  await expect(
-    page.locator("#navigation").getByText("A1", { exact: true }),
-  ).toHaveCount(1);
-  await expect(page.getByText("工作站独立任务")).toHaveCount(0);
-  await other.click();
-  await expect(page.locator("main h1")).toHaveText("A1");
-  await page.locator("summary").filter({hasText: "切换队列"}).click();
-  await expect(other).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByText("工作站独立任务")).toBeVisible();
-  await here.click();
-  await expect(page.locator("main h1")).toHaveText("A1");
-  await expect(page.getByText("工作站独立任务")).toHaveCount(0);
+  await fixture(page, "a1", true);
+  await expect(page.getByText("切换队列")).toHaveCount(0);
+  await expect(page.locator("#navigation").getByText("A1", { exact: true })).toHaveCount(1);
+  const list = page.getByRole("region", { name: "打印队列" });
+  await expect(list.getByText("工作站独立任务")).toBeVisible();
+  await expect(list.getByRole("button", { name: /移除|核对首项|上移/ })).toHaveCount(0);
+  const preview = page.waitForRequest("**/manage/mesh/peer/" + node + "/api/v1/print-history/4/archive");
+  await list.getByText("工作站独立任务").click();
+  await preview;
+  await expect(page.getByRole("dialog")).toContainText("工作站独立任务");
   expect(writes).toEqual([]);
 });
 
-test("changing hosts preserves the selected category and its return link", async ({
+test("a link to an alternate path follows the printer without losing the category return link", async ({
   page,
 }) => {
-  await fixture(page, "type/3d/a1");
-  const routes = page.getByRole("group", { name: "打印机连接" });
-  await expect(routes).toBeHidden();
-  await page.locator("summary").filter({hasText: "切换队列"}).click();
-  await routes.getByRole("button", { name: /设计工作站/ }).click();
+  await fixture(page, "type/3d/" + remote, true);
   await expect(page.locator("main h1")).toHaveText("A1");
-  expect(decodeURIComponent(new URL(page.url()).hash)).toBe(
-    "#type/3d/" + remote,
-  );
-  await page.locator("summary").filter({hasText: "切换队列"}).click();
-  await routes.getByRole("button", { name: /工作室 Pi/ }).click();
-  await expect(page.locator("main h1")).toHaveText("A1");
+  await expect(page).toHaveURL(/#type\/3d\/a1$/);
+  await expect(page.getByText("工作站独立任务")).toBeVisible();
   await page.getByRole("button", { name: "返回3D 打印机总览" }).click();
   await expect(page).toHaveURL(/#type\/3d$/);
 });

@@ -183,6 +183,8 @@ test("create, invite a selected host, show a recipient-bound code", async ({
     code: "LT1.self",
   });
   await panel.getByText("创建工作室", { exact: true }).click();
+  await expect(dialog.getByRole("checkbox", { name: /共享设备与工作室数据/ })).toBeChecked();
+  await expect(dialog).toContainText("已迁入的数据仍留在工作室");
   await dialog.getByText("确认创建").click();
   await panel.getByText("邀请主机", { exact: true }).click();
   if (capture) await dialog.screenshot({ path: dir + "choose.png" });
@@ -191,7 +193,7 @@ test("create, invite a selected host, show a recipient-bound code", async ({
   await dialog.getByText("确认邀请", { exact: true }).last().click();
   await expect(dialog.locator("textarea")).toHaveValue("LTW1.encrypted");
   expect(requests).toEqual([
-    { action: "create", fingerprint: local.fingerprint },
+    { action: "create", fingerprint: local.fingerprint, share: "devices-tasks-and-studio-data/v1" },
     {
       action: "invite",
       group,
@@ -219,10 +221,12 @@ test("join from another network, reject a bad invite, require explicit review", 
   await dialog.getByText("核对邀请").click();
   await expect(dialog).toContainText("1A79 CBB5 EDBB");
   expect(requests.map((x) => x.action)).toEqual(["preview", "preview"]);
+  await expect(dialog.getByRole("checkbox", { name: /共享设备与工作室数据/ })).toBeChecked();
   await dialog.getByRole("button", { name: "确认加入" }).click();
   await expect(panel).toContainText("2 台");
   expect(requests.at(-1)).toEqual({
     action: "join",
+    share: "devices-tasks-and-studio-data/v1",
     group,
     version,
     code: "LTW1.my-invite",
@@ -240,6 +244,7 @@ test("member removal is explicit, including on a phone", async ({ page }) => {
   await dialog.getByText("移出工作室", { exact: true }).click();
   if (capture) await dialog.screenshot({ path: dir + "remove.png" });
   await expect(dialog).toContainText("离线成员重连后同步");
+  await expect(dialog).toContainText("已迁入的任务、文件和历史仍留在工作室");
   expect(requests).toEqual([]);
   await dialog.getByText("确认移出").click();
   await expect(panel).toContainText("3 台");
@@ -328,7 +333,7 @@ test("pending invitation opens only on review, then needs local consent", async 
   await expect(dialog).toContainText("来自 树莓派 3 的邀请");
   expect(requests).toEqual([]);
   await dialog.getByRole("button", { name: "确认加入" }).click();
-  expect(requests).toEqual([{ action: "join", group, version, id: offer.id }]);
+  expect(requests).toEqual([{ action: "join", group, version, id: offer.id, share: "devices-tasks-and-studio-data/v1" }]);
 });
 
 test("start in Tailscale-only mode on an untrusted LAN", async ({ page }) => {

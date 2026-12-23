@@ -288,6 +288,11 @@ class Store:
     def has(self, sha):
         return self.get("verified", sha) is not None
 
+    @synchronized
+    def local_candidates(self):
+        """Scheduling hints only. Admission still requires verification of every block."""
+        return {r[0] for r in self.db.execute("SELECT ident FROM records WHERE scope='verified'")}
+
     def blocks(self, sha, size):
         sm.require(type(size) is int and 0 < size <= 32768 * BLOCK and sm.studio.SEAL.fullmatch(sha))
         for index in range((size + BLOCK - 1) // BLOCK):

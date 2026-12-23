@@ -23,8 +23,9 @@ import { type Device, type QueueItem, status, freshness } from "./devices";
 import type { TaskTarget } from "./taskDetails";
 import { updatedAt } from "./studioHealth";
 
-type Item = QueueItem & { taskId: string; sha256: string };
+type Item = QueueItem & { taskId: string; sha256?: string };
 type Plan = {
+  planId?: string;
   physical: string;
   name: string;
   kind: string;
@@ -35,6 +36,10 @@ type Plan = {
   unused?: string;
   revision: number;
   items: Item[];
+  provisional?: boolean;
+  snapshotAt?: number;
+  needsOrder?: boolean;
+  incomplete?: boolean;
 };
 type Job = {
   id: string;
@@ -90,7 +95,7 @@ type Source = {
     file: { sha: string };
   }[];
 };
-type Review = { sources: Source[]; snapshot: string; physical: string };
+type Review = { sources: Source[]; snapshot: string | null; physical: string; waiting?: string[] };
 const endpoint = "/manage/studio/tasks";
 const props = defineProps<{ devices: Device[]; offline: boolean }>();
 const emit = defineEmits<{
@@ -104,7 +109,32 @@ const pageSize = 40;
 const limit = ref(pageSize);
 const includeAnalysis = ref(false);
 const mode = ref<"queue" | "compute" | "past">("queue");
-const plans = computed(() => board.value?.devices ?? []);
+const keyOf = (d: Device) => d.studioPhysical || d.entityId || d.id;
+const current = (key: string) =>
+  props.devices.find((d) => keyOf(d) === key && !d.alternateOf);
+// The same read projection drives device detail, the timeline and this
+// board. Neither a locally empty queue nor a pending cutover hides it.
+const plans = computed<Plan[]>(() => {
+  if (!board.value || denied.value) return [];
+  const registered = new Map(board.value.devices.map(d => [d.physical, d]));
+  for (const d of props.devices) {
+    if (d.alternateOf || d.kind !== "3d") continue;
+    const key = keyOf(d);
+    const plan = registered.get(key);
+    // A new board scope may arrive before the corresponding overview.
+    // Never bring back devices from the previous authorization.
+    if ((board.value.enabled && !plan) || plan?.migrated || d.studioPlan) continue;
+    const q = d.printQueue;
+    registered.set(key, {
+      physical: key, name: d.name, kind: d.kind, model: d.model, rotation: false,
+      migrated: false, revision: q?.revision ?? 0, ...plan,
+      provisional: !plan, needsOrder: q?.needsOrder, incomplete: q?.incomplete || d.queueError,
+      snapshotAt: q?.snapshotAt,
+      items: q?.items.map(i => ({ ...i, taskId: i.taskId ?? key + "/" + i.id })) ?? plan?.items ?? [],
+    });
+  }
+  return [...registered.values()];
+});
 const count = computed(() =>
   plans.value.reduce((n, d) => n + d.items.length, 0),
 );
@@ -131,8 +161,6 @@ const tabs = computed(
       },
     ] as const,
 );
-const current = (key: string) =>
-  props.devices.find((d) => d.studioPhysical === key && !d.alternateOf);
 function deviceStatus(key: string) {
   const device = current(key);
   if (!device) return "状态待更新";
@@ -217,7 +245,7 @@ const order = ref<
 >([]);
 const accepted = ref(false);
 const blocked = computed(() =>
-  pending.value?.review?.sources.some(
+  !pending.value?.review?.snapshot || !!pending.value.review.waiting?.length || pending.value.review.sources.some(
     (s) => s.pending.length || s.missing.length,
   ),
 );
@@ -314,6 +342,7 @@ async function act(body: object, path = endpoint) {
         info.op,
         info.physical,
         info.revision,
+        plans.value.find(d => d.physical === info.physical)?.planId,
         controller.signal,
       ))
     ) {
@@ -411,7 +440,7 @@ function confirm() {
         ><FolderOpen />选择文件</Button
       >
     </div>
-    <div class="tabs" aria-label="任务类型" role="group">
+    <div v-if="board?.enabled" class="tabs" aria-label="任务类型" role="group">
       <button
         v-for="t in tabs"
         :key="t.id"
@@ -430,12 +459,12 @@ function confirm() {
       <template v-else-if="failed">暂时无法读取任务</template>
       <LoaderCircle v-else class="animate-spin" aria-label="正在读取任务" />
     </Card>
-    <Card v-else-if="!board.enabled" class="blank" as="section" size="panel">
+    <Card v-else-if="!board.enabled && !plans.length" class="blank" as="section" size="panel">
       <ListChecks /><b>在所有设备上查看同一份任务</b>
       <p>请先在工作室中核对并开启共享。</p>
       <Button variant="outline" @click="emit('settings')">打开设置</Button>
     </Card>
-    <template v-else-if="mode === 'queue'">
+    <template v-else-if="!board.enabled || mode === 'queue'">
       <Card v-if="!plans.length" class="blank" as="section" size="panel">
         <Printer /><b>还没有可用的打印机</b>
         <Button variant="outline" @click="emit('settings')"
@@ -455,6 +484,7 @@ function confirm() {
             <h2>{{ plan.name }}</h2>
             <p>
               {{ deviceStatus(plan.physical) }}
+              <template v-if="plan.snapshotAt"> · 队列{{ updatedAt(plan.snapshotAt) }}</template>
               <template v-if="plan.items.length">
                 · {{ plan.items.length }} 项排队</template
               >
@@ -492,18 +522,23 @@ function confirm() {
                 : "正在核对本次操作，队列已锁定。"
           }}</span>
         </div>
-        <div v-if="!plan.migrated" class="line">
+        <p v-if="plan.incomplete" class="empty">部分任务待更新</p>
+        <div v-if="!plan.migrated && !plan.provisional" class="line">
           <span class="grow">{{
             plan.kind === "photo"
               ? "核对原连接后统一管理照片打印记录"
-              : "核对原队列后即可统一排序"
+              : plan.needsOrder ? "请确认合并后的任务顺序" : "核对原队列后即可统一排序"
           }}</span>
           <Button
             variant="outline"
-            :disabled="offline || busy || !!plan.pending"
+            :disabled="props.offline || failed || busy || !!plan.pending"
             @click="review(plan)"
             >{{ plan.kind === "photo" ? "核对连接" : "核对队列" }}</Button
           >
+        </div>
+        <div v-else-if="plan.provisional && current(plan.physical)?.printQueue?.provisional" class="line">
+          <span class="grow">{{ plan.needsOrder ? "合并顺序待确认" : "核对共享后可统一管理" }}</span>
+          <Button variant="outline" @click="emit('settings')">工作室设置</Button>
         </div>
         <p v-else-if="plan.kind === 'photo'" class="empty">
           照片需在已配置的连接上确认发送，工作室仅保留任务记录。
@@ -523,7 +558,12 @@ function confirm() {
               >
             </p>
           </div>
-          <div class="actions">
+          <Button v-if="current(plan.physical)?.printQueue?.items.some(t => t.id === item.id)" variant="ghost"
+            @click="emit('task', {kind:'queue', device:current(plan.physical)!.id, entry:item.id, task:item.task,
+              ...(plan.migrated || item.studioAsset ? {taskId:item.taskId, physical:plan.physical} : {})})">
+            查看任务<ChevronRight/>
+          </Button>
+          <div v-if="plan.migrated" class="actions">
             <a
               :href="endpoint + '/' + item.taskId + '/download'"
               :aria-label="'下载 ' + item.task"
@@ -724,17 +764,19 @@ function confirm() {
           {{ pending.item.plate }} 盘？文件和历史记录会保留。
         </p>
         <template v-else-if="pending.review">
+          <p v-if="pending.review.waiting?.length" role="alert">
+            还有 {{ pending.review.waiting.join("、") }} 未完成核对。已保留现有队列，暂不切换。
+          </p>
           <p v-if="pending.plan.kind === 'photo'">
             {{ pending.plan.name }} ·
             请确认所有原连接均无未决的打印请求。只共享发送记录，不保存原图。
           </p>
           <p v-else>
             {{ pending.plan.name }} ·
-            {{ order.length }}
-            项。请核对合并顺序，各原队列内的先后顺序保持不变。
+            已核对 {{ order.length }} 项。<template v-if="!blocked">请核对合并顺序，各原队列内的先后顺序保持不变。</template>
           </p>
           <div
-            v-for="source in pending.review.sources"
+            v-for="source in pending.review.sources.filter(s => s.items.length || s.pending.length || s.missing.length)"
             :key="source.fingerprint"
             class="source"
           >

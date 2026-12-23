@@ -40,6 +40,10 @@ type Health = {
   revision: number;
   domainRevision: number;
   majority: number;
+  continuity?: {
+    stage: "initializing" | "awaiting-admission" | "single-voter" | "two-voters" | "replicated";
+    voterLossBudget: number;
+  };
   members: Member[];
   profiles: Profile[];
   unresolved: number;
@@ -58,6 +62,7 @@ type Health = {
 };
 const props = defineProps<{ stale: boolean }>();
 const health = ref<Health>();
+const setup = ref("");
 const rows = ref<Manifest[]>([]);
 const showAll = ref(false);
 const active = ref<"locations" | "voters" | "rotate" | "">("");
@@ -88,6 +93,7 @@ const controller = new AbortController();
 let timer: number;
 let reading = false;
 function discard() {
+  setup.value = "";
   if (passcode.value) passcode.value.value = "";
   active.value = "";
   current.value = undefined;
@@ -105,6 +111,11 @@ async function refresh() {
     if (busy.value) return;
     if (!next.ready) {
       discard();
+      if (next.enabled && next.continuity?.stage === "initializing") {
+        setup.value = "正在建立首份共享记录。请保持创建工作室的主机在线。";
+      } else if (next.enabled && next.continuity?.stage === "awaiting-admission") {
+        setup.value = "正在等待共享授权记录。请让原投票成员恢复连接，暂勿清除本机数据。";
+      }
       return;
     }
     if (
@@ -121,6 +132,7 @@ async function refresh() {
       controller.signal,
     );
     if (active.value || busy.value) return;
+    setup.value = "";
     health.value = next;
     rows.value = index;
     disconnected.value = false;
@@ -191,6 +203,7 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
 </script>
 
 <template>
+  <p v-if="setup" class="note mt-5">{{ setup }}</p>
   <div
     v-if="health?.ready"
     class="protection mt-5 pt-5 border-t border-hairline"
@@ -207,6 +220,12 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
       </Button>
     </div>
     <p class="note" v-if="disconnected || stale">上次核验结果，当前只读</p>
+    <p v-if="health.continuity?.stage === 'single-voter'" class="note">
+      目前只有一台投票主机。请让另外两台受信主机完成共享，避免原机离线后无法保存更改。
+    </p>
+    <p v-else-if="health.continuity?.stage === 'two-voters'" class="note">
+      目前需要两台投票主机同时在线才能保存更改。加入第三台投票主机后，任意两台即可继续。
+    </p>
     <div class="numbers">
       <div
         v-for="[label, count] in [
@@ -235,7 +254,7 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
     </p>
     <div class="rotation" v-if="rotating.length">
       <p>
-        成员已移出。请先在设备上更换访问码，再在同网主机核验。完成前暂停接管。
+        成员已移出。请先在设备上更换访问码，再在这里核验新码。完成前暂停接管。
       </p>
       <div
         v-for="profile in rotating"

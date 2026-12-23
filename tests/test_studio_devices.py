@@ -68,6 +68,69 @@ class StudioLab(Lab):
 
 
 class TestDevices(StudioLab):
+    async def test_explicit_edit_of_verified_backup_survives_source_loss_without_automatic_reversion(self):
+        from device_templates import catalog
+        a, b, c = await self.devices()
+        for name in "bc":
+            self.wire(name, "bc")
+        self.wire("a", "a")
+        b.devices.detach(self.key)
+        backup = dict(self.row, id="backup", host="192.168.30.61")
+        b.config.update(devices=[backup], lan="192.168.30.0/24")
+        p = virtual(backup)
+        b.printers[:] = [p]
+        await b.devices.tick()
+        self.assertEqual(b.state.devices[self.key]["source"], a.me)
+        async with self.hosts["b"].browser() as client:
+            form = (await client.get("/manage/devices")).json()
+            data = dict(version=form["version"], id=backup["id"], name="Workshop",
+                        studioRevision=form["devices"][0]["studioRevision"])
+            self.assertEqual((await client.post("/manage/save", json=dict(data, studioRevision=0))).status_code, 409)
+            response = await client.post("/manage/save", json=data)
+            self.assertEqual(response.status_code, 200, response.text)
+        row = c.devices.profile(self.key)["row"]
+        self.assertEqual((row["name"], row["host"]), ("Workshop", backup["host"]))
+        self.assertEqual(c.state.devices[self.key]["aliases"], {a.me: "test", b.me: "backup"})
+        for peer in "abc":
+            self.wire(peer, "abc")
+        await self.poll("abc")
+        await self.converge()
+        self.assertEqual(a.state.head, b.state.head)
+        self.assertEqual(a.state.devices[self.key]["source"], b.me)
+        await a.devices.tick()
+        self.assertEqual(a.devices.profile(self.key)["row"], row)
+        old = a.state.devices[self.key]
+        self.primary.client.chain = [b"unapproved-pin"]
+        with self.assertRaises(ValueError):
+            await a.devices.publish(self.row, self.primary, catalog(a.config)[self.row["templateId"]],
+                                    expected_revision=old["revision"])
+        self.assertEqual(a.state.devices[self.key], old)
+
+    async def test_remote_rotation_binds_a_single_verified_path_and_does_not_replay(self):
+        a, b, c = await self.devices()
+        await c.revoke(a.me)
+        self.actual.update(host="192.168.30.51", code="Qa-00006")
+        b.devices.announcements.read.return_value = {self.row["serial"]: {self.actual["host"]}}
+        self.enterContext(patch.object(c.devices, "allowed", return_value=None))
+        request = dict(physical=self.key, revision=1, code=self.actual["code"])
+        trace = []
+        call = c.call
+        async def record(who, method, body, **options):
+            if method in ("rotation-path", "rotate-profile"):
+                trace.append((who, method, "code" in body))
+            return await call(who, method, body, **options)
+        async with self.hosts["c"].browser() as client:
+            with patch.object(c, "call", record):
+                url = "/manage/studio/rotate"
+                response = await client.post(url, json=request)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual((await client.post(url, json=request)).status_code, 409)
+        self.assertEqual(trace, [(b.me, "rotation-path", False), (b.me, "rotate-profile", True)])
+        self.assertEqual(b.state.devices[self.key], c.state.devices[self.key])
+        self.assertEqual(c.devices.profile(self.key)["row"]["host"], self.actual["host"])
+        self.assertNotIn(self.actual["code"], json.dumps(c.diagnostics()))
+        self.assertFalse(c.peer(a.me))
+
     async def test_profile_private_restart_without_source(self):
         a, b, c = await self.devices()
         self.assertEqual(b.devices.verify(b.printers[0]), self.key)

@@ -435,6 +435,7 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
     connected = {pk for pk, link in links if room.links.get(pk) is link and
                  (room.replica_target(pk) if mode else room.connected(pk))}
     sources = [own] if own else []
+    origins = [getattr(room, "identity", {}).get("nodeId")] if own else []
     views = []
     missing = 0
     unavailable = int(own is None)
@@ -447,6 +448,7 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
             views.append(view)
         if peer and (online or view):
             sources.append(peer)
+            origins.append(link.get("node"))
         else:
             if online and not (view and view.refreshing):
                 unavailable += 1
@@ -457,11 +459,21 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
                 missing += 1
     if (center := getattr(room, "center", None)) and center.ready():
         studio = center.catalog.reports()
-        seen = {(r["value"]["physical"], stat["first"], stat["title"])
-                for r in center.catalog.records("history") if (stat := r["value"].get("stat"))}
+        seen, by_source = set(), set()
+        for record in center.catalog.records("history"):
+            v = record["value"]
+            if stat := v.get("stat"):
+                seen.add((v["physical"], stat["first"], stat["title"]))
+                by_source.add((center.log.cards[v["origin"]]["node"], stat["connection"],
+                               stat["first"], stat["title"]))
         if seen:
+            # A retired printer has no live physical mapping. Its own
+            # legacy row is still the same observation. Another member's
+            # similarly named printer may be an entirely different run.
             sources = [source.model_copy(update={"rows": [
-                r for r in source.rows if (r.physical, r.first, r.title) not in seen]}) for source in sources]
+                r for r in source.rows if (r.physical, r.first, r.title) not in seen and
+                (node, r.connection, r.first, r.title) not in by_source]})
+                       for node, source in zip(origins, sources)]
             sources.append(studio)
     status = dict(hosts=len(sources), offline=len(links) - len(connected),
                   unavailable=unavailable, incomplete=own is None or any(s.incomplete for s in sources))

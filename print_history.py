@@ -600,17 +600,23 @@ class History:
                 pending.append(dict(kind="sending"))
             return gen, dict(revision=rev, items=items), pending
 
-    def print_queues(self, devices):
+    def print_queues(self, devices, *, observations=False):
         """A small ordered plan per printer. No slice blobs or launch permissions."""
         if not devices:
             return {}
         names = ",".join("?" for _ in devices)
         with self.lock:
-            rows = self.connection().execute(
+            db = self.connection()
+            rows = db.execute(
                 f"SELECT * FROM print_queues WHERE device IN ({names})", tuple(devices)
             ).fetchall()
+            if observations:
+                generation = db.execute("SELECT generation FROM studio_generation WHERE singleton=1").fetchone()[0]
         result = {r["device"]: dict(revision=r["revision"], items=json.loads(r["items"]))
                   for r in rows}
+        if observations:
+            for device in devices:
+                result.setdefault(device, dict(revision=0, items=[]))["generation"] = generation
         if self.studio_tasks:
             for device in devices:
                 try:
@@ -618,7 +624,12 @@ class History:
                         from studio_plans import public_queue
                         result[device] = public_queue(plan)
                 except QueueConflict:
-                    result.pop(device, None)
+                    # During cutover a frozen source still owns evidence. A
+                    # monitoring-only replica has no queue of its own.
+                    if observations and self.studio_tasks.frozen_source(device):
+                        result[device]["frozen"] = True
+                    else:
+                        result.pop(device, None)
         return result
 
     @staticmethod

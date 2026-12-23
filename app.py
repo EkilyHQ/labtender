@@ -448,9 +448,13 @@ async def collect():
             queued = [d for d in devices if d.get("canReprint")]
             if queued:
                 try:
-                    plans = await asyncio.to_thread(history.print_queues, [d["id"] for d in queued])
+                    plans = await asyncio.to_thread(history.print_queues, [d["id"] for d in queued],
+                                                    observations=True)
                     for d in queued:
-                        d["printQueue"] = plans.get(d["id"], dict(revision=0, items=[]))
+                        if d["id"] in plans:
+                            d["printQueue"] = plans[d["id"]]
+                        else:
+                            d["canReprint"] = False
                 except (sqlite3.Error, ValueError):
                     for d in queued:
                         d["queueError"] = True
@@ -671,7 +675,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.34",
+    version="0.31.35",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,

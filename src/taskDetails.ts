@@ -2,7 +2,7 @@ import { address, route, deviceUrl } from "./mesh";
 import type { PauseReason, QueueItem } from "./devices";
 
 export type TaskTarget = { device: string; task: string } & (
-  | { kind: "queue"; entry: number }
+  | { kind: "queue"; entry: number; taskId?: string; physical?: string }
   | { kind: "record"; record: number; live?: boolean; jobId?: string }
 );
 export type Entry = {
@@ -63,6 +63,11 @@ export const outcome = (r: Entry) =>
     ? "校准中"
     : titles[r.state] || "未知") +
   (r.progress == null ? "" : " · " + r.progress + "%");
+
+export function taskAsset(taskId?: string) {
+  return taskId && /^[a-f0-9]{64}$/.test(taskId)
+    ? "/manage/studio/tasks/" + taskId : undefined;
+}
 
 export function queueUrl(
   device: string,

@@ -53,8 +53,10 @@ G1 X82 E90
 def arc():
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("Metadata/plate_1.gcode", BODY)
-        z.writestr("Metadata/slice_info.config", """<config><plate>
+        # Both observers recorded the identical file, even across a ZIP
+        # timestamp boundary. A different file hash is a different observation.
+        z.writestr(zipfile.ZipInfo("Metadata/plate_1.gcode"), BODY)
+        z.writestr(zipfile.ZipInfo("Metadata/slice_info.config"), """<config><plate>
         <metadata key="index" value="1"/><metadata key="weight" value="10"/>
         <metadata key="prediction" value="50"/><metadata key="nozzle_diameters" value="0.4"/>
         <filament id="1" type="TPU" color="#00FF00" used_g="10" used_m="1"/>

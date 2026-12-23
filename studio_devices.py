@@ -69,7 +69,7 @@ def fresh(device, row):
 
 
 class Devices:
-    methods = {"profile", "protected", "stage-profile"}
+    methods = {"profile", "protected", "stage-profile", "rotation-path", "rotate-profile"}
 
     def __init__(self, center, recovery):
         self.center, self.recovery = center, recovery
@@ -176,17 +176,26 @@ class Devices:
         if fresh(device, clean):
             return clean
 
-    async def publish(self, row, device, template, *, rotation=False):
+    async def publish(self, row, device, template, *, rotation=False, expected_revision=None):
         c, key = self.center, fingerprint(row)
         prior = c.state.devices.get(key)
+        explicit = expected_revision is not None
+        if explicit:
+            require(prior and not rotation and not prior["rotate"] and type(expected_revision) is int
+                    and expected_revision == prior["revision"] and row.get("enabled", True)
+                    and self.configured().get(key, {}).get("id") == row["id"], STALE)
         if not key or not (clean := self.source(row, device, template)):
             return
         old = self.profile(key, quarantined=True)
         if prior:
-            if not old or (not rotation and prior["source"] != c.me):
+            if not old or (not explicit and not rotation and prior["source"] != c.me):
                 return
+            if explicit:
+                require(clean.get("code") == old["row"].get("code")
+                        and clean["model"] == old["row"]["model"]
+                        and str(device.host) == clean["host"], STALE)
             if old["row"] == clean and old["template"] == template:
-                return
+                return prior if explicit else None
             require(old["row"].get("certificate_sha256") == clean.get("certificate_sha256"), STALE)
             require(not prior["rotate"] or (rotation and old["row"]["code"] != clean["code"]), ROTATE)
         revision = prior["revision"] + 1 if prior else 1
@@ -205,8 +214,10 @@ class Devices:
         peers = state.active(c.log) - {c.me}
         if peers:
             async def stage(peer):
-                ack = await c.call(peer, "stage-profile", dict(physical=key, epoch=state.epoch,
-                    descriptor=descriptor, content=body), timeout=10)
+                payload = dict(physical=key, epoch=state.epoch, descriptor=descriptor, content=body)
+                if explicit:
+                    payload["replaces"] = prior["profile"]
+                ack = await c.call(peer, "stage-profile", payload, timeout=10)
                 return bool(ack and ack.get("profile") == descriptor["profile"])
             copies = [asyncio.create_task(stage(k)) for k in peers]
             try:
@@ -245,14 +256,27 @@ class Devices:
     async def receive(self, who, method, body):
         c = self.center
         key = body["physical"]
+        if method in ("rotation-path", "rotate-profile"):
+            request = dict(body)
+            code = request.pop("code") if method == "rotate-profile" else None
+            route = await self.rotation_path(request)
+            if method == "rotation-path":
+                return dict(rank=route[1] if route else 0)
+            require(route and c.state.authorized(who), STALE)
+            return await self.verify_rotation(request, code, route[0])
         if method == "stage-profile":
             desc = body["descriptor"]
             before = c.state.devices.get(key, {})
+            successor = before and not before["rotate"] and before["source"] != who
             require(desc["source"] == who and desc["physical"] == key and body["epoch"] == c.state.epoch
                     and desc["revision"] == before.get("revision", 0) + 1 and c.state.authorized(who)
-                    and (not before or before["rotate"] or before["source"] == who))
+                    and (not successor or body.get("replaces") == before["profile"]))
             content = valid_profile(body["content"], desc)
-            if before and (prior := self.profile(key, quarantined=True)):
+            prior = self.profile(key, quarantined=True) if before else None
+            if successor:
+                require(prior and prior["row"].get("code") == content["row"].get("code")
+                        and prior["row"]["model"] == content["row"]["model"])
+            if prior:
                 require(prior["row"].get("certificate_sha256") == content["row"].get("certificate_sha256"))
                 if before["rotate"]:
                     require(prior["row"]["code"] != content["row"]["code"])
@@ -530,6 +554,71 @@ class Devices:
                      unlocked=bool(self.profile(key)), rotation=d["rotate"], local=key in self.dynamic,
                      status=self.errors.get(key, "verified")) for key, d in c.state.devices.items()])
 
+    def rotation_source(self, request):
+        c, key = self.center, request["physical"]
+        old = self.profile(key, quarantined=True)
+        require(c.clean() and old and c.state.devices[key]["rotate"] and
+                request == dict(physical=key, revision=old["revision"], epoch=c.state.epoch,
+                                profile=c.state.devices[key]["profile"]), ROTATE)
+        return old
+
+    async def rotation_path(self, request):
+        """Choose a verifier without distributing a replacement code to probes."""
+        key = request["physical"]
+        old = self.rotation_source(request)
+        hits = await self.discover({key: old})
+        row = self.rotation_source(request)["row"]
+        options = {ip for ip in hits.get(row["serial"], set()) if self.allowed(ip)}
+        require(len(options) <= 1, STALE)
+        if options:
+            return next(iter(options)), 2
+        if self.allowed(row["host"]):
+            return row["host"], 1
+
+    async def verify_rotation(self, request, code, host):
+        old = self.rotation_source(request)
+        require(isinstance(code, str) and re.fullmatch("[!-~]{8}", code) and code != old["row"]["code"], ROTATE)
+        new = dict(old, row=dict(old["row"], code=code))
+        desc = await self.probe(request["physical"], new, host, test_only=True)
+        require(desc, STALE)
+        return dict(profile=desc["profile"], revision=desc["revision"])
+
+    async def rotate(self, data):
+        c, key = self.center, data["physical"]
+        channel = c.channel
+        require(c.clean(), STALE)
+        require(set(data) == {"physical", "revision", "code"} and type(data["revision"]) is int, ROTATE)
+        request = dict(physical=key, revision=data["revision"], epoch=c.state.epoch,
+                       profile=c.state.devices[key]["profile"])
+        old, code = self.rotation_source(request), data["code"]
+        require(isinstance(code, str) and re.fullmatch("[!-~]{8}", code) and code != old["row"]["code"], ROTATE)
+        await c.barrier()
+        local = await self.rotation_path(request)
+        if local and local[1] == 2:
+            await self.verify_rotation(request, code, local[0])
+            return
+        async def locate(who):
+            reply = await c.call(who, "rotation-path", request, timeout=7)
+            if isinstance(reply, dict) and reply.get("rank") in (1, 2):
+                return reply["rank"], who
+        paths = await asyncio.gather(*(locate(w) for w in c.state.active(c.log) - {c.me}))
+        rank, who = max((p for p in paths if p), default=(0, None))
+        if local and rank <= local[1]:
+            require(c.channel is channel, STALE)
+            await self.verify_rotation(request, code, local[0])
+            return
+        require(who and c.channel is channel and c.state.authorized(who), STALE)
+        await c.barrier()
+        self.rotation_source(request)
+        require(c.channel is channel and c.state.authorized(who), STALE)
+        # Exactly one authenticated verifier. A lost reply is not a
+        # reason to repeat an update on another peer.
+        result = await c.call(who, "rotate-profile", dict(request, code=code), timeout=45)
+        require(c.channel is channel and c.clean() and isinstance(result, dict), STALE)
+        desc = c.state.devices[key]
+        require(not desc["rotate"] and desc["source"] == who and desc["revision"] == data["revision"] + 1
+                and result == dict(profile=desc["profile"], revision=desc["revision"]), STALE)
+
     def install(self, admin):
         @admin.post("/manage/studio/rotate")
         async def rotate(req: Request):
@@ -537,16 +626,7 @@ class Devices:
             c.local(req)
             data = await mesh.settings_body(req, limit=512)
             try:
-                key = data["physical"]
-                old = self.profile(key, quarantined=True)
-                require(old and old["revision"] == data["revision"] and c.state.devices[key]["rotate"]
-                        and re.fullmatch("[!-~]{8}", data["code"]) and data["code"] != old["row"]["code"], ROTATE)
-                new = dict(old, row=dict(old["row"], code=data["code"]))
-                hits = await self.discover({key: new})
-                options = {ip for ip in hits.get(new["row"]["serial"], set()) if self.allowed(ip)}
-                require(len(options) <= 1, STALE)
-                host = next(iter(options), new["row"]["host"])
-                require(await self.probe(key, new, host, test_only=True), STALE)
+                await self.rotate(data)
                 return dict(ok=True)
             except (OSError, ValueError, TypeError, KeyError):
-                raise HTTPException(409, "未能核验新的访问码。请在与打印机同网的主机上检查设备和新码。") from None
+                raise HTTPException(409, "暂时无法确认更新结果。请刷新设备档案，核对设备和新码。") from None

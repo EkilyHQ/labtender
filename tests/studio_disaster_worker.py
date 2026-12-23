@@ -306,6 +306,22 @@ def goods():
 
 def seed():
     assert source
+    from PIL import Image
+    import bed_check
+    # One strictly private capture and one shared, labelled photograph.
+    # A card and picture use the historical author of that same run.
+    photos = c.reprints.photos
+    for shared, color in ((False, "#9d8450"), (True, "#3176b9")):
+        pixels = io.BytesIO()
+        Image.new("RGB", (96, 64), color=color).save(pixels, "JPEG")
+        photo = bed_check.jpeg(pixels.getvalue())
+        if shared:
+            api.config["devices"][0].update(bed_photo_policy=bed_check.POLICY, bed_photo_opt_in="now")
+        frame = bed_check.Check(0, image=photo, captured=time.time())
+        photos.add("test", frame, "clear", "web", "manual", None, None)
+    assert len(photos.catalog(shared=True)["items"]) == 1
+    room.chat.publish("studio", "归档测试", image=base64.b64encode(photo).decode(),
+                      card=dict(type="task", node=hereKey, device="test", key="1", label="初次打样"))
     obj = jobs.Archive(io.BytesIO((root / "slice.3mf").read_bytes()), "Fixture.gcode.3mf", 2)
     for n in range(3):
         db.edit_queue("test", n, add=dict(record=None, task="Fixture", plate=2, seconds=1609), upload=obj)
@@ -340,7 +356,7 @@ def seed():
         if i == 2:
             conn.execute("INSERT INTO file_info VALUES(?,'',?)", (sha, int(time.time())))
     conn.commit()
-    return sorted([digest(d) for d, _, _ in values] + [obj.info["sha256"]])
+    return sorted([digest(d) for d, _, _ in values] + [obj.info["sha256"], digest(photo)])
 
 
 def leaks():
@@ -360,6 +376,7 @@ def state():
         pid=os.getpid(),
         ready=c.ready(),
         slot=c.state.slot if c.state else -1,
+        head=c.state.head if c.state else None,
         held=held_exchanges,
         clean=bool(c.clean()) if c.state else False,
         links=len(room.links),
@@ -389,6 +406,19 @@ async def info(key):
     index = await call(url)
     second = await call(url + "&before=" + str(index["items"][-1]["id"])) if index["items"] else {"items": []}
     material = await call("/api/v1/materials")
+    audit = await call("/manage/studio/migration")
+    listing = await c.reprints.photos.dataset.index(first=True)
+    photos = [(s["node"], r) for s in listing["sources"] for r in s["items"] if r["shared"]]
+    assert len(photos) == 1 and photos[0][1]["label"] == "clear"
+    assert source or all(r["shared"] for s in listing["sources"] for r in s["items"])
+    node, frame = photos[0]
+    picture = await call("/manage/dataset/image", dict(node=node, id=frame["id"]), binary=True)
+    messages = await call("/manage/chat?channel=studio")
+    cards = [r for r in messages["items"] if r["text"] == "归档测试"]
+    assert len(cards) == 1 and cards[0]["node"] == node and cards[0]["card"]["key"] == "1", cards
+    attachment = await call(f'/manage/chat/image/{cards[0]["seq"]}?epoch={messages["epoch"]}', binary=True)
+    assert frame["sha256"] == picture == attachment
+    assert audit["counts"]["sample"] == 1 and audit["history"] == 25 and not audit["missing"]
     timeline = await call("/api/v1/print-timeline?days=7")
     digests = []
     for sha in c.content.entries():
@@ -399,6 +429,8 @@ async def info(key):
     selected = next(d for d in devices if d.get("studioPhysical") == key)
     return dict(
         **state(),
+        photo=picture,
+        card=cards[0]["card"],
         clues={
             "q": room.quality,
             "conn": [
@@ -655,6 +687,7 @@ async def handle(job):
         path = "/manage/studio/tasks"
         key = job["key"]
         preview = await call(path, dict(action="preview", physical=key))
+        assert preview["snapshot"] and not preview.get("waiting"), ("incomplete inventory", preview.get("waiting"))
         assert all(not row["pending"] and not row["missing"] for row in preview["sources"])
         order = [r["taskId"] for row in preview["sources"] for r in row["items"]]
         assert len(set(order)) == len(order) == job["expected"]

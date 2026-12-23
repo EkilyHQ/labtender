@@ -7,7 +7,6 @@ import asyncio
 import copy
 import hashlib
 import io
-import json
 import sqlite3
 import time
 from collections import Counter
@@ -23,6 +22,7 @@ import studio_members as sm
 import studio_report as reports
 import studio_usage
 import studio_directory
+import studio_queue_view
 from studio_plans import Conflict, public_queue, require
 
 HISTORY_BASE = 1 << 48
@@ -51,7 +51,7 @@ def summary(row):
             ("at", "timestamp", "lastSeen", "remainingAt", "seen", "updated")}
 
 
-def source_rows(history, identities, names, photos):
+def source_rows(history, identities, names, photos, configured=()):
     """A failed read aborts the scan. Never issue an empty replacement."""
     with history.lock:
         db = history.connection()
@@ -61,6 +61,12 @@ def source_rows(history, identities, names, photos):
         removed = set(file_folders.trashed_files(db))
         notes = [dict(r) for r in db.execute("SELECT * FROM supply_notes")]
         feeds = studio_usage.capture(db)
+        # A direct send may have no queue row. An unbound receipt must not
+        # become an assertion that this installation has nothing to review.
+        queue_devices = {r[0] for r in db.execute("""
+            SELECT device FROM print_queues UNION SELECT device FROM dispatched_files
+            UNION SELECT device FROM reprint_sends WHERE sent>?
+            UNION SELECT device FROM prints WHERE open=1""", (time.time() - 120,))} | set(configured)
     index, before = [], 0
     while True:
         page = history.page(set(names), before=before, limit=200)
@@ -70,6 +76,12 @@ def source_rows(history, identities, names, photos):
             break
         before = index[-1]["id"]
     files = history.files(names, retained=True, describe=False)
+    queues, pending = {}, {}
+    for device in queue_devices:
+        gen, queue, evidence = history.studio_source(device)
+        require(gen == generation)
+        queues[device] = dict(queue, generation=gen)
+        pending[device] = evidence
     archived = {(use["device"], use["record"]): item["sha256"] for item in files for use in item["uses"]
                 if use.get("kind") == "archive"}
     for row in index:
@@ -80,7 +92,7 @@ def source_rows(history, identities, names, photos):
     stats = {(r.connection, r.first, r.title): r.model_dump(mode="json") for r in report.rows}
     organized = file_folders.read(history, references=True)
     samples = photos.catalog(shared=True) if photos.path else dict(items=[], purged={})
-    return dict(generation=generation, identities=events, rows=index, files=files, report=stats,
+    return dict(generation=generation, identities=events, rows=index, files=files, queues=queues, pending=pending, report=stats,
                 labels=notes, feeds=feeds, removed=removed, stamps=stamps, organization=organized, samples=samples)
 
 
@@ -129,10 +141,12 @@ class Catalog:
         self.inventory = None
         self.live = []
         self.retry_at = 0
+        self.gaps = {}
         self.cache, self.history_cache, self.usage_cache = {}, None, None
 
     def stop(self):
         self.cache.clear()
+        self.gaps.clear()
         self.history_cache = self.usage_cache = None
         self.live = []
         self.retry_at = 0
@@ -147,7 +161,7 @@ class Catalog:
             self.retry_at = 0
         if cmd["kind"] == "compute":
             self.usage_cache = None
-        if cmd["kind"] in ("catalog", "annotate", "correct", "revoke", "admit", "seed", "organize"):
+        if cmd["kind"] in ("catalog", "annotate", "correct", "revoke", "admit", "seed", "organize", "migrate"):
             self.cache.clear()
             self.history_cache = self.usage_cache = None
 
@@ -188,17 +202,20 @@ class Catalog:
         feeds = scan.get("feeds", [])
         counts = Counter(r[0] for r in feeds)
         for row in scan["rows"]:
-            physical = identities.get(row["device"])
-            if not physical:
-                continue
             uid = row_id(group, "history", who, gen, row["id"])
+            prior = state.records.get(uid)
+            # A retired printer need not be re-created just to preserve
+            # its runs. An unknown connection gets a source-scoped archive
+            # identity. Never produce a device profile or a live path for it.
+            physical = (prior["value"]["physical"] if prior else identities.get(row["device"]))
+            if not physical:
+                physical = row_id(group, "past-device", who, gen, row["device"])
             title = reports._digest(row["task"].casefold().removesuffix(".gcode.3mf"))
             stat = scan["report"].get((reports._digest(row["device"]), row["first"], title))
             value = dict(row=row, origin=who, generation=gen, physical=physical, stat=stat,
                          attempt=attempts.get((physical, row["task"].removesuffix(".gcode.3mf"))),
                          job=scan["identities"].get(row["id"]), feedCount=counts[row["id"]],
                          status=VALID_STATE.get(row["state"], "open"))
-            prior = state.records.get(uid)
             if prior and row["open"] and prior["value"]["row"]["state"] == row["state"] and (
                     row["seen"] - prior["value"]["row"]["seen"] < 60):
                 continue
@@ -237,34 +254,53 @@ class Catalog:
                     continue
             value["folderRevision"] = ff["revision"]
             add("file", uid, value, files=[ref])
+        present = {f["sha256"] for f in scan["files"]}
         for sha, stamp in scan["stamps"].items():
             uid = row_id(group, "file", who, gen, sha)
             old = state.records.get(uid)
             if old and uid not in changes and not old["deleted"]:
                 add("file", uid, old["value"], files=old["files"], deleted=True, observed=max(stamp, old["observed"]))
+            elif not old and sha not in present:
+                # Keep even pre-enrolment deletions. Scope the tombstone to
+                # this installation and generation, never the digest alone.
+                add("trash", uid, dict(removed="file", sha256=sha, generation=gen), deleted=True, observed=stamp)
 
-        holds = scan["organization"].get("references", {})
-        # A frozen queue remains as audit evidence, not a second live hold.
-        if c.tasks.guards:
-            holds = {sha: {k: n for k, n in flags.items() if k != "queue"}
-                     for sha, flags in holds.items()}
-            with c.history.lock:
-                db = c.history.connection()
-                for device, raw in db.execute("SELECT device,items FROM print_queues"):
-                    if c.tasks.key(device) not in c.tasks.guards:
-                        for entry in json.loads(raw):
-                            sha = c.history._queue_item(db, device, entry)
-                            row = holds.setdefault(sha, {})
-                            row["queue"] = row.get("queue", 0) + 1
-            holds = {sha: r for sha, r in holds.items() if r}
+        studio_queue_view.index_queues(c, scan, add)
+        holds = copy.deepcopy(scan["organization"].get("references", {}))
+        # Preserve the owner of each reference. A retired member cannot
+        # rescan its frozen queue after cutover to release a stale hold.
+        owners = {}
+        for device, queue in scan.get("queues", {}).items():
+            key = identities.get(device)
+            if not key:
+                continue
+            for item in queue["items"]:
+                sha = item.get("sha256")
+                if not holds.get(sha, {}).get("queue"):
+                    continue
+                if state.plans.get(key, {}).get("migrated"):
+                    holds[sha]["queue"] -= 1
+                    if not holds[sha]["queue"]:
+                        del holds[sha]["queue"]
+                else:
+                    mapping = owners.setdefault(sha, {})
+                    mapping[key] = mapping.get(key, 0) + 1
+        holds = {sha: r for sha, r in holds.items() if r}
+        # A concurrent edit can make the two reads disagree. Keep the
+        # anonymous hold until the next complete scan in that case.
+        owners = {sha: counts for sha, counts in owners.items()
+                  if sum(counts.values()) <= holds.get(sha, {}).get("queue", 0)}
         marker = row_id(group, "holds", who, gen)
         if holds or marker in state.records:
-            add("directory", marker, dict(holds=holds))
+            add("directory", marker, dict(holds=holds, queueHolders=owners, generation=gen))
 
         seen_slots = {}
         identities_by_item = {}
         for item in goods.get("items", []) + goods.get("ribbons", []):
             physical = identities.get(item.get("deviceId")) or item.get("physical")
+            archived = not physical and bool(item.get("deviceId"))
+            if archived:
+                physical = row_id(group, "past-device", who, gen, item["deviceId"])
             if not physical:
                 continue
             ribbon = item.get("kind") == "ribbon"
@@ -273,7 +309,7 @@ class Catalog:
             uid = row_id(group, "material", *entity)
             old = state.records.get(uid)
             at = item.get("lastSeen") or item.get("updated") or 0
-            if item.get("loaded"):
+            if item.get("loaded") and not archived:
                 seen_slots[(physical, item.get("slot"))] = at, uid
             identities_by_item[(physical, item["id"])] = uid
             value = dict(item, physical=physical, origin=who, generation=gen)
@@ -306,16 +342,33 @@ class Catalog:
             ref = row_id(group, "sample", who, sample["id"])
             value = dict(sample, originKey=who, physical=identities.get(sample["device"]))
             old = state.records.get(ref)
-            if old and old["value"]["revision"] >= sample["revision"]:
+            if old and (old["deleted"] or old["value"]["revision"] >= sample["revision"]):
                 continue
-            add("sample", ref, value, scope="borrowed")
+            add("sample", ref, value)
         for key, stamp in scan["samples"]["purged"].items():
             ref = row_id(group, "sample", who, key)
             old = state.records.get(ref)
             if old:
-                add("sample", ref, old["value"], files=old["files"], deleted=True, scope="borrowed")
+                add("sample", ref, old["value"], files=old["files"], deleted=True)
+            else:
+                add("trash", ref, dict(removed="sample", id=key), deleted=True, observed=stamp)
         return list(changes.values())
 
+
+    def for_wire(self, row):
+        """Preserve v1 sample validation during a rolling private upgrade.
+
+        Older readers require the original scope on every sample revision.
+        Ownership is materialized by the v2 reducer, including on cold replay.
+        """
+        if row["type"] != "sample" or row["scope"] != "studio":
+            return row
+        c = self.c
+        prior = c.state.records.get(row["id"])
+        if (row["id"] in c.state.imported or
+                not prior and any(c.catalog_formats.get(k) != 2 for k in c.state.active(c.log) - {c.me})):
+            return dict(row, scope="borrowed", ownership="studio")
+        return row
 
     async def commit(self, changes, stream, coverage=None):
         c = self.c
@@ -328,6 +381,7 @@ class Catalog:
         def page():
             pending, n = [], 0
             for row in changes:
+                row = self.for_wire(row)
                 size = len(sm.canonical(row))
                 if pending and (n + size > 350000 or len(pending) == 200):
                     yield pending
@@ -352,51 +406,83 @@ class Catalog:
         self.retry_at = time.monotonic() + 20
         channel = c.channel
         configured_ids = {row["id"]: k for k, row in c.devices.configured().items()}
+        aliases = {d["aliases"][c.me]: k for k, d in c.state.devices.items() if c.me in d.get("aliases", {})}
         identities = ({"studio_" + k[:32]: k for k in c.state.devices}
-                      | configured_ids | c.devices.identities())
+                      | aliases | configured_ids | c.devices.identities())
         names = {p.info["id"]: p.info["name"] for p in c.printers}
         photos = c.reprints.photos
         if photos.path:
             await asyncio.to_thread(photos.project, self.samples(c.me))
             require(channel is c.channel and c.clean())
-        scan = await asyncio.to_thread(source_rows, c.history, identities, names, photos)
+        scan = await asyncio.to_thread(source_rows, c.history, identities, names, photos, configured_ids)
         require(channel is c.channel and c.clean())
         goods = self.inventory.response() if self.inventory else {}
         changes = self.changes(scan, identities, goods)
+        samples = [r for r in changes if r["type"] == "sample" and not r["deleted"]]
+        changes = [r for r in changes if r["type"] != "sample" or r["deleted"]]
+        changes.sort(key=lambda r: r["type"] != "directory")
         stream = row_id(c.log.group, "catalog", c.me, scan["generation"])
+        covered = set(configured_ids.values())
+        covered.update(identities[r["device"]] for r in scan["rows"] if r["device"] in identities)
+        inventory = (self.inventory is not None and "items" in goods and "ribbons" in goods
+                     and all(identities.get(v.get("deviceId")) or v.get("physical")
+                             for v in goods["items"] + goods["ribbons"]))
+        # Commit lightweight identity, queue, history and deletion evidence
+        # before reading potentially gigabytes of originals from a slow disk.
+        await self.commit(changes, stream, dict(generation=scan["generation"], devices=sorted(covered),
+                                                inventory=inventory))
+        require(channel is c.channel and c.clean())
+        await self.seed_directory(scan, channel)
+        await self.stage_originals(scan, samples, channel)
+        await self.share_versions(channel, stream)
+
+    async def stage_originals(self, scan, samples, channel):
+        c = self.c
         # A directory entry without its bytes is a visible protection gap.
         # Retry independently of changes to its metadata on subsequent scans.
-        for item in scan["files"]:
+        queued = {r["sha"] for row in self.records("directory") if row["source"] == c.me
+                  and "queue" in row["value"] and not c.state.plans.get(row["value"]["physical"], {}).get("migrated")
+                  for r in row["files"]}
+        gaps = {}
+        for item in sorted(scan["files"], key=lambda x: x["sha256"] not in queued):
             sha = item["sha256"]
             if (sha in c.state.directory.retired or c.vault.has(sha)
-                    or not any(u["kind"] not in ("queue", "staged") for u in item["uses"])):
+                    or (sha not in queued and not any(u["kind"] not in ("queue", "staged") for u in item["uses"]))):
                 continue
             try:
                 raw = await asyncio.to_thread(c.history.original, sha)
             except (LookupError, ValueError, sqlite3.Error, OSError):
+                gaps[sha] = "file"
                 continue
             require(channel is c.channel and c.clean())
             if (raw and len(raw) == item["size"] and hashlib.sha256(raw).hexdigest() == sha
-                    and sha not in c.state.directory.retired):
+                    and sha not in c.state.directory.retired and sha in c.content.entries()):
                 await c.content.save(raw)
-        for item in changes:
-            if item["type"] == "sample" and not item["deleted"]:
-                sample = item["value"]
+            elif sha not in c.state.directory.retired:
+                gaps[sha] = "file"
+        # Commit validated photos in small pages. One unreadable image
+        # cannot erase or block the rest of the source inventory.
+        batch = []
+        stream = row_id(c.log.group, "samples", c.me, scan["generation"])
+        for item in samples:
+            sample = item["value"]
+            try:
                 raw = await asyncio.to_thread(c.reprints.photos.raw, sample["id"], shared=True)
-                require(channel is c.channel and hashlib.sha256(raw).hexdigest() == sample["sha256"])
-                item["files"] = [await c.content.save(raw)]
+            except (HTTPException, OSError, sqlite3.Error, ValueError):
+                gaps[sample["sha256"]] = "sample"
+                continue
+            require(channel is c.channel and c.clean())
+            if not raw or hashlib.sha256(raw).hexdigest() != sample["sha256"]:
+                gaps[sample["sha256"]] = "sample"
+                continue
+            batch.append(dict(item, files=[await c.content.save(raw)]))
+            if len(batch) >= 40:
+                await self.commit(batch, stream)
+                batch.clear()
         require(channel is c.channel and c.clean())
-        covered = set(configured_ids.values())
-        covered.update(identities[r["device"]] for r in scan["rows"] if r["device"] in identities)
-        # Only certify sources whose entire material inventory could be
-        # projected. Orphans on older hosts still need their legacy view.
-        inventory = (self.inventory is not None and "items" in goods and "ribbons" in goods
-                     and all(identities.get(v.get("deviceId")) or v.get("physical")
-                             for v in goods["items"] + goods["ribbons"]))
-        await self.commit(changes, stream, dict(generation=scan["generation"], devices=sorted(covered),
-                                                 inventory=inventory))
-        await self.seed_directory(scan, channel)
-        await self.share_versions(channel, stream)
+        await self.commit(batch, stream)
+        if channel is c.channel:
+            self.gaps = gaps
 
     async def seed_directory(self, scan, channel):
         c = self.c
@@ -480,7 +566,8 @@ class Catalog:
         if not self.c.ready():
             return {}
         return {r["value"]["id"]: r for r in self.c.state.records.values()
-                if r["type"] == "sample" and r["source"] == who}
+                if r["source"] == who and (r["type"] == "sample" or
+                    r["type"] == "trash" and r["value"].get("removed") == "sample" and r["deleted"])}
 
     def events(self):
         if not self.c.ready():
@@ -512,7 +599,7 @@ class Catalog:
                 return
             keys = [k for k, d in self.c.state.devices.items() if
                     d.get("aliases", {}).get(origin) == native or
-                    (native == "studio_" + k[:32] and self.c.state.authorized(origin))]
+                    (native == "studio_" + k[:32] and origin in self.c.state.joined)]
             return keys[0] if len(keys) == 1 else None
         return self.c.devices.local_key(device) or next(
             (k for k in self.c.state.devices if device == "studio_" + k[:32]), None)
@@ -560,8 +647,12 @@ class Catalog:
     def timeline(self, local, since, limit=500):
         """Reuse the same event identifiers as pagination and task cards."""
         available = {r["value"]["physical"] for r in self.events()}
-        covered = {k for k in self.c.state.devices if k in available or not self.partial(k)}
-        rows = [r for r in local.get("items", []) if self.physical(r["device"]) not in covered]
+        covered = available | {k for k in self.c.state.devices if not self.partial(k)}
+        def identity(r):
+            return r["device"], r["id"], r["first"], r["task"]
+        published = {identity(r["value"]["row"]) for r in self.records("history") if r["source"] == self.c.me}
+        rows = [r for r in local.get("items", []) if self.physical(r["device"]) not in covered
+                and identity(r) not in published]
         fields = ("id", "device", "task", "state", "first", "seen", "ended", "open", "calibration")
         for entry in self.events():
             value = entry["value"]
@@ -639,8 +730,8 @@ class Catalog:
         sources = {}
         for page in c.state.coverage.values():
             who = page["source"]
-            if who in c.log.active and c.state.authorized(who):
-                sources.setdefault(c.log.active[who]["node"], []).append(page)
+            if who in c.log.cards and who in c.state.joined:
+                sources.setdefault(c.log.cards[who]["node"], []).append(page)
         return {node for node, pages in sources.items()
                 if all(p["complete"] and p.get("inventory") for p in pages)}
 
@@ -710,7 +801,31 @@ class Catalog:
                 f.update(studioOriginal=True, cachedOriginal=c.vault.has(sha))
                 f["uses"].append(dict(kind="queue", device=self.alias(key), printer=c.state.devices[key]["name"],
                     record=None, filename=t["filename"], task=t["task"], entry=t["id"], plate=t["plate"],
-                    position=pos, at=c.state.tasks[t["taskId"]]["created"]))
+                    position=pos, taskId=t["taskId"], physical=key, at=c.state.tasks[t["taskId"]]["created"]))
+        for key, sources in self.queue_sources().items():
+            pos = 0
+            for node, native in sorted(sources):
+                entry = sources[node, native]
+                device = native if node == c.room.identity["nodeId"] else "@" + node + ":" + native
+                for item in entry["assets"].values():
+                    pos += 1
+                    sha = item["file"]["sha"]
+                    f = files.setdefault(sha, dict(sha256=sha, size=item["file"]["size"], uses=[]))
+                    if c.vault.has(sha):
+                        f.update(cachedOriginal=True)
+                        f.pop("snapshotOnly", None)
+                        f.pop("snapshotAt", None)
+                    # Replace only the exact legacy use, never another task
+                    # that intentionally submitted the same bytes.
+                    use = next((u for u in f["uses"] if u["kind"] == "queue" and u["device"] == device
+                                and u["entry"] == item["entry"]), None)
+                    if not use:
+                        use = dict(kind="queue", record=None, at=entry["at"])
+                        f["uses"].append(use)
+                    use.update(device=self.alias(key), printer=c.state.devices[key]["name"],
+                               entry=studio_queue_view.view_id(item["taskId"]), taskId=item["taskId"],
+                               physical=key, position=pos, task=item["task"], plate=item["plate"],
+                               filename=item["filename"])
         return [f for f in files.values() if f["uses"]]
 
     def organization(self, org):
@@ -764,21 +879,54 @@ class Catalog:
             return
         if f := self.files().get(sha):
             return f["value"]["file"]["uses"][0]["filename"]
-        return next((t["filename"] for t in self.c.state.tasks.values() if t["file"]["sha"] == sha), None)
+        if name := next((t["filename"] for t in self.c.state.tasks.values() if t["file"]["sha"] == sha), None):
+            return name
+        return next((a["filename"] for sources in self.queue_sources().values() for e in sources.values()
+                     for a in e["assets"].values() if a["file"]["sha"] == sha), None)
 
+
+    def queue_sources(self):
+        return studio_queue_view.directory(self.c, self.records("directory"))
+
+    def queued_asset(self, task_id):
+        return next((entry["assets"][task_id] for sources in self.queue_sources().values()
+                     for entry in sources.values() if task_id in entry["assets"]), None)
+
+    def queued_views(self):
+        from shared_devices import entity_id
+        evidence = self.queue_sources()
+        rows = [dict(id=self.alias(key), kind="3d", studioPhysical=key, entityId=entity_id("3d", key))
+                for key in evidence]
+        self.apply_queues(rows, evidence)
+        return {r["studioPhysical"]: r["printQueue"] for r in rows if r.get("printQueue")}
+
+    def apply_queues(self, rows, evidence):
+        c = self.c
+        # This map supplies historical IDs only. Live route qualification
+        # below must still use the active signing keys.
+        authors = {c.log.cards[k]["node"]: k for k in c.state.joined}
+        def task_key(row, origin, queue, item):
+            node, device = origin
+            if (generation := queue.get("generation")) and node in authors and row.get("studioPhysical"):
+                return sm.digest([c.log.group, authors[node], generation, row["studioPhysical"], device, item["id"]])
+
+        return studio_queue_view.project(rows, c.room.identity["nodeId"], task_key=task_key, evidence=evidence)
 
     def dashboard(self, local, remote, name):
-        from shared_devices import aggregate
+        from shared_devices import aggregate, entity_id
+        from studio_queue_view import project
         c = self.c
         identities = c.room.shared.identities()
         rows = aggregate(local, remote, identities, name)
+        local_node = c.room.identity["nodeId"]
         if not c.ready():
-            return rows
+            return project(rows, local_node)
         by_key = {}
+        authors = {c.log.active[k]["node"]: k for k in c.state.active(c.log)}
         mapping = identities | {r["id"]: r.get("physical") for r in remote}
         for row in rows:
             key = mapping.get(row["id"])
-            if key in c.state.devices:
+            if key in c.state.devices and row.get("kind") == c.state.devices[key]["kind"]:
                 by_key.setdefault(key, []).append(row)
         now = time.time()
         writable = c.can_edit()
@@ -793,11 +941,16 @@ class Catalog:
                 rows.extend(group)
             has_history = not self.partial(key) or any(e["value"]["physical"] == key for e in self.events())
             for row in group:
+                row["entityId"] = entity_id(desc["kind"], key)
+                row["name"] = desc["name"]
+                if row.get("meshNode"):
+                    row["nativeName"] = desc["name"]
                 row["studioHistory"] = has_history
                 quality = row.get("meshQuality") or {}
-                live = (row.get("online") and row.get("meshOnline") is not False and row.get("updated")
-                        and not desc["rotate"] and (not desc.get("rotated") or
-                            row.get("studioRevision") == desc["revision"])
+                live = (row.get("online") and row.get("meshOnline") is not False
+                        and row.get("meshNode", local_node) in authors and row.get("state")
+                        and type(row.get("updated")) in (float, int) and not desc["rotate"]
+                        and type(row.get("studioRevision")) is int and row["studioRevision"] == desc["revision"]
                         and quality.get("age", 0) < 10 and not quality.get("interrupted")
                         and 0 <= now-row["updated"] < 45)
                 row["studioPhysical"] = key
@@ -843,7 +996,7 @@ class Catalog:
                     row.pop("alternateOf", None)
                 else:
                     row["alternateOf"] = best["id"]
-        return rows
+        return self.apply_queues(rows, self.queue_sources())
 
     def resolve(self, node, device, idx=None):
         key = next((k for k, card in self.c.log.cards.items() if card["node"] == node), None)
@@ -855,8 +1008,17 @@ class Catalog:
             if len(found) == 1:
                 r = found[0]
                 physical = r["value"]["physical"]
-                if device and self.physical("@" + node + ":" + device) != physical:
-                    return
+                if device:
+                    match = self.physical("@" + node + ":" + device)
+                    if match != physical:
+                        # An old card may address a retired connection.
+                        # Resolve this one event only, never a live route.
+                        if match or not any(
+                                (obs := self.c.state.records[uid])["source"] == key and
+                                obs["value"]["row"]["device"] == device and
+                                (obs["value"]["row"]["id"] == idx or idx - HISTORY_BASE in r["numbers"])
+                                for uid in r["observations"]):
+                            return
                 return dict(id=self.event_number(r), physical=physical, task=r["value"]["row"]["task"],
                             review=bool(r.get("review") or r["value"]["status"] == "review"))
             return

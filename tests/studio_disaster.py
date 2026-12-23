@@ -249,6 +249,14 @@ async def group(keys, n=3):
     await wire(keys)
     await sync(keys, n)
     states = await on(keys, "state")
+    # These independent reads can straddle a new background decision.
+    # Observe delivery without driving a sync or reissuing any operation.
+    # Equal positions must also have the exact same signed history.
+    until = time.monotonic() + 15
+    while len({row["slot"] for row in states}) != 1 and time.monotonic() < until:
+        log("converging", keys=keys, slots=[row["slot"] for row in states])
+        await asyncio.sleep(0.5)
+        states = await on(keys, "state")
     log(
         "members",
         keys=keys,
@@ -258,6 +266,7 @@ async def group(keys, n=3):
     )
     assert all(o["ready"] and o["clean"] and o["members"] >= len(keys) for o in states)
     assert len(set(o["slot"] for o in states)) == 1
+    assert len({o["head"] for o in states}) == 1
 
 
 async def admit(sponsor, guest, agree=True):
@@ -276,6 +285,8 @@ async def check(k, key):
     assert info["history"] == [20, 5] and len(set(info["historyIDs"])) == 25
     assert info["trash"] == 1 and info["report"] == 25 and len(set(info["rolls"])) == 2
     assert info["hashes"] == hashes and info["order"] == order and command_count() <= int(pending)
+    assert info["card"]["node"] == actors["a"].node and info["photo"] in hashes
+    log("business-archive", actor=k, card=info["card"]["key"], picture=info["photo"], files=len(hashes))
     assert info["locked"] == info["pending"]
     assert info["local"] == (3 if k == "a" else 0)
     assert await do(k, "download", uid=order[0]) == hashlib.sha256(fixture3mf).hexdigest()
@@ -292,7 +303,7 @@ async def survey(keys):
     for i in range(4):
         res = await do("c", "survey")
         log("distinct-stores", actor="c", members=keys, proof=res)
-        if res["listed"] == res["checked"] == res["protected"] == 8 and not res["missing"]:
+        if res["listed"] == res["checked"] == res["protected"] == len(hashes) + 4 and not res["missing"]:
             return
         await sync(keys, 1)
         await on(keys, "check")
@@ -587,7 +598,7 @@ async def scenario():
         if not gaps or gaps[-1] != len(progress["missing"]):
             gaps.append(len(progress["missing"]))
             log("background-repair",checked=progress["checked"],missing=gaps[-1])
-        if progress["checked"] == progress["listed"] == 8:
+        if progress["checked"] == progress["listed"] == len(hashes) + 4:
             break
         await asyncio.sleep(1)
     else:

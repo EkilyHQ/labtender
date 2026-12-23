@@ -3,6 +3,7 @@ import {
   archiveUrl,
   queueUrl,
   queueDownload,
+  taskAsset,
   type TaskTarget,
 } from "./taskDetails";
 import type { Bed } from "./plateView";
@@ -33,6 +34,7 @@ export type PreviewInfo = {
 };
 
 type Base = {
+  physical?: string;
   device: string;
   printer: string;
   nativePrinter?: string;
@@ -43,7 +45,7 @@ type Base = {
 };
 export type StoredUse = Base & { plate: number; task: string } & (
     | { kind: "archive"; record: number; open: boolean }
-    | { kind: "queue"; record: number | null; entry: number; position: number }
+    | { kind: "queue"; record: number | null; entry: number; position: number; taskId?: string }
   );
 export type CachedUse = Base & { kind: "cached"; plate: number };
 export type FileUse =
@@ -271,7 +273,7 @@ export const preview = (file: PrintFile, u: StoredUse | CachedUse) =>
     ? libraryUrl(file.sha256, u.plate)
     : u.kind === "archive"
       ? archiveUrl(u.record, u.device)
-      : queueUrl(u.device, { id: u.entry, record: u.record });
+      : taskAsset(u.taskId) ?? queueUrl(u.device, { id: u.entry, record: u.record });
 // An archive is permanent. Prefer it even if the same bytes are queued or staged.
 export function fileDownload(file: PrintFile, use: FileUse, manage: boolean) {
   if (
@@ -288,7 +290,10 @@ export function fileDownload(file: PrintFile, use: FileUse, manage: boolean) {
   if (!manage) return;
   const queues = file.uses.filter((u) => u.kind === "queue");
   const queue = queues.find((u) => u.device === use.device) ?? queues[0];
-  if (queue) return queueDownload(queue.device, queue.entry, queue.record);
+  if (queue) {
+    const task = !queue.device.startsWith("@") && taskAsset(queue.taskId);
+    return task ? task + "/download" : queueDownload(queue.device, queue.entry, queue.record);
+  }
   if (
     use.kind === "staged" &&
     use.downloadable &&
@@ -299,7 +304,7 @@ export function fileDownload(file: PrintFile, use: FileUse, manage: boolean) {
 export function target(u: StoredUse): TaskTarget {
   const { device, task } = u;
   return u.kind === "queue"
-    ? { kind: "queue", device, task, entry: u.entry }
+    ? { kind: "queue", device, task, entry: u.entry, taskId: u.taskId, physical: u.physical }
     : { kind: "record", device, task, record: u.record };
 }
 export function matchesMesh(f: PrintFile, n: number, filter: string) {

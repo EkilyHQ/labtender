@@ -67,6 +67,7 @@ class Dataset:
         return self.room.identity["nodeId"]
 
     def scope(self, node):
+        """Live authorization for the native dataset and incoming callers."""
         c = getattr(self.room, "center", None)
         if c and c.ready():
             for key, card in c.log.cards.items():
@@ -75,6 +76,15 @@ class Dataset:
                 if key in c.state.banned or (key != c.me and not c.peer(key)):
                     continue
                 return c, key
+        return None, None
+
+    def archive(self, node):
+        """Resolve a historical author, never a caller or a transport peer."""
+        c = getattr(self.room, "center", None)
+        if c and c.ready():
+            keys = [k for k in c.state.joined if c.log.cards[k]["node"] == node]
+            if len(keys) == 1:
+                return c, keys[0]
         return None, None
 
     def blocked(self, node):
@@ -89,15 +99,15 @@ class Dataset:
 
     async def overlay(self, result):
         node = result["node"]
-        c, who = self.scope(node)
+        revoked = result.pop("_purged", {})
+        c, who = self.archive(node)
+        if self.blocked(node):
+            result.update(items=[], writable=False, online=False)
         if not c:
-            if self.blocked(node):
-                result.update(items=[], writable=False)
             return result
-        revoked = {}
         if self.room.replication and node != self.node:
             revoked = await asyncio.to_thread(self.room.replication.store.deleted, node)
-        if self.scope(node) != (c, who):
+        if self.archive(node) != (c, who):
             raise HTTPException(403)
         records = c.catalog.samples(who)
         if not records:
@@ -111,8 +121,6 @@ class Dataset:
             item = studio_data.snapshot(record["value"])
             old = items.get(key)
             if old and (old["revision"] > item["revision"] or not old["shared"] or old["sha256"] != item["sha256"]):
-                continue
-            if result["local"] and not old:
                 continue
             items[key] = item
             managed.add(key)
@@ -181,12 +189,13 @@ class Dataset:
         marker = digest(data)
         room = self.room
         here = room.identity
-        peers = [(pk, link) for pk, link in room.links.items() if room.can_snapshot(pk)]
+        peers = [(pk, link) for pk, link in room.links.items()
+                 if room.can_snapshot(pk) and not self.blocked(link["node"])]
         rows = await asyncio.gather(*(self.source(k, link, first=first) for k, link in peers))
         copies = []
         sources = []
         for (pk, link), row in zip(peers, rows):
-            if not self.readable(pk, link):
+            if not self.readable(pk, link) or self.blocked(link["node"]):
                 continue
             sources.append(row)
             detail = room.details.get(pk)
@@ -208,18 +217,31 @@ class Dataset:
                      local=True, online=True, writable=True, items=data["items"], copies=copies,
                      purged=len(data["purged"]))
 
+        c, _ = self.scope(self.node)
+        if c:
+            local["_purged"] = data["purged"]
+            present = {s["node"] for s in [local, *sources]}
+            # A signed sample outlives every link, including an entry
+            # explicitly removed from the live mesh. This has no peer URL.
+            for who in sorted({r["source"] for r in c.catalog.records("sample")}):
+                card = c.log.cards[who]
+                if card["node"] not in present:
+                    sources.append(dict(node=card["node"], name=card["name"], place="", local=False,
+                                        online=False, writable=False, status="offline", items=[]))
+                    present.add(card["node"])
         sources = await asyncio.gather(*(self.overlay(row) for row in [local, *sources]))
         return dict(sources=list(sources), retentionDays=bed_check.RETENTION // 86400)
 
     async def image(self, node, key, small=False):
         checked_id(key)
         room = self.room
-        c, who = self.scope(node)
+        c, who = self.archive(node)
         if c and (record := c.catalog.samples(who).get(key)):
             if node != self.node and room.replication and key in await asyncio.to_thread(
                     room.replication.store.deleted, node):
                 raise HTTPException(404, "照片已移除")
-            if self.scope(node) != (c, who) or not c.content.visible(record):
+            if (self.archive(node) != (c, who) or not c.content.visible(record)
+                    or node == self.node and key in await asyncio.to_thread(self.photos.tombstones)):
                 raise HTTPException(404, "照片已移除")
             try:
                 raw = await c.content.read(record["value"]["sha256"])
@@ -227,7 +249,7 @@ class Dataset:
                 raise HTTPException(404, "照片尚未就绪") from None
             await asyncio.to_thread(studio_data.check_image, raw)
             image = await asyncio.to_thread(thumbnail, raw) if small else raw
-            if (self.scope(node) != (c, who) or record != c.catalog.samples(who).get(key)
+            if (self.archive(node) != (c, who) or record != c.catalog.samples(who).get(key)
                     or not c.content.visible(record)):
                 raise HTTPException(404, "照片已变化")
             return image
@@ -269,24 +291,26 @@ class Dataset:
             return result
 
     async def certified(self, node, changes, action):
-        c, who = self.scope(node)
-        if self.blocked(node):
-            raise HTTPException(403)
+        c, who = self.archive(node)
         if not c:
+            if self.blocked(node):
+                raise HTTPException(403)
             return False
         require(isinstance(changes, list) and 1 <= len(changes) <= MAX_BATCH
                 and all(isinstance(change, dict) and change.keys() == {"id", "revision"}
                         and checked_id(change["id"]) and type(change["revision"]) is int for change in changes))
         records = c.catalog.samples(who)
         if not any(change["id"] in records for change in changes):
+            if self.blocked(node):
+                raise HTTPException(403)
             return False
         batch = []
-        deleted = {}
+        deleted = await asyncio.to_thread(self.photos.tombstones) if node == self.node else {}
         if self.room.replication and node != self.node:
             deleted = await asyncio.to_thread(self.room.replication.store.deleted, node)
         for change in changes:
             record = records.get(change["id"])
-            if (self.scope(node) != (c, who) or not record or change["id"] in deleted
+            if (self.archive(node) != (c, who) or not record or change["id"] in deleted
                     or not c.content.visible(record)):
                 raise HTTPException(409, "部分照片已变化或尚未同步，请刷新后分别操作")
             batch.append(dict(ref=record["id"], revision=change["revision"]))

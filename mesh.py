@@ -30,6 +30,7 @@ import compute
 import host_plugins
 import lan_mesh
 import view_cache
+import studio_queue_view
 import studio_mesh as studio
 import studio_members
 import studio_store
@@ -392,6 +393,10 @@ async def status_frames(response, delta=False):
         raise ValueError("Incomplete status frame")
 
 
+class RpcInterrupted(HTTPException):
+    """An interrupted workspace exchange, distinct from a peer's HTTP response."""
+
+
 def transport_loss(error):
     """Only an interrupted connection may trigger another read path."""
     if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException,
@@ -734,6 +739,8 @@ class Mesh:
         return next((m for m, alias in self.aliases.values() if alias.id == pk), self.tail_peers.get(pk))
 
     def forget(self, pk):
+        if self.center:
+            self.center.vote_paths.pop(pk, None)
         self.quality.pop(pk, None)
         self.views.forget(pk)
         self.studio.learned.pop(pk, None)
@@ -1477,7 +1484,8 @@ class Mesh:
         return hmac.compare_digest(tag.encode(), response.headers.get("x-lab-reply", "").encode())
 
     def hop(self, route, path):
-        pk = self.studio.gateway(route, management=bool(HOST_ROUTE.fullmatch(path)))
+        pk = self.studio.gateway(route, management=bool(HOST_ROUTE.fullmatch(path)),
+                                 alongside=route.nodes[-1] if path == studio_store.RPC else None)
         if not pk:
             raise HTTPException(503, "工作室连接已变化，请刷新后重试")
         # An older paired leaf can receive the original one-hop device request.
@@ -1498,6 +1506,21 @@ class Mesh:
             member = self.studio.indirect().get(link["node"])
             if member and member.online and member.route.seal == studio.seal(link):
                 return member.route
+
+    def rpc_relay(self, pk):
+        """A slow but still live primary need not withdraw its dashboard.
+
+        Only an encrypted workspace RPC may take this parallel path. The
+        destination, signed member list and each hop must match on both ends.
+        """
+        link = self.links.get(pk)
+        if not (link and self.connected(pk) and self.can_snapshot(pk) and link.get("group")
+                and self.workspace.log and self.workspace.log.group == link["group"]):
+            return
+        node = link["node"]
+        member = self.studio.indirect(alongside=node).get(node)
+        if member and member.online and member.route.seal == studio.seal(link):
+            return member.route
 
     def withdraw_direct(self, pk, peer):
         self.backoff[peer.ip] = time.monotonic() + 10
@@ -1545,7 +1568,7 @@ class Mesh:
         return route
 
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
-                           compact=False, previous=None):
+                           compact=False, previous=None, continuation=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = member_rpc(method, path)
@@ -1564,13 +1587,17 @@ class Mesh:
         if route:
             if work or read:
                 worker = self.compute_member(route.nodes[-1])
-                if not worker or self.replica_target(worker) != route:
+                if not worker or (self.replica_target(worker) != route and
+                                  (path != studio_store.RPC or self.rpc_relay(worker) != route)):
                     raise HTTPException(503, "工作室连接已变化")
                 worker_link = self.links[worker]
             if not (work or read or (method == "POST" and path in (START_LOCK, UPLOAD))):
                 raise HTTPException(403)
             pk, wire = self.hop(route, path)
-        if (not self.connected(pk) or not permitted(method, path)
+        continuing = (continuation is not None and not route and path == studio_store.RPC and method == "POST"
+                      and self.center and self.center.vote_paths.get(pk) is continuation
+                      and self.trusted(pk) and self.can_snapshot(pk))
+        if (not (self.connected(pk) or continuing) or not permitted(method, path)
                 or (body is not None and not 0 < len(body) <= (LIMIT if is_upload(path) else
                     {studio_store.RPC: studio_store.LIMIT, studio_chat.SYNC: studio_chat.LIMIT, LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
@@ -1580,7 +1607,8 @@ class Mesh:
         def valid():
             return (self.trusted(pk) and self.links.get(pk) is link
                     and self.visible.get(pk) == peer and self.here == here
-                    and (not route or self.studio.gateway(route) == pk)
+                    and (not route or self.studio.gateway(route, alongside=route.nodes[-1]
+                         if path == studio_store.RPC else None) == pk)
                     and (not route or not (work or read) or (self.links.get(worker) is worker_link
                                                             and self.can_snapshot(worker))))
 
@@ -1638,6 +1666,8 @@ class Mesh:
                         return await asyncio.to_thread(view_cache.unpack, mime, bytes(buf), previous, limit)
                     return bytes(buf)
         except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            if path == studio_store.RPC and transport_loss(exc):
+                raise RpcInterrupted(502, "工作室连接中断") from None
             if (not route and read
                     and (alternate := await self.read_failover(pk, link, peer, here, seen, exc))):
                 return await self.file_request(alternate, path, limit, query=query,
@@ -1994,6 +2024,7 @@ class Mesh:
                 if stamp and (not q or stamp > q["stamp"]):
                     q = dict(stamp=stamp, delay=0, gaps=0)
                 name = studio.display_name(self.links[pk]["name"], self.views.host(pk))
+            prior = {v["id"]: v for v in self.views.devices(pk)[1] or []} if dashboard and pk else {}
             for row in device_support.devices(rows):
                 # Keep the owning installation's ID even when the path changes.
                 device = row | dict(id="@" + node + ":" + row["id"], name=row["name"] + " · " + name,
@@ -2011,6 +2042,7 @@ class Mesh:
                 if not online:
                     device.update(online=False, state="OFFLINE", connection="offline",
                                   canReprint=False, printQueue=None, jobId=None, errors=[])
+                studio_queue_view.observation(device, prior.get(row["id"]))
                 result.append(device)
         return result
 

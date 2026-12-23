@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from starlette.responses import JSONResponse, Response
 
 import device_support
+import studio_queue_view
 from file_cache import MIB, cache_path
 from path_cache import RESERVE
 
@@ -339,20 +340,24 @@ class Views:
             host = {k: detail[k] for k in ("nodeId", "name", "locationName", "hardware")}
             self.save(pk, "host", Record(json.dumps(host).encode(), float(stamp)))
         # Keep the latest safe state in memory, independently of disk write frequency.
-        # No controls, jobs, camera, queue, addresses or live sensor values.
+        # Keep a bounded, non-executable queue summary. No job handles,
+        # control tickets, camera, addresses or live sensor values.
         fields = ("id", "name", "kind", "state", "updated", "progress", "physical", "model",
                   "templateId", "templateName", "categoryId", "categoryLabel", "openFrame")
-        safe = [dict({k: r[k] for k in fields if k in r and not isinstance(r[k], (list, dict))},
-                     online=False, panels=[], materials=[], errors=[], temperatures={}, task=None,
-                     minutes=None, layer=None, layers=None) for r in device_support.devices(rows)]
         previous = self.last_devices.get(pk)
         if previous and previous[2] != key:
             previous = None
+        prior = {r["id"]: r for r in previous[1]} if previous else {}
+        safe = [dict({k: r[k] for k in fields if k in r and not isinstance(r[k], (list, dict))},
+                     online=False, panels=[], materials=[], errors=[], temperatures={}, task=None,
+                     minutes=None, layer=None, layers=None,
+                     **studio_queue_view.retain(r, prior.get(r["id"]), stamp)) for r in device_support.devices(rows)]
         self.last_devices[pk] = stamp, safe, key
         checkpoint = self.records.get((pk, "devices", key))
 
         def signature(items):
-            return [(r["id"], r["name"], r.get("state")) for r in items]
+            return [(r["id"], r["name"], r.get("state"), r.get("physical"),
+                     r.get("queueSnapshot", {}).get("queue")) for r in items]
         if previous and signature(previous[1]) != signature(safe):
             self.invalidate(pk)
         elif checkpoint and 0 <= stamp-checkpoint.stamp < 60:

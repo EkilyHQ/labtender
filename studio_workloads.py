@@ -1,7 +1,7 @@
 """Pure studio computations. No credential, command, transfer or activation jobs.
 
 The input to training is a bounded vector packet, never a directory of photos.
-Like the photos it is borrowed, so withdrawal also retires the packet. The
+The packet follows the revisions and deletion state of its studio samples. The
 local analyzer's default permission is not permission to serve other hosts.
 """
 import asyncio
@@ -33,7 +33,7 @@ def inputs_current(index, item, *, retained=False):
         for uid, revision in item["samples"].items():
             entry = index.records.get(uid)
             if (not entry or entry["type"] != "sample" or entry["deleted"]
-                    or not index.authorized(entry["source"]) or entry["revision"] != revision):
+                    or entry["scope"] != "studio" or entry["revision"] != revision):
                 return False
             sample = entry["value"]
             if (sample.get("physical") != camera or not sample["shared"] or sample["excluded"]

@@ -176,9 +176,57 @@ class Members(unittest.IsolatedAsyncioTestCase):
         async with self.hosts["a"].browser() as client:
             for channel in ("studio", "board"):
                 page = (await client.get("/manage/chat?channel="+channel)).json()
-                self.assertFalse(any(item["node"] == d.identity["nodeId"] for item in page["items"]))
+                self.assertTrue(any(item["node"] == d.identity["nodeId"] for item in page["items"]))
         self.assertFalse(d.chat.active())
         self.assertFalse(b.chat.active("d"))
+
+    async def test_history_reaches_new_member_with_card_and_picture_but_not_new_posts_by_a_removed_key(self):
+        import base64
+        import studio_chat
+        a, b, c = self.a, self.b, self.c
+        create(a)
+        enroll(a, b)
+        await self.poll("ab")
+        pic = b"\xff\xd8\xff" + b"x" * 500 + b"\xff\xd9"
+        card = dict(type="task", node=b.identity["nodeId"], device="test", key="71", label="任务")
+        b.chat.publish("studio", "工单", card=card, image=base64.b64encode(pic).decode())
+        await self.poll("ab")
+        remove(a, b)
+        self.wire("b", "")
+        self.wire("a", "ac")
+        self.wire("c", "ac")
+        enroll(a, c)
+        await self.poll("ac")
+        with a.chat.db() as db:
+            packet = a.chat.page(db, ["", 0])
+        self.assertIn("archive", packet)
+        self.assertTrue(c.chat.active("a"))
+        with c.chat.db() as db, db:
+            later = sm.signed(b.chat.secret, studio_chat.DOMAIN, {
+                **{k:v for k,v in packet["rows"][0].items() if k != "signature"},
+                "text": "later", "nonce": "5"*32})
+            with self.assertRaises(sm.INVALID):
+                c.chat.store(db, later)
+            with self.assertRaises(sm.INVALID):
+                c.chat.ingest(db, "a", dict(packet, rows=[later]))
+            c.chat.ingest(db, "a", dict(packet, rows=[later], archive=None))
+            c.chat.ingest(db, "a", packet)
+            c.chat.ingest(db, "a", packet)
+        async with self.hosts["c"].browser() as client:
+            page = (await client.get("/manage/chat?channel=studio")).json()
+            only, = page["items"]
+            self.assertEqual(only["text"], "工单")
+            self.assertEqual(only["card"], card)
+            url = f"/manage/chat/image/{only['seq']}?epoch={page['epoch']}"
+            self.assertEqual((await client.get(url)).content, pic)
+        from studio_migration import message_summary
+        verified = message_summary(c.chat.path, c.workspace.log)
+        self.assertTrue(verified["verified"])
+        self.assertEqual([verified[k] for k in ("messages", "pictures", "cards")], [1, 1, 1])
+        self.assertNotIn("工单", str(verified))
+        with c.chat.db() as db, db:
+            db.execute("UPDATE messages SET doc=?", (json.dumps(dict(only, text="changed")),))
+        self.assertEqual(message_summary(c.chat.path, c.workspace.log), {"verified": False})
 
     async def test_full_membership_without_creator_or_gateway(self):
         a, b, c, d = self.a, self.b, self.c, self.d

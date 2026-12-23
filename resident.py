@@ -1,11 +1,13 @@
 """Signed service records carried by adjacent studio chat exchanges."""
 from collections import Counter
 import json
+import re
 import time
 
 import studio_members as sm
 
 DOMAIN = b"resident"
+HISTORY = b"resident-business-history"
 TERM = 60
 FRESH = 24
 GUARD = 3
@@ -21,6 +23,19 @@ PAGE = 72000
 
 def delivery(key):
     return key.startswith("tg/") and "/out/" in key
+
+
+def historical(key):
+    # Confirmed bot-scoped state only. Never a token grant, pending bind
+    # request, electorate change, health check, lease or individual vote.
+    return bool(re.fullmatch(r"tg/[0-9]{4,16}/(?:routes|cursor|in/[0-9]{1,20})", key))
+
+
+def witnessed_rows(rows, log):
+    # Preserve the signed electorate root on a new installation even when
+    # its grant is unusable. get("telegram") still requires a current issuer.
+    return [row for row in rows if row["by"] not in log.active and
+            (row["key"] == "telegram" or historical(row["key"]))]
 
 
 def newer_receipt(old, row):
@@ -61,7 +76,7 @@ class Records:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS services(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                       id TEXT UNIQUE, document BLOB);
-                    CREATE TABLE IF NOT EXISTS service_seen(peer TEXT PRIMARY KEY, epoch TEXT, pos INTEGER);
+                    CREATE TABLE IF NOT EXISTS service_history_seen(peer TEXT PRIMARY KEY, epoch TEXT, pos INTEGER);
                     CREATE TABLE IF NOT EXISTS terms(service TEXT PRIMARY KEY, term INTEGER, choice TEXT);
                 """)
                 self.rows = {k:json.loads(d) for k,d in db.execute("SELECT id,document FROM services")}
@@ -78,7 +93,8 @@ class Records:
 
     def get(self, key, default=None):
         item = self.rows.get(key)
-        if item and item["by"] in self.active:
+        if item and (item["by"] in self.active or
+                     historical(key) and item["by"] in self.board.room.workspace.log.cards):
             return item["data"]
         return default
 
@@ -108,10 +124,11 @@ class Records:
             raise
         return sm.digest(row)
 
-    def merge(self, db, row):
+    def merge(self, db, row, *, witnessed=False):
         by,key = row["by"],row["key"]
         council = key.startswith("tg/council/")
-        if by not in self.active and not ((delivery(key) or council and key.endswith("/proof"))
+        if by not in self.active and not ((delivery(key) or council and key.endswith("/proof")
+                                          or witnessed and (historical(key) or key == "telegram"))
                                          and by in self.board.room.workspace.log.cards):
             return
         sm.require(row["group"] == self.group and len(key)<=240 and type(row["at"]) is int
@@ -145,7 +162,8 @@ class Records:
         self.rows[key]=row
 
     def status(self,db,pk):
-        cursor=db.execute("SELECT epoch,pos FROM service_seen WHERE peer=?",(pk,)).fetchone()
+        # Replay v1 pages once: former authors' routes may have been skipped.
+        cursor=db.execute("SELECT epoch,pos FROM service_history_seen WHERE peer=?",(pk,)).fetchone()
         return dict(last=db.execute("SELECT coalesce(max(seq),0) FROM services").fetchone()[0],
                     seen=list(cursor or ("",0)))
 
@@ -160,18 +178,37 @@ class Records:
             rows.append(json.loads(doc))
             size+=len(doc)
             pos=seq
-        return dict(rows=rows,end=pos)
+        packet = dict(rows=rows,end=pos)
+        log = self.board.room.workspace.log
+        archived = witnessed_rows(rows, log)
+        if archived:
+            packet["history"] = sm.signed(self.board.secret, HISTORY, dict(
+                by=self.me, group=self.group, membership=log.version, epoch=self.board.epoch,
+                end=pos, digest=sm.digest(archived)))
+        return packet
 
     def ingest(self,db,pk,epoch,packet):
         sm.require(type(packet["end"]) is int and 0<=packet["end"]<2**63 and len(packet["rows"])<=128)
+        witness = packet.get("history")
+        if witness is not None:
+            sm.require(self.board.active(pk))
+            log, link = self.board.room.workspace.log, self.board.room.links[pk]
+            author = witness["by"]
+            sm.require(author in log.active and log.active[author]["node"] == link["node"]
+                       and log.active[author]["key"] == link["key"])
+            sm.verify(author, HISTORY, witness)
+            archived = witnessed_rows(packet["rows"], log)
+            sm.require(witness["group"] == self.group and witness["membership"] == log.version and
+                       witness["epoch"] == epoch and witness["end"] == packet["end"] and
+                       witness["digest"] == sm.digest(archived))
         before=self.rows.copy()
         try:
             for item in packet["rows"]:
-                self.merge(db,item)
+                self.merge(db,item,witnessed=witness is not None)
         except Exception:
             self.rows=before
             raise
-        db.execute("INSERT OR REPLACE INTO service_seen VALUES(?,?,?)",(pk,epoch,packet["end"]))
+        db.execute("INSERT OR REPLACE INTO service_history_seen VALUES(?,?,?)",(pk,epoch,packet["end"]))
 
 
 class Lease:

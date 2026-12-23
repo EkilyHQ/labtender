@@ -3,7 +3,7 @@ import { computed, shallowRef } from "vue";
 import { ChevronDown, ListOrdered, SlidersHorizontal } from "@lucide/vue";
 import { type Device, type QueueItem, duration } from "./devices";
 import { nozzleSummary, temperature, type SliceInfo } from "./fileLibrary";
-import { queueUrl, queueDownload } from "./taskDetails";
+import { queueUrl, queueDownload, taskAsset } from "./taskDetails";
 import FileSlice from "./FileSlice.vue";
 import JobPreview from "./JobPreview.vue";
 import TaskDialog from "./TaskDialog.vue";
@@ -16,6 +16,10 @@ const props = defineProps<{
 }>();
 defineEmits<{ close: [] }>();
 const slice = shallowRef<SliceInfo>();
+const source = computed(() => props.detail.sourceDevice ?? props.device.printQueue?.owner ?? props.device.id);
+const entry = computed(() => props.detail.sourceEntry ?? props.detail.id);
+const asset = computed(() => props.detail.studioAsset || props.device.studioPlan && props.device.printQueue?.planId
+  ? taskAsset(props.detail.taskId) : undefined);
 function loaded(info: { plate: number; slice?: SliceInfo }) {
   slice.value =
     info.plate === props.detail.plate &&
@@ -64,7 +68,8 @@ const facts = computed(() => {
       detail.seconds ? duration(Math.ceil(detail.seconds / 60)) : "耗时未知",
     ],
     ["打印盘", "第 " + detail.plate + " 盘"],
-    ["任务来源", detail.record != null ? "历史重打" : "本地上传"],
+    ["任务来源", asset.value ? "工作室任务" : detail.record != null ? "历史重打" :
+      detail.sourceDevice || props.device.meshNode ? "上传文件" : "本地上传"],
   ];
   const s = slice.value;
   if (s) {
@@ -91,10 +96,10 @@ const facts = computed(() => {
   >
     <JobPreview
       queued
-      :base="queueUrl(device.id, detail)"
+      :base="asset ?? queueUrl(source, { id: entry, record: detail.record })"
       :download="
         manage || detail.record != null
-          ? queueDownload(device.id, detail.id, detail.record)
+          ? asset ? asset + '/download' : queueDownload(source, entry, detail.record)
           : undefined
       "
       :layer="null"

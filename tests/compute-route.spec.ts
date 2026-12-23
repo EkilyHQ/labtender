@@ -1,6 +1,10 @@
 import { test, expect } from "@playwright/test";
 import fs from "node:fs";
 
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 for (const width of [1440, 390])
   test("compute route and icon gutter " + width, async ({ page }) => {
     const dir = "artifacts/local-qa/compute-route/";

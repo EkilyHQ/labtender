@@ -78,7 +78,7 @@ class PortableWork(StudioLab):
         row = await self.finish_without_source(uid, a, b, c)
         version = row["result"]["sha"]
         async with self.hosts["c"].browser() as browser:
-            # An internal hash must never turn a borrowed training packet
+            # An internal hash must never turn a private-format training packet
             # into an independent, downloadable slicing draft.
             for digest in (row["input"]["sha"], version, next(iter(row["samples"]))):
                 response = await browser.post("/manage/studio/drafts", json=dict(
@@ -96,10 +96,10 @@ class PortableWork(StudioLab):
         self.assertNotIn(self.key, b.reprints.photos.ai.store.catalog())
         await b.revoke(a.me)
         for member in (b, c):
-            self.assertIsNone(member.work.get(uid))
-            self.assertNotIn(version, member.catalog.models())
-            self.assertFalse(member.vault.has(row["input"]["sha"]))
-            self.assertFalse(member.vault.has(version))
+            self.assertEqual(member.work.get(uid)["status"], "done")
+            self.assertIn(version, member.catalog.models())
+            self.assertTrue(await member.content.read(row["input"]["sha"]))
+            self.assertTrue(await member.content.read(version))
 
     async def test_analysis_repairs_the_report_without_the_origin_or_duplicate_debit(self):
         a, b, c = await self.prepare(filament_analysis.Analyzer.id)

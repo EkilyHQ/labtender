@@ -69,6 +69,18 @@ class PhotoGate(Lab):
             self.assertIsNone(node.state.plans[self.key]["active"])
             self.assertFalse(node.state.tasks)
 
+    async def test_verified_ipp_successor_can_edit_after_removing_the_initial_publisher(self):
+        from device_templates import catalog
+        a, b, c = await self.setup_devices()
+        await b.revoke(a.me)
+        self.assertFalse(b.state.devices[self.key]["rotate"])
+        alt = dict(b.config["devices"][0], name="New name")
+        p = next(p for p in b.printers if p.info["id"] == alt["id"])
+        spec = catalog(b.config)[alt["templateId"]]
+        await b.devices.publish(alt, p, spec, expected_revision=b.state.devices[self.key]["revision"])
+        self.assertEqual(c.devices.profile(self.key)["row"]["name"], "New name")
+        self.assertFalse(self.calls)
+
     async def test_unknown_never_retried(self):
         a,b,c = await self.setup_devices()
         self.answer = []

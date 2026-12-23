@@ -8,6 +8,65 @@ from test_studio_center import Lab
 
 
 class IndependentService(Lab):
+    async def test_founder_is_a_voter_and_issuer_but_not_the_runner(self):
+        import studio_members as sm
+        a, b, c = await self.start()
+        issuer, runner, spare = (x.room.chat.bridge for x in (a, b, c))
+        self.assertTrue(all(x.r.ready() for x in (issuer, runner, spare)))
+        issuer.configure(TOKEN, {runner.r.me: 80, spare.r.me: 20}, False)
+        self.cfg = issuer.config()
+        self.base = int(time.time()//60)*60 + 8
+        root = issuer.prefix(self.cfg)
+        binding = {"studio": dict(dest=dict(chat_id=-1), outgoing=True)}
+        issuer.r.put(root+"routes", binding)
+        issuer.r.put(root+"cursor", 95)
+        issuer.r.put(root+"binding", dict(digest="unused", expires=int(time.time())+120))
+        issuer.r.put(root+"out/last", dict(status="unknown"))
+        await self.poll("abc", turns=4)
+        self.assertIn(a.me, a.state.voters)
+        self.assertIn(a.me, self.cfg["voters"])
+        self.assertNotIn(a.me, self.cfg["priority"])
+        for k in "bc":
+            self.wire(k, "bc")
+        self.wire("a", "a")
+        await b.barrier()
+        for t in range(0, 129, 4):
+            active = await self.step("bc", t)
+        self.assertEqual(active, ["b"])
+        await c.revoke(a.me)
+        members.remove(c.room, a.room)
+        await self.poll("bc")
+        self.assertIsNone(runner.config())
+        self.assertIsNone(runner.r.get(root+"binding"))
+        self.assertEqual(runner.r.get(root+"cursor"), 95)
+        self.assertEqual(runner.routes(self.cfg), binding)
+        self.assertEqual(runner.receipt(root+"out/last")["status"], "unknown")
+        with self.assertRaises(KeyError):
+            runner.secret(self.cfg)
+        # A new member receives witnessed historical state but cannot
+        # inherit a usable token or invent a new electorate.
+        members.enroll(c.room, self.d)
+        for k in "bcd":
+            self.wire(k, "bcd")
+        await self.poll("bcd", turns=5)
+        fresh = self.d.chat.bridge
+        self.assertIsNone(fresh.config())
+        self.assertIsNone(fresh.r.get(root+"binding"))
+        self.assertEqual(fresh.r.get(root+"cursor"), 95)
+        self.assertEqual(fresh.routes(self.cfg), binding)
+        self.assertEqual(fresh.receipt(root+"out/last")["status"], "unknown")
+        with c.room.chat.db() as db:
+            packet = spare.r.page(db, ["", 0])
+        self.assertIn("history", packet)
+        bad = dict(packet, rows=[row for row in packet["rows"] if row["key"] != root+"cursor"])
+        with self.d.chat.db() as db, db:
+            with self.assertRaises(sm.INVALID):
+                fresh.r.ingest(db, "c", c.room.chat.epoch, bad)
+        fresh.configure(TOKEN, {fresh.r.me: 50}, False)
+        self.assertEqual(fresh.config()["voters"], self.cfg["voters"])
+        self.assertEqual(fresh.routes(fresh.config()), binding)
+        self.assertNotIn(fresh.r.me, fresh.config()["voters"])
+
     async def provision(self):
         await self.start()
         issuer, spare, witness, runner = services = [x.chat.bridge for x in (self.a,self.b,self.c,self.d)]

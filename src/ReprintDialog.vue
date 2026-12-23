@@ -23,7 +23,7 @@ import {
 } from "@lucide/vue";
 import JobPreview from "./JobPreview.vue";
 import { libraryUrl, type PreviewInfo, type SlicedFile } from "./fileLibrary";
-import { archiveUrl, queueDownload } from "./taskDetails";
+import { archiveUrl, queueDownload, taskAsset } from "./taskDetails";
 import FileDownload from "./FileDownload.vue";
 import SpoolSwap from "./SpoolSwap.vue";
 import HostSlice from "./HostSlice.vue";
@@ -151,13 +151,16 @@ const uploadedPreview = computed(() => {
       image: preview.value?.image,
     };
 });
+const queueAsset = computed(() => props.device.studioPlan
+  ? taskAsset(props.device.printQueue?.items.find(t => t.id === props.entry)?.taskId)
+  : undefined);
 const original = computed(() =>
   props.record != null
     ? archiveUrl(props.record, props.device.id) + "/download"
     : props.library && !source.value
       ? libraryUrl(props.library.sha256, props.library.plate) + "/download"
       : props.entry != null
-        ? queueDownload(props.device.id, props.entry)
+        ? queueAsset.value ? queueAsset.value + "/download" : queueDownload(props.device.id, props.entry)
         : undefined,
 );
 const choices = ref<(number | null)[]>([]);
@@ -178,6 +181,7 @@ const canAdd = computed(
     props.entry == null &&
     preview.value?.canQueue &&
     props.device.printQueue &&
+    !props.device.printQueue.readOnly &&
     !props.device.queueError &&
     !error.value,
 );

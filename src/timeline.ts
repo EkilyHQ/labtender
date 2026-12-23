@@ -36,7 +36,8 @@ function dayTime(seconds: number, now: number) {
 export function queuePlan(device: Device, now: number) {
   const slots = [];
   let at = now;
-  if (device.kind !== "3d" || !device.online || device.queueError) return [];
+  if (device.kind !== "3d" || !device.online || device.queueError ||
+      device.printQueue?.incomplete || device.printQueue?.needsOrder || device.printQueue?.snapshotAt) return [];
   if (
     device.state === "RUNNING" &&
     device.minutes != null &&

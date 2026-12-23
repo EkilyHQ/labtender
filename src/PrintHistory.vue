@@ -13,6 +13,7 @@ const props = defineProps<{
   query?: string;
   since?: number;
   device: string;
+  physical?: string;
   deviceName: string;
   active: boolean;
   photo?: boolean;
@@ -82,7 +83,7 @@ async function load(append = false, force = false) {
   retryPage.value = false;
   const params = new URLSearchParams({
     device: address(props.device).id,
-    limit: "10",
+    limit: String(props.physical && !append ? Math.min(100, Math.max(10, rows.value.length)) : 10),
   });
   if (append && rows.value.length)
     params.set("before", String(rows.value[rows.value.length - 1].id));
@@ -104,6 +105,8 @@ async function load(append = false, force = false) {
       partial.value = !!(data.localHistory && data.partial);
       const origin = address(props.device);
       if (
+        (props.physical && (!data.localHistory || data.items.some(
+          (row: Entry & { physical?: string }) => row?.physical !== props.physical))) ||
         data.items.some(
           (row: Entry & { nodeId?: string }) =>
             !row ||
@@ -217,8 +220,25 @@ async function load(append = false, force = false) {
   }
 }
 watch(
-  [() => props.active, () => props.revision, () => props.disconnected],
-  () => {
+  [() => props.active, () => props.revision, () => props.disconnected, () => props.device, () => props.physical],
+  ([, , , device, physical], [, , , priorDevice, priorPhysical]) => {
+    if (physical !== priorPhysical || device !== priorDevice) {
+      controller?.abort();
+      selected.value = undefined;
+      if (physical && physical === priorPhysical) {
+        rows.value = rows.value.filter(r => !r.open).map(r => ({...r, device}));
+        // A path change alone does not change the catalog's cursor.
+        if (rows.value.length > 10) {
+          busy.value = refreshing.value = false;
+          if (props.disconnected) readOnly(snapshotAt.value || received || Date.now() / 1000);
+          return;
+        }
+      } else {
+        rows.value = [];
+        received = snapshotAt.value = 0;
+        more.value = false;
+      }
+    }
     if (props.disconnected)
       readOnly(snapshotAt.value || received || Date.now() / 1000);
     load();

@@ -598,12 +598,13 @@ test("only diagnostics shows copy verification, voting and rotation", async ({
     revision: 116,
     domainRevision: 1,
     majority: 2,
+    continuity: { stage: "two-voters", voterLossBudget: 0 },
     local: mac,
     unresolved: 0,
     members: fixture.map((v, i) => ({
       ...v,
       domain: i ? "工作室" : "家",
-      voter: true,
+      voter: i < 2,
       authorized: true,
       revision: 116,
     })),
@@ -649,12 +650,14 @@ test("only diagnostics shows copy verification, voting and rotation", async ({
   if (!prior) {
     const protection = health.locator(".protection");
     await expect(protection).toContainText("独立读取通过");
+    await expect(protection).toContainText("目前需要两台投票主机同时在线");
+    await expect(protection).toContainText("在这里核验新码");
     await expect(protection).toContainText("41");
     await protection.evaluate((e) => e.scrollIntoView({ block: "start" }));
     await shot(page, "health");
     await protection.getByText("独立核验本机").click();
     await expect.poll(() => posts).toEqual(["audit"]);
-    await protection.getByText("核验新码").click();
+    await protection.getByRole("button", { name: "核验新码", exact: true }).click();
     await expect(protection.locator("#studio-new-code")).toHaveAttribute(
       "type",
       "password",

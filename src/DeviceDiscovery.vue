@@ -21,9 +21,10 @@ const props = defineProps<{
   templates: DeviceTemplate[];
   profiles: Protocol[];
   selected: string;
+  studio?: boolean;
   busy: boolean;
 }>();
-const emit = defineEmits<{ choose: [Discovered, string]; count: [number] }>();
+const emit = defineEmits<{ choose: [Discovered, string]; count: [number]; invalidate: [] }>();
 const scanning = ref(false);
 const loading = ref(false);
 const hints = ref<Discovered[]>([]);
@@ -32,7 +33,8 @@ const expanded = ref("");
 const request = new AbortController();
 let timer = 0;
 const key = (row: Discovered) =>
-  [row.host, row.driver, row.port, row.serial].join("/");
+  row.discoveryToken ?? [row.host, row.driver, row.port, row.serial].join("/");
+const chosen = (row: Discovered) => props.selected === (row.discoveryToken ?? row.host);
 const profile = (row: Discovered) =>
   props.profiles.find((p) => p.id === row.driver);
 const candidates = (row: Discovered) =>
@@ -46,6 +48,11 @@ function title(row: Discovered) {
   if (row.templates.length === 1 && candidates(row)[0])
     return templateLabel(candidates(row)[0]);
   return row.name || row.model || profile(row)?.name;
+}
+function invalidate() {
+  expanded.value = "";
+  hints.value = [];
+  if (!request.signal.aborted) emit("invalidate");
 }
 function choose(row: Discovered, id?: string) {
   if (props.busy) return;
@@ -68,16 +75,22 @@ async function find(refresh = false) {
       body: JSON.stringify({ refresh }),
       signal: request.signal,
     });
+    if ([401, 403, 409].includes(r.status)) invalidate();
     const result = await r.json();
     if (!r.ok || !Array.isArray(result.devices)) throw Error();
+    if (!!result.studio !== !!props.studio ||
+        (props.studio && result.devices.some((d: Discovered) => !/^[a-f0-9]{64}$/.test(d.discoveryToken ?? "")))) {
+      invalidate();
+      throw Error();
+    }
     scanning.value = result.scanning;
     hints.value = result.devices.filter((d: Discovered) => !retiredDevice(d));
     const unavailable = result.unavailable?.filter((name: string) => name !== "UDP 广播");
-    message.value = unavailable?.length
+    message.value = unavailable?.length && !result.studio
       ? unavailable.join("、") + "不可用，可手动添加。"
       : "";
   } catch {
-    hints.value = [];
+    if (!props.studio) hints.value = [];
     scanning.value = false;
     message.value = "暂时无法查找，可手动添加。";
   } finally {
@@ -102,10 +115,10 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <div role="region" class="nearby mx-2.5 my-0" aria-label="局域网发现">
+  <div role="region" class="nearby mx-2.5 my-0" :aria-label="studio ? '工作室发现' : '局域网发现'">
     <div class="bar text-muted-foreground text-2xs">
       <Radio aria-hidden="true" />
-      <h3>局域网发现</h3>
+      <h3>{{ studio ? "工作室发现" : "局域网发现" }}</h3>
       <span v-if="hints.length">{{ hints.length }} 台</span>
       <Button
         variant="link"
@@ -124,7 +137,7 @@ onUnmounted(() => {
       {{
         message ||
         (scanning || loading
-          ? "正在查找同一局域网内的设备…"
+          ? (studio ? "正在查找整个工作室的设备…" : "正在查找同一局域网内的设备…")
           : "没有发现新设备，可手动添加。")
       }}
     </div>
@@ -133,7 +146,7 @@ onUnmounted(() => {
         type="button"
         class="device-hint"
         :disabled="busy"
-        :aria-pressed="selected === row.host"
+        :aria-pressed="chosen(row)"
         :aria-expanded="
           row.templates.length !== 1 ? expanded === key(row) : undefined
         "
@@ -144,7 +157,8 @@ onUnmounted(() => {
           class="info grid gap-1 text-start min-w-0 flex-1 wrap-anywhere font-normal text-muted-foreground"
         >
           <b>{{ title(row) }}</b>
-          <span
+          <span v-if="studio && row.serial">尾号 {{ row.serial.slice(-4) }}</span>
+          <span v-else
             >{{ row.host }}{{ row.port ? " · " + row.port : ""
             }}{{ row.serial ? " · 尾号 " + row.serial.slice(-4) : "" }}</span
           >
@@ -158,11 +172,11 @@ onUnmounted(() => {
             }}
             · 选择模板</span
           >
-          <span v-else-if="row.name && row.name !== title(row)">{{
+          <span v-else-if="row.name && row.name !== title(row) && !(studio && title(row)?.endsWith(row.name))">{{
             row.name
           }}</span>
         </span>
-        <Check v-if="selected === row.host" />
+        <Check v-if="chosen(row)" />
         <ChevronDown v-else-if="row.templates.length !== 1" />
         <ChevronRight v-else />
       </button>

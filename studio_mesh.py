@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from dataclasses import dataclass
 
 import device_support
@@ -83,7 +84,7 @@ def label(value):
 # dictionary wholesale into another studio member's dashboard.
 FIELDS = frozenset(
     """
-id nodeId name kind physical online connection updated state progress minutes layer layers
+id nodeId name kind physical studioRevision online connection updated state progress minutes layer layers
 task calibration pauseReason statusCode model templateId templateName categoryId categoryLabel
 interval openFrame remainingSupported manualExternal camera cameraStream jobId canReprint
 queueError accepting queue jobsError ribbon media resolution message
@@ -91,7 +92,7 @@ queueError accepting queue jobsError ribbon media resolution message
 )
 NESTED = frozenset(
     """
-errors panels photoJobs materials metrics printQueue readings temperatures revision items
+errors panels photoJobs materials metrics printQueue readings temperatures revision items planId taskId generation frozen
 id record task seconds plate review state format label value unit precision status color
 type remaining active cachedRemaining nozzle colorName materialName speed mode percent
 phase filePreparation changeStep wifiDbm fanLevels part hotend aux chamber nozzles index
@@ -322,7 +323,7 @@ class Directory:
                 role = "目标主机" if node == path[-1] else "中转主机"
                 return f"{role}「{detail['name']}」v{version} 不支持远程管理，请升级至 v0.31.8 或更新版本。"
 
-    def indirect(self, *, management=False):
+    def indirect(self, *, management=False, alongside=None):
         room = self.room
         if not room.available:
             return {}
@@ -345,7 +346,7 @@ class Directory:
                 if node in known:
                     direct = known[node]
                     link = room.links[direct]
-                    if (not link.get("group") or not item.online or room.connected(direct)
+                    if (not link.get("group") or not item.online or (node != alongside and room.connected(direct))
                             or not room.can_snapshot(direct) or seal(link) != item.route.seal):
                         continue
                 elif known.keys() & set(path[2:]):
@@ -354,8 +355,19 @@ class Directory:
                 candidates.append(item)
         # Pick a deterministic shortest live path with a valid prefix. Always
         # require the intermediate hosts in the same authenticated directory.
+        # Several voters may share one failing link. In that case prefer
+        # an independent first hop for an encrypted parallel read. Never
+        # change the route shown by the passive subscription or a user action.
+        slow = set()
+        if alongside in known and room.connected(known[alongside]) and room.center:
+            now = time.monotonic()
+            slow = {node for node, pk in known.items() if room.center.slow_rpc.get(pk, 0) > now}
+        def rank(item):
+            path = item.route.nodes
+            return len(path), not item.online, path[1] in slow, path
+
         result = {}
-        for item in sorted(candidates, key=lambda x: (len(x.route.nodes), not x.online, x.route.nodes)):
+        for item in sorted(candidates, key=rank):
             node, path = item.node, item.route.nodes
             if len(identities[node]) != 1:
                 continue
@@ -482,7 +494,7 @@ class Directory:
                 return False
         return True
 
-    def gateway(self, route, *, management=False):
+    def gateway(self, route, *, management=False, alongside=None):
         """Resolve an exact suffix. No on-demand address, alternate host or write retry."""
         room = self.room
         path = route.nodes
@@ -494,5 +506,5 @@ class Directory:
             return None
         if len(suffix.nodes) == 2:
             return pk if seal(room.links[pk]) == route.seal else None
-        item = self.indirect(management=management).get(path[-1])
+        item = self.indirect(management=management, alongside=alongside).get(path[-1])
         return pk if item and item.online and item.route == suffix else None

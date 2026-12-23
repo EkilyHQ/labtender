@@ -484,9 +484,13 @@ def management(
                 item["saveBedPhotos"] = bool(bed_check.epoch(d))
                 if d.get("bed_photo_opt_in") and not item["saveBedPhotos"]:
                     item["legacyBedPhotos"] = True
+            center = getattr(room, "center", None)
+            if center and center.ready() and (desc := center.state.devices.get(shared_devices.fingerprint(d))):
+                item["studioRevision"] = desc["revision"]
             rows.append(item)
         return dict(
             devices=rows,
+            studioDiscovery=bool(discovery and discovery.current()),
             version=version,
             editVersion=edit_version,
             demo=demo,
@@ -716,6 +720,7 @@ def management(
         return await control(req, "打印速度", Printer.set_speed, speed=True)
 
     nearby = Nearby()
+    discovery = None
 
     @admin.post("/manage/discover")
     async def discover_devices(req: Request):
@@ -724,6 +729,9 @@ def management(
             raise HTTPException(400, "发现请求格式有误")
         if demo:
             return dict(devices=[], scanning=False, unavailable=[])
+        if discovery and discovery.current():
+            room.center.local(req)
+            return await discovery.search(data.get("refresh", False))
         return await nearby.search(config, active_templates(), data.get("refresh", False))
 
     # Never capture endpoints installed by the update service or other host modules.
@@ -733,16 +741,24 @@ def management(
     @admin.post("/manage/disable")
     @admin.post("/manage/remove")
     async def change(req: Request):
-        nonlocal version, edit_version
         action = req.url.path.rsplit("/", 1)[-1]
+        data = await mesh.settings_body(req, limit=8192)
+        if "discoveryToken" in data:
+            if not discovery:
+                raise HTTPException(409, "请重新查找设备")
+            room.center.local(req)
+            return await discovery.select(action, data)
+        return await change_local(action, data)
+
+    async def change_local(action, data, *, valid=None, confirm=None, expected=None):
+        nonlocal version, edit_version
         if lock.locked():
             raise HTTPException(409, "正在处理另一项操作，请稍后重试")
         async with lock:
+            if valid:
+                valid()
             network, iface = config.get("lan"), config.get("interface")
             try:
-                data = await req.json()
-                if not isinstance(data, dict):
-                    raise ValueError
                 if "nodeId" in data and data["nodeId"] != (identity or {}).get(
                     "nodeId"
                 ):
@@ -824,8 +840,16 @@ def management(
                                     "detail": "请核对打印机序列号",
                                     "certificateCandidate": pin,
                                 }, status_code=409)
+                        if valid:
+                            valid()
                         candidate.start()
                         report = await driver.inspect(candidate, action == "test")
+                        if valid:
+                            valid()
+                            if (expected and driver.required in report and report[driver.required]
+                                    and (not report.get("identity") or
+                                         shared_devices.fingerprint(learned(row, candidate)) != expected)):
+                                raise HTTPException(409, "设备身份与发现结果不一致，请重新查找")
                     if action == "test":
                         if (
                             previous
@@ -848,6 +872,28 @@ def management(
                         for other in rows
                     ):
                         raise HTTPException(409, "此打印机已在设备列表中")
+                if confirm:
+                    await confirm()
+                # A human edit of a verified alternate binding can succeed
+                # after the original publisher is gone. Periodic scans may
+                # never usurp a profile with stale local settings.
+                center = getattr(room, "center", None)
+                if (old and action == "save" and row.get("enabled", True) and center and center.ready()
+                        and (key := shared_devices.fingerprint(old)) and (desc := center.state.devices.get(key))
+                        and desc["source"] != center.me
+                        and any(old.get(k) != row.get(k) for k in
+                                ("name", "templateId", "serial", "host", "code", "certificate_sha256"))):
+                    error = "工作室档案或设备身份已变化。请刷新后核对。"
+                    if (shared_devices.fingerprint(row) != key or not (candidate or previous)
+                            or type(data.get("studioRevision")) is not int):
+                        raise HTTPException(409, error)
+                    try:
+                        applied = await center.devices.publish(row, candidate or previous, templates[row["templateId"]],
+                                                               expected_revision=data["studioRevision"])
+                    except (ValueError, KeyError, OSError, TypeError):
+                        raise HTTPException(409, error) from None
+                    if not applied:
+                        raise HTTPException(409, error)
                 updated = [
                     row if d is old else d
                     for d in config["devices"]
@@ -891,6 +937,11 @@ def management(
             finally:
                 if candidate:
                     await asyncio.to_thread(candidate.stop)
+
+    if not demo and room and room.center:
+        from studio_discovery import Discovery
+        discovery = room.center.discovery = Discovery(room.center, nearby, active_templates,
+                                                       lambda: version, change_local)
 
     @admin.get("/")
     def index():

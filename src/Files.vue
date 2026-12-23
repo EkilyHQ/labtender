@@ -499,23 +499,24 @@ const devices = computed(() => {
   // printer. Keep all IDs for filtering and keep the original use for actions.
   const groups = new Map<string, string[]>();
   for (const d of props.devices) {
-    const key = d.alternateOf ?? d.id;
+    const key = d.entityId ?? d.studioPhysical ??
+      d.connections?.map(c => c.id).sort()[0] ?? d.alternateOf ?? d.id;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(d.id);
+    if (d.studioPhysical) groups.get(key)!.push("studio_" + d.studioPhysical.slice(0, 32));
   }
   const owners = new Map(props.devices.map((d) => [d.id, d]));
-  const ids = new Map<string, string[]>();
-  for (const group of groups.values()) {
-    group.sort();
-    for (const id of group) ids.set(id, group);
+  const ids = new Map<string, string>();
+  for (const [key, group] of groups) {
+    for (const id of group) ids.set(id, key);
   }
   const options = new Map<string, { name: string; ids: Set<string> }>();
   for (const f of items.value ?? []) {
     for (const use of f.uses) {
-      const group = ids.get(use.device) ?? [use.device];
-      const key = group[0];
+      const key = ids.get(use.device) ?? use.device;
+      const group = groups.get(key) ?? [use.device];
       if (options.has(key)) continue;
-      const device = owners.get(use.device);
+      const device = owners.get(use.device) ?? group.map(id => owners.get(id)).find(d => d && !d.alternateOf);
       const owner = device?.alternateOf
         ? owners.get(device.alternateOf)
         : device;

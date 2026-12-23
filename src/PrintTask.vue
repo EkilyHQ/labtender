@@ -14,6 +14,7 @@ import type { PreviewInfo } from "./fileLibrary";
 import { provide, computed, nextTick, ref, watch } from "vue";
 import { ChevronRight, FileBox, Layers, ScanLine } from "@lucide/vue";
 import QueueList from "./QueueList.vue";
+import { updatedAt } from "./studioHealth";
 import PrintHistory from "./PrintHistory.vue";
 import ReprintDialog from "./ReprintDialog.vue";
 import CurrentTaskDialog from "./CurrentTaskDialog.vue";
@@ -47,8 +48,13 @@ const viewing = ref(false);
 const title = computed(() =>
   props.device.calibration ? "自动校准" : props.device.task || "暂无任务信息",
 );
-const emit = defineEmits<{ queue: [queue: PrintQueue] }>();
+const emit = defineEmits<{ queue: [queue: PrintQueue]; tasks: [] }>();
 const request = ref<{ record: number | null; entry?: number }>();
+watch(() => props.device.id, () => {
+  request.value = undefined;
+  viewing.value = false;
+  observed.value = undefined;
+});
 watch(
   () => props.canReprint,
   (allowed) => {
@@ -190,11 +196,21 @@ const live = computed(() => {
     <p v-if="device.queueError" class="muted" role="alert">
       暂时无法读取打印队列
     </p>
+    <div v-else-if="device.printQueue?.provisional && (device.printQueue.items.length || device.printQueue.incomplete)"
+      class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground px-4 py-2">
+      <span>{{ device.printQueue.snapshotAt ? updatedAt(device.printQueue.snapshotAt) + ' · ' : '' }}{{
+        device.printQueue.needsOrder ? '合并顺序待确认' :
+        device.printQueue.incomplete ? '部分任务待更新' : '核对后可统一管理'
+      }}</span>
+      <button v-if="showCost" type="button" class="text-accent-foreground" @click="emit('tasks')">打开任务中心</button>
+    </div>
     <QueueList
-      v-else-if="device.printQueue?.items.length"
+      v-if="!device.queueError && device.printQueue?.items.length"
+      :key="device.printQueue.planId ?? device.id"
       :device="device"
       :queue="device.printQueue"
-      :manage="canReprint"
+      :manage="canReprint && !device.printQueue.readOnly"
+      :can-download="showCost"
       @queue="emit('queue', $event)"
       @review="request = { record: $event.record, entry: $event.id }"
     />
@@ -315,6 +331,7 @@ const live = computed(() => {
         </KeepAlive>
       </li>
       <PrintHistory
+        :physical="device.studioHistory ? device.studioPhysical : undefined"
         :now="now"
         @current="observed = $event"
         :device-name="device.name"

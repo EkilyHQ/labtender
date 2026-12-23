@@ -18,6 +18,7 @@ from print_history import ACTIVE, QueueConflict
 from telemetry import prompt_sound
 import reprint
 import studio_members as sm
+import studio_queue_view
 from studio_content import MISSING
 from studio_plans import FROZEN, Conflict, HOLD, LOCKED, SHA, expected, public_queue, require
 
@@ -163,19 +164,53 @@ class Tasks:
         if self.governed(device):
             raise QueueConflict("原队列已冻结，请到工作室任务中心核对")
 
+    def frozen_source(self, device):
+        c = self.c
+        if self.corrupt or not c.ready():
+            return False
+        key = self.key(device)
+        guard = self.guards.get(key, {})
+        return bool(guard.get("group") == c.log.group and guard.get("device") == device
+                    and guard.get("inventory") and not c.state.plans.get(key, {}).get("migrated"))
+
     def scan_local(self, key):
         c = self.c
         require(c.clean() and key in c.state.devices)
         device = c.devices.configured().get(key, {}).get("id", "")
         gen, queue, pending = c.history.studio_source(device)
+        prior = c.state.records.get(sm.digest([c.log.group, "queue-directory", c.me, key]))
+        originals = {}
+        if prior:
+            evidence = prior["value"]
+            previous = evidence["queue"]
+            same = previous["generation"] == gen and evidence["device"] == device
+            if same:
+                originals = evidence["originals"]
+            if (not same and (previous["items"] or evidence.get("pending") or evidence.get("dispatching"))
+                    or same and (queue["revision"] < previous["revision"] or
+                       queue["revision"] == previous["revision"] and
+                       studio_queue_view.clean_queue(dict(queue, generation=gen)) != previous)):
+                pending.append(dict(kind="unreported"))
         items, missing, copies = [], [], []
         for row in queue["items"]:
             entry, record = row["id"], row.get("record")
             uid = sm.digest([c.log.group, c.me, gen, key, device, entry])
             try:
-                obj = (c.history.archived(record, device=device) if record is not None else
-                       c.history.legacy_upload(device, entry))
-                require(obj.info["plate"] == row["plate"] and row["sha256"] == obj.info["sha256"])
+                asset = originals.get(str(entry))
+                sha = row["sha256"]
+                if asset:
+                    require(sha is None or sha == asset["sha"], CHANGED)
+                    sha = asset["sha"]
+                require(sha and sha not in c.state.directory.retired, MISSING)
+                try:
+                    obj = (c.history.archived(record, device=device) if record is not None else
+                           c.history.legacy_upload(device, entry))
+                except INVALID:
+                    # Only the certified digest for this exact generation,
+                    # device and entry may stand in for the missing upload.
+                    require(asset and sha in c.content.entries(), MISSING)
+                    obj = jobs.Archive(io.BytesIO(c.vault.read(sha)), asset["filename"], row["plate"])
+                require(obj.info["plate"] == row["plate"] and sha == obj.info["sha256"])
                 plan = reprint.slice_plan(obj, uploaded=record is None)
                 item = item_for(obj, plan, task=row["task"], history=[c.me, gen, record] if record else None)
                 items.append(dict(id=entry, taskId=uid, item=item))
@@ -221,9 +256,41 @@ class Tasks:
             require(body["confirmed"] is True and SHA.fullmatch(body["snapshot"]))
         return await self.inventory(body["physical"], body.get("snapshot") if method == "freeze" else None)
 
-    async def sources(self, key, stamps=None):
+    async def archived(self, key, stamps=None):
+        """Prepare the exact archived slices without contacting their former host."""
         c = self.c
-        require(c.clean() and key in c.state.devices and c.state.active(c.log) == set(c.log.active), NO_ORIGIN)
+        channel, epoch = c.channel, c.state.epoch
+        rows = []
+        for who, source in studio_queue_view.departed(c.state, key).items():
+            items, missing = [], []
+            for entry in source["items"]:
+                try:
+                    require(entry["file"] and entry["filename"], MISSING)
+                    raw = await c.content.read(entry["file"]["sha"])
+                    def inspect_slice():
+                        obj = jobs.Archive(io.BytesIO(raw), entry["filename"], entry["plate"])
+                        require(obj.info["sha256"] == entry["file"]["sha"] and obj.info["plate"] == entry["plate"])
+                        plan = reprint.slice_plan(obj, uploaded=entry["history"] is None)
+                        return item_for(obj, plan, history=entry["history"], task=entry["task"])
+                    item = await asyncio.to_thread(inspect_slice)
+                    items.append(dict(id=entry["id"], taskId=entry["taskId"], item=item))
+                except INVALID:
+                    missing.append(dict(id=entry["id"], name=entry["task"], taskId=entry["taskId"]))
+            row = dict(source, items=items, missing=missing, group=c.log.group, membership=c.log.version,
+                       physical=key, epoch=epoch)
+            require(c.channel is channel and c.clean() and c.state.epoch == epoch, CHANGED)
+            if stamps is not None:
+                require(not missing and not row["pending"] and stamps.get(who) == snapshot(row), CHANGED)
+                for entry in items:
+                    await c.content.protect(entry["item"]["file"])
+            rows.append(row)
+        return rows
+
+    async def sources(self, key, stamps=None, *, inspect=False):
+        c = self.c
+        require(c.clean() and key in c.state.devices
+                and (inspect and stamps is None or c.state.active(c.log) == set(c.log.active)), NO_ORIGIN)
+        channel = c.channel
         epoch = c.state.epoch
         async def fetch(who):
             stamp = stamps.get(who) if stamps else None
@@ -231,23 +298,42 @@ class Tasks:
                 result = await self.inventory(key, stamp)
             else:
                 data = dict(physical=key, epoch=epoch, snapshot=stamp, confirmed=bool(stamp))
-                result = await c.call(who, "freeze" if stamp else "scan", data, timeout=180)
-            require(result and result["by"] == who and result["epoch"] == epoch
+                result = await c.call(who, "freeze" if stamp else "scan", data, timeout=180 if stamp else 15)
+            require(channel is c.channel and result and result["by"] == who and result["epoch"] == epoch
                     and result["membership"] == c.log.version and result["physical"] == key
                     and result["group"] == c.log.group, NO_ORIGIN)
             sm.verify(who, FROZEN, result)
             if stamp:
                 require(snapshot(result) == stamp and result["frozen"] is True, CHANGED)
             return result
-        return await asyncio.gather(*(fetch(who) for who in sorted(c.log.active)))
+        async def one(who):
+            if not inspect:
+                return await fetch(who)
+            if c.state.authorized(who):
+                try:
+                    return await fetch(who)
+                except INVALID:
+                    pass
+
+        members = sorted(c.log.active, key=lambda who: c.log.active[who]["node"])
+        archives = await self.archived(key, stamps)
+        rows = await asyncio.gather(*(one(who) for who in members))
+        require(channel is c.channel and c.clean() and epoch == c.state.epoch, CHANGED)
+        return sorted([r for r in rows if r] + archives, key=lambda r: c.log.cards[r["by"]]["node"])
 
     async def preview(self, key):
-        rows = await self.sources(key)
+        rows = await self.sources(key, inspect=True)
         stamps = {row["by"]: snapshot(row) for row in rows}
-        token = sm.digest(stamps)
-        self.views[key] = token, stamps
-        return dict(physical=key, snapshot=token, sources=[dict(
-            **sm.summary(self.c.log.active[row["by"]]), revision=row["revision"],
+        waiting = [sm.summary(card)["name"] for who, card in self.c.log.active.items() if who not in stamps]
+        waiting.extend(sm.summary(self.c.log.cards[row["by"]])["name"] for row in rows
+                       if any(p.get("kind") == "unreported" for p in row["pending"]))
+        self.views.pop(key, None)
+        token = None
+        if not waiting and not any(row["missing"] or row["pending"] for row in rows):
+            token = sm.digest(stamps)
+            self.views[key] = token, stamps
+        return dict(physical=key, snapshot=token, waiting=waiting, sources=[dict(
+            **sm.summary(self.c.log.cards[row["by"]]), revision=row["revision"],
             items=[dict(**item["item"], taskId=item["taskId"]) for item in row["items"]],
             pending=row["pending"], missing=row["missing"]) for row in rows])
 
@@ -263,7 +349,8 @@ class Tasks:
                     and all([k for k in order if k in ids] == ids for ids in groups),
                     "请先确认合并顺序，并保留每个原队列的先后顺序")
             rows = await self.sources(key, stamps)
-            return await self.c.submit("migrate", dict(physical=key, confirmed=True, order=order, sources=rows))
+            return await self.c.submit("migrate", dict(physical=key, confirmed=True, order=order,
+                sources=[r for r in rows if "archive" not in r], archives=[r for r in rows if "archive" in r]))
 
 
     async def ready_item(self, obj, plan, *, record=None, device=None, attachments=None):
@@ -338,10 +425,11 @@ class Tasks:
         c, state = self.c, self.c.state
         require(c.ready(), CHECK)
         devices = []
+        staged = c.catalog.queued_views()
         for key, desc in state.devices.items():
             plan = state.plans.get(key)
             local = next((p.info["id"] for p in c.printers if self.key(p.info["id"]) == key), None)
-            q = public_queue(plan, detail=True) if plan else dict(revision=0, items=[])
+            q = public_queue(plan, detail=True) if plan else staged.get(key, dict(revision=0, items=[]))
             active = plan.get("active") if plan else None
             devices.append(dict(physical=key, device=local, name=desc["name"], kind=desc["kind"],
                                 model=desc["model"], rotation=desc["rotate"],
@@ -448,15 +536,27 @@ class Tasks:
                 raise HTTPException(404)
             return c.state.operations[op][1]
 
-        @admin.get("/manage/studio/tasks/{task_id}/download")
-        async def download(task_id: str, request: Request):
+        @admin.get("/manage/studio/tasks/{task_id}")
+        @admin.get("/manage/studio/tasks/{task_id}/{part}")
+        async def asset(task_id: str, request: Request, part: str = "info"):
+            from shared_files import preview_bytes, response
             self.c.local(request)
             try:
                 c = self.c
-                require(c.ready() and SHA.fullmatch(task_id))
-                item = c.state.tasks[task_id]
+                require(c.ready() and SHA.fullmatch(task_id)
+                        and part in {"info", "paths", "top", "cover", "download"})
+                channel = c.channel
+                def current():
+                    return c.state.tasks.get(task_id) or c.catalog.queued_asset(task_id)
+                item = current()
+                require(item, MISSING)
                 content = await c.content.read(item["file"]["sha"])
-                return reprint.download(content, item["filename"])
+                require(len(content) == item["file"]["size"])
+                data = (content if part == "download" else await asyncio.to_thread(
+                    preview_bytes, content, item["plate"], part, c.history))
+                require(c.ready() and c.channel is channel and current() == item
+                        and item["file"]["sha"] in c.content.entries())
+                return data if part == "info" else response(part, data, item["filename"])
             except INVALID:
                 raise HTTPException(404, MISSING) from None
 

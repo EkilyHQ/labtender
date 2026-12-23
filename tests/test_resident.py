@@ -110,6 +110,19 @@ class Service(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate.receipt(key)["status"], "unknown")
         with self.assertRaises(KeyError):
             candidate.secret(cfg)
+        # An explicit new grant for the same bot can use accepted history,
+        # but never the retired signer's envelopes or pending bind codes.
+        replacement = TOKEN.split(":")[0] + ":" + "C" * 35
+        candidate.configure(replacement, {candidate.r.me: 80}, False)
+        new = candidate.config()
+        self.assertNotEqual(new["version"], cfg["version"])
+        self.assertEqual(candidate.secret(new), replacement)
+        self.assertEqual(candidate.routes(new), {"studio": dest})
+        self.assertEqual(candidate.r.get(root+"cursor"), 77)
+        self.assertEqual(candidate.receipt(key)["status"], "unknown")
+        with patch.object(candidate, "api", new=AsyncMock()) as send:
+            await candidate.deliver(new, key, dest, "fixture", None)
+            send.assert_not_called()
 
     async def test_partition_restart(self):
         for dt in (0,5,10):

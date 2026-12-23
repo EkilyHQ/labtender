@@ -24,6 +24,7 @@ const props = defineProps<{
   device: Device;
   queue: PrintQueue;
   manage: boolean;
+  canDownload?: boolean;
 }>();
 const emit = defineEmits<{
   queue: [queue: PrintQueue];
@@ -209,7 +210,7 @@ function drop(position: number) {
     <QueueTaskDialog
       v-if="detail"
       :key="detail.id"
-      :manage="manage"
+      :manage="canDownload ?? manage"
       :device="device"
       :detail="detail"
       :position="position"

@@ -38,13 +38,16 @@ export function toggle(id: string) {
   const set = new Set(enabled.value);
   if (set.has(id)) set.delete(id);
   else set.add(id);
+  remember(set);
+  void unlock();
+}
+function remember(set: Set<string>) {
   enabled.value = set;
   try {
     localStorage.setItem(key, JSON.stringify([...set]));
   } catch {
     /* Session only. */
   }
-  void unlock();
 }
 function play(finished: boolean) {
   const ctx = audio;
@@ -67,12 +70,26 @@ function play(finished: boolean) {
   }
 }
 const states = new Map<string, string>();
+export const alertKey = (d: Device) => d.entityId ?? d.studioPhysical ?? d.id;
+export function resetAlerts() {
+  states.clear();
+}
 export function observeAlerts(devices: Device[]) {
+  // Move a previous per-connection preference once, without playing a
+  // transition for an alias first observed after an upgrade or a reconnect.
+  const saved = new Set(enabled.value);
   for (const d of devices) {
-    if (d.kind !== "3d" || !d.online || d.calibration) continue;
-    const prior = states.get(d.id);
-    states.set(d.id, d.state);
-    if (!enabled.value.has(d.id) || !prior || prior === d.state) continue;
+    if (d.kind !== "3d" || !d.entityId) continue;
+    if (saved.delete(d.id)) saved.add(d.entityId);
+  }
+  if ([...enabled.value].some(id => !saved.has(id))) remember(saved);
+  for (const d of devices) {
+    if (d.kind !== "3d" || d.alternateOf || !d.online || d.calibration ||
+        d.meshOnline === false || d.connection === "stale" || (d.meshQuality?.age ?? 0) >= 10) continue;
+    const key = alertKey(d);
+    const prior = states.get(key);
+    states.set(key, d.state);
+    if (!enabled.value.has(key) || !prior || prior === d.state) continue;
     if (
       d.state === "PAUSE" ||
       (d.state === "FINISH" && ["RUNNING", "PREPARE", "PAUSE"].includes(prior))

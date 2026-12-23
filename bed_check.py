@@ -384,7 +384,10 @@ class Photos:
             rows = db.execute("SELECT id,digest,revision FROM sample_info WHERE shared=1").fetchall()
             for key, sha, rev in rows:
                 record = records.get(key)
-                if not record:
+                if not record or record.get("type") == "trash":
+                    # A historical deletion hides stale records from the
+                    # workspace. Without the original hash it must never be
+                    # applied as a destructive operation to a local image.
                     continue
                 item = record["value"]
                 if item["sha256"] != sha or (not record["deleted"] and rev >= item["revision"]):
