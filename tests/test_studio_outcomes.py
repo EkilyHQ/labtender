@@ -143,6 +143,22 @@ class Outcomes(unittest.TestCase):
         self.assertEqual((printer.data, row), before)
         self.assertNotIn(JOB, str(view))
 
+    def test_result_is_not_a_permission_or_a_denial(self):
+        c = viewer(correction())
+        for capability in (True, False, None):
+            with self.subTest(canReprint=capability):
+                _, row = live(c)
+                if capability is None:
+                    row.pop("canReprint")
+                else:
+                    row["canReprint"] = capability
+                result, = c.devices.observations([row])
+                self.assertEqual(result, dict(row, state="CANCELLED", errors=[HMS], studioRevision=2))
+        _, row = live(c, stale=True)
+        result, = c.devices.observations([dict(row, canReprint=True)])
+        self.assertFalse(result["canReprint"])
+        self.assertEqual(result["state"], "OFFLINE")
+
     def test_a_new_run_loss_of_identity_stale_state_or_a_fault_always_wins(self):
         for other in (history(2, "FAILED"), history(2, "FINISH"),
                       history(2, first=120, job="c"*24), history(2, first=125)):

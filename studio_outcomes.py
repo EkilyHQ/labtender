@@ -99,6 +99,5 @@ def display(row, data, last):
             or row["updated"] < prior["ended"]
             or not matching_counters(prior, row.get("layer"), row.get("layers"), row.get("progress"))):
         return row
-    # A display correction cannot authorize a command or clear a live alert.
-    return dict(row, state="CANCELLED", canReprint=False,
-                errors=[msg for msg in row["errors"] if msg != FAILED])
+    # Leave capabilities to the live adapter and the studio's execution guards.
+    return dict(row, state="CANCELLED", errors=[msg for msg in row["errors"] if msg != FAILED])
