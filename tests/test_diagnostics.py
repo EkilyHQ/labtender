@@ -189,6 +189,21 @@ class DiagnosticsTests(TestCase):
         self.assertIsNone(self.log.last_cancellation("test"))
         self.assertEqual(self.send(gcode_state="FAILED", print_error=0)["state"], "FAILED")
 
+    def test_reconnected_report_must_not_contradict_the_cancelled_run(self):
+        fields = dict(subtask_name="part", task_id=10, layer_num=12, total_layer_num=31, mc_percent=38)
+        self.send(gcode_state="RUNNING", **fields)
+        self.send(gcode_state="FAILED", print_error=0x0300400C)
+        self.flush()
+        for changes, expected in [
+            (dict(layer_num=0, mc_percent=0), "CANCELLED"),
+            (dict(layer_num=13), "FAILED"), (dict(total_layer_num=51), "FAILED"),
+            (dict(mc_percent=74), "FAILED"),
+        ]:
+            self.p.events.terminal = self.log.last_cancellation("test")
+            self.p.subscribed(self.p.client, None, 0, [], None)
+            row = self.send(gcode_state="FAILED", print_error=0, **(fields | changes))
+            self.assertEqual(row["state"], expected, changes)
+
     def test_real_fault_not_overwritten_by_late_notice(self):
         for code in (0x03004006, 0x0BCD7654):
             self.send(gcode_state="RUNNING", subtask_name="part")

@@ -23,6 +23,7 @@ import studio_report as reports
 import studio_usage
 import studio_directory
 import studio_queue_view
+import studio_outcomes
 from studio_plans import Conflict, public_queue, require
 
 HISTORY_BASE = 1 << 48
@@ -583,12 +584,26 @@ class Catalog:
                 if r["source"] == who and (r["type"] == "sample" or
                     r["type"] == "trash" and r["value"].get("removed") == "sample" and r["deleted"])}
 
+    def corrected_history(self):
+        # Raw coalescing is part of verification for existing material edits.
+        # Apply late cancellation evidence only to the read model.
+        if "corrected" not in self.cache:
+            self.cache["corrected"] = {r["id"]: v for r in self.records("history")
+                                       if (v := studio_outcomes.corrected(r))}
+        return self.cache["corrected"]
+
     def events(self):
         if not self.c.ready():
             return []
         if self.history_cache is None:
-            self.history_cache = coalesce(self.records("history"))
+            fixed = self.corrected_history()
+            self.history_cache = coalesce(fixed.get(r["id"], r) for r in self.records("history"))
         return self.history_cache
+
+    def last_cancellation(self, physical):
+        if "cancelled" not in self.cache:
+            self.cache["cancelled"] = studio_outcomes.last_cancellations(self.events())
+        return self.cache["cancelled"].get(physical)
 
     def event_number(self, record):
         # Certified legacy position or stable studio event ID. Never reuse a local row ID.
@@ -698,7 +713,8 @@ class Catalog:
             details = {(job["input"]["sha"], job["details"]["plate"]):job["details"]["detail"]
                        for _, job in self.c.work.listing()
                        if job["kind"] == "analysis" and job["status"] == "done"}
-            self.usage_cache = studio_usage.Projection(self.c.state.records, details)
+            records, fixed = self.c.state.records, self.corrected_history()
+            self.usage_cache = studio_usage.Projection(records | fixed if fixed else records, details)
         return self.usage_cache
 
     def supply(self, number, device, after, prices):

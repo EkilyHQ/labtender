@@ -19,6 +19,7 @@ from photo import printer_uuid
 from print_history import ACTIVE, identifier
 from shared_devices import fingerprint
 import studio_members as sm
+import studio_outcomes
 from studio_plans import Conflict, SHA, require
 
 PROFILE_FIELDS = {"name", "model", "host", "templateId"}
@@ -557,6 +558,12 @@ class Devices:
             device, profile = paths.get(row["id"]), self.profile(key)
             if (profile and device and fresh(device, profile["row"]) and
                     (key not in self.dynamic or (self.dynamic[key] is device and self.allowed(str(device.host))))):
+                if row.get("online") and row.get("state") == "FAILED" and profile["row"].get("serial"):
+                    # Never pair a sampled row with an ID from a newer MQTT update.
+                    last = c.catalog.last_cancellation(key)
+                    with device.lock:
+                        if row.get("updated") == device.updated and fresh_report(device, profile["row"], time.time()):
+                            row = studio_outcomes.display(row, device.data, last)
                 observed.append(dict(row, studioRevision=desc["revision"]))
             else:
                 observed.append(dict(row, online=False, canReprint=False, connection="stale", jobId=None,

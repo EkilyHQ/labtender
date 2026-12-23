@@ -70,6 +70,7 @@ HMS_FALLBACK = {
     "07004000-00020004": "AMS A 缓冲器位置信号异常",
 }
 FAILED = "打印失败，请检查打印机"
+HMS_MESSAGE = re.compile(r"(?:.* · )?HMS ([0-9A-Fa-f]{8}-[0-9A-Fa-f]{8})")
 
 
 def number_code(value):
@@ -203,7 +204,7 @@ def decode_history(row, prefix=""):
         match = re.fullmatch(r"打印错误 0x([0-9a-fA-F]{8})", message)
         if match:
             code = int(match[1], 16)
-        elif hms := re.fullmatch(r"(?:.* · )?HMS ([A-Fa-f0-9]{8}-[A-Fa-f0-9]{8})", message):
+        elif hms := HMS_MESSAGE.fullmatch(message):
             other.append(hms_message(hms[1].upper(), prefix, message))
         else:
             other.append(message)

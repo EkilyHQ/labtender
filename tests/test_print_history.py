@@ -25,6 +25,28 @@ class PrintHistoryTest(TestCase):
         self.history.record(self.events.drain())
         return self.history.page(online, **opts)["items"]
 
+    def test_terminal_for_a_different_run_cannot_close_a_same_name_job(self):
+        self.emit("RUNNING", 1, uid=1)
+        self.emit("CANCELLED", 2, uid=2)
+        prior, = self.rows()
+        self.assertEqual(prior["state"], "UNKNOWN")
+        self.emit("RUNNING", 3, uid=3)
+        self.emit("FINISH", 4)  # Firmware may clear the identifier on completion.
+        self.assertEqual([r["state"] for r in self.rows()], ["FINISH", "UNKNOWN"])
+
+    def test_dismissal_must_match_the_record_identity_as_well_as_the_terminal_time(self):
+        from diagnostics import FAILED
+        self.emit("RUNNING", 1, uid=1)
+        self.emit("FAILED", 2, uid=1)
+        start, failure = self.events.drain()
+        self.history.record([start, dict(failure, errors=[FAILED])])
+        self.emit("CANCELLED", 3, uid=2)
+        notice, = self.events.drain()
+        self.history.record([dict(notice, corrects=2)])
+        self.assertEqual(self.rows()[0]["state"], "FAILED")
+        self.history.record([dict(notice, identity=failure["identity"], task="other", corrects=2)])
+        self.assertEqual(self.rows()[0]["state"], "FAILED")
+
     def test_restart_offline_and_reprint(self):
         self.emit("RUNNING", 1)
         self.emit("RUNNING", 2)
@@ -47,6 +69,14 @@ class PrintHistoryTest(TestCase):
         )
         self.assertEqual((last["state"], last["ended"]), ("FAILED", 9))
         self.assertIsNone(last["slice"])
+
+    def test_recycled_job_id_is_not_unique_evidence_after_restart(self):
+        self.emit("RUNNING", 1, uid=5)
+        self.emit("FINISH", 2, uid=5)
+        self.emit("RUNNING", 3, uid=5)
+        self.emit("CANCELLED", 4, uid=5)
+        self.assertEqual([r["state"] for r in self.rows()], ["CANCELLED", "FINISH"])
+        self.assertIsNone(self.history.last_cancellation("a"))
 
     def test_uncertain_results_and_cursor(self):
         self.emit("FINISH", 1)

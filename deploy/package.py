@@ -12,7 +12,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 # Keep a positive list. A running checkout may contain private data and test media.
 MODULES = """
-admin app bed_check bed_ai bed_model branding camera device_support device_adapters device_templates diagnostics studio_queue_view studio_discovery studio_migration studio_council studio_events
+admin app bed_check bed_ai bed_model branding camera device_support device_adapters device_templates diagnostics studio_queue_view studio_discovery studio_migration studio_council studio_events studio_outcomes
 discovery lan_discovery template_catalog template_sources file_cache view_cache shared_files studio_folders file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info slice_stats studio_report stream telemetry release_update software_update

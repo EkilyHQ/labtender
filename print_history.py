@@ -16,7 +16,7 @@ from path_cache import PathCache
 from jobs import Archive, LIMIT, filename
 from slice_info import read_slices
 from telemetry import integer
-from diagnostics import CANCEL, FAILED, decode_history, number_code
+from diagnostics import CANCEL, FAILED, HMS_MESSAGE, decode_history, number_code
 
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE", "SLICING"}
 ENDED = {"FINISH", "FAILED", "CANCELLED", "CANCELED"}
@@ -28,6 +28,12 @@ def identifier(data):
         if value not in (None, 0, "0", "", -1, "-1") and isinstance(value, (str, int)):
             return hashlib.sha256(f"{field}/{value}".encode()).hexdigest()[:24]
     return None
+
+
+def matching_counters(prior, layer, layers, progress):
+    """Terminal packets can clear counters, but must not contradict known values."""
+    return all(v in (None, 0, prior.get(k)) for k, v in
+               (("layer", layer), ("layers", layers), ("progress", progress)))
 
 
 def merge_pause(prior, current):
@@ -72,7 +78,9 @@ class Events:
             return
         uid = identifier(data)
         if uid or prior["identity"]:
-            if uid != prior["identity"]:
+            if uid != prior["identity"] or not matching_counters(
+                    prior, integer(data.get("layer_num")), integer(data.get("total_layer_num")),
+                    integer(data.get("mc_percent"))):
                 return
         else:
             # Some A1 jobs have no usable ID. Never trust the filename alone.
@@ -324,7 +332,7 @@ class History:
         """Return only the most recent 3D outcome, never an older same-name run."""
         with self.lock:
             saved = self.connection().execute(
-                """SELECT device, state, task, identity, layer, layers, seen, errors
+                """SELECT device, state, task, identity, layer, layers, progress, seen, errors
                    FROM prints WHERE device=? AND format IS NULL ORDER BY id DESC LIMIT 1""",
                 (device,),
             ).fetchone()
@@ -333,6 +341,11 @@ class History:
                 row["errors"] = json.loads(row["errors"])
                 decode_history(row)
                 if row["state"] == "CANCELLED":
+                    if row["identity"] and self.connection().execute(
+                        """SELECT 1 FROM prints WHERE device=? AND identity=? AND format IS NULL
+                           LIMIT 1 OFFSET 1""", (device, row["identity"]),
+                    ).fetchone():
+                        return None
                     return row
 
     def record(self, events):
@@ -429,9 +442,10 @@ class History:
             "SELECT * FROM prints WHERE device=? AND open=1 AND format IS NULL", (event["device"],)
         ).fetchone()
         if old:
+            # A different positive job ID also matters on terminal packets.
+            # Some printers clear their ID on completion, so absence is not a conflict.
             changed = (event["task"] and old["task"] != event["task"]) or (
-                active
-                and old["identity"]
+                old["identity"]
                 and event["identity"]
                 and old["identity"] != event["identity"]
             )
@@ -495,13 +509,14 @@ class History:
     def correct_cancel(db, event):
         # Only correct a generic failure for the exact transition we saw.
         last = db.execute(
-            """SELECT id,state,ended,errors FROM prints WHERE device=? AND format IS NULL
+            """SELECT id,state,ended,errors,task,identity FROM prints WHERE device=? AND format IS NULL
                ORDER BY id DESC LIMIT 1""", (event["device"],)
         ).fetchone()
-        if not last or last["state"] != "FAILED" or last["ended"] != event["corrects"]:
+        if (not last or last["state"] != "FAILED" or last["ended"] != event["corrects"]
+                or last["task"] != event.get("task") or last["identity"] != event.get("identity")):
             return
         prior = json.loads(last["errors"])
-        if FAILED not in prior or any(msg != FAILED and "HMS " not in msg for msg in prior):
+        if FAILED not in prior or any(msg != FAILED and not HMS_MESSAGE.fullmatch(msg) for msg in prior):
             return
         errors = list(dict.fromkeys([msg for msg in prior if msg != FAILED] + event["errors"]))
         db.execute("UPDATE prints SET state='CANCELLED', errors=? WHERE id=?",
