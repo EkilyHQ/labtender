@@ -225,6 +225,57 @@ test("error, retry and incomplete data preserve ongoing jobs", async ({
   await expect(card).toContainText("1.42 kg");
 });
 
+test("a missing first contribution is not zero, while verified empty and denied reports replace totals", async ({
+  page,
+}) => {
+  const snapshot = await demo(page);
+  snapshot.viewScope = "scope-a";
+  const blank = { ...sample(), hosts: 1, periods: { all: empty, week: empty, month: empty } };
+  const waiting = { ...blank, offline: 1, sync: { missingReports: 1 } };
+  let payload: object = waiting;
+  await page.route(reportUrl, (r) => r.fulfill({ json: payload }));
+  await page.goto("/");
+  const card = region(page);
+  await expect(card).toContainText("打印记录尚未载入");
+  await expect(card).not.toContainText(/还没有|完成 0 盘|同步|主机|重试/);
+  async function update(next: object) {
+    payload = next;
+    snapshot.timestamp += 2;
+    snapshot.devices[0].jobId = String(snapshot.timestamp);
+    await page.evaluate(
+      (s) => (window as any).reportStream.onmessage({ data: JSON.stringify(s) }),
+      snapshot,
+    );
+  }
+  await update(sample());
+  await expect(card).toContainText("完成 12 盘");
+  await update({ ...waiting, hosts: 2 });
+  await expect(card).toContainText("更新于");
+  await expect(card).toContainText("完成 12 盘");
+  await card.getByRole("button", { name: "近 7 天" }).click();
+  await expect(card).toContainText("打印记录尚未载入");
+  await expect(card).not.toContainText(/完成 0 盘|还没有/);
+  await card.getByRole("button", { name: "累计" }).click();
+  await expect(card).toContainText("完成 12 盘");
+  await update(waiting);
+  await expect(card).toContainText("更新于");
+  await expect(card).toContainText("完成 12 盘");
+  await update(blank);
+  await expect(card).toContainText("完成 0 盘");
+  await expect(card).toContainText("还没有");
+  await update({ ...sample(), sync: { missingReports: 1 } });
+  await expect(card).toContainText("按已获取的记录统计");
+  await expect(card).toContainText("完成 12 盘");
+  await update(waiting);
+  await expect(card).toContainText("更新于");
+  await expect(card).toContainText("完成 12 盘");
+  await update(sample());
+  await expect(card).not.toContainText("按已获取的记录统计");
+  await update({ ...waiting, sync: { denied: true, missingReports: 1 } });
+  await expect(card).toContainText("打印记录尚未载入");
+  await expect(card).not.toContainText("完成 12 盘");
+});
+
 test("compact light and dark layouts at desktop and mobile widths", async ({
   page,
 }) => {

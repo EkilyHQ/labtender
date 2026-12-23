@@ -7,7 +7,6 @@ import socket
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,6 @@ from fastapi.testclient import TestClient
 
 import nodes
 from admin import management
-from cnc import CNC
 from discovery import Announcements, announcement, ipp_hosts, usable
 from photo import Photo, printer_uuid
 from recovery import free_moves
@@ -309,68 +307,20 @@ class RecoveryTests(unittest.TestCase):
         find.assert_called_once()
         self.assertEqual(self.records()["devices"][0]["address"]["status"], "unavailable")
 
-    def setup_mill(self):
-        row = dict(id="mill", name="Mill", templateId="makera-cnc", host=OLD)
-        self.mill = CNC(row)
-        self.setup_devices(row, live=[self.mill])
-        clock = self.enterContext(patch("cnc.time"))
-        clock.time.side_effect = time.time
-        self.tick = 100
-        clock.monotonic.side_effect = lambda: self.tick
-
-    def signal(self, host, name="Mill"):
-        self.mill.accept(f"{name},{host},2222,0,Idle".encode(), host)
-        self.tick += 1
-
-    def test_cnc_requires_repeated_unique_fresh_name(self):
-        self.setup_mill()
-        def hint():
-            return self.records()["devices"][0]["address"]
-        self.signal(NEW, "Other")
-        self.signal(NEW)
-        self.assertEqual(hint(), {"mode": "confirm"})
-        self.signal(NEW)
-        self.assertEqual(hint()["suggested"], NEW)
-        self.step()
-        self.assertFalse(self.path.exists())
-        self.assertFalse(self.mill.snapshot()["online"])
-        self.assertEqual(self.change("confirm-address", id="mill", host="192.168.1.105").status_code, 409)
-        self.signal("192.168.1.105")
-        self.assertEqual(hint()["status"], "conflict")
-        self.tick += 20
-        self.assertEqual(self.change("confirm-address", id="mill", host=NEW).status_code, 409)
-        self.assertFalse(self.path.exists())
-
-    def test_cnc_pins_reported_name_not_display_alias(self):
-        self.setup_mill()
-        self.signal(OLD, "Workshop")
-        self.step()
-        self.assertEqual(json.loads(self.path.read_text())["devices"][0]["broadcast_name"], "Workshop")
-        self.assertNotIn("Workshop", str(self.records()))
-        self.mill.latest = (time.time() - 20, "Idle")
-        self.signal(OLD, "Other")
-        self.assertFalse(self.mill.snapshot()["online"])
-        self.signal(NEW, "Workshop")
-        self.signal(NEW, "Workshop")
-        self.assertEqual(self.records()["devices"][0]["address"]["suggested"], NEW)
-
-    @patch("admin.adapter")
-    def test_cnc_explicit_confirmation_fresh_broadcast_only(self, build):
-        self.setup_mill()
-        self.signal(NEW)
-        self.signal(NEW)
-        def replacement(row, *_):
-            device = CNC(row)
-            self.assertEqual(device.broadcast_name, "Mill")
-            device.start = lambda: device.accept(f"Mill,{NEW},2222,0,Idle".encode(), NEW)
-            device.stop = Mock()
-            return device
-        build.side_effect = replacement
-        self.mill.stop = Mock()
-        for other in (dict(name="Oops"), dict(nodeId="foreign")):
-            self.assertIn(self.change("confirm-address", id="mill", host=NEW, **other).status_code, (403, 409))
-        build.assert_not_called()
-        self.assertEqual(self.change("confirm-address", id="mill", host=NEW).status_code, 200)
-        row = json.loads(self.path.read_text())["devices"][0]
-        self.assertEqual((row["id"], row["host"], row["previous_host"]), ("mill", NEW, OLD))
-        self.assertTrue(self.live[0].snapshot()["online"])
+    @patch("recovery.adapter")
+    def test_retired_binding_cannot_reserve_a_printer_address_or_receive_a_probe(self, build):
+        a = bambu()
+        retired = dict(id="mill", name="Mill", templateId="makera-cnc", host=NEW,
+                       broadcast_name="Workshop", enabled=True)
+        original = retired.copy()
+        self.setup_devices(retired, a, live=[Device(a)])
+        build.side_effect = lambda row, *_: Device(row, online=True)
+        self.step({a["serial"]: {NEW}})
+        self.assertEqual(self.live[0].host, NEW)
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(json.loads(self.path.read_text())["devices"][0], original)
+        self.assertEqual([r["id"] for r in self.records()["devices"]], ["a"])
+        self.assertEqual(self.change("confirm-address", id="mill", host=OLD).status_code, 404)
+        for action in ("disable", "remove", "save", "test", "enable"):
+            self.assertEqual(self.change(action, id="mill").status_code, 404)
+        self.assertEqual(json.loads(self.path.read_text())["devices"][0], original)

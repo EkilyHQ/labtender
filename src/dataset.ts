@@ -41,6 +41,7 @@ export type Source = {
   online: boolean;
   local: boolean;
   writable: boolean;
+  studio?: boolean;
   placeholder?: boolean;
   lastSync?: number;
   replica?: boolean;

@@ -58,7 +58,7 @@ def private_files(store, spec, root, key_path):
                 db.execute(f"INSERT INTO samples({SAMPLE}) VALUES(?,?,?,?,?,?,?,?,?,?)", row)
 
 
-def reconstruct(store, spec, path):
+def reconstruct(store, spec, path, *, export_unlisted=False):
     """Rebuild known tables only. Keep all live queues and open jobs quarantined."""
     docs = spec["documents"]
     records = json.loads(store.read(spec, docs["history"]))
@@ -71,7 +71,8 @@ def reconstruct(store, spec, path):
     atomic(path / "templates.json", definitions)
     # The existing template import picker accepts one definition per file.
     # Never construct paths from free-text model or template names.
-    local = json.loads(definitions)["local"]
+    from device_support import retired_template
+    local = {k: v for k, v in json.loads(definitions)["local"].items() if not retired_template(v)}
     if local:
         portable = path / "templates"
         portable.mkdir(mode=0o700)
@@ -80,6 +81,18 @@ def reconstruct(store, spec, path):
     atomic(path / "materials.json", store.read(spec, docs["materials"]))
     # Include every original in the recovery kit. Orphaned uploads must not become runnable.
     queued = {row[4] for row in records["queued_uploads"]}
+    named = {key for _, key in records["print_files"]} | queued
+    library = json.loads(store.read(spec, docs["library"])) if "library" in docs else None
+    if library:
+        named.update(row[0] for row in library["model_projects"])
+        named.update(row[0] for row in library["recycled_files"] if row[3] is not None)
+    # An old recovery point can contain bytes with no remaining file identity.
+    # Never guess a type, ownership, name, or whether the item was in trash.
+    unlisted = sorted(set(spec["slices"]) - named)
+    if unlisted:
+        originals = path / "originals-review"
+        originals.mkdir(mode=0o700)
+        atomic(originals / "index.json", encode({k: spec["sizes"][k] for k in unlisted}))
     history = History(path / HISTORY)
     with closing(history.connection()) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
@@ -88,6 +101,8 @@ def reconstruct(store, spec, path):
             data = store.read(spec, k)
             if k in queued:
                 atomic(review / (k + ".3mf"), data)
+            if export_unlisted and k not in named:
+                atomic(originals / (k + ".bin"), data)
             db.execute("INSERT INTO slice_files VALUES (?, ?)", (k, data))
         for table in ("prints", "print_files", "file_folders", "folder_revision", "file_placements"):
             cols = TABLES[table]
@@ -96,6 +111,9 @@ def reconstruct(store, spec, path):
                 for row in opened:
                     row[5], row[8], row[14] = "UNKNOWN", row[7], 0
             db.executemany(f"INSERT INTO {table}({cols}) VALUES ({values})", records[table])
+        if library:
+            import library_backup
+            library_backup.restore(db, library, spec["slices"])
         if "supply" in docs:
             import supply_backup
             supply_backup.restore(db, json.loads(store.read(spec, docs["supply"])), records)
@@ -115,7 +133,7 @@ def reconstruct(store, spec, path):
         require(db.execute("SELECT count(*) FROM print_queues").fetchone()[0] == 0)
 
 
-def restore(store, source, output, key=None):
+def restore(store, source, output, key=None, *, export_unlisted=False):
     require(not output.exists() and not output.is_symlink())
     require(not output.resolve().is_relative_to(store.root.resolve()))
     spec = stored_spec(source)
@@ -127,7 +145,7 @@ def restore(store, source, output, key=None):
         root.mkdir(mode=0o700)
         if key:
             private_files(store, spec, root, key)
-        reconstruct(store, spec, root)
+        reconstruct(store, spec, root, export_unlisted=export_unlisted)
         require(not output.exists() and not output.is_symlink())
         root.rename(output)
 
@@ -148,6 +166,8 @@ def main():
         if action == "restore":
             p.add_argument("--output", required=True, type=Path)
             p.add_argument("--key", type=Path)
+            p.add_argument("--export-unlisted", action="store_true",
+                           help="Copy unindexed originals to originals-review for manual identification")
     args = parser.parse_args()
     if args.command == "protect":
         protect(args.data, args.key_out)
@@ -174,7 +194,9 @@ def main():
             store.inspect(stored_spec(src), force=True)
             print("清单与全部对象校验通过。")
         else:
-            restore(store, src, args.output, args.key)
+            restore(store, src, args.output, args.key, export_unlisted=args.export_unlisted)
+            if (args.output / "originals-review").exists():
+                print("有缺少文件记录的原件，见 originals-review/index.json。请人工核对。")
             print("已恢复到独立目录。请核对原设备，队列及未结束记录见 queue-review，未启动任何任务。")
 
 

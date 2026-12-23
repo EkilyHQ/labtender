@@ -40,7 +40,7 @@ RULES = {
                                   "remoteip=LocalSubnet"),
     "Labtender - Direct discovery": ("protocol=UDP", "localport=18742", "profile=private",
                                       "remoteip=LocalSubnet"),
-    "Labtender - LAN discovery": ("protocol=UDP", "localport=1990,2021,3333,5353", "profile=private",
+    "Labtender - LAN discovery": ("protocol=UDP", "localport=1990,2021,5353", "profile=private",
                             "remoteip=LocalSubnet"),
 }
 

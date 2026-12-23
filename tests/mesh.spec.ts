@@ -375,7 +375,6 @@ test("Windows discovers all templates and never auto-saves a discovery", async (
   for (const id of [
     "bambu-a1",
     "bambu-x2d",
-    "makera-cnc",
     "princiao-smart-2-pro",
   ]) {
     await expect(picker.locator('option[value="' + id + '"]')).toHaveCount(1);
@@ -393,14 +392,9 @@ test("Windows discovers all templates and never auto-saves a discovery", async (
   await expect(
     page.locator("fieldset input[type=password]").first(),
   ).toHaveValue("");
-  await page.getByRole("button", { name: /192\.168\.7\.43/ }).click();
-  await expect(picker).toHaveValue("makera-cnc");
-  await expect(page.getByLabel("设备名称", { exact: true })).toHaveValue(
-    "工作台",
-  );
-  await expect(page.getByLabel("IP 地址", { exact: true })).toHaveValue(
-    "192.168.7.43",
-  );
+  await expect(picker.locator('option[value="makera-cnc"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /192\.168\.7\.43/ })).toHaveCount(0);
+  await expect(picker).toHaveValue("bambu-x2d");
   devices = [];
   await page.getByRole("button", { name: "重新查找设备" }).click();
   await expect(page.getByText(/没有发现新设备/)).toBeVisible();
@@ -419,13 +413,15 @@ test("a signed-out network client does not show a working pairing button", async
   await expect(page.getByRole("button", { name: "开启发现" })).toHaveCount(0);
 });
 
-test("a shared workspace routes photo and CNC cards without any remote 3D printers", async ({
+test("an older member still routes its photo card without counting a retired row", async ({
   page,
 }) => {
   const { data, requests } = await lab(page, "paired");
   const source = await (await page.request.get("/api/v1/overview")).json();
-  data.devices = source.devices
-    .filter((d: { kind: string }) => ["photo", "cnc"].includes(d.kind))
+  data.devices = [
+    source.devices.find((d: { id: string }) => d.id === "photo"),
+    { id: "mill", kind: "cnc", name: "Makera CNC", online: true, panels: [], errors: [] },
+  ]
     .map((device: { name: string; id: string; kind: string }) => ({
       ...device,
       id: "@" + node + ":" + device.id,
@@ -441,14 +437,11 @@ test("a shared workspace routes photo and CNC cards without any remote 3D printe
     }));
   await page.goto("/");
   const cards = page.locator("button.device");
-  await expect(cards).toHaveCount(2);
-  await expect(page.locator(".summary")).toContainText(/2\s*工作中/);
+  await expect(cards).toHaveCount(1);
+  await expect(page.locator(".summary")).toContainText(/1\s*工作中/);
   await expect(cards.locator(".host")).toHaveCount(0);
   await expect(page.locator(".entry-host")).toHaveCount(0);
-  await cards.filter({ hasText: "Makera" }).click();
-  await expect(page.locator("main h1")).toContainText("Makera CNC");
-  await expect(page.getByRole("button", { name: "新建任务" })).toHaveCount(0);
-  await page.goto("/");
+  await expect(page.locator("body")).not.toContainText(/Makera|数控机床/);
   await cards.filter({ hasText: "Princiao" }).click();
   await expect(page.locator("main h1")).toContainText("Princiao Smart 2 Pro");
   await expect(page.getByRole("button", { name: "新建任务" })).toBeVisible();

@@ -55,7 +55,6 @@ const destinations = computed(() =>
     <p v-if="locked && edit">
       已有设备使用该模板，采集规则已锁定。复制后可调整规则并测试连接。
     </p>
-    <p v-else-if="protocol.kind === 'cnc'">{{ protocol.help }}</p>
     <p v-else-if="protocol.kind === 'photo'">
       型号和厂商必须与设备通过 IPP 报告的 MDL 和 MFG 一致。
     </p>

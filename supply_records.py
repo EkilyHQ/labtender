@@ -14,6 +14,7 @@ import mesh
 import shared_devices
 import slice_stats
 import studio_report as sr
+from device_support import configured
 from diagnostics import is_calibration
 
 FEEDS = "/manage/history-links/{record}/feeds"
@@ -252,6 +253,15 @@ def install(admin, room, history, config, weights):
             raise HTTPException(403)
         return room.plugins.owner(req)
 
+    def studio(req, record):
+        if record < 1 << 48:
+            return
+        c = getattr(room, "center", None)
+        if not c or not c.ready():
+            raise HTTPException(404)
+        c.local(req)
+        return c.catalog
+
     @admin.get("/manage/history-links/costs")
     async def costs(req: Request, device: str, ids: str):
         key = owner(req)
@@ -260,7 +270,15 @@ def install(admin, room, history, config, weights):
         records = set(map(int, ids.split(",")))
         if max(records) >= 2**63:
             raise HTTPException(422)
-        result = await asyncio.to_thread(estimates, history, device, records, config.get("materialPrices", {}))
+        prices = config.get("materialPrices", {})
+        if catalog := studio(req, max(records)):
+            result = {}
+            for idx in records:
+                info = catalog.supply(idx, device, 0, prices)
+                if info["balanced"] and (value := estimate(info, prices)):
+                    result[idx] = value
+        else:
+            result = await asyncio.to_thread(estimates, history, device, records, prices)
         if owner(req) != key:
             raise HTTPException(403)
         return result
@@ -270,6 +288,8 @@ def install(admin, room, history, config, weights):
         key = owner(req)
         if not 0 < record < 2**63 or not 0 <= after <= ft.MAX_CHANGES:
             raise HTTPException(422)
+        if catalog := studio(req, record):
+            return catalog.supply(record, device, after, config.get("materialPrices", {}))
         try:
             result = await asyncio.to_thread(read, history, record, device, after, config.get("materialPrices", {}))
         except (sqlite3.Error, TypeError, KeyError, ValueError, RecursionError):
@@ -284,6 +304,13 @@ def install(admin, room, history, config, weights):
         if not 0 < record < 2**63:
             raise HTTPException(422)
         data = await mesh.settings_body(req, limit=1024)
+        if catalog := studio(req, record):
+            if owner(req) != key:
+                raise HTTPException(403)
+            return await catalog.correct(record, device, data, weights)
+        c = getattr(room, "center", None)
+        if c and c.ready() and c.catalog.resolve(room.identity["nodeId"], device, record):
+            raise HTTPException(409, "该记录已归入工作室，请从工作室历史重新打开")
         return await asyncio.to_thread(assign, history, record, device, data, weights, lambda: owner(req) == key)
 
     @admin.get(weights.endpoint)
@@ -304,7 +331,7 @@ def install(admin, room, history, config, weights):
         items = weights.public()
         if not totals or not items:
             return dict(rolls=items, omitted=0)
-        ids = {d["id"]: key for d in config.get("devices", []) if (key := shared_devices.fingerprint(d))}
+        ids = {d["id"]: key for d in configured(config) if (key := shared_devices.fingerprint(d))}
         sources, status = await sr.sources_for(history, ids, room)
         return {**await asyncio.to_thread(usage, sources, items), **status}
 

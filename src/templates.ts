@@ -1,4 +1,4 @@
-import { Box, Factory, Images, Activity } from "@lucide/vue";
+import { Box, Images, Activity } from "@lucide/vue";
 
 export type OptionValue = string | number | boolean;
 export type OptionField = {
@@ -29,7 +29,6 @@ export type Reading = Omit<Metric, "path"> & {
 };
 export type DiscoveryRule =
   | { method: "bambu" | "ipp"; models: string[] }
-  | { method: "udp-status"; namePrefix: string }
   | { method: "mdns"; service: string; namePrefix: string };
 export type Discovered = {
   host: string;
@@ -81,6 +80,7 @@ export type Definition = {
 export type DeviceTemplate = {
   id: string;
   builtin: boolean;
+  studio?: boolean;
   retired?: boolean;
   source?: string;
   replacement?: string;
@@ -95,14 +95,31 @@ export type TemplateRequest = (
   action: "preview" | "save" | "remove",
   data: { id?: string; definition?: Definition; sample?: string },
 ) => Promise<{ id: string; definition: Definition; metrics?: Reading[] }>;
+// Legacy nodes can still supply retired devices, profiles and custom templates.
+// Preserve unrelated readers even when the user has given them a similar name.
+export function retiredDevice(row: {
+  kind?: string;
+  model?: string;
+  driver?: string;
+  profile?: string;
+  templateId?: string;
+}) {
+  return (
+    row.kind === "cnc" ||
+    row.driver === "udp-status" ||
+    row.profile === "makera-cnc" ||
+    row.model === "Makera CNC" ||
+    (typeof row.templateId === "string" &&
+      row.templateId.split("@", 1)[0].split(":").at(-1) === "makera-cnc")
+  );
+}
+
 export const kindIcon = (kind?: string) =>
   kind === "3d"
     ? Box
     : kind === "photo"
       ? Images
-      : kind === "cnc"
-        ? Factory
-        : Activity;
+      : Activity;
 export const panelLabels: Record<string, string> = {
   camera: "现场画面",
   temperature: "温度与参数",
@@ -168,9 +185,7 @@ export function discoveryText(rule?: DiscoveryRule) {
   if (!rule) return "手动添加";
   if ("models" in rule) return "广播型号 " + rule.models.join("、");
   const prefix = rule.namePrefix ? "名称以「" + rule.namePrefix + "」开头" : "";
-  return rule.method === "mdns"
-    ? [rule.service, prefix].filter(Boolean).join(" · ")
-    : prefix || "按广播列格式匹配";
+  return [rule.service, prefix].filter(Boolean).join(" · ");
 }
 
 export function compareTemplate(

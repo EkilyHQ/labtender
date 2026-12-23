@@ -37,10 +37,22 @@ class FileCache:
         self.lock = Lock()
         self.initialized = False
         self.authorized = None
+        self.replicas = None
 
-    def readable(self, meta):
-        return (isinstance(meta, dict) and
-                ("pairing" not in meta or bool(self.authorized and self.authorized(meta["pairing"]))))
+    def readable(self, meta, sha, replicas=None):
+        if not isinstance(meta, dict) or ("pairing" in meta and
+                not (self.authorized and self.authorized(meta["pairing"]))):
+            return False
+        # Previews rebuilt from a recovery copy (including older cache
+        # entries) embed the catalog row. Only the active authorized source
+        # can lend its name and plates. User-cached downloads are independent.
+        if "sha256" not in meta:
+            return True
+        if sha != meta["sha256"] or not self.replicas:
+            return False
+        row = (replicas if replicas is not None else self.replicas()).get(sha)
+        uses = meta.get("uses")
+        return bool(row and isinstance(uses, list) and uses and all(u in row["uses"] for u in uses))
 
     @contextmanager
     def connection(self):
@@ -99,7 +111,7 @@ class FileCache:
             with self.connection() as db:
                 rows = db.execute("SELECT sha,plate,part,meta FROM copies ORDER BY used DESC").fetchall()
                 stats = self.stats(db)
-            items = []
+            items, replicas = [], None
             for sha, plate, part, meta in rows:
                 try:
                     item = json.loads(meta)
@@ -108,7 +120,9 @@ class FileCache:
                 except (TypeError, ValueError, RecursionError):
                     log.warning("Skipping damaged shared file metadata")
                     continue
-                if self.readable(item):
+                if replicas is None and self.replicas and "sha256" in item:
+                    replicas = self.replicas()
+                if self.readable(item, sha, replicas):
                     items.append((sha, plate, part, item))
             return stats, items
         except STORAGE_ERRORS:
@@ -146,7 +160,7 @@ class FileCache:
                         db.execute("DELETE FROM copies WHERE rowid=?", (rid,))
                         return None
                     item = json.loads(meta)
-                    if not self.readable(item):
+                    if not self.readable(item, sha):
                         return None
                     if touch:
                         db.execute("UPDATE copies SET used=? WHERE rowid=?", (time.time_ns(), rid))
@@ -166,7 +180,7 @@ class FileCache:
                 db.execute("BEGIN IMMEDIATE")
                 stats = self.stats(db)
                 limit = stats["limitMiB"] * MIB
-                if background and (size + stats["used"] > limit or not self.readable(meta)):
+                if background and (size + stats["used"] > limit or not self.readable(meta, sha)):
                     return False
                 if (size > limit or len(packed) > MIB or
                         shutil.disk_usage(self.path.parent).free < RESERVE + 2 * size):
@@ -185,7 +199,7 @@ class FileCache:
                 rows = db.execute("""SELECT part,meta FROM copies
                     WHERE sha=? AND plate=? AND version=? ORDER BY used DESC""",
                                   (sha, plate, VERSION)).fetchall()
-                visible = [(part, m) for part, raw in rows if self.readable(m := json.loads(raw))]
+                visible = [(part, m) for part, raw in rows if self.readable(m := json.loads(raw), sha)]
                 if visible:
                     return visible[0][1]["info"], {part for part, _ in visible}
         except STORAGE_ERRORS:

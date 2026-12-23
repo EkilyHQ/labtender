@@ -55,13 +55,14 @@ const selected = computed(
 const custom = computed(() => props.templates.filter((t) => !t.builtin));
 const lists = computed(() => [
   { label: "我的模板", items: custom.value },
+  { label: "工作室", items: props.templates.filter((t) => t.studio) },
   {
     label: "内置模板",
     items: props.templates.filter((t) => t.builtin && !t.retired && !t.source),
   },
   ...(props.updates?.sources ?? []).map((s) => ({
     label: "订阅 · " + s.name,
-    items: props.templates.filter((t) => !t.retired && t.source === s.name),
+    items: props.templates.filter((t) => !t.studio && !t.retired && t.source === s.name),
   })),
   {
     label: "已锁定模板",

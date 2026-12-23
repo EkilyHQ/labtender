@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +9,6 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from admin import management, persist
 from camera import Camera
-from cnc import CNC
 from photo import parse
 from printers import normalize
 
@@ -54,17 +52,6 @@ class Tests(unittest.TestCase):
         self.assertIsNone(values["queue"])
         with self.assertRaises(ValueError):
             parse("printer-device-id (text) = MFG:Other;")
-
-    def test_broadcast(self):
-        cnc = CNC(dict(id="cnc", host="192.168.1.104", name="Test"))
-        for raw in (b"broken", b"Mill,192.168.1.103,1234,0,Idle", b"\xff"):
-            cnc.accept(raw, cnc.host)
-            self.assertFalse(cnc.snapshot()["online"])
-        cnc.accept(b"Mill,192.168.1.104,1234,0,Idle", cnc.host)
-        self.assertEqual(cnc.snapshot()["state"], "Idle")
-        with patch("cnc.time.time", return_value=time.time() + 12):
-            self.assertFalse(cnc.snapshot()["online"])
-            self.assertIsNotNone(cnc.snapshot()["updated"])
 
     def test_cache(self):
         async def run():
@@ -172,7 +159,7 @@ class Tests(unittest.TestCase):
                 payload = dict(
                     version=r.json()["version"],
                     name="Test",
-                    model="Makera CNC",
+                    model="Smart 2 Pro",
                     host="192.168.1.20",
                 )
                 for headers in [

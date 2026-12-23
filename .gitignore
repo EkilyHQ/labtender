@@ -28,6 +28,7 @@ node.json
 /releases/
 
 /mesh.json
+/studio/
 
 /plugins.json
 /compute-receipts.json

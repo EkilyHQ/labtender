@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,7 +32,9 @@ import lan_mesh
 import view_cache
 import studio_mesh as studio
 import studio_members
+import studio_store
 import studio_chat
+import device_support
 from shared_devices import START_LOCK
 import peer_details
 from new_jobs import read_upload
@@ -52,13 +55,14 @@ CALLER = "labtender.peer"
 BACKUP = "/manage/replica/manifest"
 STUDIO = "/manage/replica/studio"
 SUPPLY = "/manage/replica/supply"
+LIBRARY = "/manage/replica/library"
 PURGED = "/manage/replica/deletions"
 DATASET = "/manage/dataset/shared"
 BLOCK = re.compile(r"/manage/replica/[a-f0-9]{64}/[0-9]{1,8}")
 
 
 def replica_path(path):
-    return path in (BACKUP, STUDIO, SUPPLY, PURGED) or BLOCK.fullmatch(path) is not None
+    return path in (BACKUP, STUDIO, SUPPLY, LIBRARY, PURGED) or BLOCK.fullmatch(path) is not None
 
 
 MAX_PEERS = 12
@@ -105,7 +109,7 @@ def agent_operation(method, path):
 
 HOST_ROUTE = re.compile(r"/manage/host/([a-f0-9]{32})/([a-z-]+)")
 HOST_READ = {"plugins", "control", "software", "devices"}
-HOST_WRITE = {"plugins", "network", "software", "node", "save", "test", "enable", "disable", "remove", "confirm-address"}
+HOST_WRITE = {"plugins", "network", "software", "node", "save", "test", "enable", "disable", "remove"}
 
 
 def host_operation(method, path):
@@ -133,6 +137,10 @@ def is_upload(path):
     return path in (UPLOAD, AGENT + UPLOAD, "/manage/history-links/upload") or bool(host_plugins.JOB.fullmatch(path) or compute.WORK_ID.fullmatch(path))
 
 
+def member_rpc(method, path):
+    return (method == "POST" and path == studio_store.RPC) or compute.permitted(method, path)
+
+
 def permitted(method, path):
     if host_operation(method, path):
         return True
@@ -148,7 +156,7 @@ def permitted(method, path):
                                      "/manage/history-links/upload",
                                      "/manage/history-links/confirm"):
         return True
-    if host_plugins.permitted(method, path) or compute.permitted(method, path):
+    if host_plugins.permitted(method, path) or member_rpc(method, path):
         return True
     if method == "GET":
         return bool(path in (REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or READ.fullmatch(path) or FILE_DOWNLOAD.fullmatch(path)
@@ -408,6 +416,7 @@ class Mesh:
         self.routes, self.aliases, self.backoff = {}, {}, {}
         self.files = None
         self.shared = None
+        self.center = None
         self.plugins = None
         self.capabilities = {}
         self.state = json.loads(path.read_bytes()) if path and path.exists() else {}
@@ -439,6 +448,7 @@ class Mesh:
         self.chat = studio_chat.Board(self)
         self.studio = studio.Directory(self)
         self.workspace = studio_members.Membership(self)
+        self.studio.revoked.update(v["node"] for v in self.links.values() if v.get("snapshotDenied"))
         self.surge_until = 0
         self.surge_ip = None
         self.reverse_hints = {}
@@ -485,9 +495,13 @@ class Mesh:
         return self.state.get("links", {})
 
     @property
+    def identity_mismatch(self):
+        return bool(self.workspace.invalid or self.key and self.here
+                    and self.state["host"] != identify(self.here, self.identity["nodeId"]))
+
+    @property
     def available(self):
-        return bool(self.key and self.here and not self.workspace.invalid and time.monotonic() - self.last < MAX_AGE
-                    and self.state["host"] == identify(self.here, self.identity["nodeId"]))
+        return bool(self.key and self.here and not self.identity_mismatch and time.monotonic() - self.last < MAX_AGE)
 
     def update(self, here, visible, backend=None):
         self.backend, self.last = backend, time.monotonic()
@@ -747,10 +761,16 @@ class Mesh:
         return self.trusted(pk) and time.monotonic() - self.reachable.get(pk, -100) < (30 if self.visible[pk].overlay else 12)
 
     def incoming_peer(self, req):
+        if self.paused or not self.available:
+            return None
+        return self._endpoint_peer(req)
+
+    def _endpoint_peer(self, req):
+        """Match the network endpoint only. Never grants dashboard access."""
         dest, port = req.scope["server"]
         if lan_mesh.TLS_MARKER in req.scope and self.direct and self.direct.forwarded(req.scope):
             dest = self.surge_ip
-        if (self.paused or not self.available or req.headers.get("host") != f"{dest}:{port}" or "origin" in req.headers):
+        if req.headers.get("host") != f"{dest}:{port}" or "origin" in req.headers:
             return None
         pk = req.headers.get("x-lab-from")
         address = req.headers.get("x-lab-to")
@@ -882,7 +902,7 @@ class Mesh:
                              connected=not changed and self.connected(pk)))
         return dict(enabled=bool(self.key), ready=bool(self.here and time.monotonic()-self.last < MAX_AGE),
                     workspaceInvalid=self.workspace.invalid,
-                    mismatch=bool(self.workspace.invalid or self.key and self.here and not self.available),
+                    mismatch=self.identity_mismatch,
                     lan=bool(self.direct and self.direct.nics), lanEnabled=self.lan_enabled,
                     paused=self.paused, overlayOnly=self.overlay_only, canOverlayOnly=self.can_overlay_only,
                     lanError=bool(self.direct and self.direct.failure), tailscale=bool(self.tail),
@@ -902,9 +922,10 @@ class Mesh:
             # Don't expose pairing keys, addresses or job data. A missing snapshot
             # and a confirmed empty host have different meanings in the map.
             if rows is not None and not summary["changed"] and not state["mismatch"]:
+                rows = device_support.devices(rows)
                 summary["devices"] = [
                     dict(id=d["id"], name=d["name"],
-                         kind=d.get("kind") if d.get("kind") in ("3d", "cnc", "photo") else "generic",
+                         kind=d.get("kind") if d.get("kind") in ("3d", "photo") else "generic",
                          online=bool(summary["connected"] and d.get("online") is True),
                          openFrame=d.get("openFrame") is True)
                     for d in rows
@@ -1144,6 +1165,8 @@ class Mesh:
             self.clear_direct()
         if not key:
             self.workspace = studio_members.Membership(self)
+            if self.center:
+                self.center.refresh()
             self.shortcuts.clear()
             self.contacts.clear()
             self.studio.learned.clear()
@@ -1184,7 +1207,7 @@ class Mesh:
     def verify(self, peer, req, path):
         wrapped = studio.parse(path)
         if (not peer or not self.inbound_valid(peer, req)
-                or not ((device_operation(req.method, wrapped[1]) or compute.permitted(req.method, wrapped[1]) or (req.method == "GET" and wrapped[1] in REPLICA_GET)) if wrapped else permitted(req.method, path))):
+                or not ((device_operation(req.method, wrapped[1]) or member_rpc(req.method, wrapped[1]) or (req.method == "GET" and wrapped[1] in REPLICA_GET)) if wrapped else permitted(req.method, path))):
             return False
         link = self.links[peer.id]
         return self._verify_tag(req, path, link, identify(peer, link["node"]))
@@ -1212,18 +1235,29 @@ class Mesh:
         self.seen[tag] = now + 181
         return True
 
-    def _waiting_for_lan(self, req, sender):
-        # On restart the TLS listener can precede reciprocal discovery.
-        # Classify a signed poll as temporarily unavailable without granting
-        # a route or dispatching a dashboard request. Real denials stay 403.
+    def _waiting_for_discovery(self, req, sender):
+        # A delayed network scan makes every route temporarily unusable.
+        # A verified poll must not be confused with revoking the pairing.
+        # Do not dispatch it, refresh reachability or create a return route.
+        if (self.paused or not self.here or self.workspace.invalid
+                or req.scope["query_string"] != studio.QUERY.encode()
+                or req.headers.get("x-lab-digest") != hashlib.sha256(b"").hexdigest()):
+            return False
+        if time.monotonic() - self.last >= MAX_AGE:
+            peer = self._endpoint_peer(req)
+            if peer:
+                if not self.can_snapshot(peer.id):
+                    return False
+                link = self.links[peer.id]
+                return self._verify_tag(req, OVERVIEW, link, identify(peer, link["node"]))
+        # On restart the TLS listener can precede reciprocal LAN discovery.
         link = self.links.get(sender)
-        if (not link or sender in self.visible or not self.lan_enabled or not self.available
-                or not self.can_snapshot(sender) or self.paused or not self.direct
+        if (not link or sender in self.visible or not self.lan_enabled
+                or not self.can_snapshot(sender) or not self.direct
                 or not self.direct.alive or not self.direct.pin
                 or req.scope.get(lan_mesh.TLS_MARKER) != self.direct.pin
                 or self.direct.overlay_client(req.scope) or "origin" in req.headers
-                or req.headers.get("x-lab-to") != self.here.id
-                or req.scope["query_string"] != studio.QUERY.encode()):
+                or req.headers.get("x-lab-to") != self.here.id):
             return False
         dest, port = req.scope["server"]
         if (port != lan_mesh.PORT or req.headers.get("host") != f"{dest}:{port}"
@@ -1305,7 +1339,7 @@ class Mesh:
         peer = self.incoming_peer(req)
         if not self.verify(peer, req, path):
             if (peer is None and path == OVERVIEW and req.method == "GET"
-                    and not isinstance(self, Shortcut) and self._waiting_for_lan(req, sender)):
+                    and not isinstance(self, Shortcut) and self._waiting_for_discovery(req, sender)):
                 return await Response(status_code=503, headers={"Cache-Control": "no-store"})(scope, receive, send)
             response = self.denied(req) if path == OVERVIEW else Response(status_code=403)
             return await response(scope, receive, send)
@@ -1313,7 +1347,7 @@ class Mesh:
         envelope = studio.parse(path)
         route, operation = envelope or (None, path)
         final = route is None or route.nodes[-1] == self.identity["nodeId"]
-        work = route and compute.permitted(req.method, operation)
+        work = route and member_rpc(req.method, operation)
         if route and (work or operation in (REPORT, "/api/v1/files")):
             if (not self.workspace.log or link.get("group") != self.workspace.log.group
                     or not set(route.nodes).issubset(c["node"] for c in self.workspace.log.active.values())):
@@ -1354,8 +1388,20 @@ class Mesh:
             return (self.studio.accepts(route, peer.id, work_origin=origin_link if work else None)
                     and (not final or route.seal == studio.seal({"key": public(self.key)})))
 
+        def interrupted():
+            # We already authenticated this exact request. Discovery may
+            # expire or a route may change while awaiting the ASGI body.
+            # A new identity or a revoked/disabled pair still fails closed.
+            if (path == OVERVIEW and req.method == "GET" and not isinstance(self, Shortcut)
+                    and scope["query_string"] == studio.QUERY.encode()
+                    and not self.paused and not self.workspace.invalid
+                    and self.links.get(peer.id) is link and self.can_snapshot(peer.id)
+                    and (time.monotonic() - self.last >= MAX_AGE or self.visible.get(peer.id) != peer)):
+                return Response(status_code=503, headers={"Cache-Control": "no-store"})
+            return Response(status_code=403)
+
         if not valid():
-            return await Response(status_code=403)(scope, receive, send)
+            return await interrupted()(scope, receive, send)
         try:
             # GET has an empty signed payload, but ASGI still delivers a request.
             # Drain it before replay so stream listeners see only real disconnects.
@@ -1366,8 +1412,10 @@ class Mesh:
             raw = await payload(req, operation)
         except HTTPException as exc:
             return await Response(status_code=exc.status_code)(scope, receive, send)
-        if not valid() or hashlib.sha256(raw).hexdigest() != req.headers["x-lab-digest"]:
+        if hashlib.sha256(raw).hexdigest() != req.headers["x-lab-digest"]:
             return await Response(status_code=403)(scope, receive, send)
+        if not valid():
+            return await interrupted()(scope, receive, send)
 
         # Reconstruct only the allowlisted request. Never relay browser credentials,
         # proxy headers, arbitrary hosts, admin configuration or other links.
@@ -1500,7 +1548,7 @@ class Mesh:
                            compact=False, previous=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
-        work = compute.permitted(method, path)
+        work = member_rpc(method, path)
         # A live library entry may have arrived over a signed member route.
         # Use the same owner for its content, never a peer's merged library.
         asset = method == "GET" and (TASK_ASSET.fullmatch(path) or
@@ -1524,7 +1572,7 @@ class Mesh:
             pk, wire = self.hop(route, path)
         if (not self.connected(pk) or not permitted(method, path)
                 or (body is not None and not 0 < len(body) <= (LIMIT if is_upload(path) else
-                    {studio_chat.SYNC: studio_chat.LIMIT, LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
+                    {studio_store.RPC: studio_store.LIMIT, studio_chat.SYNC: studio_chat.LIMIT, LOCAL_STAGE: 1024, START_LOCK: 512, DATASET: 16384, compute.MEASURE: 128}.get(path, 64 if compute.CANCEL.fullmatch(path) else 0)))):
             raise HTTPException(503, "对方节点未连接")
         link, peer, here = self.links[pk], self.visible[pk], self.here
         seen = self.reachable.get(pk)
@@ -1536,7 +1584,7 @@ class Mesh:
                     and (not route or not (work or read) or (self.links.get(worker) is worker_link
                                                             and self.can_snapshot(worker))))
 
-        if body is not None and path != studio_chat.SYNC and (not await self.pull(pk, preflight=True) or not valid()):
+        if body is not None and path not in (studio_store.RPC, studio_chat.SYNC) and (not await self.pull(pk, preflight=True) or not valid()):
             raise HTTPException(503, "无法核对目标节点，未发送文件")
         if route:
             # Re-evaluate old-leaf compatibility after the write preflight.
@@ -1673,17 +1721,20 @@ class Mesh:
 
     async def accept_status(self, pk, peer, here, link, buf, schedule, *, preflight=False):
         payload = json.loads(buf)
-        rows = payload["devices"]
+        received = payload["devices"]
+        if not isinstance(received, list) or len(received) > 256:
+            return
+        # Signed wire deltas use the sender's original order and IDs. Remove
+        # retired devices only from the decoded, locally projected snapshot.
+        rows = device_support.devices(received)
         details = None
         if "host" in payload:
             try:
-                details = peer_details.project(payload["host"], link["node"])
+                details = peer_details.project(payload["host"], link["node"], received)
             except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
                 # Keep receiving device rows even if this host's optional
                 # resource data is corrupt or newer than our protocol.
                 details = False
-        if not isinstance(rows, list) or len(rows) > 256:
-            return
         ids = set()
         for row in rows:
             if (not isinstance(row, dict) or row.get("nodeId") != link["node"]
@@ -1718,6 +1769,10 @@ class Mesh:
                 self.quality.pop(pk, None)
             if not self.connected(pk):
                 self.views.disconnect(pk)
+                if self.center and self.center.channel:
+                    # A verified peer became usable, so a majority may be
+                    # available again. No permission is inferred from the poll.
+                    self.center.reconnected()
             self.reachable[pk] = now
             if peer.direct and peer.direct.source is None and pk in self.routes:
                 self.routes[pk] = (peer, time.monotonic() + 60)
@@ -1735,6 +1790,13 @@ class Mesh:
                 except studio_members.INVALID:
                     pass
             self.remember_overlay(pk, peer.ip if peer.overlay and link.get("group") else payload.get("overlayIP"))
+            if link.pop("snapshotDenied", None):
+                # A valid response to a new signed request is the only way
+                # back. On a failed save a restart will still fail closed.
+                try:
+                    self.persist(self.path, self.state)
+                except OSError:
+                    logging.warning("Could not save restored snapshot access")
             self.studio.revoked.discard(link["node"])
             stamp = min(time.time(), self.quality.get(pk, {}).get("stamp", time.time()))
             self.views.observe(pk, rows, stamp, details)
@@ -1789,6 +1851,25 @@ class Mesh:
                 failures = 0 if ok or self.connected(pk) else min(5, failures + 1)
                 await asyncio.sleep(2 if ok else 0.5 * 2**failures)
 
+    def deny_snapshot(self, pk, link):
+        # A peer may have unpaired us before a signed roster update reaches
+        # this host. Clearing views alone leaves the replica catalog readable
+        # on restart. The marker belongs to this pairing, never to a name/IP.
+        node = link["node"]
+        if node not in self.studio.revoked:
+            self.studio.revoked.add(node)
+            # Retire outstanding polls, streams and writes for the old link.
+            self.links[pk] = link = link.copy()
+            self.views.forget(pk)
+        if self.path and not link.get("snapshotDenied"):
+            link["snapshotDenied"] = True
+            try:
+                self.persist(self.path, self.state)
+            except OSError:
+                # Still blocked in memory. Retry on the next denial.
+                del link["snapshotDenied"]
+                logging.warning("Could not save snapshot denial")
+
     async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False):
         if not self.trusted(pk):
             return
@@ -1817,9 +1898,7 @@ class Mesh:
                                 await self.workspace.receive_notice(link["key"], res)
                                 if self.links.get(pk) is not link:
                                     return
-                                if link["node"] not in self.studio.revoked:
-                                    self.views.forget(pk)
-                                self.studio.revoked.add(link["node"])
+                                self.deny_snapshot(pk, link)
                                 # Explicit revocation is different from a link outage.
                                 self.snapshots.pop(pk, None)
                                 self.quality.pop(pk, None)
@@ -1850,6 +1929,10 @@ class Mesh:
             if (not transport_loss(exc) or self.links.get(pk) is not link or self.visible.get(pk) != peer
                     or self.here != here or self.reachable.get(pk) not in (None, seen)):
                 return
+            # Do this before seeking an alternative. Other failed peers in
+            # the same poll must not fall back to this stale advertisement.
+            if self.reachable.get(pk) == seen and pk in self.quality:
+                self.quality[pk]["interrupted"] = True
             # Prefer an available native Tailscale fallback to a relay.
             native = self.tail_machine(pk)
             if not (peer.direct and native) and await self.read_failover(pk, link, peer, here, seen, exc):
@@ -1886,8 +1969,10 @@ class Mesh:
 
     def snapshot_nodes(self):
         online = {m.node for m in self.members().values() if m.online}
+        covered = self.center.catalog.covered_inventories() if self.center and self.center.ready() else set()
         return [dict(nodeId=link["node"], name=studio.display_name(link["name"], self.views.host(pk)),
-                     snapshotAt=int(self.views.devices(pk)[0]))
+                     snapshotAt=int(self.views.devices(pk)[0])) | self.views.catalog_hints(pk) |
+                ({"studioMaterials": True} if link["node"] in covered else {})
                 for pk, link in self.links.items()
                 if link["node"] not in online and not self.connected(pk) and self.can_snapshot(pk)]
 
@@ -1909,7 +1994,7 @@ class Mesh:
                 if stamp and (not q or stamp > q["stamp"]):
                     q = dict(stamp=stamp, delay=0, gaps=0)
                 name = studio.display_name(self.links[pk]["name"], self.views.host(pk))
-            for row in rows:
+            for row in device_support.devices(rows):
                 # Keep the owning installation's ID even when the path changes.
                 device = row | dict(id="@" + node + ":" + row["id"], name=row["name"] + " · " + name,
                                     meshHost=name, nativeName=row["name"], meshNode=node, meshOnline=online)
@@ -1919,6 +2004,8 @@ class Mesh:
                     age = max(0, int(time.time()-q["stamp"]))
                     device["meshQuality"] = dict(age=age, delay=q["delay"], gaps=q["gaps"],
                         slow=age >= 10 or q["delay"] > 4, reconnecting=not online and age < 180)
+                    if dashboard and q.get("interrupted"):
+                        device["meshQuality"]["interrupted"] = True
                     if not online:
                         device["lastState"] = row.get("state")
                 if not online:
@@ -2066,7 +2153,7 @@ class Mesh:
                 raise HTTPException(403, "仅可管理本工作室的有效成员")
         if path.startswith(AGENT) and not req.scope.get("labtender.mcp"):
             raise HTTPException(403)
-        if (path in (studio_chat.SYNC, START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
+        if (path in (studio_store.RPC, studio_chat.SYNC, START_LOCK, DATASET, REPORT, "/manage/material-prices", "/manage/material-purchases", "/manage/studio-directories", "/manage/roll-weights", "/manage/branding") or replica_path(path) or path.startswith(compute.WORK)
                 or (path == OVERVIEW and req.scope["query_string"])
                 or not permitted(req.method, path) or not NODE.fullmatch(node)):
             raise HTTPException(404)
@@ -2129,14 +2216,14 @@ class Mesh:
                 return cached
         if not valid():
             raise HTTPException(403)
-        if req.method == "POST" and (not await self.pull(pk, preflight=True) or not valid()):
+        if req.method == "POST" and path != studio_store.RPC and (not await self.pull(pk, preflight=True) or not valid()):
             raise HTTPException(503, "无法核对对方节点，操作未发送")
         if route and req.method == "POST":
             _, wire = self.hop(route, path)
         url = httpx.URL(self.url(peer, wire), query=req.scope["query_string"] or None)
         query = url.query.decode("ascii")
         headers = self.sign(pk, req.method, wire, query, req.headers.get("x-labtender-filename", ""), body)
-        if upstream and route and compute.permitted(req.method, path):
+        if upstream and route and member_rpc(req.method, path):
             if wire == path:
                 raise HTTPException(503, "中转计算需要升级目标主机")
             for key in ("x-lab-work-stamp", "x-lab-work-tag"):
@@ -2270,7 +2357,10 @@ class Mesh:
             if (not self.path or (req.client.host != "127.0.0.1" and not req.scope.get("labtender.remote"))
                     or TUNNEL in req.scope or req.scope.get("labtender.mcp")):
                 raise HTTPException(403)
-            return self.workspace.change(await settings_body(req, limit=studio_members.MAX_PACKET))
+            data = await settings_body(req, limit=studio_members.MAX_PACKET)
+            if self.center:
+                return await self.center.membership(data)
+            return self.workspace.change(data)
 
         @admin.api_route("/manage/mesh/peer/{node}/{path:path}", methods=["GET", "POST"])
         async def route(node: str, path: str, req: Request):
@@ -2299,7 +2389,8 @@ async def payload(req, path):
     upload = is_upload(path)
     if req.headers.get("content-type") != ("application/octet-stream" if upload else "application/json"):
         raise HTTPException(415)
-    return await read_upload(req, LIMIT if upload else studio_chat.LIMIT if path == studio_chat.SYNC else 65536)
+    return await read_upload(req, LIMIT if upload else studio_store.LIMIT if path == studio_store.RPC
+                             else studio_chat.LIMIT if path == studio_chat.SYNC else 65536)
 
 class Shortcut(Mesh):
     """Ephemeral device-only channel. Never saved, advertised or used as a gateway."""

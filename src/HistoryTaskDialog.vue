@@ -86,13 +86,14 @@ function facts(r: Entry) {
       </p>
     </div>
     <SupplyRecord
-      v-if="!readOnly && canReprint && !photo && !r.calibration"
+      v-if="(!readOnly && canReprint || r.id >= 2 ** 48) && !photo && !r.calibration"
+      :read-only="readOnly"
       :key="r.device + '/' + r.id"
       :record="r.id"
       :device="r.device"
     />
     <div
-      v-if="r.archived && !readOnly"
+      v-if="r.archived && (!readOnly || r.id >= 2 ** 48)"
       class="archive mt-4 border-t border-t-hairline"
     >
       <div class="archive-bar justify-between">
@@ -108,7 +109,7 @@ function facts(r: Entry) {
         </a>
         <Button
           variant="soft"
-          v-if="canReprint && !photo && !r.open"
+          v-if="!readOnly && canReprint && !photo && !r.open"
           class="reprint"
           aria-haspopup="dialog"
           @click="$emit('reprint', r.id)"
@@ -117,7 +118,7 @@ function facts(r: Entry) {
         </Button>
       </div>
     </div>
-    <template v-if="r.archived && !readOnly" #preview>
+    <template v-if="r.archived && (!readOnly || r.id >= 2 ** 48)" #preview>
       <JobPreview
         archived
         :base="archiveUrl(r.id, r.device)"

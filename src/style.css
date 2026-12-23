@@ -556,64 +556,8 @@ p {
   height: 40px;
   stroke-width: 1.5;
 }
-.cnc-detail {
-  display: grid;
-  align-items: center;
-  gap: var(--gap);
-  grid-template-columns: minmax(0, 1fr) minmax(120px, 23%);
-}
-.cnc-detail > svg {
-  width: 100%;
-  max-width: 200px;
-  height: auto;
-  justify-self: center;
-}
-.cnc-detail h3 svg,
 .photo-details h3 svg {
   color: var(--accent-foreground);
-}
-.cnc-detail p {
-  margin: 6px 0 0;
-}
-.cnc-detail dl {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  border-top: 1px solid var(--border);
-  padding-top: 16px;
-  margin: 16px 0 0;
-}
-.cnc-detail dt {
-  font-size: 13px;
-  color: var(--muted-foreground);
-}
-.cnc-detail dd {
-  margin: 4px 0 0;
-  font-size: 18px;
-  font-weight: 610;
-  overflow-wrap: anywhere;
-}
-@media (max-width: 600px) {
-  .cnc-detail {
-    grid-template-columns: minmax(0, 1fr) 82px;
-    gap: 12px;
-  }
-  .cnc-detail > div {
-    display: contents;
-  }
-  .cnc-detail dl {
-    grid-column: 1/-1;
-    grid-row: 2;
-    margin-top: 0;
-    gap: 8px;
-    grid-template-columns: 0.7fr 1fr 1fr;
-  }
-  .cnc-detail dd {
-    font-size: 15px;
-  }
-  .cnc-detail > svg {
-    grid-area: 1/2;
-  }
 }
 
 @media (prefers-contrast: more) {

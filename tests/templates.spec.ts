@@ -245,17 +245,18 @@ test("changing the connection family clears credentials and limits the payload",
   await devices.getByLabel("IP 地址").fill("192.168.1.219");
   await devices.getByLabel("序列号").fill("MOCK88888");
   await devices.getByLabel("访问码").fill("onlytest");
-  await devices.getByRole("combobox").selectOption("makera-cnc");
+  await devices.getByRole("combobox").selectOption("princiao-smart-2-pro");
   await expect(devices.getByLabel("访问码")).toHaveCount(0);
   const request = page.waitForRequest("**/manage/test");
   await devices.getByRole("button", { name: "测试连接" }).click();
   expect((await request).postDataJSON()).toEqual({
-    templateId: "makera-cnc",
+    templateId: "princiao-smart-2-pro",
     host: "192.168.1.219",
     name: "Test",
     version: expect.any(String),
   });
-  await expect(devices.getByText("通过", { exact: true })).toBeVisible();
+  await expect(devices.locator(".checks")).toContainText(/设备身份\s*通过/);
+  await expect(devices.locator(".checks")).toContainText(/IPP 状态\s*通过/);
   await devices.getByRole("combobox").selectOption("bambu-a1");
   await expect(devices.getByLabel("访问码")).toHaveValue("");
   await expect(devices.getByLabel("序列号")).toHaveValue("");
@@ -344,7 +345,6 @@ const models = [
     model: "Smart 2 Pro",
     count: 3,
   },
-  { key: "makera-cnc", protocol: "UDP 广播", model: "Makera CNC", count: 4 },
 ];
 for (const { key, protocol, model, count } of models) {
   test(

@@ -16,7 +16,6 @@ const method = computed(
     ({
       bambu: "拓竹广播",
       ipp: "IPP 打印机",
-      "udp-status": "UDP 广播",
       "http-json": "mDNS 服务",
     })[props.spec.driver],
 );
@@ -29,8 +28,6 @@ function toggle() {
         method: props.spec.driver,
         models: props.spec.model ? [props.spec.model] : [],
       });
-    case "udp-status":
-      return emit("change", { method: "udp-status", namePrefix: "" });
     case "http-json":
       return emit("change", {
         method: "mdns",
@@ -84,11 +81,8 @@ function setModels(event: Event) {
         </p>
       </template>
       <template v-else>
-        <div
-          class="pair grid gap-x-3 gap-y-0"
-          :class="{ single: rule.method !== 'mdns' }"
-        >
-          <label v-if="rule.method === 'mdns'"
+        <div class="pair grid gap-x-3 gap-y-0">
+          <label
             >mDNS 服务类型<Input
               v-model.trim="rule.service"
               placeholder="_http._tcp"
@@ -98,25 +92,12 @@ function setModels(event: Event) {
           <label
             >名称前缀<Input
               v-model.trim="rule.namePrefix"
-              :required="
-                rule.method === 'mdns' &&
-                rule.service.toLowerCase() === '_http._tcp'
-              "
-              :placeholder="
-                rule.method === 'mdns'
-                  ? '例如 Studio Meter'
-                  : '可选，例如 Makera'
-              "
+              :required="rule.service.toLowerCase() === '_http._tcp'"
+              placeholder="例如 Studio Meter"
               maxlength="48"
           /></label>
         </div>
-        <p>
-          {{
-            rule.method === "mdns"
-              ? "按服务实例名开头的文字匹配。添加设备时可确认端口和只读路径。"
-              : "按下方的广播列格式匹配。指定前缀可以缩小范围。"
-          }}
-        </p>
+        <p>按服务实例名开头的文字匹配。添加设备时可确认端口和只读路径。</p>
       </template>
     </template>
   </div>
@@ -161,9 +142,6 @@ input {
 }
 .pair {
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
-}
-.pair.single {
-  display: block;
 }
 @media (prefers-reduced-motion: no-preference) {
   button i {

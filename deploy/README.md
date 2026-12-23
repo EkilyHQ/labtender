@@ -66,6 +66,6 @@ python3 deploy/host.py status
 - 版本和环境在 `~/.local/share/labtender/releases/<版本>/`。服务单元指向实际版本。HMS 资源共用 `~/.local/share/labtender/hms/`。
 - 私有配置、节点身份、队列、文件归档和照片保存在 `~/.config/labtender/`。升级和回滚先准备目标，再停服务，将数据及旧单元备份到 `~/.local/share/labtender/backups/`。请保护备份，定期检查磁盘占用。
 - Linux / Pi 手动和网页升级成功并通过健康检查后，自动保留当前版本、上一个版本和本次切换前的私有备份。仅清理受管理的旧版本和备份，保留工作室副本和手工安装目录。安装失败、同版重试和回滚不清理。清理异常会记录警告，已启动的新版本继续运行。
-- 激活后检查本地版本、页面和只读 MCP。若验证失败会尝试恢复旧服务。用 `systemctl --user status labtender` 和 `journalctl --user -u labtender -n 40` 在主机排查，勿公开包含私有信息的日志。
+- 激活后检查本地版本、页面、更新服务和只读 MCP，等 MCP 会话关闭后才报告成功。刚启动的服务若通过版本与进程检查，但独立只读验证超时，更新器会保持服务运行，等 60 秒后从头复查一次。验证不通过、权限异常或再次超时都会触发恢复旧服务，不会重新安装或重放任务。用 `systemctl --user status labtender` 和 `journalctl --user -u labtender -n 40` 在主机排查，勿公开包含私有信息的日志。
 - 查看 `~/.local/share/labtender/previous-version`，确认目标后执行 `python3 deploy/host.py rollback`。回滚只切换代码与环境，不覆盖最新数据，不自动恢复旧队列。需要数据恢复时先停服务，保存当前数据，再由所有者核对具体备份和任务状态。首次新装没有旧版本可回滚。若首次激活失败且旧单元已撤销，修复原因后可使用同一版本和完全相同的参数继续，不会覆盖已修改的配置。
 - 停用可执行 `systemctl --user disable --now labtender`。不会清理配置或打印历史。

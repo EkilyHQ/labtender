@@ -46,7 +46,7 @@ from device_templates import (
     compile_template,
 )
 from photo import MODEL
-from cnc import CNC_MODEL
+from device_support import configured
 
 mac_app = windows_host.bundled_mac()
 home = (Path.home() / "Library/Application Support/Labtender" if mac_app else
@@ -70,16 +70,17 @@ def close_history():
 def load_devices(config, home):
     templates = prepare(config)
     devices = []
-    for row in config.get("devices", []):
+    for row in configured(config):
         if row["enabled"] and row["templateId"] in templates:
             spec = templates[row["templateId"]]
-            devices.append(adapter(row, spec, home, config["lan"], config.get("interface")))
+            devices.append(adapter(row, spec, home, config["lan"]))
     return devices
 
 
 def hardware_identities():
-    return {d["id"]: key for d in config.get("devices", [])
-            if (key := shared_devices.fingerprint(d))}
+    center = getattr(globals().get("room"), "center", None)
+    return {d["id"]: key for d in configured(config)
+            if (key := shared_devices.fingerprint(d))} | (center.devices.identities() if center else {})
 
 
 printers = load_devices(config, home)
@@ -278,26 +279,13 @@ def fixtures():
             connection="live",
         )
     )
-    result.append(
-        dict(
-            id="cnc",
-            model=CNC_MODEL,
-            name="Makera CNC",
-            kind="cnc",
-            online=True,
-            updated=time.time(),
-            state="Idle",
-            errors=[],
-            connection="live",
-        )
-    )
     for device in result:
         key = LEGACY[device["model"]]
         device.update(public_info(key, BUILTINS[key]))
     # User-created devices in the sandbox exercise the same readers and display
-    # metadata as the four fixed fixtures. No network activity or private files.
+    # metadata as the fixed fixtures. No network activity or private files.
     templates = catalog(config)
-    for row in config.get("devices", []):
+    for row in configured(config):
         key = row.get("templateId")
         spec = templates.get(key)
         if not row.get("enabled") or not spec:
@@ -506,7 +494,14 @@ async def warm_previews():
         if time.monotonic() >= next_cleanup and not history.error:
             next_cleanup = time.monotonic() + 3600
             try:
-                await asyncio.to_thread(file_folders.expire, history)
+                if room and room.center and room.center.ready():
+                    from studio_plans import Conflict
+                    try:
+                        await room.center.catalog.expire()
+                    except (Conflict, HTTPException):
+                        pass
+                else:
+                    await asyncio.to_thread(file_folders.expire, history)
             except (sqlite3.Error, ValueError, KeyError, TypeError):
                 import logging
                 logging.exception("Could not collect expired 3MF files")
@@ -522,6 +517,8 @@ async def lifespan(app):
     identity.update(nodes.initialize(None if demo else home / "node.json", persist))
     if not demo:
         await room.views.start()
+        if room.center:
+            room.center.catalog.inventory = inventory
     if demo and history.db is None:
         for i, (device, task, state) in enumerate(
             [
@@ -584,6 +581,7 @@ async def lifespan(app):
     compute_task = asyncio.create_task(room.plugins.maintain()) if not demo and room.plugins else None
     discovery = None if demo else asyncio.create_task(watch_network())
     mesh_task = None if demo else asyncio.create_task(room.run())
+    studio_task = asyncio.create_task(room.center.run()) if not demo and room.center else None
     syncing = asyncio.create_task(room.replication.run()) if room.replication else None
     task = asyncio.create_task(collect())
     replication = None if demo else asyncio.create_task(room.views.maintain())
@@ -621,6 +619,10 @@ async def lifespan(app):
             compute_task.cancel()
             with suppress(asyncio.CancelledError):
                 await compute_task
+        if studio_task:
+            studio_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await studio_task
         if room.files:
             await room.files.close()
         if room.plugins:
@@ -669,7 +671,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.33",
+    version="0.31.34",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -737,15 +739,20 @@ def health():
 
 
 def dashboard_sample(request):
+    view = sample
+    observations = view.get("devices", [])
+    if (center := getattr(room, "center", None)) and center.ready():
+        observations = center.devices.observations(observations)
+        view = view | dict(devices=observations)
     if mesh.TUNNEL in request.scope:
         if request.scope.get("labtender.shortcut"):
-            rows = shared_devices.shared_rows(sample["devices"], room.shared.identities()) if room.shared else sample["devices"]
+            rows = shared_devices.shared_rows(observations, room.shared.identities()) if room.shared else observations
             return dict(devices=mesh.studio.project(rows, identity["nodeId"]), timestamp=sample["timestamp"])
-        data = dict(devices=sample["devices"], timestamp=sample["timestamp"])
+        data = dict(devices=observations, timestamp=sample["timestamp"])
         if room.plugins and mesh.CALLER in request.scope:
             data["capabilities"] = room.plugins.capabilities()
         if room.shared and mesh.CALLER in request.scope:
-            data["devices"] = shared_devices.shared_rows(sample["devices"], room.shared.identities())
+            data["devices"] = shared_devices.shared_rows(observations, room.shared.identities())
         if room.replication and mesh.CALLER in request.scope:
             # A down-level peer ignores this field. Never include other peers
             # in it. A sensor error must not interrupt existing device rows.
@@ -762,21 +769,24 @@ def dashboard_sample(request):
         # Owner-qualified IDs stay stable when the client changes its entry point.
         owned = [d | dict(id="@" + identity["nodeId"] + ":" + d["id"],
                           meshHost=identity["name"])
-                 for d in shared_devices.shared_rows(sample["devices"], room.shared.identities() if room.shared else {})]
+                 for d in shared_devices.shared_rows(observations, room.shared.identities() if room.shared else {})]
         rows = shared_devices.aggregate(owned, room.devices(),
                                         {d["id"]: d.get("physical") for d in owned}, identity["name"])
-        return sample | dict(devices=rows, sharedNodes=room.shared_nodes(),
+        return view | dict(devices=rows, sharedNodes=room.shared_nodes(),
                              entryNode=identity["nodeId"])
-    if (room.links and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
+    if ((room.links or room.center and room.center.ready()) and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
             and can_manage(request)):
-        return sample | dict(hostName=identity.get("name"),
-            devices=shared_devices.aggregate(sample["devices"], room.devices(dashboard=True),
+        return view | dict(hostName=identity.get("name"),
+            devices=(room.center.catalog.dashboard(observations, room.devices(dashboard=True),
+                                                    identity.get("name", "本机")) if room.center else
+                     shared_devices.aggregate(observations, room.devices(dashboard=True),
                                               room.shared.identities() if room.shared else {},
-                                              identity.get("name", "本机")),
+                                              identity.get("name", "本机"))),
+            studioTasks=bool(room.center and room.center.ready()),
             sharedNodes=room.shared_nodes(dashboard=True), snapshotNodes=room.snapshot_nodes(),
             viewScope=room.views.scope(), viewPending=room.views.pending_ids(),
         )
-    return sample | dict(hostName=identity.get("name")) if can_manage(request) else sample
+    return view | dict(hostName=identity.get("name")) if can_manage(request) else view
 
 
 @app.get("/api/v1/overview")
@@ -996,14 +1006,32 @@ def queued_preview(device_id: str, entry: int, part: str = "info"):
 
 @app.get("/api/v1/print-history/{record}/archive")
 @app.get("/api/v1/print-history/{record}/archive/{part}")
-def archived_job(record: int, part: str = "info"):
+async def archived_job(record: int, part: str = "info", request: Request = None):
     if not 0 < record < 2**63 or part not in PREVIEW_PARTS | {"download"}:
         raise HTTPException(404)
     try:
-        obj = history.archived(record)
-        if part == "download":
-            return reprint.download(obj.buf.getvalue(), obj.info["filename"])
-        return saved_preview(obj, part)
+        if record >= 1 << 48:
+            if not (request and mesh.TUNNEL not in request.scope and can_manage(request)
+                    and room.center and room.center.ready()):
+                raise LookupError
+            center, channel = room.center, room.center.channel
+            entry = center.catalog.event(record)
+            sha = ((entry["value"]["row"].get("slice") or {}).get("sha256") if entry else None)
+            if not sha or sha not in center.catalog.files():
+                raise LookupError
+            if not center.vault.has(sha):
+                await center.content.read(sha)
+            obj = await asyncio.to_thread(center.catalog.archive, record)
+        else:
+            obj = await asyncio.to_thread(history.archived, record)
+        result = (reprint.download(obj.buf.getvalue(), obj.info["filename"]) if part == "download"
+                  else await asyncio.to_thread(saved_preview, obj, part))
+        if record >= 1 << 48 and (not center.ready() or center.channel is not channel
+                                  or sha not in center.catalog.files()):
+            raise LookupError
+        if room and room.center and room.center.ready() and obj.info["sha256"] in room.center.state.directory.retired:
+            raise LookupError
+        return result
     except LookupError:
         raise HTTPException(404, "没有对应的切片归档") from None
     except Exception:
@@ -1037,6 +1065,13 @@ async def files(request: Request, response: Response):
                     extra["sync"] = sync
                     response.headers.update(view_cache.View(refreshing=bool(sync.get("refreshing"))).headers())
             extra["organization"] = await asyncio.to_thread(file_folders.read, history, references=True)
+            if room.center and room.center.ready():
+                room.center.catalog.organization(extra["organization"])
+        if room.center and room.center.ready():
+            retired = room.center.state.directory.retired
+            items = [f for f in items if f["sha256"] not in retired]
+            if peer:
+                extra["filedSlices"] = [f for f in extra.get("filedSlices", []) if f[0] not in retired]
         if room.files:
             await room.files.annotate(items)
     except (sqlite3.Error, ValueError, KeyError):
@@ -1066,7 +1101,7 @@ async def telegram_details(card, detail, want_cover):
         return
     if card["type"] == "material" and key.startswith(("roll:", "source:", "ribbon:")):
         if local:
-            catalog = inventory.response(None if demo else {d["id"] for d in config.get("devices", [])})
+            catalog = inventory.response(None if demo else {d["id"] for d in configured(config)})
         else:
             cached = await room.views.lookup(pk, "materials")
             if not cached:
@@ -1182,10 +1217,16 @@ async def report_summary(request: Request, response: Response, offset: int = Que
 @app.get("/api/v1/print-timeline")
 async def print_timeline(request: Request, days: int = Query(1, ge=1, le=7)):
     ids = [d["id"] for d in sample.get("devices", []) if d.get("kind") in ("3d", "photo")]
+    since = time.time() - days * 86400
     try:
-        result = await asyncio.to_thread(history.timeline, ids, time.time() - days * 86400)
+        result = await asyncio.to_thread(history.timeline, ids, since)
     except sqlite3.Error:
-        raise HTTPException(503, "暂时无法读取任务时间线") from None
+        result = dict(items=[], error=True)
+    if (room.center and room.center.ready() and mesh.TUNNEL not in request.scope
+            and not request.scope.get("labtender.mcp") and can_manage(request)):
+        result = room.center.catalog.timeline(result, since)
+    if result.get("error") and not result.get("items") and "more" not in result:
+        raise HTTPException(503, "暂时无法读取任务时间线")
     return await view_cache.respond(request, result | nodes.source(identity))
 
 
@@ -1213,7 +1254,7 @@ async def print_record(record: int):
 async def read_history(**filters):
     online = {d["id"] for d in sample["devices"] if d["online"] and not d.get("jobsError")}
     try:
-        prefixes = {d["id"]: family(d.get("serial")) for d in config.get("devices", [])}
+        prefixes = {d["id"]: family(d.get("serial")) for d in configured(config)}
         result = await asyncio.to_thread(history.page, online, prefixes=prefixes, **filters)
         for row in result["items"]:
             row.update(nodes.source(identity))
@@ -1224,7 +1265,9 @@ async def read_history(**filters):
 
 @app.get("/api/v1/materials")
 async def materials(request: Request):
-    result = inventory.response(None if demo else {d["id"] for d in config.get("devices", [])})
+    result = inventory.response(None if demo else {d["id"] for d in configured(config)})
+    if (room.center and room.center.ready() and mesh.TUNNEL not in request.scope and can_manage(request)):
+        result = room.center.catalog.materials(result)
     prices = config.get("materialPrices", {})
     for row in result["items"] + result["ribbons"]:
         amount = prices.get(row["id"])

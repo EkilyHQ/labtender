@@ -222,6 +222,7 @@ class Inventory:
         self.path = path
         self.rows = {}
         self.loaded = set()
+        self.slot_observations = {}
         self.error = None
         self.dirty = False
         self.urgent = False
@@ -239,6 +240,15 @@ class Inventory:
     def collect(self, batches):
         locations = set()
         for device, observations, slots in batches:
+            if device.get("online") and (observed := device.get("updated")):
+                for item in device.get("materials", ()):
+                    # No batch, disconnect and unknown readings never mean
+                    # that a physical roll was unloaded.
+                    label = item["label"]
+                    if item.get("status") == "empty" and label not in slots:
+                        self.slot_observations[device["id"], label] = (observed, None)
+                    elif item.get("status") == "loaded" and label in slots:
+                        self.slot_observations[device["id"], label] = (observed, slots[label])
             for observation in observations:
                 r = observation.copy()
                 if device.get("kind") == "3d" and "remainingSupported" in device:

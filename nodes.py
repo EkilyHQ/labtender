@@ -8,6 +8,8 @@ import socket
 import uuid
 from pathlib import Path
 
+import device_support
+
 
 def initialize(path, persist):
     if path and path.exists():
@@ -109,23 +111,9 @@ def describe(
     online,
     port=8080,
 ):
-    devices = sample["devices"]
-    enabled = len(devices)
-    total = enabled if demo else len(config["devices"])
-    connected = sum(bool(d["online"]) for d in devices)
-    counts = dict(
-        configured=total,
-        online=connected,
-        offline=enabled - connected,
-        disabled=max(0, total - enabled),
-        issues=sum(
-            bool(d["errors"])
-            or d["state"] in ("FAILED", "STOPPED")
-            or d.get("accepting") is False
-            for d in devices
-            if d["online"]
-        ),
-    )
+    devices = device_support.devices(sample["devices"])
+    total = len(devices) if demo else len(device_support.configured(config))
+    counts = device_support.counts(devices, total)
     node = source(row) | dict(
         name=row["name"],
         locationName=row["locationName"],

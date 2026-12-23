@@ -7,6 +7,7 @@ import type { Host, NodeInfo } from "./topology";
 import { healthEvents, updatedAt } from "./studioHealth";
 import ReplicaStatus from "./ReplicaStatus.vue";
 import ResidentPanel from "./ResidentPanel.vue";
+import StudioProtection from "./StudioProtection.vue";
 
 const props = defineProps<{
   hosts: Host[];
@@ -153,6 +154,7 @@ const clock = new Intl.DateTimeFormat("zh-CN", {
         </details>
       </div>
     </div>
+    <StudioProtection v-if="local?.sharing?.enabled" :stale="stale" />
     <details class="mt-5 pt-4 border-t border-hairline">
       <summary class="cursor-pointer font-medium">
         <History class="size-4 inline mr-1" />诊断日志 ·

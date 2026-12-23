@@ -101,3 +101,43 @@ def organization(info, records):
             else:
                 require(type(row[0]) is int and row[0] in folders)
     return info
+
+
+def snapshot(value):
+    return {k: v for k, v in value.items() if k not in ("originKey", "physical")}
+
+
+def annotate(index, cmd, actor):
+    """Transactional changes to shared samples. No path, image or capture grant."""
+    from studio_plans import require as check
+    data, at = cmd["data"], cmd["at"]
+    source, action, changes = data["source"], data["action"], data["changes"]
+    check(index.authorized(source) and action in (*bed_check.LABELS, *bed_check.ACTIONS)
+          and isinstance(changes, list) and 1 <= len(changes) <= 100)
+    rows = index.records.copy()
+    seen = set()
+    for change in changes:
+        key = change["ref"]
+        old = rows.get(key)
+        check(key not in seen and old and old["type"] == "sample" and old["source"] == source
+              and old["scope"] == "borrowed" and not old["deleted"], "照片已移除，请刷新")
+        seen.add(key)
+        item = old["value"]
+        check(item["shared"] and item["revision"] == change["revision"], "照片已更新，请刷新后核对")
+        check(bool(item["trashed"]) == (action in ("purge", "restore"))
+              and (action == "purge" or not item["trashed"] or item["trashed"] + bed_check.RETENTION > at),
+              "回收站状态已变化，请刷新")
+        value = dict(item, revision=item["revision"] + 1)
+        if action in bed_check.LABELS:
+            check(not item["excluded"], "请先将照片加入数据集")
+            event = dict(at=at, label=action, actor=actor)
+            value.update(label=action, labeled=at, history=[*item["history"], event])
+        elif action in ("exclude", "include"):
+            value.update(excluded=action == "exclude")
+        elif action != "purge":
+            value.update(trashed=at if action == "trash" else 0)
+        validate(dict(items=[snapshot(value)], purged={}))
+        rows[key] = dict(old, value=value, author=cmd["by"], received=at, revision=old["revision"] + 1,
+                         deleted=action == "purge")
+    index.records = rows
+    return dict(ok=True)

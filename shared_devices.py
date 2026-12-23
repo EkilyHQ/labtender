@@ -9,6 +9,8 @@ import time
 
 from fastapi import HTTPException, Request
 
+from device_support import configured
+
 START_LOCK = "/manage/shared-device/start-lock"
 HEX = re.compile(r"[a-f0-9]{64}")
 CONFLICT = "其他主机正在核对或发送同一台打印机的任务。请检查打印机和两端队列后重试。"
@@ -82,9 +84,9 @@ class SharedDevices:
     def identities(self):
         return {
             d["id"]: key
-            for d in self.config.get("devices", [])
+            for d in configured(self.config)
             if d.get("enabled", True) and (key := fingerprint(d))
-        }
+        } | (self.room.center.devices.identities() if getattr(self.room, "center", None) else {})
 
     def duplicates(self, key):
         peers = {

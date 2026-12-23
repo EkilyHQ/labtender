@@ -4,6 +4,7 @@ import { readEvent } from "./studioHealth";
 // in web storage, reuse an API response for actions or cache arbitrary URLs.
 export type Sync = {
   denied?: boolean;
+  missingReports?: number;
   oldest?: number;
   snapshots?: number;
   refreshing?: number;
@@ -141,7 +142,7 @@ async function readView(
       bounded.throwIfAborted();
       if (!model.current()) throw new AccessChanged();
       if (response.ok) {
-        if (attempt) readEvent(url, "重试后恢复");
+        if (attempt && response.status !== 204) readEvent(url, "重试后恢复");
         return response;
       }
       readEvent(url, "读取失败 · HTTP " + response.status);
@@ -162,17 +163,21 @@ export async function* readViews(
   signal: AbortSignal,
   restore: boolean,
   force = false,
-  onInitialRetry?: () => void,
+  { onInitialRetry, memoryOnly }: {
+    onInitialRetry?: () => void;
+    memoryOnly?: boolean;
+  } = {},
 ): AsyncGenerator<View> {
   const model = readModel(url);
-  const cached = restore && !force && model.previous();
+  const cached = restore && (!force || memoryOnly) && model.previous();
   if (cached)
     yield {
       data: cached.data,
       snapshot: cached.at,
-      refreshing: true,
+      refreshing: !memoryOnly,
       memory: true,
     };
+  if (memoryOnly) return;
   // Older dashboards have no progress hints and settle in one more GET.
   // Current dashboards return each available host without waiting for all.
   const deadline = Date.now() + 45000;
@@ -200,6 +205,12 @@ export async function* readViews(
       }
       throw Error();
     }
+    if (response.status === 204 && response.headers.get("X-Lab-View-Missing") === "1") {
+      // An optional peer went away during the request. The per-source
+      // fallback retains earlier observations with their original age.
+      readEvent(url, "该来源没有已保存的记录");
+      throw Error("Missing snapshot");
+    }
     const data = await response.json();
     if (signal.aborted) return;
     if (!model.current()) throw new AccessChanged();
@@ -214,6 +225,7 @@ export async function* readViews(
     }
     const complete =
       !data.sync?.denied &&
+      !data.sync?.missingReports &&
       !data.error &&
       !data.partial &&
       !snapshot &&

@@ -19,6 +19,31 @@ EARLY_RENEW = FRESH + GUARD + REQUEST_WINDOW
 PAGE = 72000
 
 
+def delivery(key):
+    return key.startswith("tg/") and "/out/" in key
+
+
+def newer_receipt(old, row):
+    # A voter's acknowledgement of one reservation must never be available
+    # to a different sender in this attempt. An isolated candidate may not
+    # yet have seen the original reservation. Wall-clock order is immaterial.
+    rank = {"": 0, "reserved": 1, "unknown": 2, "sent": 3}
+    count = row.get("attempt", 0)
+    value = row["data"]
+    sm.require(type(count) is int and 0 <= count < 2**63 and isinstance(value, dict)
+               and (not value or value.get("status") in ("reserved", "unknown", "sent")))
+    if not old:
+        return True
+    other = old.get("attempt", 0)
+    if other != count:
+        return count > other and old["data"].get("status") != "sent"
+    current = rank[old["data"].get("status", "")]
+    incoming = rank[value.get("status", "")]
+    if incoming != current:
+        return incoming > current
+    return incoming > 1 and (row["at"], row["by"]) > (old["at"], old["by"])
+
+
 class Records:
     def __init__(self, board):
         self.board = board
@@ -58,9 +83,19 @@ class Records:
         return default
 
     def put(self, key, value):
-        row = sm.signed(self.board.secret, DOMAIN, dict(group=self.group, by=self.me, key=key,
-            at=max(time.time_ns(), self.rows.get(key,{}).get("at",0)+1), data=value))
         previous = self.rows.get(key)
+        doc = dict(group=self.group, by=self.me, key=key,
+                   at=max(time.time_ns(), (previous or {}).get("at",0)+1), data=value)
+        if delivery(key) and previous:
+            # Only the explicit, local "retry" gesture clears an unknown
+            # delivery. The new attempt number travels in the signed record.
+            attempt = previous.get("attempt", 0)
+            if not value:
+                sm.require(previous["data"].get("status") == "unknown")
+                attempt += 1
+            if attempt:
+                doc["attempt"] = attempt
+        row = sm.signed(self.board.secret, DOMAIN, doc)
         try:
             with self.board.db() as db, db:
                 self.merge(db,row)
@@ -75,7 +110,9 @@ class Records:
 
     def merge(self, db, row):
         by,key = row["by"],row["key"]
-        if by not in self.active:
+        council = key.startswith("tg/council/")
+        if by not in self.active and not ((delivery(key) or council and key.endswith("/proof"))
+                                         and by in self.board.room.workspace.log.cards):
             return
         sm.require(row["group"] == self.group and len(key)<=240 and type(row["at"]) is int
                    and row["at"] < time.time_ns()+10**10 and len(sm.canonical(row))<PAGE//2)
@@ -92,7 +129,17 @@ class Records:
         else:
             sm.require(key=="telegram" or key.startswith("tg/"))
         old = self.rows.get(key)
-        if old and (old["at"],old["by"]) >= (row["at"],by):
+        if council:
+            import resident_council
+            resident_council.check(row, self.board.room.workspace.log.cards)
+            if old and (not "/stop/" in key or old["data"]["next"] != row["data"]["next"]):
+                return
+        if delivery(key):
+            if by not in self.active and not row["data"]:
+                return
+            if not newer_receipt(old, row):
+                return
+        elif old and (old["at"],old["by"]) >= (row["at"],by):
             return
         db.execute("INSERT OR REPLACE INTO services(id,document) VALUES(?,?)",(key,sm.canonical(row)))
         self.rows[key]=row
@@ -137,16 +184,37 @@ class Lease:
         self.since=0
         self.healthy=False
         self.last=0
+        self.last_ok = None
+        self.isolated_miss = False
 
-    def health(self,ok,now):
+    @property
+    def probe_interval(self):
+        # Only check connectivity again, never repeat a delivery. A second
+        # failure, restart or completed recovery restores the normal cadence.
+        return 2 if self.isolated_miss and self.healthy and self.success < 2 else 6
+
+    def health(self,ok,now,*,transient=False):
+        previous = self.last
         self.last=now
         if ok:
             if not self.success:
+                # Keep "since" strict for candidate ranking and priority failback.
+                # Only the running process can attest to a single missed
+                # probe between two successes less than one expiry apart.
+                self.isolated_miss = (
+                    self.isolated_miss and self.healthy and self.failures == 1
+                    and self.last_ok < previous < now and now - self.last_ok < FRESH
+                )
                 self.since=now
+            self.last_ok = now
             self.success+=1
             self.failures=0
             self.healthy=True
         else:
+            self.isolated_miss = (
+                transient and self.healthy and self.failures == 0 and self.last_ok is not None
+                and self.last_ok - self.since >= FRESH and 0 < now - self.last_ok < FRESH
+            )
             self.success=0
             self.failures+=1
             if self.failures>=3:
@@ -225,11 +293,32 @@ class Lease:
         # Never extend a remote owner's tenure early based on a stale view
         # of its health. Wait for its signed, durable self-vote for this
         # specific next term. Every voter still requires a current majority.
-        if owner.get("failures") or now - owner["since"] < FRESH:
+        if not self._stable_owner(choice, owner, term, now):
             return False
         if choice == self.r.me:
             return not self.failures
         return owner["term"] == term and owner.get("following") == choice
+
+    def _rechecked(self, now):
+        return (self.isolated_miss and self.success >= 2 and not self.failures
+                and 0 <= now - self.last < FRESH and 0 <= now - self.since < FRESH)
+
+    def _stable_owner(self, key, owner, term, now):
+        # The on-disk pulse may belong to a previous process. Its ballot
+        # stays binding but its health interval cannot be inherited.
+        if owner.get("failures") or (key == self.r.me and (self.failures or owner["since"] != self.since)):
+            return False
+        if now - owner["since"] >= FRESH:
+            return True
+        # A cleanly recovered incumbent can otherwise miss the round trip
+        # for renewal. This is never evidence for a new candidate or term.
+        if owner["term"] != term or owner["choice"] != key:
+            return False
+        if key == self.r.me:
+            return self._rechecked(now)
+        # The recovery flag by itself carries no authority. The owner must
+        # also publish its durable self-vote for this exact next term.
+        return owner.get("rechecked") is True and owner.get("following") == key
 
     def pulse(self,cfg,now,acks):
         r=self.r
@@ -239,24 +328,23 @@ class Lease:
                   and (k != r.me or self.healthy and now-self.last<FRESH)]
         choice=""
         if eligible:
-            stable=[k for k in eligible if now-current[k]["since"]>=STABLE]
+            stable=[k for k in eligible if now-current[k]["since"]>=STABLE
+                    and (k != r.me or current[k]["since"] == self.since)]
             votes = self.tally(cfg, current, term)
             incumbent = min((k for k in eligible if votes[k]),
                             key=lambda k:(-votes[k], -cfg["priority"][k], k), default=None)
             pool=stable or ([incumbent] if incumbent else eligible)
             choice=min(pool,key=lambda k:(-cfg["priority"][k],current[k]["since"],k))
-            # A recovered probe resets "since". An equally ranked peer having
-            # a longer clean streak is not a reason for a handoff. Keep the
-            # current majority only after a full healthy freshness interval.
+            # A longer clean streak on a peer of equal rank need not
+            # displace the current majority.
             if (incumbent and choice != incumbent and votes[incumbent] > len(cfg["voters"]) // 2
                     and cfg["priority"][incumbent] == cfg["priority"][choice]
-                    and not current[incumbent].get("failures")
-                    and now - current[incumbent]["since"] >= FRESH):
+                    and self._stable_owner(incumbent, current[incumbent], term, now)):
                 choice = incumbent
         renew = self._renew(cfg, current, term, now, choice, eligible)
         previous,choice,following = self._ballots(cfg,term,choice,renew)
-        r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,
-              previous=previous,following=following,
+        r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,council=1,
+              previous=previous,following=following,rechecked=self._rechecked(now),
               ok=self.healthy and now-self.last<FRESH,since=self.since,failures=self.failures,acks=acks))
 
     def covers(self, cfg, now, owner, seconds=0):

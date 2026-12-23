@@ -10,6 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 
+import device_support
 import peer_details
 
 QUERY = "studio=1"
@@ -131,7 +132,7 @@ def clean(value, depth=0):
 def project(rows, node):
     check(isinstance(rows, list) and len(rows) <= 256)
     seen, result = set(), []
-    for row in rows:
+    for row in device_support.devices(rows):
         check(row["nodeId"] == node and DEVICE.fullmatch(row["id"]) and row["id"] not in seen)
         seen.add(row["id"])
         label(row["name"])
@@ -225,7 +226,7 @@ def read_member(value, here, neighbour):
     detail = None
     if value.get("detail"):
         try:
-            detail = peer_details.project(dict(value["detail"], receipt={}, sync={}), nodes[-1])
+            detail = peer_details.project(dict(value["detail"], receipt={}, sync={}), nodes[-1], value["devices"])
         except INVALID:
             pass
     return Member(
@@ -287,7 +288,7 @@ class Directory:
             if pk not in room.snapshots or link["node"] in self.revoked:
                 continue
             visible = room.visible.get(pk)
-            online = room.connected(pk)
+            online = room.connected(pk) and not room.quality.get(pk, {}).get("interrupted")
             if not online and visible and not room.trusted(pk):
                 continue
             transport = ("lan" if visible.direct and visible.direct.source else "tailscale") if visible else None
@@ -332,7 +333,10 @@ class Directory:
         known = {link["node"]: pk for pk, link in room.links.items()}
         candidates, identities = [], {}
         for pk, members in self.learned.items():
-            if not room.connected(pk):
+            # A paired socket may still be in its grace period after a
+            # failed poll. Do not promote its cached advertisement as the
+            # live replacement for another path that failed in the same poll.
+            if not room.connected(pk) or room.quality.get(pk, {}).get("interrupted"):
                 continue
             for node, item in members.items():
                 path = item.route.nodes

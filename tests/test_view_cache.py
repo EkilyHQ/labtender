@@ -94,6 +94,67 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["progress"], 38)
         self.assertFalse(row["online"])
 
+    async def test_offline_catalog_hints_require_confirmed_absence_in_current_scope(self):
+        room, pk = self.left, self.pk
+        self.assertTrue(await room.pull(pk))
+        self.cache.save(pk, "timeline", vc.Record(b'{"items":[]}', time.time(), True))
+        await self.cache.close()
+        fresh = mesh.Mesh(room.path, room.identity.copy(), room.persist)
+        self.addAsyncCleanup(fresh.views.close)
+        await fresh.views.start()
+        node, = fresh.snapshot_nodes()
+        self.assertEqual(node.get("missingViews"), ["materials"])
+        key = fresh.views.key(pk)
+        self.assertNotIn((pk, "timeline", key), fresh.views.records)
+        entry = fresh.links[pk]
+        fresh.links[pk] = entry | {"cacheEpoch": "re-paired"}
+        self.assertFalse(fresh.views.catalog_hints(pk))
+        fresh.links[pk] = entry
+        fresh.views.save(pk, "materials", vc.Record(b'{"items":[]}', time.time(), True))
+        self.assertNotIn("missingViews", fresh.snapshot_nodes()[0])
+        with patch.object(fresh.views.store, "_open", side_effect=sqlite3.OperationalError):
+            self.assertFalse(fresh.views.store.missing_catalogs({pk: key}))
+
+    async def test_peer_added_after_boot_indexes_optional_views_and_keeps_denials(self):
+        room, cache, pk = self.left, self.cache, self.pk
+        # Start before the pairing has arrived, as on a newly admitted member.
+        entry = room.links.pop(pk)
+        cache.forget(pk)
+        await cache.start()
+        room.links[pk] = entry
+        self.assertTrue(await room.pull(pk))
+        await asyncio.gather(*cache.saves)
+        room.reachable.clear()
+        self.assertEqual(room.snapshot_nodes()[0].get("missingViews"), ["materials", "timeline"])
+        url = self.b.base + "/api/v1/materials"
+        async with self.a.browser() as ui:
+            # The request left the browser on a newer or older connectivity
+            # frame. An absent optional view must not look like empty stock.
+            reply = await ui.get(url, headers=FIRST)
+            self.assertEqual(reply.status_code, 204)
+            self.assertEqual(reply.content, b"")
+            self.assertEqual(reply.headers.get("x-lab-view-missing"), "1")
+            self.assertIn("no-store", reply.headers["cache-control"])
+            self.assertEqual((await ui.get(url)).status_code, 503)
+            cache.catalog_index.clear()
+            with patch.object(cache.store, "_open", side_effect=sqlite3.OperationalError):
+                self.assertEqual((await ui.get(url, headers=FIRST)).status_code, 503)
+                self.assertFalse(cache.catalog_hints(pk))
+            self.assertEqual((await ui.get(url, headers=FIRST)).status_code, 204)
+            k = (pk, "materials", cache.key(pk))
+            cache.failures[k] = (1, time.monotonic() + 2, True)
+            self.assertEqual(room.snapshot_nodes()[0]["missingViews"], ["timeline"])
+            denied = await ui.get(url, headers=FIRST)
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.headers.get("x-lab-view-denied"), "1")
+            cache.failures.clear()
+            cache.save(pk, "materials", vc.Record(b'{"items":[{"id":"roll","loaded":true}]}', time.time()))
+            self.assertEqual(room.snapshot_nodes()[0]["missingViews"], ["timeline"])
+            old = await ui.get(url, headers=FIRST)
+            self.assertEqual(old.status_code, 200)
+            self.assertFalse(old.json()["items"][0]["loaded"])
+            self.assertIn("x-lab-snapshot", old.headers)
+
     async def test_offline_restart_safe_devices_and_pairing_scope(self):
         room, pk = self.left, self.pk
         self.b.extra.update(kind="3d", state="RUNNING", progress=48, task="private",
@@ -260,7 +321,10 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         async with self.a.browser() as ui:
             self.assertEqual((await ui.get(url, headers=SETTLE)).status_code, 200)
             await asyncio.gather(*self.cache.saves)
-            self.assertTrue(self.cache.store.read("materials", self.cache.key(pk)))
+            key = self.cache.key(pk)
+            self.assertIsNone(self.cache.store.read("another-peer", "materials", key))
+            self.cache.store.discard_slot("another-peer", "materials", key)
+            self.assertTrue(self.cache.store.read(pk, "materials", key))
             denied = True
             await ui.get(url, headers={"X-Lab-View": "refresh"})
             refusal = await ui.get(url, headers=SETTLE)
@@ -332,6 +396,88 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         live_only = await load(None)
         self.assertEqual(live_only["hosts"], 1)
         self.assertNotIn("sync", live_only)
+
+    async def test_known_printer_without_first_report_does_not_certify_zero(self):
+        room, pk = self.left, self.pk
+        room.reachable.clear()
+        async def load():
+            _, state = await report.sources_for(self.a.db, {}, room, mode="first")
+            return state["sync"]
+
+        self.cache.observe(pk, [dict(id="test", kind="photo", name="Photo")], time.time())
+        self.assertNotIn("missingReports", await load())
+        self.cache.observe(pk, [dict(id="test", kind="3d", name="A1")], time.time())
+        self.assertEqual((await load())["missingReports"], 1)
+        room.deny_snapshot(pk, room.links[pk])
+        self.assertNotIn("missingReports", await load())
+
+    async def test_repeated_short_connections_fill_all_views_and_later_pages(self):
+        await self._short_windows(restart=False)
+
+    async def test_cold_receiver_resumes_between_every_read_then_revalidates(self):
+        await self._short_windows(restart=True)
+
+    async def _short_windows(self, *, restart):
+        from urllib.parse import parse_qs
+        room, pk, cache = self.left, self.pk, self.cache
+        link = room.links[pk]
+        node = link["node"]
+        cache.observe(pk, [dict(id="test", kind="3d", name="A1")], time.time())
+        calls = []
+        async def fetch(peer, path, limit, *, query="", **kw):
+            calls.append(path)
+            if path == mesh.REPORT:
+                return report.local(self.b.db, {}).model_dump_json().encode()
+            data = dict(nodeId=node, items=[])
+            if path.endswith("print-history"):
+                high = int(parse_qs(query).get("before", [28])[0])
+                ids = list(range(high - 1, 0, -1))
+                data.update(more=len(ids) > 10,
+                            items=[dict(id=i, nodeId=node, device="test") for i in ids[:10]])
+            return json.dumps(data).encode()
+
+        width = 1 if restart else 2
+        with patch.object(room, "files", None), patch.object(room, "file_request", side_effect=fetch):
+            for turn in range(6 // width):
+                # Each window ends immediately after one or two successful reads.
+                # A fixed-order loop never gets beyond materials and timeline.
+                if turn and restart:
+                    await cache.close()
+                    room.views = cache = vc.Views(room, room.path.parent)
+                    self.addAsyncCleanup(cache.close)
+                    await cache.start()
+                    self.assertEqual(cache.devices(pk)[1][0]["id"], "test")
+                cache.disconnect(pk)
+                until = len(calls) + width
+                original = cache.save
+                def save(*args):
+                    original(*args)
+                    if len(calls) == until:
+                        room.reachable.clear()
+                room.reachable[pk] = time.monotonic()
+                with patch.object(cache, "save", side_effect=save):
+                    await cache.replicate(pk, link)
+                self.assertLessEqual(len(calls), until)
+        for slot in ("materials", "timeline", "report", "history/test", "archive/test/18", "archive/test/8"):
+            self.assertIsNotNone(await cache.lookup(pk, slot), slot)
+        self.assertEqual(len(calls), 6)
+        self.assertFalse(any(cache.unfinished.values()))
+        if restart:
+            await cache.close()
+            room.views = cache = vc.Views(room, room.path.parent)
+            self.addAsyncCleanup(cache.close)
+            await cache.start()
+            self.assertFalse((await cache.lookup(pk, "archive/test/8")).live)
+            room.reachable[pk] = time.monotonic()
+            with patch.object(room, "files", None), patch.object(room, "file_request", side_effect=fetch):
+                await cache.replicate(pk, link)
+            self.assertEqual(len(calls), 12)
+            for name in ("materials", "timeline", "report", "history/test", "archive/test/18", "archive/test/8"):
+                self.assertTrue((await cache.lookup(pk, name)).live, name)
+        room.deny_snapshot(pk, link)
+        self.assertFalse(cache.unfinished)
+        self.assertFalse(cache.restored)
+        self.assertIsNone(await cache.lookup(pk, "archive/test/8"))
 
     async def test_durable_slots_survive_age_and_cache_pressure(self):
         c, pk = self.cache, self.pk

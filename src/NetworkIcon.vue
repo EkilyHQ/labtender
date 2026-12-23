@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { Activity } from "@lucide/vue";
 import PrinterArt from "./PrinterArt.vue";
-import CncArt from "./CncArt.vue";
 import PhotoArt from "./PhotoArt.vue";
 import type { MappedDevice, Host } from "./topology";
 const props = defineProps<{
@@ -37,7 +36,6 @@ const color = computed(() =>
   <template v-else-if="device">
     <PrinterArt v-if="device.kind === '3d'" :open-frame="device.openFrame" />
     <PhotoArt v-else-if="device.kind === 'photo'" />
-    <CncArt v-else-if="device.kind === 'cnc'" />
     <Activity class="sensor" v-else aria-hidden="true" />
   </template>
   <svg

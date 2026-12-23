@@ -7,7 +7,6 @@ import { computed } from "vue";
 import { ChevronRight, FileBox, Spool, Printer } from "@lucide/vue";
 import PrinterArt from "./PrinterArt.vue";
 import PhotoArt from "./PhotoArt.vue";
-import CncArt from "./CncArt.vue";
 import type { Device } from "./devices";
 import type { LinkCard } from "./chat";
 const props = defineProps<{
@@ -82,13 +81,7 @@ const meta = computed(() => {
     <span class="art">
       <component
         v-if="card.type === 'device' && device"
-        :is="
-          device.kind === 'photo'
-            ? PhotoArt
-            : device.kind === 'cnc'
-              ? CncArt
-              : PrinterArt
-        "
+        :is="device.kind === 'photo' ? PhotoArt : PrinterArt"
         :open-frame="device.openFrame"
       />
       <FileArt

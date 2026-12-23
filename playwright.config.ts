@@ -6,8 +6,9 @@ export default defineConfig({
     baseURL: "http://127.0.0.1:18184",
     launchOptions: { executablePath: process.env.TEST_CHROMIUM },
   },
-  // Template lifecycle tests modify a separate in-memory catalog.
-  webServer: [18184, 18186].map((port) => ({
+  // Separate template edits and device edits from the shared read fixture.
+  // A removed photo printer still has a ribbon history for the session.
+  webServer: [18184, 18186, 18188].map((port) => ({
     command: `LABTENDER_DEMO=1 LABTENDER_PORT=${port} LABTENDER_ADMIN_PORT=${port + 1} python serve.py`,
     url: `http://127.0.0.1:${port}/healthz`,
   })),

@@ -74,7 +74,7 @@ class Validation(unittest.TestCase):
             bad | {"templates": bad["templates"] | {"weather": METER | {"host": "1.2.3.4"}}},
             bad
             | {
-                "templates": bad["templates"] | {BASE: BUILTINS["makera-cnc"] | {"name": "Changed"}}
+                "templates": bad["templates"] | {BASE: BUILTINS["princiao-smart-2-pro"] | {"name": "Changed"}}
             },
         ]:
             with self.assertRaises(TemplateError):
@@ -375,7 +375,7 @@ class UpdateLoop(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 str(request.url),
                 "https://api.github.com/repos/EkilyHQ/labtender/contents/"
-                "templates/registry/official.json?ref=main",
+                "templates/registry/current.json?ref=main",
             )
             self.assertEqual(request.headers["accept"], "application/vnd.github.raw+json")
             return httpx.Response(200, stream=httpx.ByteStream(json.dumps(bundle()).encode()))

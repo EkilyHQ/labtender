@@ -43,6 +43,87 @@ async function frame(page: Page, packet: object, index = -1) {
   );
 }
 
+test("sidebar follows live, paused and stale printers on every page without shifting old host deltas", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  const stamp = Math.floor(data.timestamp);
+  await page.clock.setFixedTime(new Date(stamp * 1000));
+  const [a1, x2d, photo] = data.devices;
+  Object.assign(a1, { state: "IDLE", online: true, errors: [], progress: null, minutes: null });
+  Object.assign(x2d, {
+    state: "RUNNING", online: true, progress: 62, minutes: 78, updated: stamp, errors: [],
+  });
+  const legacy = {
+    id: "mill", kind: "cnc", templateId: "makera-cnc", name: "旧机床", state: "Run",
+    errors: ["旧警告"], online: true, updated: stamp,
+  };
+  data.devices = [a1, legacy, x2d, photo];
+  data.demo = true;
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.goto("/");
+  const sidebar = page.locator("#navigation");
+  const nav = (name: string) => sidebar.getByRole("button", { name, exact: true }).click();
+  const printers = sidebar.locator("#list-3d .entry");
+  const row = printers.nth(1);
+  await expect(printers).toHaveCount(2);
+  await frame(page, { seq: 0, full: data });
+  let seq = 0;
+  const change = (index: number, values: object) =>
+    frame(page, {
+      seq: ++seq,
+      changes: { timestamp: data.timestamp + seq },
+      removed: [],
+      rows: [[index, values, []]],
+    });
+  await change(1, { state: "STOPPED", errors: ["旧故障"] });
+  await change(2, { progress: 63, minutes: 75 });
+  for (const name of ["文件", "耗材库", "聊天", "设置", "总览", "3D 打印机总览"]) {
+    await nav(name);
+    await expect(printers.first().locator(".entry-state")).toHaveText("空闲");
+    await expect(row.locator(".entry-device")).toHaveText(x2d.name);
+    await expect(row.locator(".entry-state")).toHaveText("打印中 63%");
+    await expect(row.locator(".entry-hint")).toHaveText("剩 1 小时 15 分");
+    await expect(row.locator(".track")).toBeVisible();
+    await expect(sidebar).not.toContainText(/旧机床|旧故障|中转|主机|重连|同步/);
+  }
+  await nav("聊天");
+  await change(2, { state: "PAUSE", pauseReason: "manual", progress: 64 });
+  await expect(row.locator(".entry-state")).toContainText(/暂停.*64%/);
+  await expect(row.locator(".entry-hint")).toBeEmpty();
+  await change(3, { state: "STOPPED", errors: ["检查相纸"], online: true, accepting: false });
+  await expect(sidebar.locator("#list-photo .entry-state")).toContainText("已停止");
+  await nav("文件");
+  for (const status of [
+    { online: true, state: "RUNNING", meshQuality: { age: 15 } },
+    { online: false, state: "OFFLINE", meshOnline: false, connection: "stale" },
+  ]) {
+    await change(2, { ...status, updated: stamp - 73 });
+    await expect(row.locator(".entry-state")).toHaveText("待更新");
+    await expect(row.locator(".entry-hint")).toContainText("更新于");
+    await expect(row.locator(".entry-hint")).not.toHaveAttribute("title");
+    await expect(row.locator(".track")).toHaveCount(0);
+    await expect(row).not.toContainText(/打印中|64%|剩/);
+  }
+  await nav("设置");
+  await change(2, {
+    online: true, state: "RUNNING", meshOnline: true, connection: "live",
+    meshQuality: { age: 0 }, progress: 66, minutes: 0, updated: stamp,
+  });
+  await expect(row.locator(".entry-state")).toHaveText("打印中 66%");
+  await expect(row.locator(".entry-hint")).toHaveText("剩不到 1 分钟");
+  await page.evaluate(() => { location.hash = "type/cnc"; });
+  await expect(page.locator(".empty-devices")).toContainText("该类型暂无设备");
+  await expect(page.locator("main .device-card")).toHaveCount(0);
+  await nav("总览");
+  await frame(page, {
+    seq: ++seq, full: { ...data, timestamp: data.timestamp + seq, devices: [legacy] },
+  });
+  await expect(page.locator(".empty-devices")).toContainText("还没有配置设备");
+  await expect(sidebar.locator(".entry")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("旧机床");
+});
+
 test("a missing delta triggers a full read, retired streams and duplicates cannot restore controls", async ({
   page,
 }) => {
@@ -100,6 +181,25 @@ test("a missing delta triggers a full read, retired streams and duplicates canno
   await expect(page.getByText(/看板正在重连.*上次同步/)).toHaveCount(0);
   await expect(page.locator(".task-line")).toBeVisible();
   expect(writes).toEqual([]);
+});
+
+test("the last fresh sample expires between polling ticks and cannot refresh itself", async ({page}) => {
+  await page.clock.install({ time: new Date("2026-06-01T16:00:00Z") });
+  await page.clock.pauseAt(new Date("2026-06-01T16:01:00Z"));
+  const data = await prepare(page);
+  await page.route("**/api/v1/overview", r => r.fulfill({json: data}));
+  await page.goto("/#a1");
+  await page.clock.runFor(175);
+  await frame(page, {seq:0,full:data});
+  await expect(page.locator(".task-line")).toBeVisible();
+  await page.clock.runFor(11999);
+  await expect(page.locator(".task-line")).toBeVisible();
+  await page.clock.runFor(1);
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  await frame(page, {seq:1,full:data});
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+  await frame(page, {seq:2,full:{...data,timestamp:data.timestamp+12}});
+  await expect(page.locator(".task-line")).toBeVisible();
 });
 
 test("an ordered but buffered frame cannot reopen a stale dashboard", async ({
@@ -229,6 +329,73 @@ test("a file retry includes links discovered since the first attempt", async ({
     removed: [],
   });
   await expect.poll(() => reads).toBe(3);
+});
+
+test("offline inventories skip only confirmed misses and resume on reconnect", async ({
+  page,
+}) => {
+  const data = await prepare(page);
+  const now = data.timestamp;
+  const backup = { nodeId: gateway, name: "备用连接", snapshotAt: now - 80 };
+  const source = { nodeId: lab, name: "实验室", snapshotAt: now - 80 };
+  data.sharedNodes = [];
+  data.snapshotNodes = [source, { ...backup, missingViews: ["materials"] }];
+  let attempts = 0;
+  let lost = false;
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await page.route("**/api/v1/materials", (r) => {
+    const url = r.request().url();
+    const first = url.includes(lab);
+    const second = url.includes(gateway);
+    if (second) attempts++;
+    if (second && lost)
+      return r.fulfill({ status: 204, headers: { "X-Lab-View-Missing": "1" } });
+    const nodeId = first ? lab : second ? gateway : "a".repeat(32);
+    const item = {
+      id: (first ? "1" : "2").repeat(24),
+      name: "PLA Basic", type: "PLA", color: "FF9016", identified: true,
+      remainingSupported: true, loaded: true, model: "A1", firstSeen: now - 900,
+      lastSeen: now - 80, remaining: first ? 70 : 55, remainingAt: now - 80,
+      device: "A1", slot: "AMS Lite 1",
+    };
+    return r.fulfill({
+      headers: first ? { "X-Lab-Snapshot": String(now - 80) } : {},
+      json: { nodeId, items: first || second ? [item] : [], ribbons: [] },
+    });
+  });
+  await page.goto("/#materials");
+  await frame(page, { seq: 0, full: data });
+  const cards = page.locator(".supply");
+  await expect(cards).toContainText(["70%"]);
+  expect(attempts).toBe(0);
+  await frame(page, {
+    seq: 1,
+    changes: { sharedNodes: [backup], snapshotNodes: [source] },
+    removed: [],
+  });
+  await expect(cards).toHaveCount(2);
+  expect(attempts).toBeGreaterThan(0);
+  lost = true;
+  const missing = page.waitForResponse((r) => r.url().includes(gateway) && r.status() === 204);
+  const refresh = page.getByLabel("刷新耗材");
+  await refresh.click();
+  await missing;
+  await expect(refresh).toBeEnabled();
+  await expect(cards).toHaveCount(2);
+  await expect(cards.filter({ hasText: "55%" })).toHaveCount(1);
+  const online = attempts;
+  await frame(page, { seq: 2, full: data });
+  await page.evaluate(() => { location.hash = ""; });
+  await expect(page.locator(".overview h1")).toBeVisible();
+  await page.evaluate(() => { location.hash = "materials"; });
+  await expect(cards).toHaveCount(2);
+  expect(attempts).toBe(online);
+  await frame(page, {
+    seq: 3,
+    full: { ...data, snapshotNodes: [source], viewScope: "studio-2", timestamp: now + 1 },
+  });
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText(["70%"]);
 });
 
 test("a retained timeline opens a read-only task without its owner, then drops it on revocation", async ({
@@ -403,8 +570,10 @@ test("one physical printer has one file filter across failover, and a dispatch n
   await page.keyboard.press("Escape");
   await expect(filter).toHaveValue(key!);
   await expect(tiles).toHaveCount(2);
-  await expect(page.locator(".entry-meta")).toHaveCount(0);
+  await expect(page.locator(".entry-meta")).toHaveCount(1);
+  await expect(page.locator(".entry-state")).toContainText("打印中");
   await expect(page.locator(".device-heading")).toHaveText("设备");
+  await expect(page.locator("aside")).not.toContainText(/树莓派|中转|主机|重连/);
 });
 
 test("an original retries the first 502 quietly, displays delayed byte progress, and never replays a truncated body", async ({

@@ -254,13 +254,22 @@ function move(e: PointerEvent) {
     drag.top + drag.y - e.clientY,
   );
 }
-const resize = new ResizeObserver(([entry]) => {
-  if (!entry.contentRect.width) return;
-  width.value = entry.contentRect.width;
-  height.value = entry.contentRect.height;
+let resizeFrame = 0;
+const resize = new ResizeObserver(([{ contentRect }]) => {
+  // On narrow screens the graph itself sets the board's height. Changing
+  // it during size delivery can suppress WebKit's next notification.
+  cancelAnimationFrame(resizeFrame);
+  if (!contentRect.width) return;
+  resizeFrame = requestAnimationFrame(() => {
+    width.value = contentRect.width;
+    height.value = contentRect.height;
+  });
 });
 onMounted(() => resize.observe(board.value!));
-onBeforeUnmount(() => resize.disconnect());
+onBeforeUnmount(() => {
+  resize.disconnect();
+  cancelAnimationFrame(resizeFrame);
+});
 watch(
   () => graph.value.compact,
   () => {

@@ -8,6 +8,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import MagicMock, patch
 
 from cryptography.exceptions import InvalidTag
@@ -16,6 +17,8 @@ from fastapi import FastAPI, Request
 from admin import persist
 from device_templates import BUILTINS, normalize
 import jobs
+import file_folders
+import new_jobs
 from test_new_jobs import sliced
 from test_shared_files import PNG
 from bed_check import Photos
@@ -221,6 +224,28 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.a.db, "original", return_value=None):
             self.assertIsNone(await self.left.files.local(key, owned=True))
 
+    async def test_remote_unpair_blocks_borrowed_files_across_receiver_restarts(self):
+        raw = sliced(extra={"Metadata/plate_2.png": PNG})
+        key = sha(raw)
+        with self.b.db.db as db:
+            db.execute("INSERT INTO slice_files VALUES (?,?)", (key, raw))
+        await self.rescan()
+        self.assertEqual(self.store.original(key)[0], raw)
+        self.right.change(fixtures.choice(self.right.status()["peers"][0], "remove"))
+        self.assertFalse(await self.left.pull(self.pk))
+        self.assertIsNone(self.store.original(key))
+
+        cold = mesh.Mesh(self.left.path, self.a.local, persist, self.left.transport)
+        store = replication.Replication(cold, self.one, self.a.db, self.receiver.updates, {}).store
+        pending = list(store.pending_index())
+        store.refresh()
+        self.assertTrue(store.manifest_paths())  # Only private recovery remains.
+        self.assertIsNone(store.original(key))
+        self.assertFalse(pending or cold.snapshot_nodes() or cold.can_snapshot(self.pk))
+        self.assertIn(self.node, cold.studio.blocked())
+        self.a.printer.client.publish.assert_not_called()
+        self.b.printer.client.publish.assert_not_called()
+
     async def test_cold_catalog_is_display_only_until_verified(self):
         raw = sliced(extra={"Metadata/plate_2.png": PNG})
         key = sha(raw)
@@ -326,6 +351,17 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"G1 X1", (await two.get(url+"/paths")).content)
         self.assertIsNone(await self.left.files.local(key, owned=True))
         self.assertNotIn(key, self.receiver.capture().spec["slices"])
+        # Rebuilt previews are borrowed too. They may not outlive the
+        # pairing or reappear when the source moves this file to trash.
+        self.assertTrue(self.left.files.cache.get(key, 2, "cover"))
+        with patch.object(self.store, "authorized", return_value=False):
+            self.assertIsNone(self.left.files.cache.get(key, 2, "cover"))
+            self.assertEqual(self.left.files.cache.preview(key, 2), (None, set()))
+            self.assertNotIn(key, {r[0] for r in self.left.files.cache.index()[1]})
+            async with self.a.browser() as denied:
+                for suffix in ("", "/cover", "/paths", "/download"):
+                    self.assertEqual((await denied.get(url + suffix)).status_code, 404)
+        self.assertTrue(self.left.files.cache.get(key, 2, "cover"))
         with self.left.files.cache.connection() as db:
             db.execute("DELETE FROM copies")
         self.assertEqual(self.store.original(key)[0], raw)
@@ -463,6 +499,149 @@ class Replicas(unittest.IsolatedAsyncioTestCase):
         self.receiver.updates.activity = lambda: ""
         self.assertTrue(self.receiver.blocked())
         self.a.printer.client.publish.assert_not_called()
+
+    async def test_independent_library_recovery_preserves_roles_and_trash(self):
+        db = self.b.db
+        originals = {
+            "part.stl": b"solid example\nendsolid example",
+            "tool.step": b"ISO-10303-21;\nEND-ISO-10303-21;",
+            "saved.3mf": sliced(header="; saved"),
+            "notes.txt": b"old",
+        }
+        for name, data in originals.items():
+            self.assertTrue(db.save_project(data, new_jobs.inspect_library(data, name), parent=2))
+        # This upload has no project or historical print after it leaves the queue.
+        raw = sliced(header="; held in trash")
+        obj = jobs.Archive(io.BytesIO(raw), "released.3mf", 2)
+        db.edit_queue("spare", 0, add=dict(record=None, plate=2, task="fixture"), upload=obj)
+        originals["released.3mf"] = raw
+        keys = {name: sha(data) for name, data in originals.items()}
+        trashed = {keys["notes.txt"], keys["released.3mf"]}
+        file_folders.change(db, dict(action="trash", files=sorted(trashed), folders=[],
+                                     revision=file_folders.read(db)["revision"]))
+        db.edit_queue("spare", 1, entry=1)
+        file_folders.change(db, dict(action="pin", files=[keys["part.stl"]], folders=[2],
+                                     revision=file_folders.read(db)["revision"]))
+        self.assertTrue(set(keys.values()).isdisjoint(f["sha256"] for f in db.files({})))
+        await self.rescan()
+        self.assertEqual(self.sender.snapshot.spec["format"], 4)
+        self.assertEqual(self.receiver.receipt(self.pk)["phase"], "current")
+        self.left.update(fixtures.A, {})
+        active = set(keys.values()) - trashed
+        self.assertTrue(active <= self.store.index().keys())
+        self.assertTrue(trashed.isdisjoint(self.store.index()))
+        files, _, _ = await self.left.files.merged([], mode="first")
+        replica = {f["sha256"]: f for f in files}
+        self.assertTrue(replica[keys["part.stl"]]["project"])
+        self.assertTrue(replica[keys["tool.step"]]["attachment"])
+        self.assertFalse(replica[keys["saved.3mf"]].get("project"))
+        self.assertFalse(trashed.intersection(replica))
+        async with self.a.browser() as client:
+            for name, digest in keys.items():
+                if digest not in active:
+                    self.assertIsNone(self.store.original(digest))
+                    continue
+                self.assertEqual(replica[digest]["uses"][0]["filename"], name)
+                result = await client.get(f"/manage/files/library/{digest}/1/download")
+                self.assertEqual(result.content, originals[name])
+                self.assertIn(name, result.headers["content-disposition"])
+                self.assertIsNone(await self.left.files.local(digest, owned=True))
+            selected = ["part.stl", "saved.3mf", "tool.step"]
+            bundle = await client.post("/manage/files/bundle", json={"files": [
+                dict(sha256=keys[name], plate=1, name=name.split(".")[0]) for name in selected
+            ]})
+            self.assertEqual(bundle.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(bundle.content)) as z:
+                self.assertCountEqual(z.namelist(), selected)
+                for name in selected:
+                    self.assertEqual(z.read(name), originals[name])
+
+        # A cold, unverified checkpoint can describe the same files but cannot serve bytes.
+        for rebuild in (False, True):
+            if rebuild:
+                self.store.catalog_path.unlink()
+            cold = Store(self.store.root)
+            cold.restore_catalog()
+            seen = {row["sha256"]: row for row, _ in cold.pending_index()}
+            self.assertEqual(seen, self.store.index())
+            self.assertFalse(cold.index())
+        out = self.temp / "restored"
+        restore(self.store, self.store.manifest_paths()[0], out)
+        history = History(out / HISTORY)
+        self.addCleanup(history.connection().close)
+        self.assertEqual(file_folders.read(history), file_folders.read(db))
+        entries = {r["sha256"]: r for r in history.files({}, retained=True, describe=False)}
+        for name, digest in keys.items():
+            self.assertEqual(entries[digest]["uses"][0]["filename"], name)
+            self.assertEqual(history.original(digest), originals[name])
+        self.assertTrue(entries[keys["part.stl"]]["project"])
+        self.assertTrue(entries[keys["tool.step"]]["attachment"])
+        self.assertFalse(entries[keys["saved.3mf"]].get("project"))
+        self.assertEqual(file_folders.trashed_files(history.connection()), trashed)
+        self.assertEqual(history.connection().execute("SELECT count(*) FROM recycled_files").fetchone()[0], 2)
+        self.assertEqual(history.connection().execute("SELECT count(*) FROM print_queues").fetchone()[0], 0)
+        self.assertFalse((out / "originals-review").exists())
+
+    async def test_library_negotiates_old_manifest_without_inventing_missing_identities(self):
+        data = b"part attachment"
+        key = sha(data)
+        self.b.db.save_project(data, new_jobs.inspect_library(data, "part.step"), parent=2)
+        await self.sender.scan()
+        snap = self.sender.snapshot
+        for field, path, doc in (("version", mesh.BACKUP, snap.legacy),
+                                 ("studioVersion", mesh.STUDIO, snap.studio),
+                                 ("supplyVersion", mesh.SUPPLY, snap.supply),
+                                 ("libraryVersion", mesh.LIBRARY, snap.raw)):
+            self.assertEqual(self.sender.own[field], sha(doc))
+            self.assertEqual(await self.left.file_request(self.pk, path, 2**21), doc)
+            self.assertEqual("library" in json.loads(doc)["documents"], path == mesh.LIBRARY)
+        async with self.b.raw() as client:
+            self.assertEqual((await client.get(mesh.PREFIX + mesh.LIBRARY)).status_code, 403)
+        self.assertTrue(await self.left.pull(self.pk))
+        del self.left.details[self.pk]["sync"]["libraryVersion"]
+        await self.receiver.sync(self.pk)
+        point, = self.store.manifest_paths()
+        self.assertLess(stored_spec(point)["format"], 4)
+        for export in (False, True):
+            dest = self.temp / str(export)
+            restore(self.store, point, dest, export_unlisted=export)
+            review = dest / "originals-review"
+            self.assertEqual(json.loads((review / "index.json").read_text()), {key: len(data)})
+            raw = review / (key + ".bin")
+            self.assertEqual(raw.exists(), export)
+            if export:
+                self.assertEqual(raw.read_bytes(), data)
+            history = History(dest / HISTORY)
+            self.addCleanup(history.connection().close)
+            self.assertNotIn(key, [r["sha256"] for r in history.files({}, retained=True)])
+        await self.rescan()
+        self.assertEqual(self.store.index()[key]["uses"][0]["filename"], "part.step")
+
+    async def test_invalid_library_cannot_replace_an_existing_point(self):
+        data = b"part attachment"
+        self.b.db.save_project(data, new_jobs.inspect_library(data, "part.step"))
+        await self.rescan()
+        prior, = self.store.manifest_paths()
+        owner = replication.identity(self.left.links[self.pk])[1]
+        for field, value in (("model_projects", ["a"*64, "other.stl", "", "[1]", 1]),
+                             ("library_slices", [sha(data)]),
+                             ("studio_pins", ["wrong", 1, 1]),
+                             ("recycled_files", [sha(data), 0, "a1", "../unsafe.3mf", 2, 1])):
+            spec = stored_spec(prior)
+            old = spec["documents"]["library"]
+            doc = json.loads(self.store.read(spec, old))
+            doc[field].append(value)
+            raw = json.dumps(doc).encode()
+            key = sha(raw)
+            spec["documents"]["library"] = key
+            del spec["sizes"][old]
+            spec["sizes"][key] = len(raw)
+            self.store.prepare(spec, owner)
+            self.store.append(key, len(raw), 0, raw)
+            with self.assertRaises(ValueError):
+                self.store.commit(spec, owner)
+            self.assertEqual(self.store.manifest_paths(), [prior])
+        restore(self.store, prior, self.temp / "restored")
 
     async def test_bad_logical_documents_are_not_promoted(self):
         await self.receiver.tick()

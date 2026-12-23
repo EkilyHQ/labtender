@@ -4,6 +4,7 @@ export type References = Record<
   { queue?: number; pending?: number; printing?: number }
 >;
 export type Organization = {
+  studio?: boolean;
   references?: References;
   referenceError?: boolean;
   deferred?: number;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onUnmounted } from "vue";
+import { computed, ref, onUnmounted } from "vue";
 import { Radio, X, Send } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 const modal = ref<HTMLDialogElement>(),
@@ -17,6 +17,7 @@ const channels: Record<string, string> = {
   board: "公告板",
 };
 function serviceStatus(data: any) {
+  if (data.phase === "changing") return "暂停收发，正在交接投票权";
   if (!data.enabled) return "未启用";
   if (data.phase === "quorum") return "本机暂未收到足够确认";
   if (data.phase === "unreachable") return "暂未检测到可连接 Telegram 的主机";
@@ -28,6 +29,40 @@ function serviceStatus(data: any) {
 const candidates = ref<Record<string, { selected: boolean; priority: number }>>(
   {},
 );
+const voters = ref<string[]>([]);
+const electorate = computed(() =>
+  (state.value?.members ?? []).filter((m: any) => voters.value.includes(m.key)),
+);
+const quorum = computed(() => Math.floor(electorate.value.length / 2) + 1);
+const eligibleChange = computed(() => {
+  const data = state.value;
+  if (!data?.canChange || electorate.value.length < 3) return false;
+  const ready = data.members.filter((m: any) => m.voterReady && m.voter);
+  return (
+    ready.length >= data.quorum &&
+    electorate.value.filter((m: any) => m.voterReady).length >= quorum.value &&
+    (data.voters !== electorate.value.length ||
+      electorate.value.some((m: any) => !m.voter))
+  );
+});
+function changeVoters() {
+  if (!eligibleChange.value) return;
+  const names = electorate.value.map((m: any) => m.name).join("、");
+  if (
+    window.confirm(
+      "将常驻消息服务的投票成员改为 " +
+        names +
+        "，至少需要 " +
+        quorum.value +
+        " 票。交接期间暂停收发，等待旧票过期并核对绑定和回执。两份名单都得到过半确认后生效。确认更改？",
+    )
+  )
+    request("voters", {
+      version: state.value.version,
+      voters: electorate.value.map((m: any) => m.key).sort(),
+      confirm: true,
+    });
+}
 let timer: number | undefined,
   generation = 0;
 function clear() {
@@ -37,6 +72,7 @@ function clear() {
   busy.value = false;
   state.value = null;
   candidates.value = {};
+  voters.value = [];
   incoming.value = false;
   outgoing.value = true;
 }
@@ -61,7 +97,13 @@ async function request(action = "", body: Record<string, unknown> = {}) {
         body: JSON.stringify({ action, ...body }),
       });
       if (id !== generation) return;
-      if (!res.ok) throw Error();
+      if (!res.ok) {
+        if (action === "voters" && [400, 409].includes(res.status)) {
+          problem.value = (await res.json()).detail;
+          return;
+        }
+        throw Error();
+      }
       const data = await res.json();
       if (id !== generation) return;
       code.value = data.code ? "/bind " + data.code : "";
@@ -73,6 +115,10 @@ async function request(action = "", body: Record<string, unknown> = {}) {
     const data = await result.json();
     if (id !== generation) return;
     if (!state.value) daily.value = data.daily;
+    if (!state.value || state.value.version !== data.version)
+      voters.value = data.members
+        .filter((m: any) => m.voter)
+        .map((m: any) => m.key);
     for (const m of data.members)
       candidates.value[m.key] ??= {
         selected: m.priority != null,
@@ -168,7 +214,48 @@ function confirmAction(action: string, body = {}) {
           </div>
         </section>
         <p v-if="state.error" class="text-destructive">{{ state.error }}</p>
-        <form class="grid gap-3" @submit.prevent="configure">
+        <section v-if="state.changing" class="grid gap-2">
+          <strong>交接投票权</strong>
+          <p>
+            正在等待旧票和在途请求过期，并核对群组绑定与发送回执。请保持两份名单各自过半的成员在线。
+          </p>
+        </section>
+        <details v-else-if="state.canChange">
+          <summary class="text-primary cursor-pointer">调整投票成员</summary>
+          <div class="grid gap-3 pt-3">
+            <p>
+              选择至少三名成员。确认后暂停收发，保留当前候选主机、群组绑定和回执。
+            </p>
+            <label
+              v-for="m in state.members"
+              :key="m.key"
+              class="flex gap-2 items-center"
+            >
+              <input type="checkbox" v-model="voters" :value="m.key" />
+              <span class="flex-1">{{ m.name }}</span>
+              <small v-if="m.voter">现有成员</small>
+              <small v-if="!m.voterReady" class="text-muted-foreground"
+                >待上线或升级</small
+              >
+            </label>
+            <small
+              >原名单需 {{ state.quorum }} 票，新名单需
+              {{ quorum }} 票。只有两边均有足够成员就绪时才能交接。</small
+            >
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="busy || !eligibleChange"
+              @click="changeVoters"
+              >核对新名单</Button
+            >
+          </div>
+        </details>
+        <form
+          v-if="!state.changing"
+          class="grid gap-3"
+          @submit.prevent="configure"
+        >
           <strong>授权候选主机</strong>
           <div class="candidate text-muted-foreground">
             <span>主机</span><span>Mesh</span><span>Telegram</span
@@ -241,72 +328,78 @@ function confirmAction(action: string, body = {}) {
           </details>
         </form>
         <template v-if="state.enabled">
-          <strong>频道与群组话题</strong>
-          <div
-            v-for="(title, key) in channels"
-            :key="key"
-            class="flex items-center gap-2"
-          >
-            <span>{{ title }}</span><small class="flex-1"
-              >{{ state.routes[key]?.title || "未绑定" }}
-              {{ state.routes[key]?.dest.message_thread_id || "" }}</small
+          <template v-if="!state.changing">
+            <strong>频道与群组话题</strong>
+            <div
+              v-for="(title, key) in channels"
+              :key="key"
+              class="flex items-center gap-2"
             >
-            <Button
-              size="sm"
-              variant="outline"
-              :disabled="busy"
-              @click="
-                request(state.routes[key] ? 'unlink' : 'code', { channel: key })
-              "
-              >{{ state.routes[key] ? "解绑" : "绑定" }}</Button
-            >
-          </div>
-          <p v-if="code">
-            10 分钟内在目标群组或话题发送
-            <code>{{ code }}</code>，然后回到这里确认。
-          </p>
-          <section
-            v-if="state.binding"
-            class="grid gap-2 rounded-xl bg-muted p-3"
-          >
-            <strong
-              >{{ channels[state.binding.channel] }} ·
-              {{ state.binding.title }}</strong
-            >
-            <p>
-              群组 {{ state.binding.dest.chat_id }} · 话题
-              {{ state.binding.dest.message_thread_id || "默认" }}
+              <span>{{ title }}</span><small class="flex-1"
+                >{{ state.routes[key]?.title || "未绑定" }}
+                {{ state.routes[key]?.dest.message_thread_id || "" }}</small
+              >
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="busy"
+                @click="
+                  request(state.routes[key] ? 'unlink' : 'code', {
+                    channel: key,
+                  })
+                "
+                >{{ state.routes[key] ? "解绑" : "绑定" }}</Button
+              >
+            </div>
+            <p v-if="code">
+              10 分钟内在目标群组或话题发送
+              <code>{{ code }}</code>，然后回到这里确认。
             </p>
-            <label v-if="state.binding.channel === 'studio'"
-              ><input v-model="incoming" type="checkbox" /> 接收群组图文</label
+            <section
+              v-if="state.binding"
+              class="grid gap-2 rounded-xl bg-muted p-3"
             >
-            <label
-              ><input v-model="outgoing" type="checkbox" />
-              向群组发送此频道的新消息</label
-            >
+              <strong
+                >{{ channels[state.binding.channel] }} ·
+                {{ state.binding.title }}</strong
+              >
+              <p>
+                群组 {{ state.binding.dest.chat_id }} · 话题
+                {{ state.binding.dest.message_thread_id || "默认" }}
+              </p>
+              <label v-if="state.binding.channel === 'studio'"
+                ><input v-model="incoming" type="checkbox" />
+                接收群组图文</label
+              >
+              <label
+                ><input v-model="outgoing" type="checkbox" />
+                向群组发送此频道的新消息</label
+              >
+              <Button
+                :disabled="
+                  busy ||
+                  (!outgoing &&
+                    !(incoming && state.binding.channel === 'studio'))
+                "
+                @click="
+                  request('confirm', {
+                    incoming,
+                    outgoing,
+                    binding: state.binding,
+                  })
+                "
+                >确认绑定</Button
+              >
+            </section>
+            <small>仅工作室频道支持双向图文。群组消息无法控制设备。</small>
             <Button
-              :disabled="
-                busy ||
-                (!outgoing && !(incoming && state.binding.channel === 'studio'))
-              "
-              @click="
-                request('confirm', {
-                  incoming,
-                  outgoing,
-                  binding: state.binding,
-                })
-              "
-              >确认绑定</Button
+              v-for="key in state.uncertain"
+              :key="key"
+              variant="outline"
+              @click="confirmAction('retry', { key })"
+              >回执未知 · {{ key.slice(-8) }} · 手动补发</Button
             >
-          </section>
-          <small>仅工作室频道支持双向图文。群组消息无法控制设备。</small>
-          <Button
-            v-for="key in state.uncertain"
-            :key="key"
-            variant="outline"
-            @click="confirmAction('retry', { key })"
-            >回执未知 · {{ key.slice(-8) }} · 手动补发</Button
-          >
+          </template>
           <Button
             variant="outline"
             class="text-destructive"

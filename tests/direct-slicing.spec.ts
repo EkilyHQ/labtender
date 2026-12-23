@@ -193,7 +193,7 @@ test("topology works without Tailscale and plugin settings stay on the local nod
     return r.fulfill({ json: sharing });
   });
   // Keep the demo overview as the local device source even while another
-  // worker is adding a CNC to the shared demo server.
+  // worker is adding a photo printer to the shared demo server.
   await page.route("**/manage/devices", async (route) => {
     const response = await route.fetch();
     await route.fulfill({

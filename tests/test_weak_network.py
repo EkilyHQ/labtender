@@ -154,6 +154,22 @@ class WeakNetwork(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([ip for verb, ip in sent if verb == "POST"], [self.hosts["c"].host.ip])
         self.assertTrue(self.a.connected("c"))
 
+    async def test_timeout_of_all_paths_does_not_promote_a_stale_relay(self):
+        host = self.a
+        for k in "bc":
+            host.quality[k] = dict(stamp=time.time(), seen=time.monotonic(), delay=0, gaps=0)
+        stamps = {k:q["stamp"] for k,q in host.quality.items()}
+        async def interrupted(request):
+            raise httpx.ReadTimeout("no update", request=request)
+        with patch.object(host, "transport", httpx.MockTransport(interrupted)):
+            await asyncio.gather(*(host.pull(k) for k in "bc"))
+        self.assertFalse(any(m.online for m in host.members().values()))
+        self.assertTrue(all(host.quality[k]["interrupted"] for k in "bc"))
+        self.assertEqual({k:q["stamp"] for k,q in host.quality.items()}, stamps)
+        await self.poll("abc")
+        self.assertTrue(all(host.connected(k) for k in "bc"))
+        self.assertFalse(any(q.get("interrupted") for q in host.quality.values()))
+
     async def test_older_socket_failure_cannot_demote_newer_sample(self):
         room = self.a
         seen = room.reachable["c"]

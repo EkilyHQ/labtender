@@ -436,6 +436,7 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
                  (room.replica_target(pk) if mode else room.connected(pk))}
     sources = [own] if own else []
     views = []
+    missing = 0
     unavailable = int(own is None)
     for (pk, link), job in zip(peers, requests):
         peer, view = job.result()
@@ -446,12 +447,28 @@ async def sources_for(history, identities, room, printers=None, *, mode=None):
             views.append(view)
         if peer and (online or view):
             sources.append(peer)
-        elif online and not (view and view.refreshing):
-            unavailable += 1
+        else:
+            if online and not (view and view.refreshing):
+                unavailable += 1
+            # An authenticated printer list can arrive long before the first
+            # report. Its absent contribution cannot establish a zero total.
+            if (mode and not (view and view.denied) and
+                    any(d.get("kind") == "3d" for d in room.views.devices(pk)[1] or [])):
+                missing += 1
+    if (center := getattr(room, "center", None)) and center.ready():
+        studio = center.catalog.reports()
+        seen = {(r["value"]["physical"], stat["first"], stat["title"])
+                for r in center.catalog.records("history") if (stat := r["value"].get("stat"))}
+        if seen:
+            sources = [source.model_copy(update={"rows": [
+                r for r in source.rows if (r.physical, r.first, r.title) not in seen]}) for source in sources]
+            sources.append(studio)
     status = dict(hosts=len(sources), offline=len(links) - len(connected),
                   unavailable=unavailable, incomplete=own is None or any(s.incomplete for s in sources))
     if mode:
         status["sync"] = view_cache.summary(views)
+        if missing:
+            status["sync"]["missingReports"] = missing
     return sources, status
 
 

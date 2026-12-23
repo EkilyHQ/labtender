@@ -72,7 +72,8 @@ class NodeTests(unittest.TestCase):
             self.assertEqual(c.get("/api/v1/nodes/missing").status_code, 404)
             self.assertNotIn("network", node)
             self.assertNotIn("revision", node)
-            self.assertEqual(node["devices"]["configured"], 4)
+            self.assertEqual(node["devices"]["configured"], 3)
+            self.assertEqual([r["kind"] for r in read("devices")], ["3d", "3d", "photo"])
             self.assertEqual(node["studioId"], read("studio")["id"])
             self.assertEqual(node["locationId"], read("locations")[0]["id"])
             for items in (

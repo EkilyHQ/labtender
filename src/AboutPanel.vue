@@ -125,7 +125,7 @@ const opened = ref<string>();
         </div>
       </div>
       <p class="mt-5 mb-0 max-w-2xl text-sm leading-6">
-        连接工作室里的打印机、数控机床和其他设备，查看实时状态，管理任务、耗材与文件。
+        连接工作室里的打印机和其他设备，查看实时状态，管理任务、耗材与文件。
       </p>
     </Card>
 

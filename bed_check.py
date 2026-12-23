@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException, Request
 from PIL import Image
 
+from device_support import configured
+
 GUIDANCE = "请本人确认打印板已装好，旧件、擦料塔和残丝都已移除，并核对板型、喷嘴和耗材槽位。"
 TTL = 90
 LIMIT = 500
@@ -149,7 +151,9 @@ async def restore_light(printer, owner):
 
 @asynccontextmanager
 async def illuminated(printer):
-    if not hasattr(printer, "photo_light"):
+    # Capturing a frame is a read. Do not let it implicitly acquire
+    # write access to the lamp on any shared execution path.
+    if getattr(printer, "studio_guarded", False) or not hasattr(printer, "photo_light"):
         yield
         return
     owner = object()
@@ -248,7 +252,7 @@ class Photos:
 
     def consent(self, printer):
         # The epoch changes across off -> on, preventing retroactive collection.
-        for row in self.config["devices"]:
+        for row in configured(self.config):
             if row["id"] == printer.info["id"] and row.get("serial") == printer.client.serial:
                 return epoch(row)
         return None
@@ -330,7 +334,7 @@ class Photos:
             if count >= LIMIT:
                 return f"清床照片已达 {LIMIT} 张上限，本次未保存。请先整理标注记录"
             key = secrets.token_hex(16)
-            row = next((d for d in self.config["devices"] if d["id"] == device), {})
+            row = next((d for d in configured(self.config) if d["id"] == device), {})
             labeled = time.time() if label in LABELS else None
             changes = [dict(at=labeled, label=label, actor="本机")] if labeled else []
             db.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -368,6 +372,39 @@ class Photos:
 
     def photo(self, device, key):
         return data_url(self.raw(key, device=device, active=True))
+
+    def project(self, records):
+        """Apply certified edits to local originals only. Never import a remote photo."""
+        if not records:
+            return
+        updated = False
+        with self.database() as db:
+            if db is None:
+                return
+            rows = db.execute("SELECT id,digest,revision FROM sample_info WHERE shared=1").fetchall()
+            for key, sha, rev in rows:
+                record = records.get(key)
+                if not record:
+                    continue
+                item = record["value"]
+                if item["sha256"] != sha or (not record["deleted"] and rev >= item["revision"]):
+                    continue
+                if not updated:
+                    db.execute("BEGIN IMMEDIATE")
+                    updated = True
+                current = db.execute("SELECT shared,digest,revision FROM sample_info WHERE id=?", (key,)).fetchone()
+                if not current or not current[0] or current[1] != sha or current[2] != rev:
+                    continue
+                if record["deleted"]:
+                    forget(db, key, True)
+                else:
+                    db.execute("UPDATE samples SET label=?,labeled=? WHERE id=?",
+                               (item["label"], item["labeled"], key))
+                    db.execute("""UPDATE sample_info SET history=?,revision=?,excluded=?,trashed=?
+                                  WHERE id=?""", (json.dumps(item["history"]), item["revision"],
+                                                   int(item["excluded"]), item["trashed"], key))
+        if updated:
+            self.changed()
 
     def edit_many(self, changes, action, actor, *, shared=False, device=None):
         if (action not in (*LABELS, *ACTIONS) or not isinstance(changes, list) or not 1 <= len(changes) <= 100
@@ -576,13 +613,20 @@ def register(admin, photos, printers, lock, body):
             if action == "capture":
                 await collect(device)
             async with lock:
-                if not any(row["id"] == device and row.get("serial") for row in photos.config["devices"]):
+                if not any(row["id"] == device and row.get("serial") for row in configured(photos.config)):
                     raise HTTPException(404, "找不到目标设备")
+                dataset = getattr(photos, "dataset", None)
+                if dataset:
+                    await dataset.project()
                 if action == "photo":
                     return {"image": await asyncio.to_thread(photos.photo, device, key)}
                 if action == "edit":
-                    await asyncio.to_thread(photos.edit_many, [dict(id=key, revision=data["revision"])],
-                                            "trash" if label == "delete" else label, "本机", device=device)
+                    edits = [dict(id=key, revision=data["revision"])]
+                    value = "trash" if label == "delete" else label
+                    if dataset and not any(r["id"] == key for r in await asyncio.to_thread(photos.list, device)):
+                        raise HTTPException(404, "照片已移除")
+                    if not dataset or not await dataset.certified(dataset.node, edits, value):
+                        await asyncio.to_thread(photos.edit_many, edits, value, "本机", device=device)
                 return {"items": await asyncio.to_thread(photos.list, device), "limit": LIMIT}
         except (sqlite3.Error, OSError):
             raise HTTPException(503, "无法读写本机清床照片") from None

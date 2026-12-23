@@ -303,12 +303,13 @@ async function save() {
           mode === "empty"
             ? "清理回收站中的所有 3MF 文件和文件夹？"
             : "永久删除选中的 " + entries.length + " 项？"
-        }}本机归档原件将无法恢复，历史记录保留。不会删除照片、其他主机的文件和容灾副本。
+        }}<template v-if="data.studio">工作室中的文件和共享副本将被清除，打印记录和各主机独立保管的原件会保留。</template>
+        <template v-else>本机归档原件将无法恢复，历史记录保留。不会删除照片、其他主机的文件和容灾副本。</template>
       </p>
       <p v-else-if="mode === 'trash'">
         将选中的
         {{ entries.length }}
-        项移入回收站？文件夹内的内容会一起隐藏。本机归档保留 30
+        项移入回收站？文件夹内的内容会一起隐藏。{{ data.studio ? "工作室" : "本机" }}归档保留 30
         天，到期仅清理没有任务引用的项目。
       </p>
       <p v-else-if="mode === 'restore'">

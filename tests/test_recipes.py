@@ -266,7 +266,7 @@ class RecipeTests(TestCase):
             with self.assertRaises(lib.TemplateError):
                 lib.normalize(base | invalid)
         with self.assertRaises(lib.TemplateError):
-            custom("makera-cnc", addressColumn=5)
+            lib.normalize(dict(schemaVersion=1, profile="makera-cnc", name="Old"))
         with self.assertRaises(lib.TemplateError):
             custom("princiao-smart-2-pro", manufacturer="Lab;MDL:Injected")
 
@@ -301,25 +301,11 @@ class RecipeTests(TestCase):
         self.assertIsNone(p.snapshot()["ribbon"])
         self.assertIsNone(p.drain_jobs())
 
-    def test_passive_column_map_and_expiry(self):
-        spec = custom(
-            "makera-cnc",
-            columns=4,
-            nameColumn=2,
-            addressColumn=1,
-            statusColumn=4,
-            timeout=30,
-        )
-        machine = adapter(ROW | dict(model=spec["model"]), spec, None, LAN)
-        packet = b"192.0.2.33,Demo,2222,Busy"
-        machine.accept(packet, "192.0.2.9")
-        self.assertFalse(machine.snapshot()["online"])
-        with patch("cnc.time.time", return_value=100):
-            machine.accept(packet, ROW["host"])
-        with patch("cnc.time.time", return_value=120):
-            self.assertEqual(machine.snapshot()["state"], "Busy")
-        with patch("cnc.time.time", return_value=131):
-            self.assertFalse(machine.snapshot()["online"])
+    def test_retired_driver_cannot_be_loaded_as_a_custom_reader(self):
+        self.assertNotIn("makera-cnc", lib.BUILTINS)
+        with self.assertRaises(lib.TemplateError):
+            lib.normalize(dict(schemaVersion=2, name="Old", driver="udp-status",
+                               model="Mill", panels=[], options={}))
 
 
 class DisabledReaders(IsolatedAsyncioTestCase):

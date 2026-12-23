@@ -28,12 +28,6 @@
       "templateId": "princiao-smart-2-pro",
       "name": "Photo",
       "host": "192.168.1.103"
-    },
-    {
-      "id": "cnc",
-      "templateId": "makera-cnc",
-      "name": "Mill",
-      "host": "192.168.1.104"
     }
   ]
 }

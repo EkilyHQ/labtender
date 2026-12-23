@@ -19,9 +19,10 @@ def frames(printer):
     if not chain:
         raise OSError("No authenticated MQTT connection")
     ctx.verify_flags = client.context.verify_flags
-    ctx.load_verify_locations(
-        cadata="".join(ssl.DER_cert_to_PEM_cert(x) for x in chain[1:])
-    )
+    if len(chain) > 1:
+        ctx.load_verify_locations(
+            cadata="".join(ssl.DER_cert_to_PEM_cert(x) for x in chain[1:])
+        )
     with socket.create_connection(
         (printer.host, 322 if runtime(printer).stream == "fmp4" else 6000), timeout=5
     ) as raw:

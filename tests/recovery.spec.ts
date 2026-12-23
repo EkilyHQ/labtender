@@ -3,15 +3,15 @@ import { test, expect, type Page } from "@playwright/test";
 const oldIP = "192.168.1.30";
 const movedIP = "192.168.1.85";
 
-async function settings(page: Page, cnc = false) {
+async function settings(page: Page) {
   const device = {
     id: "unit",
-    name: cnc ? "Mill" : "Printer",
-    templateId: cnc ? "makera-cnc" : "bambu-a1",
+    name: "Printer",
+    templateId: "bambu-a1",
     host: oldIP,
     enabled: true,
     online: false,
-    address: cnc ? { mode: "confirm", suggested: movedIP } : { mode: "auto" },
+    address: { mode: "auto" },
   };
   const data = { devices: [device], version: "start", editVersion: "original" };
   // Keep the real template catalog, but serve simulated changes from this test.
@@ -74,54 +74,36 @@ test("automatic IP updates preserve unsaved edits and invalidate stale saves", a
   await expect(name).toHaveValue("我的草稿");
 });
 
-test("a CNC address change needs explicit confirmation, unrelated edits stay local", async ({
-  page,
-}) => {
+test("retired bindings, discovery and address offers from an older host stay inert", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 780 });
-  const changes = await settings(page, true);
-  const name = page.getByLabel("设备名称");
-  await name.fill("未保存");
-  const confirm = page.getByRole("button", { name: "确认切换" });
-  await expect(confirm).toBeVisible();
-  await expect(page.locator(".address-offer")).toContainText(movedIP);
-  expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
-  let calls = 0;
-  await page.route("**/manage/confirm-address", async (route) => {
-    calls++;
-    const request = route.request();
-    expect(request.headers()["x-labtender"]).toBe("manage");
-    expect(request.postDataJSON()).toEqual({
-      id: "unit",
-      host: movedIP,
-      version: "start",
-    });
-    changes.move();
-    await route.fulfill({ json: { ok: true, id: "unit" } });
+  const data = await (await page.request.get("/manage/devices")).json();
+  const old = {
+    driver: "udp-status", model: "Older", name: "旧车间设备", schemaVersion: 2,
+    discovery: { method: "udp-status" }, panels: [], options: {},
+  };
+  data.templates.push({ id: "custom-old", definition: old });
+  data.profiles.push({ id: old.driver, kind: "cnc", name: "UDP 广播" });
+  data.devices = [
+    { id: "unit", templateId: "princiao-smart-2-pro", name: "Photo", host: oldIP, enabled: true },
+    ...["makera-cnc","custom-old"].map((templateId,i) => ({
+      templateId, name: old.name + i, id: "old"+i, host: movedIP, enabled: true,
+      address: { mode: "confirm", suggested: movedIP },
+    })),
+  ];
+  await page.route("**/manage/devices", r => r.fulfill({json:data}));
+  const changes: string[] = [];
+  page.on("request", r => {
+    if (r.method()==="POST" && /\/(save|test|confirm-address)$/.test(r.url())) changes.push(r.url());
   });
-  await confirm.click();
-  await expect(page.getByLabel("IP 地址")).toHaveValue(movedIP);
-  await expect(confirm).toHaveCount(0);
-  await expect(name).toHaveValue("未保存");
-  await expect(page.locator(".feedback")).toHaveText("设备地址已更新");
-  expect(calls).toBe(1);
-});
-
-test("a withdrawn offer cannot switch the CNC", async ({ page }) => {
-  const { device } = await settings(page, true);
-  await page.route("**/manage/confirm-address", async (route) => {
-    Object.assign(device, { address: { mode: "confirm", status: "conflict" } });
-    await route.fulfill({
-      status: 409,
-      json: { detail: "新地址已失效或有冲突，请等待最新广播" },
-    });
-  });
-  await page.getByRole("button", { name: "确认切换" }).click();
-  await expect(page.getByRole("alert")).toContainText("已失效");
-  await expect(page.locator(".address-note")).toContainText("地址冲突", {
-    timeout: 8000,
-  });
-  await expect(page.getByRole("button", { name: "确认切换" })).toHaveCount(0);
-  await expect(page.getByLabel("IP 地址")).toHaveValue(oldIP);
+  await page.goto("/#settings");
+  await expect(page.locator("button.choice").filter({hasText:"Photo"})).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(/旧车间设备|确认切换|广播列|换 IP 需确认/);
+  await page.getByRole("button",{name:"添加设备",exact:true}).click();
+  const templates = page.getByRole("combobox",{name:"设备模板"});
+  await expect(templates).toBeVisible();
+  await expect(templates).not.toContainText(/旧车间设备|Makera/);
+  expect(await page.evaluate(()=>document.body.scrollWidth)).toBe(320);
+  expect(changes).toEqual([]);
 });
 
 test("private node panel presents the configured LAN bookmark, including custom port", async ({

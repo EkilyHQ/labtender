@@ -33,14 +33,31 @@ async def verify(url, version):
             data = result.structuredContent
             if result.isError or data["mode"] != "read" or data["demo"] is not False:
                 raise ValueError("Expected live dashboard in read mode")
-            print(f"Labtender {version}, MCP read OK, devices={len(data['devices'])}")
+            count = len(data["devices"])
+    # Closing the MCP session and the HTTP client are part of the probe.
+    return count
 
 
-if __name__ == "__main__":
+def timeout_only(error):
+    # An AnyIO task group can wrap a transport timeout. Never turn a
+    # concurrent protocol or permissions failure into a retryable result.
+    if isinstance(error, BaseExceptionGroup):
+        return all(timeout_only(item) for item in error.exceptions)
+    return isinstance(error, (TimeoutError, httpx.TimeoutException))
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     args = parser.parse_args()
     try:
-        asyncio.run(asyncio.wait_for(verify("http://127.0.0.1:8080", args.version), 15))
-    except Exception:
+        count = asyncio.run(asyncio.wait_for(verify("http://127.0.0.1:8080", args.version), 15))
+    except Exception as exc:
+        if timeout_only(exc):
+            parser.exit(75, "Local dashboard or read-only MCP check timed out\n")
         parser.exit(1, "Local dashboard or read-only MCP check failed\n")
+    print(f"Labtender {args.version}, MCP read OK, devices={count}")
+
+
+if __name__ == "__main__":
+    main()

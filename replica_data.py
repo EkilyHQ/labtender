@@ -11,10 +11,12 @@ from contextlib import closing
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
 import bed_check
+import library_backup
 import studio_data
 import supply_backup
 import jobs
 import template_catalog
+from device_support import configured, retired_template
 from device_templates import CUSTOM_ID, MAX_TEMPLATES, normalize
 
 MIB = 1024 * 1024
@@ -79,7 +81,7 @@ def database(path):
 
 def validate(spec, node):
     require(isinstance(node, str) and NODE.fullmatch(node))
-    require(isinstance(spec, dict) and type(spec["format"]) is int and spec["format"] in (1, 2, 3))
+    require(isinstance(spec, dict) and type(spec["format"]) is int and spec["format"] in (1, 2, 3, 4))
     current = spec["format"] >= 2
     require(set(spec) == ({"format", "node", "documents", "photos", "slices", "sizes"}
             | ({"images"} if current else set())) and spec["node"] == node)
@@ -93,8 +95,10 @@ def validate(spec, node):
     require(isinstance(docs, dict) and {"history", "templates", "materials"} <= set(docs)
             <= ({"history", "templates", "materials", "sealed"}
                 | ({"dataset", "organization"} if current else set())
-                | ({"supply"} if spec["format"] == 3 else set())))
-    require(("supply" in docs) == (spec["format"] == 3))
+                | ({"supply"} if spec["format"] >= 3 else set())
+                | ({"library"} if spec["format"] == 4 else set())))
+    require(spec["format"] != 3 or "supply" in docs)
+    require(("library" in docs) == (spec["format"] == 4))
     require(not images or "dataset" in docs)
     # Camera retention is per device. A host can legitimately have over 500 samples.
     require(isinstance(photos, list) and len(photos) <= MAX_PARTS and (not photos or "sealed" in docs))
@@ -173,19 +177,29 @@ def check_materials(rows):
     return rows
 
 
-def catalog(records, spec):
+def catalog(records, spec, library=None, organization=None):
     """Index local copies for the library. Do not propagate the originating peer's routes."""
     references = {}
-    def add(key, device, name, plate, at, file):
+    def add(key, device, name, plate, at, file, *, retained=False):
         if not (type(plate) is int and 0 < plate <= 9999):
             plate = 1
-        if not isinstance(file, str) or not file.lower().endswith(".3mf"):
+        if not retained and (not isinstance(file, str) or not file.lower().endswith(".3mf")):
             file = f"model-{key[:8]}.3mf"
         item = references.setdefault(key, {"sha256": key, "size": spec["sizes"][key], "uses": []})
         if not any(u["plate"] == plate for u in item["uses"]):
             item["uses"].append(dict(kind="cached", device=f"@{spec['node']}:{device}", printer=str(name),
                                      at=at if type(at) in (int, float) else 0,
                                      filename=file, plate=plate))
+    if library:
+        sliced = {key for key, in library["library_slices"]}
+        for key, name, model, raw, at in library["model_projects"]:
+            plates = json.loads(raw)
+            for plate in plates or [1]:
+                add(key, "project" if plates else "attachment", model or "STL", plate, at, name, retained=True)
+            if not plates:
+                references[key]["attachment"] = True
+            elif key not in sliced:
+                references[key]["project"] = True
     by_print = dict(records["print_files"])
     for row in reversed(records["prints"]):
         key = by_print.get(row[0])
@@ -194,9 +208,16 @@ def catalog(records, spec):
             add(key, row[1], row[2], meta.get("plate"), row[6], meta.get("filename"))
     for device, _, name, plate, key in records["queued_uploads"]:
         add(key, device, device, plate, 0, name)
+    if library:
+        for key, _, device, name, plate, at in library["recycled_files"]:
+            if name and key not in references:
+                add(key, device, device, plate, at, name, retained=True)
+    hidden = library_backup.hidden_files(records, organization or {})
     for key in spec["slices"]:
         if key not in references:
             add(key, "backup", "工作室副本", 1, 0, None)
+        if key in hidden:
+            references[key]["hidden"] = True
     return list(references.values())
 
 
@@ -204,7 +225,9 @@ def template_data(config):
     """Freeze *definitions*, never subscription URLs or device rows. Reject
     malformed custom definitions instead of copying an unrecognised object."""
     local = config.get("templates", {})
-    require(isinstance(local, dict) and len(local) <= MAX_TEMPLATES)
+    require(isinstance(local, dict))
+    local = {k: v for k, v in local.items() if not retired_template(v)}
+    require(len(local) <= MAX_TEMPLATES)
     require(all(CUSTOM_ID.fullmatch(k) for k in local))
     definitions = dict(
         local={k: normalize(v) for k, v in local.items()},
@@ -228,19 +251,19 @@ def check_templates(value):
     template_catalog.validate(value["official"])
     for name, data in local.items():
         require(CUSTOM_ID.fullmatch(name))
-        normalize(data)
+        template_catalog.check_archived_template(data)
     for name, data in libraries.items():
         require(template_catalog.STUDIO.fullmatch(name))
         template_catalog.validate(data, studio=True)
     for data in pinned.values():
-        normalize(data)
+        template_catalog.check_archived_template(data)
     if "published" in value:
         template_catalog.validate(value["published"], studio=True)
 
 
 def photo_devices(config, key):
     # Read only pre-studio encrypted subscriptions bound to the legacy epoch.
-    return {d["id"] for d in config["devices"] if d.get("bed_photo_opt_in") and not bed_check.epoch(d)
+    return {d["id"] for d in configured(config) if d.get("bed_photo_opt_in") and not bed_check.epoch(d)
             and key["photos"].get(d["id"]) == d["bed_photo_opt_in"]}
 
 
@@ -284,6 +307,11 @@ class Snapshot:
             self.add("supply", self.supplies)
             self.spec.update(format=3, images=sorted(self.images))
             validate(self.spec, node)
+        self.supply = encode(self.spec)
+        if self.library:
+            self.add("library", self.library)
+            self.spec.update(format=4, images=sorted(self.images))
+            validate(self.spec, node)
         self.raw = encode(self.spec)
         self.revision = sha(self.raw)
 
@@ -304,6 +332,8 @@ class Snapshot:
                     require(key not in sizes or sizes[key] == n)
                     sizes[key] = n
             self.spec["slices"] = sorted(sizes)
+            library = library_backup.snapshot(db, self.spec["slices"])
+            self.library = encode(library) if library else None
             self.add("history", encode(check_tables(records, self.spec)))
             extra = dict(files=[list(r) for r in db.execute("SELECT sha,name,trashed FROM file_info ORDER BY sha")],
                          folders=[list(r) for r in db.execute("SELECT id,trashed FROM hidden_folders ORDER BY id")])

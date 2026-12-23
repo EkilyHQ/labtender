@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException
 from starlette.responses import JSONResponse, Response
 
+import device_support
 from file_cache import MIB, cache_path
 from path_cache import RESERVE
 
@@ -27,6 +28,7 @@ MAX_AGE = 7 * 86400
 MAX_ENTRY = 12 * MIB
 MAX_SIZE = 32 * MIB
 MAX_KEYS = 256
+CATALOGS = ("materials", "timeline")
 
 
 def durable(name):
@@ -154,11 +156,23 @@ class Store:
     def slot(key, name):
         return hmac.digest(key, name.encode(), "sha256")
 
-    def read(self, name, key):
+    def missing_catalogs(self, keys):
+        # Only probe the primary key index. A locked or unavailable store
+        # leaves presence unknown, so normal reads can still retry later.
+        def select(db):
+            return {(pk, name, key) for pk, key in keys.items() for name in CATALOGS
+                    if not db.execute("SELECT 1 FROM views WHERE peer=? AND slot=?",
+                                      (hashlib.sha256(pk.encode()).digest(), self.slot(key, name))).fetchone()}
+        return self.run(select)
+
+    def read(self, pk, name, key):
+        # Use the full primary key. A slot-only scan on every restored
+        # history page otherwise becomes quadratic in the archive size.
+        peer = hashlib.sha256(pk.encode()).digest()
         slot = self.slot(key, name)
         def load(db):
-            row = db.execute("SELECT stamp,body FROM views WHERE slot=? AND length(body)<=?",
-                             (slot, MAX_ENTRY+64)).fetchone()
+            row = db.execute("SELECT stamp,body FROM views WHERE peer=? AND slot=? AND length(body)<=?",
+                             (peer, slot, MAX_ENTRY+64)).fetchone()
             if row:
                 from cryptography.exceptions import InvalidTag
                 stamp, body = row
@@ -171,7 +185,7 @@ class Store:
                             return Record(data, stamp)
                 except (InvalidTag, zlib.error, AttributeError, *ERRORS):
                     pass
-                db.execute("DELETE FROM views WHERE slot=?", (slot,))
+                db.execute("DELETE FROM views WHERE peer=? AND slot=?", (peer, slot))
         return self.run(load)
 
     def save(self, pk, name, key, record, valid):
@@ -195,9 +209,11 @@ class Store:
             return True
         return self.run(write)
 
-    def discard_slot(self, name, key):
+    def discard_slot(self, pk, name, key):
         if self.path and self.path.exists():
-            self.run(lambda db: db.execute("DELETE FROM views WHERE slot=?", (self.slot(key, name),)))
+            peer = hashlib.sha256(pk.encode()).digest()
+            self.run(lambda db: db.execute("DELETE FROM views WHERE peer=? AND slot=?",
+                                           (peer, self.slot(key, name))))
 
     def discard(self, pk):
         if self.path and self.path.exists():
@@ -250,6 +266,7 @@ class Views:
         self.room = room
         self.store = Store(home)
         self.records = OrderedDict()
+        self.catalog_index = {}
         self.failures = {}
         self.pending = {}
         self.reads = {}
@@ -261,6 +278,8 @@ class Views:
         self.completed = asyncio.Event()
         self.last_devices = {}
         self.reconciled = {}
+        self.unfinished = {}
+        self.restored = {}
         self.started = False
         self.purged = False
 
@@ -271,9 +290,35 @@ class Views:
         async def restore(pk):
             await self.lookup(pk, "host")
             saved = await self.lookup(pk, "devices")
-            if saved and pk not in self.last_devices and self.key(pk):
-                self.last_devices[pk] = (saved.stamp, json.loads(saved.data), self.key(pk))
+            key = self.key(pk)
+            if saved and pk not in self.last_devices and key:
+                self.last_devices[pk] = (saved.stamp, device_support.devices(json.loads(saved.data)), key)
+                self.restored[pk] = key
         await asyncio.gather(*(restore(pk) for pk in list(self.room.links)))
+        keys = {pk: key for pk in self.room.links if (key := self.key(pk))}
+        if self.store.path and keys:
+            await self._index_catalogs(keys)
+
+    async def _index_catalogs(self, keys):
+        missing = await asyncio.to_thread(self.store.missing_catalogs, keys)
+        if missing is None:
+            return
+        for pk, key in keys.items():
+            if self.key(pk) == key:
+                # A fetch may have finished while SQLite was reading the index.
+                absent = {name for name in CATALOGS
+                          if (pk, name, key) in missing and (pk, name, key) not in self.records}
+                self.catalog_index[pk] = key, absent
+
+    def missing_views(self, pk):
+        key, missing = self.catalog_index.get(pk, (None, ()))
+        if not missing or key != self.key(pk):
+            return []
+        return [name for name in CATALOGS if name in missing and not self.denied((pk, name, key))]
+
+    def catalog_hints(self, pk):
+        absent = self.missing_views(pk)
+        return {"missingViews": absent} if absent else {}
 
     def devices(self, pk):
         stamp, rows, key = self.last_devices.get(pk, (0, None, None))
@@ -299,7 +344,7 @@ class Views:
                   "templateId", "templateName", "categoryId", "categoryLabel", "openFrame")
         safe = [dict({k: r[k] for k in fields if k in r and not isinstance(r[k], (list, dict))},
                      online=False, panels=[], materials=[], errors=[], temperatures={}, task=None,
-                     minutes=None, layer=None, layers=None) for r in rows]
+                     minutes=None, layer=None, layers=None) for r in device_support.devices(rows)]
         previous = self.last_devices.get(pk)
         if previous and previous[2] != key:
             previous = None
@@ -324,6 +369,9 @@ class Views:
     def invalidate(self, pk):
         """A write or a new job supersedes even an in-flight read."""
         self.disconnect(pk)
+        for slot in list(self.unfinished):
+            if slot[0] == pk:
+                del self.unfinished[slot]
         for k, task in list(self.pending.items()):
             if k[0] == pk:
                 self.pending.pop(k)
@@ -345,16 +393,20 @@ class Views:
         return hmac.digest(self.room.key.private_bytes_raw(), json.dumps(scope).encode(), "sha256")
 
     def forget(self, pk=None):
-        for d in (self.reconciled, self.records, self.failures, self.pending, self.reads, self.dirty, self.written):
+        for d in (self.unfinished, self.reconciled, self.records, self.failures, self.pending, self.reads, self.dirty, self.written):
             for k in list(d):
                 if pk is None or k[0] == pk:
                     obj = d.pop(k)
                     if isinstance(obj, asyncio.Task) and obj is not asyncio.current_task():
                         obj.cancel()
         if pk is None:
+            self.catalog_index.clear()
             self.last_devices.clear()
+            self.restored.clear()
         else:
+            self.catalog_index.pop(pk, None)
             self.last_devices.pop(pk, None)
+            self.restored.pop(pk, None)
         # Pair removal is rare. Serialize it behind any in-progress save so a
         # late response cannot restore a removed pairing after process restart.
         if not self.purged:
@@ -374,6 +426,9 @@ class Views:
 
     def _remember(self, k, value):
         self.purged = False
+        pk, name, key = k
+        if (known := self.catalog_index.get(pk)) and known[0] == key:
+            known[1].discard(name)
         self.records[k] = value
         self.records.move_to_end(k)
         used = sum(len(r.data) for r in self.records.values())
@@ -390,7 +445,7 @@ class Views:
     async def _restore(self, k):
         pk, name, key = k
         try:
-            value = await asyncio.to_thread(self.store.read, name, key)
+            value = await asyncio.to_thread(self.store.read, pk, name, key)
             if value and self.key(pk) == key and k not in self.records:
                 self._remember(k, value)
                 self.written[k] = value.stamp
@@ -446,6 +501,11 @@ class Views:
             while self.dirty:
                 k, _ = self.dirty.popitem(last=False)
                 self.writing = k
+                pk, name, key = k
+                # Newly admitted peers were not present at startup. Use the
+                # single writer so a large join never fans out SQLite work.
+                if name == "devices" and self.catalog_index.get(pk, (None,))[0] != key:
+                    await self._index_catalogs({pk: key})
                 value = self.records.get(k)
                 if not value or not usable(k[1], value.age):
                     continue
@@ -510,7 +570,7 @@ class Views:
                     self.records.pop(k, None)
                     self.dirty.pop(k, None)
                     self.written.pop(k, None)
-                    await asyncio.to_thread(self.store.discard_slot, name, key)
+                    await asyncio.to_thread(self.store.discard_slot, pk, name, key)
                 if len(self.failures) > MAX_KEYS:
                     self.failures.pop(next(iter(self.failures)))
         finally:
@@ -528,7 +588,7 @@ class Views:
         online = self.online(pk)
         if not online:
             self.disconnect(pk)
-            return View(value, stale=True)
+            return View(value, stale=True, denied=self.denied(k))
         due = not value or not value.live or value.age >= ttl or action == "refresh" or k in self.failures
         # Progress checks inspect the original batch; they cannot start a
         # new round just because another peer outlived a short TTL.
@@ -575,51 +635,93 @@ class Views:
                     return projection(name, raw, link["node"])
             return await self.read(pk, name, fetch, ttl, "sync")
 
-        if not self.key(pk) or not self.online(pk):
+        key = self.key(pk)
+        if not key or not self.online(pk) or self.room.links.get(pk) is not link:
             return
-        async with asyncio.TaskGroup() as group:
-            group.create_task(pull("materials", "/api/v1/materials", "", 30))
-            group.create_task(pull("timeline", "/api/v1/print-timeline", "days=7", 60))
-            if self.room.files:
-                group.create_task(self.room.files.catalog(pk, link, "sync"))
-            group.create_task(read_source(self.room, pk, "sync", asyncio.Semaphore(1)))
-        for row in self.devices(pk)[1] or []:
-            device = row["id"]
-            if not valid_device(device):
-                continue
-            cursor = 0
-            key = self.key(pk)
-            slot = pk, device, key
-            checked = self.reconciled.get(slot)
-            while key and self.room.links.get(pk) is link and self.key(pk) == key and self.online(pk):
-                name = history_slot(device, cursor)
+        # Each gateway already admits only one background read at a time.
+        # After a short connection window, give the next turn to unread views
+        # and unfinished pages before refreshing the same first few resources.
+        # Only cursors survive a disconnect. Every read rechecks current access.
+        scope = pk, key
+        # A receiver can restart between two short connections. Walk the
+        # authenticated pages already on disk once, filling holes first. Do
+        # not write a second journal or mark a saved response as live.
+        resume = self.restored.pop(pk, None) == key
+        refresh = {}
+        queue = self.unfinished.setdefault(scope, OrderedDict())
+        if not queue:
+            for name in ("materials", "timeline", "report", "files"):
+                if name != "files" or self.room.files:
+                    queue[(name, "")] = (0, None)
+            for row in self.devices(pk)[1] or []:
+                if valid_device(row["id"]):
+                    queue[("history", row["id"])] = (0, None)
+
+        def current():
+            return (self.unfinished.get(scope) is queue and self.room.links.get(pk) is link
+                    and self.key(pk) == key)
+
+        while (queue or refresh) and current() and self.online(pk):
+            if not queue:
+                # On a healthy link revalidate the deferred views this turn.
+                queue.update(refresh)
+                refresh.clear()
+                resume = False
+            (kind, device), (cursor, head) = queue.popitem(last=False)
+            name = history_slot(device, cursor) if kind == "history" else kind
+            if resume or kind == "history":
                 prior = await self.lookup(pk, name)
-                # Resume from the first missing page, periodically reconcile older edits.
-                if cursor and prior and prior.live and prior.age < 3600:
-                    page = prior
-                else:
-                    query = dict(device=device, limit=10)
-                    if cursor:
-                        query["before"] = cursor
-                    view = await pull(name, "/api/v1/print-history", urlencode(query), 30 if not cursor else 3600)
-                    if view.stale or not view.record:
-                        break
-                    page = view.record
-                if not cursor:
-                    head = hashlib.sha256(page.data).digest()
-                    if checked and checked[0] == head and time.monotonic() < checked[1]:
-                        break
-                data = json.loads(page.data)
-                if not data.get("more"):
+                if not current():
+                    return
+                if resume and prior and not cursor:
+                    refresh[(kind, device)] = (0, None)
+                    if kind != "history":
+                        continue
+            if kind == "materials":
+                await pull(kind, "/api/v1/materials", "", 30)
+                continue
+            if kind == "timeline":
+                await pull(kind, "/api/v1/print-timeline", "days=7", 60)
+                continue
+            if kind == "report":
+                await read_source(self.room, pk, "sync", asyncio.Semaphore(1))
+                continue
+            if kind == "files":
+                if self.room.files:
+                    await self.room.files.catalog(pk, link, "sync")
+                continue
+            slot = pk, device, key
+            if prior and (resume or (cursor and prior.live and prior.age < 3600)):
+                page = prior
+            else:
+                query = dict(device=device, limit=10)
+                if cursor:
+                    query["before"] = cursor
+                view = await pull(name, "/api/v1/print-history", urlencode(query), 30 if not cursor else 3600)
+                # A link may disappear between saving a validated page and
+                # waking this waiter. Its cursor remains safe for a later GET.
+                if not view.record or (view.stale and prior and view.record.stamp <= prior.stamp):
+                    if cursor and not self.online(pk):
+                        queue[(kind, device)] = cursor, head
+                    continue
+                page = view.record
+            if not current():
+                return
+            if not cursor:
+                head = hashlib.sha256(page.data).digest()
+                checked = self.reconciled.get(slot)
+                if checked and checked[0] == head and time.monotonic() < checked[1]:
+                    continue
+            data = json.loads(page.data)
+            if not data.get("more"):
+                if not resume and self.online(pk) and page.live:
                     self.reconciled[slot] = (head, time.monotonic() + 3600)
-                    break
-                if not data["items"]:
-                    break
+                continue
+            if data["items"]:
                 last = data["items"][-1]["id"]
-                if type(last) is not int or last <= 0 or (cursor and last >= cursor):
-                    break
-                cursor = last
-                await asyncio.sleep(0 if prior else 0.1)
+                if type(last) is int and last > 0 and (not cursor or last < cursor):
+                    queue[(kind, device)] = last, head
+                    await asyncio.sleep(0 if prior else 0.1)
 
     async def maintain(self):
         workers = {}
@@ -700,13 +802,21 @@ class Views:
                 raw = await self.room.file_request(pk, path, 2*MIB, query=str(query), compact=True, previous=prior)
             return projection(name, raw, link["node"])
         view = await self.read(pk, name, fetch, ttl, action)
+        if (name in CATALOGS and not (view.record or view.refreshing or view.denied)
+                and not self.online(pk) and self.store.path and self.catalog_index.get(pk, (None,))[0] != key):
+            # The first overview may still be queued behind a slow disk.
+            await self._index_catalogs({pk: key})
         if self.key(pk) != key or self.room.links.get(pk) is not link:
             raise HTTPException(403)
-        if view.denied and not view.refreshing:
+        if (view.denied or self.denied((pk, name, key))) and not view.refreshing:
             raise HTTPException(403, headers={"X-Lab-View-Denied": "1", "Cache-Control": "no-store"})
         if not view.record:
             if view.refreshing:
                 return JSONResponse(dict(nodeId=link["node"], items=[]), headers=view.headers())
+            # The route may disappear between the dashboard frame and this
+            # optional read. A confirmed cache miss is not an empty inventory.
+            if name in CATALOGS and not self.online(pk) and name in self.missing_views(pk):
+                return Response(status_code=204, headers=view.headers() | {"X-Lab-View-Missing": "1"})
             raise HTTPException(503, "暂时无法读取对方节点")
         if view.stale:
             data = json.loads(view.record.data)

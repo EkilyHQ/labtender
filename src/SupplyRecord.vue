@@ -7,7 +7,7 @@ import { address, route } from "./mesh";
 import { date } from "./taskDetails";
 import { weight } from "./studioReport";
 import { manager } from "./studioRequest";
-const props = defineProps<{ device: string; record: number }>();
+const props = defineProps<{ device: string; record: number; readOnly?: boolean }>();
 type Material = {
   kind: string;
   rgb: string | null;
@@ -58,6 +58,7 @@ type Info = {
   tracked: boolean;
   finished: boolean;
   partial: boolean;
+  conflict?: boolean;
   verified: boolean;
   more: boolean;
   planned: (Material & { grams: number | null })[];
@@ -76,15 +77,15 @@ type Info = {
     price: number | null;
   }[];
 };
-const url = computed(() =>
-  route(
-    props.device,
-    "/manage/history-links/" +
-      props.record +
-      "/feeds?device=" +
-      encodeURIComponent(address(props.device).id),
-  ),
+const localHistory = computed(() => props.record >= 2 ** 48);
+const sourceId = computed(() =>
+  localHistory.value ? props.device : address(props.device).id,
 );
+const url = computed(() => {
+  const path = "/manage/history-links/" + props.record + "/feeds?device=" +
+    encodeURIComponent(sourceId.value);
+  return localHistory.value ? path : route(props.device, path);
+});
 const lifetime = new AbortController();
 const open = ref(false),
   data = ref<Info>(),
@@ -139,7 +140,7 @@ async function fetchPage(offset: number) {
     ).catch(() => null),
   ]);
   if (
-    result.device !== address(props.device).id ||
+    result.device !== sourceId.value ||
     result.record !== props.record
   )
     throw Error("供料记录与任务不符，请重新打开。");
@@ -176,7 +177,7 @@ async function load(to: "first" | "next" | "back" = "first") {
   }
 }
 async function save(c: Change) {
-  if (busy.value || !data.value || editing.value !== c.seq) return;
+  if (props.readOnly || busy.value || !data.value || editing.value !== c.seq) return;
   busy.value = true;
   message.value = error.value = "";
   try {
@@ -235,7 +236,10 @@ onBeforeUnmount(() => lifetime.abort());
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-if="message" role="status">{{ message }}</p>
       <template v-if="data">
-        <p v-if="data.partial" role="alert">
+        <p v-if="data.conflict" role="alert">
+          这次用料的记录不一致，暂未扣料，请核对实体卷。
+        </p>
+        <p v-else-if="data.partial" role="alert">
           供料记录不完整。仅对能匹配到唯一料卷的耗材推断成本，重量来自切片估算。
         </p>
         <p v-else-if="!data.tracked">
@@ -314,7 +318,7 @@ onBeforeUnmount(() => lifetime.abort());
                   }}{{ roll(c.feed.tag) }}{{ c.manual ? " · 手动" : "" }}</span
                 >
                 <button
-                  v-if="data.finished && (!c.feed.tag || c.manual)"
+                  v-if="!readOnly && !data.conflict && data.finished && (!c.feed.tag || c.manual)"
                   :disabled="busy"
                   @click="edit(c)"
                 >

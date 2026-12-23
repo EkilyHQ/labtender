@@ -2,6 +2,7 @@
 import math
 import re
 
+import device_support
 from replica_data import is_digest, require
 
 METRICS = (
@@ -32,7 +33,7 @@ def summary(value):
     for name in ("private", "recoverable", "damaged", "unavailable"):
         if name in value:
             result[name] = value[name] is True
-    for name in ("studioVersion", "supplyVersion", "datasetDigest"):
+    for name in ("studioVersion", "supplyVersion", "libraryVersion", "datasetDigest"):
         if name in value:
             require(is_digest(value[name]))
             result[name] = value[name]
@@ -47,7 +48,7 @@ def summary(value):
     return result
 
 
-def project(data, node):
+def project(data, node, rows=None):
     require(data["nodeId"] == node and data["schema"] == 1)
     require(VERSION.fullmatch(data["version"]))
     system = {}
@@ -68,10 +69,14 @@ def project(data, node):
     software = dict(phase=updates["phase"], supported=updates["supported"] is True,
                     checked=numeric(updates["checked"]), auto=updates["auto"] is True,
                     latest=latest, failed=updates["failed"] is True)
+    counts = {k: numeric(data["devices"][k], 0, 65536) for k in COUNTS}
+    if rows and any(map(device_support.retired, rows)):
+        active = device_support.devices(rows)
+        counts = device_support.counts(active, len(active) + counts["disabled"])
     return dict(schema=1, nodeId=node, name=text(data["name"]), locationName=text(data["locationName"]),
                 studioName=text(data["studioName"]), role="shared", local=False, version=data["version"],
                 updated=numeric(data["updated"]), system=system, hardware=hardware,
-                devices={k: numeric(data["devices"][k], 0, 65536) for k in COUNTS},
+                devices=counts,
                 tailscale=text(data["tailscale"] or "", 40), software=software,
                 sync=summary(data["sync"]), receipt=summary(data["receipt"]))
 

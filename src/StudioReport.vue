@@ -20,6 +20,7 @@ import {
   X,
 } from "@lucide/vue";
 import { AccessChanged, readViews } from "./viewCache";
+import { updatedAt } from "./studioHealth";
 import HistoryLinks from "./HistoryLinks.vue";
 import ReportInsights from "./ReportInsights.vue";
 import type { Device } from "./devices";
@@ -41,7 +42,18 @@ const props = defineProps<{
 const matching = ref(false);
 const report = shallowRef<StudioReport>();
 const period = ref<Period>("all");
-const stats = computed(() => report.value?.periods[period.value]);
+const missing = ref(false);
+const held = ref(false);
+const observed = ref(0);
+let reportUrl = "";
+function runs(s: StudioReport["periods"][Period]) {
+  return s.finished + s.cancelled + s.failed;
+}
+const stats = computed(() => {
+  const selected = report.value?.periods[period.value];
+  if (missing.value && selected && !runs(selected)) return undefined;
+  return selected;
+});
 const fields = [
   { key: "grams", label: "耗材估算", format: weight },
   { key: "seconds", label: "用时估算", format: duration },
@@ -53,7 +65,7 @@ const failed = ref(false);
 const range = computed(() => boundaries(props.now));
 const total = computed(() => {
   const s = stats.value;
-  return s ? s.finished + s.cancelled + s.failed : 0;
+  return s ? runs(s) : 0;
 });
 const perHundred = computed(() => {
   const g = stats.value?.grams;
@@ -86,8 +98,10 @@ const status = computed(() => {
   const r = report.value;
   if (failed.value && !r) return "暂时无法读取战报";
   if (!r) return "";
+  if (missing.value && !stats.value) return "打印记录尚未载入";
   return [
-
+    held.value ? updatedAt(observed.value) : "",
+    r.sync?.missingReports ? "按已获取的记录统计" : "",
     r.incomplete ? "部分记录不完整" : "",
     stats.value && stats.value.recorded < total.value
       ? "部分任务缺少起止记录"
@@ -118,6 +132,7 @@ async function refresh(force: unknown = false) {
       force === true,
     )) {
       const data: StudioReport = view.data;
+      if (data.sync?.denied) report.value = undefined;
       if (
         !data.hosts ||
         !Object.values(data.periods).every(
@@ -127,8 +142,23 @@ async function refresh(force: unknown = false) {
       )
         throw Error();
       view.remember?.();
+      // Different sources can produce the same host count. Keep a known
+      // result for this exact range until its missing inputs have returned.
+      missing.value = !!data.sync?.missingReports;
+      if (
+        missing.value &&
+        report.value &&
+        reportUrl === url &&
+        runs(report.value.periods.all) &&
+        (!report.value.sync?.missingReports ||
+          runs(data.periods.all) < runs(report.value.periods.all))
+      ) {
+        held.value = true;
+        continue;
+      }
       if (
         !report.value &&
+        !missing.value &&
         view.refreshing &&
         !data.periods.all.recorded &&
         !data.periods.all.finished
@@ -137,6 +167,7 @@ async function refresh(force: unknown = false) {
       if (view.memory) data.sync = { oldest: view.snapshot, refreshing: 1 };
       if (
         report.value &&
+        reportUrl === url &&
         view.refreshing &&
         !view.snapshot &&
         !data.sync?.denied &&
@@ -145,6 +176,9 @@ async function refresh(force: unknown = false) {
       )
         continue;
       report.value = data;
+      held.value = false;
+      reportUrl = url;
+      observed.value = data.sync?.oldest || view.snapshot || Date.now() / 1000;
       failed.value = false;
     }
   } catch (cause) {
@@ -156,7 +190,7 @@ async function refresh(force: unknown = false) {
     if (!signal.aborted)
       timer = window.setTimeout(
         refresh,
-        report.value?.periods.all.pending ? 12000 : 90000,
+        missing.value || report.value?.periods.all.pending ? 12000 : 90000,
       );
   }
 }
@@ -218,7 +252,7 @@ onBeforeUnmount(() => {
         {{ stats.palette.count }} 种颜色
       </button>
       <div
-        v-if="stats"
+        v-if="stats || (report && runs(report.periods.all))"
         class="periods segments ml-auto"
         role="group"
         aria-label="战报时段"

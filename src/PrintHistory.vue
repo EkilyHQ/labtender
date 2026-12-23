@@ -38,6 +38,7 @@ const rows = ref<Entry[]>([]),
   busy = ref(false),
   error = ref(""),
   more = ref(false),
+  partial = ref(false),
   retryPage = ref(false);
 const displayed = computed(() =>
   rows.value.filter((item) =>
@@ -100,6 +101,7 @@ async function load(append = false, force = false) {
         continue;
       }
       if (!Array.isArray(data.items)) throw Error();
+      partial.value = !!(data.localHistory && data.partial);
       const origin = address(props.device);
       if (
         data.items.some(
@@ -128,11 +130,13 @@ async function load(append = false, force = false) {
               (old) =>
                 !old.open &&
                 !incoming.some((row: Entry) => row.id === old.id) &&
-                (!incoming.length || old.id < incoming[incoming.length - 1].id),
+                (!incoming.length || (data.localHistory
+                  ? old.id >= 2 ** 48 && old.first <= incoming[incoming.length - 1].first
+                  : old.id < incoming[incoming.length - 1].id)),
             )
           : [];
       rows.value = append
-        ? [...rows.value, ...incoming]
+        ? [...rows.value.filter((old) => !incoming.some((row: Entry) => row.id === old.id)), ...incoming]
         : [...incoming, ...existing];
       snapshotAt.value = stale;
       if (stale) {
@@ -157,12 +161,14 @@ async function load(append = false, force = false) {
       );
       if (props.showCost && !props.photo && completed.length) {
         const query = new URLSearchParams({
-          device: address(props.device).id,
+          device: data.localHistory ? props.device : address(props.device).id,
           ids: completed.map((r) => r.id).join(","),
         });
         try {
           const reply = await fetch(
-            route(props.device, "/manage/history-links/costs?" + query),
+            data.localHistory
+              ? "/manage/history-links/costs?" + query
+              : route(props.device, "/manage/history-links/costs?" + query),
             { signal: c.signal, cache: "no-store" },
           );
           if (!reply.ok) throw Error();
@@ -189,6 +195,7 @@ async function load(append = false, force = false) {
         rows.value = [];
         selected.value = undefined;
         snapshotAt.value = 0;
+        partial.value = false;
         more.value = false;
         emit("current");
         received = 0;
@@ -289,6 +296,7 @@ onBeforeUnmount(() => {
       >刷新</Button
     >
   </li>
+  <li v-else-if="partial" class="empty" role="status">部分历史记录尚未取得</li>
   <li v-else-if="!active && !displayed.length && !refreshing" class="empty">
     {{ busy ? "正在读取任务…" : "暂无打印记录" }}
   </li>

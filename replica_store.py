@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 import studio_data
 import supply_backup
+import library_backup
 import hashlib
 import json
 import os
@@ -345,6 +346,8 @@ class Store:
                 path.unlink(missing_ok=True)
 
     def offline(self, identity):
+        if self.authorized is not None and not self.authorized(identity):
+            return None
         spec = self.datasets.get(identity)
         if not spec:
             return None
@@ -354,6 +357,11 @@ class Store:
                          and not studio_data.expired(r)]
         data["purged"].update(deleted)
         return data
+
+    def _library(self, spec):
+        key = spec["documents"].get("library")
+        if key:
+            return library_backup.check(json.loads(self.read(spec, key)), spec["slices"])
 
     def inspect(self, spec, *, force=False, placed=None):
         for key, size in spec["sizes"].items():
@@ -389,7 +397,7 @@ class Store:
                 visible.update(added)
             placed.update(k for k, f in history["file_placements"] if f and f in visible and k not in trashed)
             placed.difference_update(spec["slices"])
-        return catalog(history, spec)
+        return catalog(history, spec, self._library(spec), organization)
 
     def previous_uploads(self, paths, placed):
         """Resolve only missing, organized queue files from this same node and owner.
@@ -434,6 +442,7 @@ class Store:
                 path = Path(tmp) / "catalog.sqlite3"
                 with closing(sqlite3.connect(path)) as db, db:
                     db.execute("CREATE TABLE catalog(manifest TEXT PRIMARY KEY, body BLOB, checksum TEXT)")
+                    db.execute("PRAGMA user_version=1")  # includes hidden originals and library roles
                     for (node, owner), items in self.library.items():
                         version = self.copies[node, owner]["version"]
                         name = f"{node}.{owner}.{version}.json"
@@ -456,6 +465,7 @@ class Store:
                 with closing(sqlite3.connect(self.catalog_path.resolve().as_uri()+"?mode=ro",
                                              uri=True, timeout=0.2)) as db:
                     db.execute("PRAGMA trusted_schema=OFF")
+                    require(db.execute("PRAGMA user_version").fetchone()[0] == 1)
                     for name, body, digest in db.execute(
                             "SELECT manifest,body,checksum FROM catalog WHERE length(body)<=?", (MAX_DOCUMENT,)):
                         if sha(name.encode() + body) == digest:
@@ -477,21 +487,30 @@ class Store:
                         require({item["sha256"] for item in items} == set(spec["slices"]))
                         for item in items:
                             require(item["size"] == spec["sizes"][item["sha256"]] and item["uses"])
+                            require(set(item) <= {"sha256", "size", "uses", "project", "attachment", "hidden"})
+                            require(all(item[flag] is True for flag in ("project", "attachment", "hidden") if flag in item))
+                            require(not (item.get("project") and item.get("attachment")))
                             for use in item["uses"]:
                                 require(set(use) == {"kind","device","printer","at","filename","plate"}
                                         and use["kind"] == "cached" and use["device"].startswith("@"+key[0]+":")
                                         and isinstance(use["printer"], str)
                                         and isinstance(use["filename"], str)
-                                        and use["filename"].lower().endswith(".3mf")
+                                        and (use["filename"].lower().endswith(".3mf")
+                                             or spec["format"] == 4 and library_backup.filename(use["filename"])
+                                             and (item.get("attachment") or item.get("project")
+                                                  and use["filename"].lower().endswith(".stl")))
                                         and type(use["plate"]) is int and 1 <= use["plate"] <= 9999
                                         and type(use["at"]) in (int, float) and abs(use["at"]) < float("inf"))
                     except INDEX_ERRORS:
                         items = None
                 if items is None:
                     # Upgrade, interrupted commit, or invalid SQLite. Only parse the
-                    # digest-checked history document. Full blob validation runs later.
+                    # digest-checked metadata documents. Full blob validation runs later.
                     raw = self.read(spec, spec["documents"]["history"])
-                    items = catalog(check_tables(json.loads(raw), spec), spec)
+                    history = check_tables(json.loads(raw), spec)
+                    org = spec["documents"].get("organization")
+                    folders = studio_data.organization(json.loads(self.read(spec, org)), history) if org else {}
+                    items = catalog(history, spec, self._library(spec), folders)
                 restored[key] = (path.stat().st_mtime, items)
             except INDEX_ERRORS:
                 continue
@@ -501,7 +520,8 @@ class Store:
         for key, (stamp, items) in self.pending_catalog.items():
             if key not in self.library and (self.authorized is None or self.authorized(key)):
                 for item in items:
-                    yield item, stamp
+                    if not item.get("hidden"):
+                        yield item, stamp
 
     def index(self):
         result = {}
@@ -509,7 +529,8 @@ class Store:
             for key, items in library.items():
                 if self.authorized is None or self.authorized(key):
                     for item in items:
-                        result.setdefault(item["sha256"], item)
+                        if not item.get("hidden"):
+                            result.setdefault(item["sha256"], item)
         return result
 
     def original(self, key):

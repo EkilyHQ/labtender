@@ -11,7 +11,6 @@ import {
   Timer,
   Unplug,
 } from "@lucide/vue";
-import CncArt from "./CncArt.vue";
 import DeviceBadge from "./DeviceBadge.vue";
 import JobThumbnail from "./JobThumbnail.vue";
 import MetricList from "./MetricList.vue";
@@ -30,7 +29,6 @@ import {
   media,
   ribbon,
   speed,
-  time,
 } from "./devices";
 
 const props = defineProps<{ device: Device; eta: string }>();
@@ -45,14 +43,13 @@ const message = computed(() =>
 const category = computed(() => {
   const p = props.device;
   if (p.kind === "generic") return p.categoryLabel;
-  if (p.kind === "cnc") return "数控机床";
   return p.kind === "photo" ? "照片打印机" : "3D 打印机";
 });
 const subtitle = computed(() => {
   const p = props.device;
   if (freshness(p)) return freshness(p);
   if (!p.online) return updatedAt(p.updated);
-  if (p.kind === "cnc" || p.kind === "generic") return p.templateName;
+  if (p.kind === "generic") return p.templateName;
   if (p.kind === "photo") {
     const availability =
       p.accepting == null
@@ -105,7 +102,6 @@ const subtitle = computed(() => {
           aria-hidden="true"
           class="sensor"
         />
-        <CncArt v-else-if="device.kind === 'cnc'" />
         <PhotoArt v-else-if="device.kind === 'photo'" />
         <JobThumbnail
           v-else-if="device.jobId"
@@ -124,15 +120,6 @@ const subtitle = computed(() => {
       :items="device.metrics?.slice(0, 3) ?? []"
       compact
     />
-    <div
-      v-else-if="device.kind === 'cnc'"
-      class="facts mt-auto border-t border-t-border grid gap-2 text-muted-foreground text-xs"
-    >
-      <div>
-        最近更新<strong>{{ time(device.updated) }}</strong>
-      </div>
-      <div>操作权限<strong>仅查看</strong></div>
-    </div>
     <div
       v-else-if="device.kind === 'photo'"
       class="facts mt-auto border-t border-t-border grid gap-2 text-muted-foreground text-xs"

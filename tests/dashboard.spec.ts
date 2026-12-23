@@ -63,10 +63,11 @@ test("overview groups live tasks and faults once and hides empty sections", asyn
     });
   });
   const data = await (await page.request.get("/api/v1/overview")).json();
-  const [a, b, photo, cnc] = data.devices;
+  const [a, b, photo] = data.devices;
+  const spare = { ...photo, id: "spare", name: "备用照片打印机", online: false };
+  data.devices.push(spare);
   Object.assign(a, { state: "PREPARE" });
   Object.assign(b, { state: "RUNNING", errors: ["设备告警"] });
-  Object.assign(cnc, { online: false });
   await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
   await page.goto("/");
   const running = page.locator("#overview-running");
@@ -75,7 +76,7 @@ test("overview groups live tasks and faults once and hides empty sections", asyn
   await expect(running).toContainText(a.name);
   await expect(attention.locator(".device")).toHaveCount(2);
   await expect(attention).toContainText(b.name);
-  await expect(attention).toContainText(cnc.name);
+  await expect(attention).toContainText(spare.name);
   await expect(page.locator(".device-group")).toHaveCount(2);
   await page.locator('[aria-controls="overview-running"]').click();
   await expect(running).toHaveJSProperty("inert", true);
@@ -92,7 +93,7 @@ test("overview groups live tasks and faults once and hides empty sections", asyn
     );
   };
   Object.assign(b, { errors: [], state: "FINISH" });
-  Object.assign(cnc, { online: true });
+  Object.assign(spare, { online: true });
   Object.assign(a, { state: "IDLE" });
   Object.assign(photo, { state: "RUNNING" });
   await update();
@@ -122,23 +123,25 @@ test("capability-specific details", async ({ page }) => {
   await expect(page.getByText("介质与耗材")).toBeVisible();
   await expect(page.locator(".camera")).toHaveCount(0);
   await page.goto("/#cnc");
-  await expect(page.getByRole("heading", { name: "机床状态" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "机床状态" })).toHaveCount(0);
+  await expect(page.locator("#list-cnc")).toHaveCount(0);
   await expect(page.locator(".camera")).toHaveCount(0);
   await page.goto("/#x2d");
   await expect(page.locator(".camera")).toBeVisible();
   await expect(page.locator(".tray em").first()).toHaveText("上次约 63%");
 });
 test("loopback device editor", async ({ page }) => {
-  await page.goto("http://127.0.0.1:18185/");
+  await page.goto("http://127.0.0.1:18189/");
   await page.getByRole("button", { name: "添加设备" }).click();
   await page
     .getByRole("combobox", { name: "设备模板" })
-    .selectOption("Makera CNC");
+    .selectOption("princiao-smart-2-pro");
   await expect(page.locator("input[type=password]")).toHaveCount(0);
-  await page.getByLabel("设备名称").fill("Mill");
+  await page.getByLabel("设备名称").fill("临时照片打印机");
   await page.getByLabel("IP 地址").fill("192.168.1.124");
   await page.getByText("测试连接").click();
-  await expect(page.getByText("通过", { exact: true })).toBeVisible();
+  await expect(page.locator(".checks")).toContainText(/设备身份\s*通过/);
+  await expect(page.locator(".checks")).toContainText(/IPP 状态\s*通过/);
   await page.getByText("保存配置").click();
   await expect(page.getByText("已保存")).toBeVisible();
   await page.getByRole("button", { name: "停用" }).click();
@@ -153,7 +156,7 @@ test("loopback device editor", async ({ page }) => {
 for (const width of [320, 390, 1440]) {
   test("dashboard settings " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
-    await page.goto("/");
+    await page.goto("http://127.0.0.1:18188/");
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await expect(
       page.getByRole("region", { name: "网络拓扑图" }),
@@ -161,18 +164,18 @@ for (const width of [320, 390, 1440]) {
     await page.getByRole("button", { name: "添加设备" }).click();
     await page
       .getByRole("combobox", { name: "设备模板" })
-      .selectOption("Makera CNC");
-    await page.getByLabel("设备名称").fill("Lab mill");
+      .selectOption("princiao-smart-2-pro");
+    await page.getByLabel("设备名称").fill("Lab photo");
     await page.getByLabel("IP 地址").fill("192.168.1.119");
     await page.getByText("保存配置").click();
     await expect(page.getByText("已保存")).toBeVisible();
     await page.reload();
     const saved = page
       .getByRole("tabpanel", { name: "工作室" })
-      .getByRole("button", { name: "Lab mill" });
+      .getByRole("button", { name: "Lab photo" });
     await expect(saved).toBeVisible();
     if (width > 740)
-      await expect(page.locator("#list-cnc")).toContainText("Lab mill");
+      await expect(page.locator("#list-photo")).toContainText("Lab photo");
     await saved.click();
     expect(
       await page.evaluate(() => document.body.scrollWidth),

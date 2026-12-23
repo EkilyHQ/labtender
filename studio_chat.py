@@ -38,7 +38,7 @@ def valid(row, log):
         else:
             sm.require(sm.TOKEN.fullmatch(card["device"]) and re.fullmatch("[a-f0-9]{32}",card["node"]))
             if card["type"]=="task":
-                sm.require(re.fullmatch("[1-9][0-9]{0,13}",card["key"]))
+                sm.require(re.fullmatch("[1-9][0-9]{0,15}",card["key"]) and int(card["key"]) < 2**53)
     sm.verify(row["author"],DOMAIN,row)
 
 

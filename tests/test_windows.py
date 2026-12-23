@@ -14,7 +14,6 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import admin
-import cnc
 import ipp_client as ipp
 import mesh
 import lan_discovery as lan
@@ -148,16 +147,14 @@ class HostTests(unittest.TestCase):
              "lan":str(rows[0][1]),"interface":rows[0][0]}
         with patch("windows_host.networks",return_value=rows):
             self.assertEqual(lan.local_interfaces(cfg), rows)
-            for driver in ("bambu", "udp-status", "ipp"):
-                notices = [lan.Notice(ip,driver,identity,identity,layouts=("makera-cnc",))
+            for driver in ("bambu", "ipp"):
+                notices = [lan.Notice(ip,driver,identity,identity)
                            for ip,identity in discovered]
                 hints = lan.suggestions(notices, BUILTINS, cfg["devices"])
                 self.assertEqual([h["host"] for h in hints], ["192.168.78.5"])
                 self.assertEqual(hints[0].get("serial"), "XYZ98765" if driver=="bambu" else None)
                 self.assertEqual(hints[0]["name"], "XYZ98765")
-                self.assertEqual(hints[0]["templates"], ["makera-cnc"] if driver=="udp-status" else [])
-        self.assertIsNone(cnc.parse_status(b"x,192.168.78.8,2222,b,Ready","192.168.78.5",
-                                              BUILTINS["makera-cnc"]["options"]))
+                self.assertEqual(hints[0]["templates"], [])
 
     def test_reader_cache_whitelists_fields_and_expires(self):
         self.assertEqual(unpack('{"BackendState":"NeedsLogin","AuthURL":"private"}'),

@@ -26,7 +26,7 @@ import {
 } from "@lucide/vue";
 import { Spool } from "@lucide/vue";
 import MetricList from "./MetricList.vue";
-import { formatReading, kindIcon } from "./templates";
+import { formatReading, kindIcon, retiredDevice } from "./templates";
 import PendingPhotos from "./PendingPhotos.vue";
 import FoldGroup from "./FoldGroup.vue";
 import Materials from "./Materials.vue";
@@ -34,9 +34,9 @@ import FileTabs from "./FileTabs.vue";
 import Files from "./Files.vue";
 import StudioPhotos from "./StudioPhotos.vue";
 import { dark } from "./theme";
-import CncArt from "./CncArt.vue";
 import DeviceCard from "./DeviceCard.vue";
 import StudioReport from "./StudioReport.vue";
+import StudioTasks from "./StudioTasks.vue";
 import TaskGantt from "./TaskGantt.vue";
 import TaskViewer from "./TaskViewer.vue";
 import type { TaskTarget } from "./taskDetails";
@@ -53,7 +53,6 @@ import {
   ribbon,
   active,
   issue,
-  hasFaultMessage,
   neutral,
   time,
 } from "./devices";
@@ -61,10 +60,12 @@ import { LayoutDashboard, ArrowLeft } from "@lucide/vue";
 import "./style.css";
 import "./sidebar.css";
 import { observeAlerts } from "./browserAlerts";
-import type { SharedNode } from "./mesh";
+import { studioReady } from "./studioRequest";
+import { registerStudioDevices, type SharedNode } from "./mesh";
 import { clearViews, setViewScope } from "./viewCache";
 import { watchDashboard } from "./dashboardStream";
 type Snapshot = {
+  studioTasks?: boolean;
   sharedNodes?: SharedNode[];
   snapshotNodes?: SharedNode[];
   viewScope?: string;
@@ -108,6 +109,9 @@ const displayDevices = computed(() => {
     model: d.model,
     kind: d.kind,
     alternateOf: d.alternateOf,
+    printQueue: d.studioPlan ? d.printQueue : undefined,
+    studioPhysical: d.studioPhysical,
+    studioPlan: d.studioPlan,
     meshHost: d.meshHost,
     meshNode: d.meshNode,
     meshOnline: d.meshNode ? false : undefined,
@@ -121,6 +125,7 @@ const displayDevices = computed(() => {
     online: false,
     connection: "stale",
     canReprint: false,
+    studioPending: d.studioPending,
     lastState: d.lastState ?? d.state,
     progress: d.progress,
     updated: d.updated,
@@ -189,16 +194,22 @@ async function syncBrand(revision: string) {
 }
 function updateQueue(id: string, queue: PrintQueue) {
   const device = data.value?.devices.find((d) => d.id === id);
-  if (device && queue.revision > (device.printQueue?.revision ?? -1)) {
-    device.printQueue = queue;
-    for (const row of data.value?.devices ?? []) {
-      const route = row.connections?.find((c) => c.id === id);
-      if (route) route.waiting = queue.items.length;
-    }
+  if (!device || device.printQueue?.planId !== queue.planId) return;
+  const changed = new Set<string>();
+  for (const row of data.value?.devices ?? []) {
+    if (row.id !== id && (!queue.planId || row.printQueue?.planId !== queue.planId)) continue;
+    if (queue.revision <= (row.printQueue?.revision ?? -1)) continue;
+    row.printQueue = queue;
+    changed.add(row.id);
   }
+  for (const row of data.value?.devices ?? [])
+    for (const route of row.connections ?? [])
+      if (changed.has(route.id)) route.waiting = queue.items.length;
 }
 function update(v: Snapshot) {
   if (!data.value || v.timestamp >= data.value.timestamp) {
+    // Filtering the decoder's baseline would shift the indices of later deltas.
+    v = { ...v, devices: v.devices.filter((d) => !retiredDevice(d)) };
     // A snapshot taken before a management reply can arrive afterwards.
     const previous =
       v.viewScope === data.value?.viewScope ? data.value : undefined;
@@ -209,10 +220,13 @@ function update(v: Snapshot) {
       if (
         prior &&
         device.printQueue &&
+        prior.planId === device.printQueue.planId &&
         prior.revision > device.printQueue.revision
       )
         device.printQueue = prior;
     }
+    studioReady.value = !!v.studioTasks;
+    registerStudioDevices(v.studioTasks ? v.devices : []);
     observeAlerts(v.devices);
     data.value = v;
     syncBrand(v.brandingRevision);
@@ -290,6 +304,7 @@ watch(selected, (value) => {
   if (value !== "files") requestedFile.value = undefined;
 });
 const initialTrash = ref(false);
+const taskCenter = computed(() => selected.value === "tasks" && manage.value === true);
 const files = computed(() => selected.value === "files");
 const library = computed(() => selected.value === "materials");
 const settings = computed(() => selected.value === "settings");
@@ -357,6 +372,8 @@ watchDashboard<Snapshot>({
     accessRequest?.abort();
     accessRequest = undefined;
     retryAccess = Date.now();
+    studioReady.value = false;
+    registerStudioDevices([]);
     data.value = undefined;
     denied.value = true;
     clearHealth();
@@ -414,7 +431,6 @@ const categories = computed(() => {
   const labels = new Map([
     ["3d", "3D 打印机"],
     ["photo", "照片打印机"],
-    ["cnc", "数控机床"],
   ]);
   for (const d of data.value?.devices ?? []) {
     if (d.categoryId && d.categoryLabel && !labels.has(d.categoryId))
@@ -433,7 +449,7 @@ const category = computed(() => {
   );
   if (group) return group;
   // Never show unrelated devices for a saved link to a removed custom category.
-  const prior = selected.value.match(/^type\/(group-[a-f0-9]{16})(?:\/|$)/);
+  const prior = selected.value.match(/^type\/(group-[a-f0-9]{16}|cnc)(?:\/|$)/);
   return prior
     ? { kind: prior[1], label: "设备", path: "type/" + prior[1] }
     : undefined;
@@ -455,26 +471,27 @@ const current = computed(() =>
   displayDevices.value.find(
     (p) =>
       !files.value &&
+      !taskCenter.value &&
       !dataset.value &&
       (!category.value || deviceGroup(p) === category.value.kind) &&
       selected.value ===
         (category.value ? category.value.path + "/" + p.id : p.id),
   ),
 );
-watch(current, (row) => {
-  if (!row || row.id !== followDevice || readOnly.value ||
-      (row.online && row.meshOnline !== false)) return;
+watch(current, (row, previous) => {
+  const origin = row ?? previous;
+  if (!origin || origin.id !== followDevice || readOnly.value ||
+      (row?.online && row.meshOnline !== false)) return;
   // Keep a visit pinned even after the guard or editor disappears on disconnect.
   if (task.value || document.querySelector("dialog[open], [role='dialog'][data-state='open'], [aria-busy='true'], [data-queue-editing]")) {
     followDevice = "";
     return;
   }
-  if (!row.alternateOf) return;
   const next = distinct.value.find((d) =>
-    d.id === row.alternateOf && d.kind === row.kind &&
-    d.online && d.meshOnline !== false &&
-    row.connections?.some(c => c.id === d.id && c.online) &&
-    d.connections?.some(c => c.id === row.id));
+    d.kind === origin.kind && d.id !== origin.id && d.online && d.meshOnline !== false &&
+    (origin.studioPhysical ? d.studioPhysical === origin.studioPhysical :
+      row?.alternateOf === d.id && row.connections?.some(c => c.id === d.id && c.online) &&
+      d.connections?.some(c => c.id === row.id)));
   if (!next) return;
   const target = devicePath(next);
   history.replaceState(history.state, "", "#" + target.split("/").map(encodeURIComponent).join("/"));
@@ -485,7 +502,7 @@ const overviewTitle = computed(() =>
   category.value ? category.value.label + "总览" : "总览",
 );
 watchEffect(() => {
-  const page = chatting.value
+  const page = taskCenter.value ? "任务中心" : chatting.value
     ? "聊天"
     : settings.value
       ? "设置"
@@ -505,7 +522,7 @@ watchEffect(() => {
 function devicePath(p: Device) {
   return category.value && category.value.kind === deviceGroup(p)
       ? category.value.path + "/" + p.id
-      : p.id === "files" || p.id === "dataset"
+      : p.id === "files" || p.id === "dataset" || p.id === "tasks"
         ? "type/" + deviceGroup(p) + "/" + p.id
         : p.id;
 }
@@ -550,15 +567,13 @@ const overview = computed(
     !current.value &&
     !chatting.value &&
     !settings.value &&
+    !taskCenter.value &&
     !library.value &&
     !files.value &&
     !dataset.value,
 );
-const devicePage = computed(() => !!(overview.value || category.value || current.value));
 const collapsedSections = ref<Record<string, boolean>>({});
-const working = (p: Device) =>
-  p.online &&
-  (active(p) || (p.kind === "cnc" && /^(run|running|busy)$/i.test(p.state)));
+const working = (p: Device) => p.online && active(p);
 const overviewSections = computed(() => {
   const running: Device[] = [],
     attention: Device[] = [];
@@ -571,27 +586,36 @@ const overviewSections = computed(() => {
     { id: "attention", name: "需关注", items: attention },
   ].filter((group) => group.items.length);
 });
+function outdated(p: Device) {
+  return failure.value || p.meshOnline === false || p.connection === "stale" ||
+    (p.meshQuality?.age ?? 0) >= 10;
+}
+function showProgress(p: Device) {
+  return p.kind === "3d" && p.online && active(p) && !outdated(p) &&
+    p.progress != null && Number.isFinite(p.progress);
+}
 function entryStatus(p: Device) {
-  if (failure.value) return "待更新";
+  if (p.studioPending === "uncertain" && (outdated(p) || !p.online))
+    return "发送待核对";
+  if (outdated(p)) return "待更新";
   const label = status(p);
-  return p.online && p.kind === "3d" && active(p) && p.progress != null
-    ? label + " " + p.progress + "%"
-    : label;
+  const fault = p.online && issue(p) && !["PAUSE", "FAILED", "STOPPED"].includes(p.state);
+  return label + (showProgress(p) ? " " + p.progress + "%" : "") + (fault ? " · 异常" : "") +
+    (p.studioPending === "uncertain" ? " · 发送待核对" : "");
 }
 function hint(p: Device) {
-  const stamp = freshness(p);
-  if (stamp) return stamp;
-  if (!p.online) return updatedAt(p.updated);
+  if (outdated(p) || !p.online) return freshness(p) || updatedAt(p.updated);
   if (p.kind === "generic") {
     const metric = p.metrics?.find((m) => m.value != null);
     return metric ? metric.label + " " + formatReading(metric) : "";
   }
-  if (p.kind === "cnc") return "";
   if (p.kind === "photo")
     return "队列 " + (p.queue ?? "—") + " · 色带 " + ribbon(p);
-  const finish = eta(p);
-  if (finish) return finish + " 完成";
-  return p.state !== "FAILED" && hasFaultMessage(p) ? "有异常" : "";
+  if (p.state !== "RUNNING" || p.minutes == null || !Number.isFinite(p.minutes) || p.minutes < 0)
+    return "";
+  if (p.minutes < 1) return "剩不到 1 分钟";
+  const hours = Math.floor(p.minutes / 60), minutes = Math.floor(p.minutes % 60);
+  return "剩 " + [hours ? hours + " 小时" : "", minutes ? minutes + " 分" : ""].filter(Boolean).join(" ");
 }
 </script>
 <template>
@@ -622,6 +646,15 @@ function hint(p: Device) {
           @click="show()"
         >
           <LayoutDashboard />总览
+        </button>
+        <button
+          v-if="manage && data?.studioTasks"
+          class="navlink"
+          :class="{ chosen: taskCenter }"
+          :aria-current="taskCenter ? 'page' : undefined"
+          @click="show('tasks')"
+        >
+          <ListChecks />任务中心
         </button>
         <button
           class="navlink"
@@ -656,9 +689,9 @@ function hint(p: Device) {
       </nav>
       <div v-if="data && groups.length" class="device-heading">
         <span>设备</span>
-        <span v-if="devicePage && failure">{{ updatedAt(data.timestamp) }}</span>
-        <span v-else-if="devicePage"
-          >{{ distinct.filter((p) => p.online).length }} /
+        <span v-if="failure">{{ updatedAt(data.timestamp) }}</span>
+        <span v-else-if="overview || category || current"
+          >{{ distinct.filter((p) => p.online && !outdated(p)).length }} /
           {{ distinct.length }} 在线</span
         >
       </div>
@@ -707,10 +740,10 @@ function hint(p: Device) {
                 v-for="p in group.devices"
                 :key="p.id"
                 class="navlink entry"
-                :data-tone="devicePage ? (failure ? 'offline' : deviceTone(p)) : undefined"
+                :data-tone="outdated(p) ? 'neutral' : deviceTone(p)"
                 :class="{
                   chosen: (current?.alternateOf ?? current?.id) === p.id,
-                  offline: devicePage && (!p.online || failure),
+                  offline: !p.online || outdated(p),
                 }"
                 :aria-current="
                   (current?.alternateOf ?? current?.id) === p.id
@@ -720,20 +753,23 @@ function hint(p: Device) {
                 @click="openDevice(p)"
               >
                 <b class="entry-name"><span :title="p.name"><span class="entry-device">{{ p.name }}</span></span></b>
-                <span v-if="devicePage" class="entry-meta">
+                <span class="entry-meta">
                   <span class="entry-state">
                     <i
                       :class="{
-                        attention: issue(p) || failure,
-                        neutral: !failure && neutral(p),
+                        attention: p.studioPending === 'uncertain' || (!outdated(p) && issue(p)),
+                        neutral: outdated(p) || neutral(p),
                       }"
                     />
                     {{ entryStatus(p) }}
                   </span>
-                  <span class="entry-hint">{{ hint(p) }}</span>
+                  <span
+                    class="entry-hint"
+                    :title="p.online && !outdated(p) && eta(p) ? eta(p) + ' 完成' : undefined"
+                  >{{ hint(p) }}</span>
                 </span>
                 <Progress
-                  v-if="devicePage && p.kind === '3d' && p.online && active(p) && !failure"
+                  v-if="showProgress(p)"
                   class="track"
                   aria-hidden="true"
                   :model-value="p.progress ?? 0"
@@ -814,6 +850,8 @@ function hint(p: Device) {
             }
           "
         />
+        <StudioTasks v-else-if="taskCenter" :key="Number(!!data?.studioTasks)" :devices="displayDevices" :offline="readOnly" @task="task = $event"
+          @open="openDevice" @files="show('files')" @settings="show('settings')" />
         <Materials
           v-else-if="library"
           :manage="manage === true"
@@ -1059,32 +1097,6 @@ function hint(p: Device) {
                 {{ current.errors[0] }}
               </p>
               <MetricList :items="current.metrics ?? []" />
-            </Card>
-            <Card
-              as="section"
-              size="panel"
-              v-else-if="current.kind === 'cnc'"
-              class="cnc-detail"
-            >
-              <div>
-                <div>
-                  <h3 class="row"><Activity aria-hidden="true" />机床状态</h3>
-                  <p class="muted">
-                    {{ current.templateName }} · 仅供查看
-                  </p>
-                </div>
-                <dl>
-                  <div>
-                    <dt>状态</dt>
-                    <dd>{{ status(current) }}</dd>
-                  </div>
-                  <div>
-                    <dt>最近更新</dt>
-                    <dd>{{ time(current.updated) }}</dd>
-                  </div>
-                </dl>
-              </div>
-              <CncArt />
             </Card>
             <div
               v-else-if="current.kind === 'photo'"

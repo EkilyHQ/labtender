@@ -85,7 +85,7 @@ class Rules(unittest.TestCase):
             ("X2D-Pro", None),
         ):
             for port in (1990, 2021):
-                result = list(lan.from_packet(packet(model), HOST, port, {}))
+                result = list(lan.from_packet(packet(model), HOST, port))
                 self.assertEqual(announcement(packet(model), HOST), SERIAL)
                 self.assertEqual(lan.matches(result[0], BUILTINS), [key] if key else [])
         for invalid in (
@@ -94,15 +94,15 @@ class Rules(unittest.TestCase):
             packet("N2S").replace(HOST.encode(), b"192.168.31.8"),
             packet("N2S\r\nNTS: ssdp:byebye"),
         ):
-            self.assertFalse(list(lan.from_packet(invalid, HOST, 1990, {})))
+            self.assertFalse(list(lan.from_packet(invalid, HOST, 1990)))
 
     def test_duplicates_are_choices_unknown_does_not_inherit_selected_model(self):
         templates = BUILTINS | {"diy": BUILTINS["bambu-a1"] | dict(name="Workshop A1")}
-        (hint,) = lan.from_packet(packet("N2S"), HOST, 2021, {})
+        (hint,) = lan.from_packet(packet("N2S"), HOST, 2021)
         self.assertEqual(
             lan.suggestions([hint, hint], templates, [])[0]["templates"], ["bambu-a1", "diy"]
         )
-        (unknown,) = lan.from_packet(packet("N7"), HOST, 2021, {})
+        (unknown,) = lan.from_packet(packet("N7"), HOST, 2021)
         self.assertFalse(lan.suggestions([unknown], templates, [])[0]["templates"])
         for bad in ([hint, unknown], [hint, lan.Notice("192.168.31.88", "bambu", SERIAL)]):
             self.assertEqual(lan.suggestions(bad, templates, []), [])
@@ -164,17 +164,13 @@ class Rules(unittest.TestCase):
                     ),
                 )
 
-    def test_udp_parser_must_match_template_and_prefix(self):
-        custom = BUILTINS["makera-cnc"] | dict(
-            discovery=dict(method="udp-status", namePrefix="Mill")
-        )
-        templates = {"custom": custom}
-        for name, match in (("Mill X", True), ("Lab", False)):
-            (hint,) = lan.from_packet(f"{name},{HOST},8080,1,Ready".encode(), HOST, 3333, templates)
-            self.assertEqual(bool(lan.suggestions([hint], templates, [])), match)
-        self.assertFalse(
-            list(lan.from_packet(b"Mill,192.168.31.7,8080,1,Ready", HOST, 3333, templates))
-        )
+    def test_retired_announcements_never_produce_an_entry_or_a_listener(self):
+        self.assertEqual(list(lan.from_packet(packet("N2S"), HOST, 3333)), [])
+        self.assertEqual(lan.suggestions([lan.Notice(HOST, "udp-status")], BUILTINS, []), [])
+        with patch("lan_discovery.listen", side_effect=OSError) as opening:
+            with self.assertRaises(OSError):
+                lan.broadcasts(ROWS, self.fail, seconds=0)
+        self.assertEqual({c.args[0] for c in opening.call_args_list}, {1990, 2021})
 
     def test_only_selected_lan(self):
         wifi = ("WLAN", ipaddress.ip_network("192.168.9.0/24"), "192.168.9.1")
@@ -223,8 +219,8 @@ class Rules(unittest.TestCase):
 
 class InMemorySurvey(unittest.IsolatedAsyncioTestCase):
     async def test_partial_network_failure_shared_jobs_and_expiry(self):
-        def packets(rows, bambu, udp, emit):
-            emit(next(lan.from_packet(packet("N2S"), HOST, 1990, udp)))
+        def packets(rows, emit):
+            emit(next(lan.from_packet(packet("N2S"), HOST, 1990)))
 
         nearby = lan.Nearby()
         with (

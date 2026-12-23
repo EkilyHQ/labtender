@@ -25,7 +25,9 @@ type Member = Identity & {
 type Candidate = Identity & { code: string };
 type Version = { group: string; version: string };
 type Preview = Version & { by: Identity; members: Identity[] };
+const sharingScope = "devices-tasks-and-studio-data/v1";
 type Workspace = {
+  sharing?: { enabled: boolean; ready: boolean; rotation: number; problem?: string };
   local: Identity;
   group?: string;
   version?: string;
@@ -38,6 +40,7 @@ type Workspace = {
   candidates?: Candidate[];
 };
 type Mode =
+  | "share"
   | "create"
   | "join"
   | "invite"
@@ -57,6 +60,7 @@ const mode = ref<Mode>();
 const working = ref(false);
 const message = ref("");
 const copied = ref(false);
+const share = ref(false);
 const pasted = ref("");
 const ticket = ref("");
 const subject = ref<Identity>();
@@ -68,6 +72,7 @@ const changed = computed(
     version.value.version !== props.scope.version,
 );
 const title: Record<Mode, string> = {
+  share: "开启工作室共享",
   create: "创建工作室",
   join: "加入工作室",
   invite: "邀请主机",
@@ -96,6 +101,7 @@ function routeText(h: Member) {
 }
 async function open(view: Mode, person?: Identity) {
   mode.value = view;
+  share.value = false;
   subject.value = person;
   preview.value = undefined;
   version.value = { group: props.scope.group, version: props.scope.version };
@@ -128,7 +134,9 @@ async function send(action: string, fields: Record<string, unknown> = {}) {
       cache: "no-store",
       signal: controller.signal,
       headers: { "Content-Type": "application/json", "X-Labtender": "manage" },
-      body: JSON.stringify({ action, ...version.value, ...fields }),
+      body: JSON.stringify({ action, ...version.value, ...fields,
+        ...(share.value && ["share","join","create"].includes(action) ? { share: sharingScope } : {}),
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -249,9 +257,17 @@ function join() {
       </div>
     </template>
     <template v-else>
-      <p>
-        所有成员权限相同，均可邀请或移出其他主机。直连不可用时，设备请求可经其他成员中转。
-      </p>
+      <p>所有成员都可以邀请或移出其他主机。</p>
+      <div v-if="!scope.readOnly && scope.sharing" class="share-summary">
+        <div>
+          <b>设备与任务共享</b>
+          <p v-if="scope.sharing.problem" role="alert">{{ scope.sharing.problem }}</p>
+          <p v-else-if="scope.sharing.rotation">有 {{ scope.sharing.rotation }} 台设备需要更换访问码，请在运行状况中核对。</p>
+          <p v-else-if="scope.sharing.enabled">{{ scope.sharing.ready ? '已开启，新增设备也会自动共享。' : '已确认，等待工作室其他成员核验。' }}</p>
+          <p v-else>开启后，受信成员可自动接管监控，共用任务和文件。</p>
+        </div>
+        <Button v-if="!scope.sharing.enabled" variant="outline" :disabled="disabled" @click="open('share')">核对并开启</Button>
+      </div>
       <div class="person">
         <span
           class="symbol grid place-items-center w-9 h-9 rounded-md text-accent-foreground bg-accent"
@@ -402,6 +418,7 @@ function join() {
         <div class="identity mx-0 my-3">
           工作室 <code>{{ display(preview.group.slice(0, 12)) }}</code>
         </div>
+        <p>邀请方指纹 <code>{{ display(preview.by.fingerprint) }}</code></p>
         <p>成员包括 {{ preview.members.map((c) => c.name).join("、") }}。</p>
       </template>
       <template
@@ -421,7 +438,7 @@ function join() {
           若对方还未加入，可重新获取专属邀请。已有成员无需重复加入。
         </p>
         <p v-if="mode === 'remove'">
-          本机会立即断开与该主机的工作室连接。其他成员收到变更后停止共享，离线成员重连后同步。已有打印任务和副本保留。
+          移出后该主机不能再接收工作室资料，离线成员重连后同步这次变更。已解密的访问码无法远程收回，请在打印机更换访问码并重新核验。完成前自动接管暂停。
         </p>
         <template v-if="mode === 'ticket'">
           <p>
@@ -448,6 +465,16 @@ function join() {
       <p v-if="mode === 'review' || mode === 'confirm'">
         成员均可邀请和移出其他主机，查看现场画面、访问文件、同步副本、管理队列和操作设备。每次开印仍需本人确认打印板和耗材。
       </p>
+      <template v-if="mode === 'share' || mode === 'create' || mode === 'review'">
+        <p v-if="mode === 'share' && scope.group">工作室 <code>{{ display(scope.group.slice(0,12)) }}</code> · {{ scope.members?.map(m => m.name).join("、") }}</p>
+        <p>本机指纹 <code>{{ display(scope.local.fingerprint) }}</code></p>
+        <label class="share-choice">
+          <input type="checkbox" v-model="share" :disabled="working || changed" />
+          <span><b>向受信成员共享设备与工作室数据</b><br />
+            允许当前和后续授权成员加密同步设备访问码、配置、任务、文件、耗材和历史，并自动接管监控。成员能解密设备访问码。旧队列切换和每次开印仍需单独确认。
+          </span>
+        </label>
+      </template>
       <p v-if="message" role="alert" class="error">{{ message }}</p>
       <p v-if="changed && mode !== 'ticket'" role="alert" class="error">
         成员名单已变化，请关闭后重新核对。
@@ -472,6 +499,7 @@ function join() {
             取消
           </Button>
           <fieldset :disabled="working || disabled || changed">
+            <Button v-if="mode === 'share'" :disabled="!share" @click="send('share', {fingerprint: scope.local.fingerprint})">确认开启共享</Button>
             <Button
               v-if="mode === 'create'"
               class="primary"
@@ -722,4 +750,9 @@ b {
     gap: 10px;
   }
 }
+.share-summary,.share-choice{display:flex;gap:12px;align-items:center;padding:14px;background:var(--muted);border-radius:12px;margin:14px 0}
+.share-summary{justify-content:space-between;flex-wrap:wrap}
+.share-summary p{margin:3px 0 0}
+.share-choice{align-items:flex-start;line-height:1.65;font-size:14px;cursor:pointer}
+.share-choice input{width:16px;height:16px;flex:none;margin-top:3px}
 </style>

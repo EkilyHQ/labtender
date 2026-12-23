@@ -78,9 +78,10 @@ class Connection:
         self.leaf = chain[0]
         self.ctx = ssl.create_default_context(cafile=str(printer.ca))
         self.ctx.verify_flags = printer.client.context.verify_flags
-        self.ctx.load_verify_locations(
-            cadata="".join(ssl.DER_cert_to_PEM_cert(c) for c in chain[1:])
-        )
+        if len(chain) > 1:
+            self.ctx.load_verify_locations(
+                cadata="".join(ssl.DER_cert_to_PEM_cert(c) for c in chain[1:])
+            )
         # Ordinary preview reads have a 60 s limit. A confirmed dispatch shares
         # the original, non-renewable bed check deadline across both directions.
         self.until = time.monotonic() + 60 if deadline is None else deadline

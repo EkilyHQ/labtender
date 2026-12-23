@@ -1,4 +1,5 @@
 """Two real ASGI applications, fake links/devices and isolated temporary storage."""
+import asyncio
 import io
 import json
 import time
@@ -14,6 +15,7 @@ import mesh
 import replica_data
 import replication
 import storage_info
+import studio_dataset
 from replica_recover import restore
 from replica_store import Store, stored_spec
 from test_bed_check import picture
@@ -69,6 +71,58 @@ class Studio(unittest.IsolatedAsyncioTestCase):
         self.photos.edit_many([{"id":legacy["id"], "revision":0}], "clear", "本机")
         self.assertEqual(self.photos.list("test")[0]["label"], "clear")
         self.assertEqual(self.photos.catalog(shared=True)["items"], [])
+
+    async def test_offline_sample_is_read_only_and_becomes_private_after_peer_unpairs(self):
+        await self.seed()
+        await self.rescan()
+        key = replication.identity(self.left.links[self.pk])
+        self.left.update(fixtures.A, {})
+        async with self.a.browser() as c:
+            source = await self.view(c)
+            item, = source["items"]
+            selection = dict(node=self.node, id=item["id"])
+            self.assertFalse(source["writable"])
+            self.assertEqual((await c.post("/manage/dataset/image", json=selection)).status_code, 200)
+            await self.edit(c, "occupied", item, code=409)
+
+            self.right.change(fixtures.choice(self.right.status()["peers"][0], "remove"))
+            self.left.update(fixtures.A, {self.pk: fixtures.B})
+            self.assertFalse(await self.left.pull(self.pk))
+            self.assertFalse(self.left.can_snapshot(self.pk))
+            for headers in ({}, {"X-Lab-View": "first"}):
+                result = (await c.post("/manage/dataset/list", json={}, headers=headers)).json()
+                self.assertFalse(any(r["items"] for r in result["sources"] if r["node"] == self.node))
+                self.assertNotIn(self.node, [r["node"] for r in result["sources"]])
+                self.assertNotIn(self.node, [r["node"] for r in result["sources"][0]["copies"]])
+            for action in ("image", "thumb"):
+                response = await c.post("/manage/dataset/" + action, json=selection)
+                self.assertEqual(response.status_code, 404)
+            one = await c.post("/manage/dataset/list", json=dict(node=self.node),
+                               headers={"X-Lab-View": "progress"})
+            self.assertEqual(one.status_code, 404)
+            batch = [selection | dict(revision=item["revision"])]
+            export = await c.post("/manage/dataset/export", json=dict(selection=batch, files=True))
+            self.assertEqual(export.status_code, 409)
+        self.assertIn(key, self.store.datasets)
+        self.assertIsNone(self.store.offline(key))
+
+    async def test_revocation_during_thumbnail_does_not_return_private_bytes(self):
+        item, = await self.seed()
+        await self.rescan()
+        self.left.update(fixtures.A, {})
+        original = asyncio.to_thread
+
+        async def after_decode(fn, *args, **kw):
+            result = await original(fn, *args, **kw)
+            if fn is studio_dataset.thumbnail:
+                self.left.studio.revoked.add(self.node)
+            return result
+
+        async with self.a.browser() as c:
+            with patch("studio_dataset.asyncio.to_thread", side_effect=after_decode):
+                res = await c.post("/manage/dataset/thumb", json=dict(node=self.node, id=item["id"]))
+        self.assertIn(self.node, self.left.studio.revoked)
+        self.assertEqual(res.status_code, 404)
 
     async def test_first_read_can_render_existing_replica_before_peer_list(self):
         await self.seed(2)

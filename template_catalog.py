@@ -1,7 +1,6 @@
 """Data-only template sources and per-definition pins for configured devices."""
 
 import asyncio
-import hashlib
 import json
 import re
 import time
@@ -10,17 +9,49 @@ from pathlib import Path
 
 import httpx
 
+from device_support import archived_bindings, configured, retired_template, versioned_id
 from device_templates import BUILTINS, CUSTOM_ID, TemplateError, identity, normalize, text
 from template_sources import MAX_BYTES, document, download, studio_url, unique_keys
 
-# The original four IDs are immutable. Offline and network upgrades share
+# The remaining built-in IDs are immutable. Offline and network upgrades share
 # plan(), which snapshots every changed definition still in use.
 BASE_REVISION = 1
-REGISTRY = Path(__file__).parent / "templates" / "registry" / "official.json"
+REGISTRY = Path(__file__).parent / "templates" / "registry" / "current.json"
 SLUG = re.compile(r"(?!custom-)[a-z][a-z0-9-]{2,63}")
 STUDIO = re.compile(r"studio-[0-9a-f]{32}")
 MAX_SOURCES = 8
 OFFICIAL = "official"
+
+
+def check_archived_template(spec):
+    """Validate inert pre-removal data in a backup. Never register an adapter."""
+    if not retired_template(spec):
+        normalize(spec)
+        return
+    if spec.get("schemaVersion") == 1 and spec.get("profile") == "makera-cnc":
+        allowed = {"schemaVersion", "name", "profile", "panels"}
+    elif spec.get("schemaVersion") == 2 and spec.get("driver") == "udp-status":
+        allowed = {"schemaVersion", "name", "driver", "model", "discovery", "options", "panels"}
+        text(spec.get("model"), "设备型号", 48)
+        options = spec.get("options")
+        columns = {"nameColumn", "addressColumn", "portColumn", "statusColumn"}
+        if (not isinstance(options, dict) or set(options) != columns | {"columns", "timeout"}
+                or not all(type(v) is int for v in options.values())
+                or not 4 <= options["columns"] <= 16 or not 3 <= options["timeout"] <= 300
+                or len({options[k] for k in columns}) != 4
+                or not all(1 <= options[k] <= options["columns"] for k in columns)):
+            raise TemplateError("旧模板参数无效")
+        if "discovery" in spec:
+            rule = spec["discovery"]
+            if (not isinstance(rule, dict) or rule.get("method") != "udp-status"
+                    or set(rule) - {"method", "namePrefix"}):
+                raise TemplateError("旧模板发现参数无效")
+            text(rule.get("namePrefix", ""), "名称前缀", 48, optional=True)
+    else:
+        raise TemplateError("旧模板格式无效")
+    text(spec.get("name"), "模板名称", 48)
+    if type(spec["schemaVersion"]) is not int or set(spec) - allowed or spec.get("panels", []) != []:
+        raise TemplateError("旧模板字段无效")
 
 
 def validate(raw, *, studio=False):
@@ -38,6 +69,15 @@ def validate(raw, *, studio=False):
     for key, data in raw["templates"].items():
         if not isinstance(key, str) or not SLUG.fullmatch(key):
             raise TemplateError("模板标识无效")
+        if retired_template(data):
+            # Older catalogs can still contain a passive UDP template. Never
+            # bind its slug to an unrelated reader or drop a supported built-in.
+            if key in BUILTINS:
+                raise TemplateError("已有模板的协议、型号和厂商不能变更")
+            check_archived_template(data)
+            continue
+        if key == "makera-cnc":
+            raise TemplateError("已停用的模板标识不能重新使用")
         spec = normalize(data)
         if spec["name"].casefold() in names:
             raise TemplateError("模板库中有重名模板")
@@ -53,8 +93,7 @@ def effective_id(slug, spec):
     # discovery-only change has a different key and cannot change a binding.
     if spec == BUILTINS.get(slug):
         return slug
-    encoded = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()
-    return slug + "@" + hashlib.sha256(encoded).hexdigest()[:24]
+    return versioned_id(slug, spec)
 
 
 def packaged():
@@ -96,7 +135,7 @@ def active(config):
 def retained(config):
     used = {
         d.get("templateId")
-        for d in config.get("devices", [])
+        for d in configured(config)
         if isinstance(d.get("templateId"), str)
     }
     result = {}
@@ -125,9 +164,19 @@ def preserve(config, changes):
     after = active(config | changes)
     held = {
         d["templateId"]: before[d["templateId"]]
-        for d in config["devices"]
+        for d in configured(config)
         if d.get("templateId") in before and d["templateId"] not in after
     }
+    # An unsubscription can remove the last evidence of an opaque retired
+    # binding. Keep its inert definition so the original row stays untouched.
+    retired = archived_bindings(config)
+    for row in config.get("devices", ()):
+        key = row.get("templateId")
+        if isinstance(key, str) and key in retired:
+            held[key] = retired[key]
+    prior = config.get("retainedTemplates")
+    if isinstance(prior, dict):
+        held.update({k: v for k, v in prior.items() if retired_template(v)})
     return changes | dict(retainedTemplates=held)
 
 
@@ -135,7 +184,7 @@ def plan(config, bundle, sid=OFFICIAL):
     studio = sid != OFFICIAL
     data = validate(bundle, studio=studio)
     sources = subscriptions(config)
-    current = sources[sid]["catalog"] if studio else installed(config)
+    current = validate(sources[sid]["catalog"], studio=True) if studio else installed(config)
     if data["revision"] < current["revision"]:
         raise TemplateError("收到较旧版本，已保留当前模板")
     if data["revision"] == current["revision"]:
@@ -159,6 +208,7 @@ def publish(config, ids):
         or len(ids) > 100
         or not all(
             isinstance(k, str) and CUSTOM_ID.fullmatch(k) and k in config.get("templates", {})
+            and not retired_template(config["templates"][k])
             for k in ids
         )
     ):
@@ -207,7 +257,7 @@ class Updates:
                     url=source.get("url"),
                     peer=source.get("peer"),
                     revision=data.get("revision"),
-                    count=len(data.get("templates", {})),
+                    count=sum(not retired_template(v) for v in data.get("templates", {}).values()),
                     **info(sid),
                 )
             )
@@ -217,7 +267,7 @@ class Updates:
             revision=installed(self.config)["revision"],
             sources=sources,
             peers=peers,
-            published=["custom-" + k[5:] for k in published],
+            published=["custom-" + k[5:] for k, v in published.items() if not retired_template(v)],
             **info(OFFICIAL),
         )
 

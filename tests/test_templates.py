@@ -52,7 +52,7 @@ class TemplateTests(unittest.TestCase):
         templates = lib.prepare(config)
         self.assertEqual(
             [d["model"] for d in config["devices"]],
-            ["A1", "X2D", "Smart 2 Pro", "Makera CNC"],
+            ["A1", "X2D", "Smart 2 Pro"],
         )
         for row in config["devices"]:
             self.assertIn(row["templateId"], templates)
@@ -62,7 +62,8 @@ class TemplateTests(unittest.TestCase):
             templates=[], devices=[dict(A1, model="A1", templateId="makera-cnc")]
         )
         self.assertEqual(lib.prepare(config), lib.BUILTINS)
-        self.assertIsNone(config["devices"][0]["templateId"])
+        self.assertEqual(config["devices"][0]["templateId"], "makera-cnc")
+        self.assertEqual(lib.configured(config), [])
 
     def test_existing_configs_and_profile_capabilities(self):
         cfg = {
@@ -74,7 +75,8 @@ class TemplateTests(unittest.TestCase):
             ]
         }
         templates = lib.prepare(cfg)
-        self.assertEqual([d["templateId"] for d in cfg["devices"]], list(lib.BUILTINS))
+        self.assertEqual([d["templateId"] for d in lib.configured(cfg)], list(lib.BUILTINS))
+        self.assertEqual(cfg["devices"][-1], dict(id="mill", name="Mill", model="Makera CNC"))
         self.assertFalse(cfg["devices"][1]["enabled"])
         self.assertEqual(
             cfg["devices"][0],
@@ -130,7 +132,7 @@ class TemplateTests(unittest.TestCase):
             SPEC | {"metrics": SPEC["metrics"] * 7},
             SPEC | {"metrics": [SPEC["metrics"][0]] * 2},
             SPEC | {"metrics": [{"path": "data", "label": "OK", "fn": "x"}]},
-            lib.BUILTINS["makera-cnc"] | {"panels": ["camera"]},
+            dict(schemaVersion=2, name="Mill", driver="udp-status", panels=[]),
             lib.BUILTINS["bambu-a1"] | {"features": ["remaining"]},
         ]
         for path in (
@@ -575,7 +577,7 @@ class ManagementTests(unittest.TestCase):
                 self.post("save", templateId=key, **METER).status_code, 409
             )
             self.assertEqual(
-                self.post("save", templateId="makera-cnc", **METER).status_code, 409
+                self.post("save", templateId="princiao-smart-2-pro", **METER).status_code, 409
             )
             self.assertEqual(
                 self.post(

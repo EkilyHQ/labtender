@@ -685,6 +685,18 @@ class Scheduler:
 
         @admin.post(PREFIX + "/{ident}")
         async def schedule(ident: str, req: Request):
+            return await submit(ident, req)
+
+        @admin.post("/manage/studio/drafts/{ident}")
+        async def save_draft(ident: str, req: Request):
+            center = getattr(self.room, "center", None)
+            if not center or not center.ready():
+                raise HTTPException(409, "未开启工作室共享")
+            center.local(req)
+            return await submit(ident, req, draft=True)
+
+        async def submit(ident, req, *, draft=False):
+            from urllib.parse import unquote
             options = plugins.options_for(req)
             if mesh.TUNNEL in req.scope and options["format"] != "mesh":
                 raise HTTPException(403)
@@ -703,13 +715,41 @@ class Scheduler:
                     if not source:
                         raise HTTPException(404)
                     raw = source[0]
+                elif ((center := getattr(self.room, "center", None)) and center.ready()
+                      and any(w["kind"] == "slice" and w["status"] == "done" and w["result"]["sha"] == sha
+                              for _, w in center.work.listing())):
+                    center.local(req)
+                    try:
+                        raw = await center.content.read(sha)
+                    except ValueError:
+                        raise HTTPException(503, "计算产物暂时无法读取") from None
                 else:
                     raw = (await self.room.files.asset(sha, int(options["plate"]), "download")).body
                 if sha256(raw).hexdigest() != sha:
                     raise HTTPException(409, "原件校验失败")
             else:
                 raw = await new_jobs.read_upload(req, jobs.LIMIT)
+            center = getattr(self.room, "center", None)
+            if center and center.ready() and mesh.TUNNEL not in req.scope:
+                from studio_plans import Conflict
+                try:
+                    name = unquote(req.headers.get("x-labtender-filename", ""))[:120]
+                    if "/" in name or "\\" in name or not name.isprintable():
+                        name = ""
+                    center.local(req)
+                    return await center.work.create(ident, options, raw, draft=draft, name=name,
+                                                    target=req.headers.get("x-labtender-worker"))
+                except Conflict as exc:
+                    raise HTTPException(409, str(exc)) from None
+            if draft or req.headers.get("x-labtender-worker") or req.headers.get("x-labtender-studio"):
+                raise HTTPException(409, "工作室授权已变化，未保存或启动计算")
             return self.launch(ident, options, raw).public()
+
+        def studio(ident, req):
+            center = getattr(self.room, "center", None)
+            if center and mesh.TUNNEL not in req.scope and center.work.get(ident):
+                center.local(req)
+                return center.work
 
         def slice_task(ident):
             t = self.lookup(ident)
@@ -718,11 +758,26 @@ class Scheduler:
             return t
 
         @admin.get(PREFIX + "/{ident}")
-        async def progress(ident: str):
+        async def progress(ident: str, req: Request):
+            if work := studio(ident, req):
+                return work.public(ident)
             return slice_task(ident).public()
 
         @admin.get(PREFIX + "/{ident}/download")
-        async def result(ident: str):
+        async def result(ident: str, req: Request):
+            if work := studio(ident, req):
+                row = work.get(ident)
+                if row["kind"] != "slice":
+                    raise HTTPException(404)
+                if row["status"] != "done":
+                    raise HTTPException(409)
+                try:
+                    raw = await work.c.content.read(row["result"]["sha"])
+                except (ValueError, OSError):
+                    raise HTTPException(503, "计算产物暂时无法读取") from None
+                if work.get(ident) is not row:
+                    raise HTTPException(404)
+                return Response(raw, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
             t = slice_task(ident)
             if t.phase != "ready" or not t.data:
                 raise HTTPException(409)
@@ -733,5 +788,11 @@ class Scheduler:
         @admin.post(PREFIX + "/{ident}/cancel")
         async def stop(ident: str, req: Request):
             await mesh.settings_body(req, limit=64)
+            if work := studio(ident, req):
+                try:
+                    await work.c.submit("compute", dict(id=ident, previous=work.get(ident)["attempt"], action="cancel"))
+                except ValueError:
+                    raise HTTPException(409, "请核对当前计算任务") from None
+                return {"ok": True}
             self.cancel(slice_task(ident))
             return {"ok": True}

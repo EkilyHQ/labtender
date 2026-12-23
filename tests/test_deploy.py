@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -103,6 +104,68 @@ class ReleaseTests(TestCase):
             package.build(source, self.out, sha)
 
 
+class ReadinessTests(TestCase):
+    def test_only_timeouts_have_a_retryable_exit_code(self):
+        import httpx
+        from deploy import verify
+        nested = ExceptionGroup("context exit", [TimeoutError(), ExceptionGroup("transport", [httpx.ReadTimeout("")])])
+        mixed = ExceptionGroup("probe", [nested, ValueError("Unexpected MCP endpoint or permissions")])
+        for failure, expected in ((TimeoutError(), 75), (nested, 75), (mixed, 1), (ValueError(), 1)):
+            out = io.StringIO()
+            with (self.subTest(failure=type(failure)), redirect_stdout(out), redirect_stderr(io.StringIO()),
+                  mock.patch("sys.argv", ["verify.py", "1.0.0"]),
+                  mock.patch.object(verify, "verify", side_effect=failure),
+                  self.assertRaises(SystemExit) as caught):
+                verify.main()
+            self.assertEqual(caught.exception.code, expected)
+            self.assertNotIn("read OK", out.getvalue())
+
+    def test_probe_must_finish_teardown_before_reporting_success(self):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace as Info
+        from deploy import verify
+
+        @asynccontextmanager
+        async def session(*args, **kwargs):
+            client = mock.AsyncMock()
+            client.initialize.return_value = Info(serverInfo=Info(name="labtender-mcp"))
+            client.list_tools.return_value = Info(tools=[Info(name="list_devices")])
+            client.call_tool.return_value = Info(isError=False, structuredContent=dict(mode="read", demo=False, devices=[]))
+            yield client
+            raise TimeoutError("shutdown")
+
+        response = mock.Mock(text="/assets/app.js")
+        response.raise_for_status.return_value = response
+        response.json.return_value = dict(status="ok", version="1.0.0", current="1.0.0", supported=True)
+        out = io.StringIO()
+        with (redirect_stdout(out), redirect_stderr(io.StringIO()), mock.patch("sys.argv", ["verify.py", "1.0.0"]),
+              mock.patch.object(verify.httpx, "AsyncClient") as http,
+              mock.patch.object(verify, "streamable_http_client") as stream,
+              mock.patch.object(verify, "ClientSession", session), self.assertRaises(SystemExit) as caught):
+            http.return_value.__aenter__.return_value.get.return_value = response
+            stream.return_value.__aenter__.return_value = (None, None, None)
+            verify.main()
+        self.assertEqual(caught.exception.code, 75)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_only_verifier_timeouts_are_retryable(self):
+        with (mock.patch("http.client.HTTPConnection") as http, mock.patch.object(host, "system") as system,
+              mock.patch.object(host.subprocess, "run") as probe):
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"status":"ok","version":"1.0.0"}'
+            for failure, error in ((subprocess.CalledProcessError(75, "verify"), host.ProbeTimeout),
+                                   (subprocess.TimeoutExpired("verify", 30), host.ProbeTimeout),
+                                   (subprocess.CalledProcessError(1, "verify"), subprocess.CalledProcessError)):
+                probe.side_effect = failure
+                with self.assertRaises(error):
+                    host.ready("1.0.0")
+            system.side_effect = subprocess.TimeoutExpired("systemctl", 60)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                host.ready("1.0.0")
+            self.assertEqual(probe.call_count, 3)
+
+
 class HostTests(TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
@@ -173,6 +236,37 @@ class HostTests(TestCase):
         self.assertEqual(host.PRIOR.read_text(), "manual")
         self.assertEqual(self.ready.call_args_list[-1], mock.call(self.old))
         self.assertEqual(self.db.read_bytes(), b"queue before upgrade")
+
+    def test_cold_probe_retries_once_without_reinstall_or_service_restart(self):
+        self.ready.side_effect = [None, host.ProbeTimeout(), None]
+        with mock.patch.object(host.time, "sleep") as wait:
+            host.switch(self.old, self.new)
+        wait.assert_called_once_with(60)
+        self.assertEqual(self.ready.call_args_list, [mock.call(self.old), mock.call(self.new), mock.call(self.new)])
+        self.assertEqual(self.system.call_args_list.count(mock.call("start", host.UNIT.name)), 1)
+        self.assertEqual(len(list((host.BASE / "backups").iterdir())), 1)
+        self.assertEqual(host.PRIOR.read_text(), self.old)
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.new))
+        self.assertEqual(self.db.read_bytes(), b"queue before upgrade")
+
+    def test_cold_probe_second_failure_still_rolls_back(self):
+        self.ready.side_effect = [None, host.ProbeTimeout(), host.ProbeTimeout(), None]
+        with mock.patch.object(host.time, "sleep") as wait, self.assertRaises(host.ProbeTimeout):
+            host.switch(self.old, self.new)
+        wait.assert_called_once_with(60)
+        self.assertEqual(self.ready.call_args_list, [mock.call(self.old), mock.call(self.new),
+                                                    mock.call(self.new), mock.call(self.old)])
+        self.assertEqual(host.UNIT.read_bytes(), host.unit_bytes(self.old))
+        self.assertFalse(host.PRIOR.exists())
+        self.assertEqual(self.db.read_bytes(), b"queue before upgrade")
+
+    def test_preflight_timeout_never_switches_or_retries(self):
+        self.ready.side_effect = host.ProbeTimeout()
+        with mock.patch.object(host.time, "sleep") as wait, self.assertRaises(host.ProbeTimeout):
+            host.switch(self.old, self.new)
+        self.ready.assert_called_once_with(self.old)
+        self.system.assert_not_called()
+        wait.assert_not_called()
 
     def test_failed_backup_does_not_replace_unit(self):
         with mock.patch.object(host, "snapshot", side_effect=OSError("disk full")):

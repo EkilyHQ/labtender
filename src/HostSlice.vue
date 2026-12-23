@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { studioReady } from "./studioRequest";
 import { logHealth } from "./studioHealth";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Input } from "@/components/ui/input";
@@ -12,6 +13,7 @@ import {
   LoaderCircle,
   Monitor,
   RefreshCw,
+  Save,
 } from "@lucide/vue";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type {
@@ -180,10 +182,12 @@ const profile = computed(() =>
   profiles.value.find((p) => p.diameter === diameter.value),
 );
 const isStl = computed(() => /\.stl$/i.test(file.value?.name || ""));
-const busy = computed(() => phase.value !== "input" && phase.value !== "ready");
+const saving = ref(false), savedDraft = ref(false);
+let persistent = false;
+const busy = computed(() => saving.value || (phase.value !== "input" && phase.value !== "ready"));
 const enabled = computed(
   () =>
-    !props.offline &&
+    !props.offline && !saving.value &&
     (file.value || props.library) &&
     worker.value &&
     !worker.value.busy &&
@@ -249,10 +253,10 @@ async function load() {
     loading.value = false;
   }
 }
-function release() {
+function release(cancel = false) {
   const path = remote.value;
   remote.value = "";
-  if (path)
+  if (path && (cancel || !persistent))
     void fetch(path + "/cancel", {
       method: "POST",
       keepalive: true,
@@ -260,9 +264,10 @@ function release() {
       body: "{}",
     }).catch(() => {});
 }
-function reset() {
+function reset(cancel = false) {
   controller?.abort();
-  release();
+  release(cancel);
+  persistent = false;
   if (url.value) URL.revokeObjectURL(url.value);
   url.value = "";
   output.value = undefined;
@@ -337,6 +342,66 @@ async function fetchPreview(
     if (remote.value === path) release();
   }
 }
+function parameters(target: Worker) {
+  const params = new URLSearchParams({
+    provider: target.provider,
+    model: model.value,
+    format: props.library ? "mesh" : isStl.value ? "stl" : "3mf",
+    plate: isStl.value ? "1" : String(plate.value),
+  });
+  if (isStl.value || props.library) {
+    params.set("diameter", diameter.value);
+    params.set("bed", bed.value);
+    if (props.library) params.set("material", material.value);
+    else params.set("color", color.value.slice(1).toUpperCase());
+  }
+  return params;
+}
+watch([plate, bed, diameter, material, color, file, model, selected, () => props.library],
+  () => savedDraft.value = false);
+async function saveDraft() {
+  const target = worker.value;
+  const input = props.library ?? file.value;
+  if (!studioReady.value || !input || !target || !enabled.value || saving.value) return;
+  saving.value = true;
+  error.value = "";
+  const id = newId(), params = parameters(target);
+  try {
+    const sha = "sha256" in input ? input.sha256 : await digest(input);
+    const current = () => studioReady.value && input === (props.library ?? file.value)
+      && !!worker.value && key(worker.value) === key(target)
+      && params.toString() === parameters(worker.value).toString();
+    if (!current()) return;
+    // A missing save receipt never causes a second upload. The immutable
+    // draft is visible through the same progress API after a route change.
+    for (const delay of [0, 500, 1600]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (lifetime.signal.aborted || !current()) return;
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(delay ? 4500 : 145000)]);
+      const response = await (delay
+        ? fetch("/manage/compute/jobs/" + id, { cache: "no-store", signal })
+        : fetch("/manage/studio/drafts/" + id + "?" + params, {
+            method: "POST", cache: "no-store", signal,
+            headers: { "X-Labtender": "manage", "X-Labtender-Filename": encodeURIComponent(input.name),
+              "Content-Type": "sha256" in input ? "application/json" : "application/octet-stream" },
+            body: "sha256" in input ? JSON.stringify({ sha256: sha }) : input,
+          })).catch(() => null);
+      if (!response || response.status >= 500 || response.status === 408 ||
+          (delay && response.status === 404)) continue;
+      if (!response.ok) break;
+      const data = await response.json().catch(() => null);
+      if (!data) continue;
+      if (data.id !== id || !data.studio || data.phase !== "saved" || data.inputSha256 !== sha) break;
+      savedDraft.value = current();
+      return;
+    }
+    throw Error();
+  } catch {
+    error.value = "未能确认保存结果，请在任务中心核对。";
+  } finally {
+    saving.value = false;
+  }
+}
 class IntegrityError extends Error {}
 async function start(resume = false) {
   const target = worker.value,
@@ -354,7 +419,8 @@ async function start(resume = false) {
   if (!resume) {
     runningOn.value = "";
     attempts.value = progress.value = 0;
-    remote.value = auto
+    persistent = studioReady.value;
+    remote.value = auto || persistent
       ? "/manage/compute/jobs/" + newId()
       : (target.transport === "local"
           ? ""
@@ -363,26 +429,16 @@ async function start(resume = false) {
         newId();
   }
   const path = remote.value;
-  const params = new URLSearchParams({
-    provider: target.provider,
-    model: model.value,
-    format: props.library ? "mesh" : isStl.value ? "stl" : "3mf",
-    plate: isStl.value ? "1" : String(plate.value),
-  });
-  if (isStl.value || props.library) {
-    params.set("diameter", diameter.value);
-    params.set("bed", bed.value);
-    if (props.library) params.set("material", material.value);
-    else params.set("color", color.value.slice(1).toUpperCase());
-  }
+  const params = parameters(target);
   let post = !resume,
     readFailures = 0;
-  const ends = Date.now() + (auto ? 1240000 : 630000);
+  const managed = auto || persistent;
+  const ends = Date.now() + (managed ? 1240000 : 630000);
   try {
     phase.value = post ? "uploading" : "checking";
     const inputHash = "sha256" in source ? source.sha256 : await digest(source);
     const submit =
-      props.library && !auto
+      props.library && !managed
         ? "/manage/files/reslice/" + path.split("/").pop()
         : path;
     while (!c.signal.aborted && Date.now() < ends) {
@@ -398,14 +454,16 @@ async function start(resume = false) {
                     ? "application/json"
                     : "application/octet-stream",
                   "X-Labtender": "manage",
+                  ...(persistent ? { "X-Labtender-Filename": encodeURIComponent(source.name), "X-Labtender-Studio": "1" } : {}),
+                  ...(persistent && !auto ? { "X-Labtender-Worker": target.node } : {}),
                 },
-                body: props.library
+                body: "sha256" in source
                   ? JSON.stringify(
-                      auto
+                      managed
                         ? { sha256: inputHash }
                         : { sha256: inputHash, node: target.node },
                     )
-                  : file.value,
+                  : source,
               }
             : {}),
           signal: AbortSignal.any([
@@ -456,7 +514,8 @@ async function start(resume = false) {
         data.inputSha256 !== inputHash
       )
         throw new IntegrityError();
-      if (auto) {
+      if (managed) {
+        persistent = data.studio === true;
         runningOn.value = data.worker || "";
         attempts.value = data.attempts || 0;
         progress.value = data.progress || 0;
@@ -766,12 +825,20 @@ onBeforeUnmount(() => {
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <div class="actions flex justify-end items-center gap-2.5 pt-1.5">
-      <Button variant="secondary" v-if="busy" @click="reset">取消切片</Button>
-      <Button variant="secondary" v-else-if="output" @click="reset"
+      <Button v-if="saving" variant="secondary" disabled><LoaderCircle class="animate-spin" />保存中</Button>
+      <template v-else-if="busy">
+        <Button variant="secondary" @click="reset(true)">取消切片</Button>
+        <Button v-if="persistent" variant="outline" @click="emit('close')">在后台继续</Button>
+      </template>
+      <Button variant="secondary" v-else-if="output" @click="reset()"
         >重新切片</Button
       >
       <Button variant="secondary" v-else @click="emit('close')">
         {{ saved ? "完成" : "取消" }}
+      </Button>
+      <Button v-if="studioReady && phase === 'input' && worker?.node === 'auto'"
+        variant="outline" :disabled="!enabled || savedDraft" @click="saveDraft">
+        <Save />{{ savedDraft ? "已存到任务中心" : "保存草稿" }}
       </Button>
       <Button
         v-if="phase === 'input' && (library || workers.length)"
@@ -821,6 +888,8 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 6px;
   font-weight: 600;
+}
+.processing a {
   color: var(--accent-foreground);
 }
 .lookup {
@@ -925,9 +994,20 @@ input[type="number"] {
   border: none;
   border-radius: 50%;
 }
+.actions {
+  flex-wrap: wrap;
+}
 .actions button {
   min-height: 42px;
   padding-inline: 15px;
+}
+@media (max-width: 480px) {
+  .actions {
+    gap: 6px;
+  }
+  .actions button {
+    padding-inline: 10px;
+  }
 }
 .actions button svg {
   width: 17px;

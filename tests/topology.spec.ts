@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 
 const remoteId = "e".repeat(32);
 const scoped = "@" + remoteId + ":a1";
-async function setup(page: Page) {
+async function setup(page: Page, mixed = false) {
   const peer = {
     name: "西区工作站", transport:"tailscale",
     node: remoteId,
@@ -32,11 +32,11 @@ async function setup(page: Page) {
       enabled: true,
     },
     {
-      id: "cnc",
+      id: "photo",
       name: "工位 02",
       online: false,
       host: "192.0.2.12",
-      templateId: "makera-cnc",
+      templateId: "princiao-smart-2-pro",
       enabled: false,
     },
   ];
@@ -72,9 +72,20 @@ async function setup(page: Page) {
   );
   await page.route("**/manage/nodes", async (r) => {
     const [host] = await (await r.fetch()).json();
+    const sharing = mixed ? {
+      ...state,
+      peers: [{
+        ...peer,
+        devices: [...peer.devices, {id: "mill", name: "旧机床", kind: "cnc", online: true}],
+        detail: {
+          ...host, local: false, nodeId: remoteId, name: peer.name, sharing: undefined,
+          devices: {configured: 2, online: 2, offline: 0, issues: 1, disabled: 0},
+        },
+      }],
+    } : state;
     return r.fulfill({
       json: [
-        { ...host, name: "本地主机", locationName: "东区", sharing: state },
+        { ...host, name: "本地主机", locationName: "东区", sharing },
       ],
     });
   });
@@ -91,6 +102,14 @@ async function setup(page: Page) {
   await expect(map.locator(".map-leaf")).toHaveCount(3);
   return { map, peer, state, requests };
 }
+test("a mixed legacy map cannot assign the mill's alarm to a printer", async ({ page }) => {
+  const { map } = await setup(page, true);
+  await expect(map).not.toContainText("旧机床");
+  await map.locator(".map-host").filter({ hasText: "西区工作站" }).click();
+  const dialog = page.getByRole("dialog", { name: "主机详情" });
+  await expect(dialog.locator(".counts b")).toHaveText(["1", "1", "0", "—", "0"]);
+  await expect(dialog).not.toContainText("旧机床");
+});
 test("one map shows direct ownership; only local host details have sharing controls", async ({
   page,
 }) => {
@@ -184,6 +203,8 @@ test("stale peers lose live actions and changed identities lose their device lis
 test("map controls preserve focus and ownership across small viewports and list filtering", async ({
   page,
 }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 920 });
   const { map } = await setup(page);
   await map.getByRole("button", { name: "放大" }).click();
@@ -228,6 +249,10 @@ test("map controls preserve focus and ownership across small viewports and list 
     ).toBe(width);
     await map.getByRole("button", { name: "拓扑", exact: true }).click();
   }
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await expect(map.locator(".board:not(.compact)")).toBeVisible();
+  await expect(map.locator(".map-leaf")).toHaveCount(3);
+  expect(errors).toEqual([]);
 });
 
 test("a missing host report still leaves local connections editable", async ({
@@ -243,7 +268,7 @@ test("a missing host report still leaves local connections editable", async ({
           {
             id: "bench",
             name: "工作台",
-            templateId: "makera-cnc",
+            templateId: "princiao-smart-2-pro",
             host: "192.0.2.81",
             enabled: true,
           },

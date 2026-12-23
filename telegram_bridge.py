@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
@@ -16,6 +17,7 @@ from PIL import Image
 from fastapi import HTTPException, Request
 
 import studio_members as sm
+import resident_council as council
 from resident import Records, Lease, TERM, FRESH, REQUEST_WINDOW
 
 
@@ -73,7 +75,7 @@ class Bridge:
     def config(self):
         if not self.r.ready():
             return None
-        return self.r.get("telegram")
+        return council.resolve(self.r, self.r.get("telegram"))
 
     def configure(self,token,priority,daily):
         r=self.r
@@ -83,7 +85,8 @@ class Bridge:
                 and all(k in r.active and type(v) is int and 0<=v<=100 for k,v in priority.items())):
             raise HTTPException(400,"请检查 Token 和候选主机")
         voters=old["voters"] if old else sorted(r.active)
-        if len(set(voters)&r.active.keys())<=len(voters)//2:
+        resolved = council.election(r, old)[1] if old else voters
+        if len(set(resolved)&r.active.keys())<=len(resolved)//2:
             raise HTTPException(409,"原投票成员不足多数")
         version=secrets.token_hex(16)
         boxes={k:sm.envelope_key(self.board.key,r.active[k]["key"]).encrypt(
@@ -96,13 +99,13 @@ class Bridge:
         author=r.rows["telegram"]["by"]
         raw=sm.envelope_key(self.board.key,r.active[author]["key"]).decrypt(cfg["boxes"][r.me].encode())
         doc=json.loads(raw)
-        sm.require(doc["recipient"]==r.me and doc["version"]==cfg["version"])
+        sm.require(doc["recipient"]==r.me and doc["version"]==cfg.get("grant", cfg["version"]))
         sm.require(re.fullmatch(r"[0-9]{4,16}:[A-Za-z0-9_-]{25,80}",doc["token"]))
         return doc["token"]
 
     def live(self,cfg,seconds=0):
         return (cfg==self.config() and cfg["enabled"] and self.r.me in cfg["priority"]
-                and self.lease.allowed(cfg,time.time(),seconds))
+                and not council.plan(self.r, cfg) and self.lease.allowed(cfg,time.time(),seconds))
 
     async def api(self,cfg,method,data,image=None):
         if method!="getMe" and not self.live(cfg,REQUEST_WINDOW):
@@ -311,7 +314,7 @@ class Bridge:
 
     def current(self):
         cfg=self.config()
-        if not cfg or not cfg["enabled"]:
+        if not cfg or not cfg["enabled"] or council.plan(self.r, cfg):
             return
         if cfg["version"]!=self.version:
             self.lease=Lease(self.r,"telegram")
@@ -326,17 +329,24 @@ class Bridge:
         lease = self.lease
         now = time.time()
         if (not cfg or self.r.me not in cfg["priority"] or now < self.retry_after
-                or -2 <= now - lease.last < 6):
+                or -2 <= now - lease.last < lease.probe_interval):
             return
+        transient = False
         try:
             info = await self.api(cfg, "getMe", {})
             ok = str(info["id"]) == cfg["bot"]
-        except Exception:
+        except Exception as exc:
             ok = False
+            transient = (isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError))
+                         and not isinstance(exc, urllib.error.HTTPError))
         if cfg == self.config() and self.lease is lease and time.time() >= self.retry_after:
-            lease.health(ok, time.time())
+            lease.health(ok, time.time(), transient=transient)
 
     async def heartbeat(self):
+        cfg = self.config()
+        if pending := council.plan(self.r, cfg):
+            council.advance(self.r, cfg, pending)
+            return
         cfg = self.current()
         if cfg:
             self.lease.pulse(cfg, time.time(), self.acks(cfg))
@@ -397,19 +407,23 @@ class Bridge:
         fresh = len(pulses.keys() & set(voters))
         votes = self.lease.tally(cfg, pulses, int(now//TERM)) if cfg else {}
         candidates = sum(k in cfg["priority"] and p["ok"] for k,p in pulses.items())
-        serving = bool(winner and self.lease.covers(cfg, now, winner, REQUEST_WINDOW))
-        phase = ("disabled" if not cfg or not cfg["enabled"] else
+        pending = council.plan(r, cfg)
+        serving = bool(not pending and winner and self.lease.covers(cfg, now, winner, REQUEST_WINDOW))
+        phase = ("changing" if pending else "disabled" if not cfg or not cfg["enabled"] else
                  "running" if serving else "quorum" if fresh < quorum else
                  "unreachable" if not candidates else "handoff" if winner else "election")
         binding=r.get(self.prefix(cfg)+"binding",{}) if cfg else {}
         members=[]
+        participants = council.participants(r, cfg) if cfg else set()
         for k,c in r.active.items():
             pulse=pulses.get(k,{})
             members.append(dict(key=k,name=self.board.room.identity.get("name",c["name"]) if k==r.me else online.get(c["node"],c["name"]),
                 priority=cfg["priority"].get(k) if cfg else None,voter=not cfg or k in cfg["voters"],
-                online=k==r.me or c["node"] in online,reachable=pulse.get("ok"),failures=pulse.get("failures",0)))
+                voterReady=k in participants,online=k==r.me or c["node"] in online,reachable=pulse.get("ok"),failures=pulse.get("failures",0)))
         return dict(enabled=bool(cfg and cfg["enabled"]),daily=bool(cfg and cfg["daily"]),members=members,
-            owner=winner,term=int(now//TERM),quorum=quorum,phase=phase,serving=serving,
+            canChange=bool(cfg and cfg["enabled"] and not pending and r.me in cfg["priority"]),
+            version=cfg["version"] if cfg else None, changing=pending[2] if pending else None,
+            owner=winner if not pending else None,term=int(now//TERM),quorum=quorum,phase=phase,serving=serving,
             voters=len(voters),fresh=fresh,ballots=sum(votes.values()),candidates=candidates,
             votes=max(votes.values(),default=0),
             binding=binding if binding.get("expires",0)>now and "dest" in binding else None,
@@ -425,6 +439,11 @@ class Bridge:
         if not r.ready():
             raise HTTPException(403)
         action=d.get("action")
+        if council.plan(r, cfg) and action != "stop":
+            raise HTTPException(409, "投票成员正在交接，暂时不能修改服务")
+        if action == "voters":
+            council.propose(r, cfg, d)
+            return {}
         if action=="configure":
             self.configure(d.get("token"),d.get("priority"),d.get("daily"))
             return {}
@@ -432,7 +451,9 @@ class Bridge:
             raise HTTPException(409,"请先配置 Bot")
         root=self.prefix(cfg)
         if action=="stop":
-            r.put("telegram",dict(cfg,enabled=False,boxes={},version=secrets.token_hex(16)))
+            proposal = (cfg.get("pausedElection") or cfg["version"]) if council.plan(r, cfg) else None
+            r.put("telegram",dict(r.rows["telegram"]["data"],enabled=False,boxes={},
+                                  pausedElection=proposal,version=secrets.token_hex(16)))
         elif action=="code" and d.get("channel") in ("studio","board","events"):
             code=secrets.token_hex(8)
             r.put(root+"binding",dict(channel=d["channel"],digest=sm.digest(code),expires=time.time()+600))

@@ -73,6 +73,44 @@ class Service(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.ids[1],self.mac.r.active)
         self.assertFalse(self.ubuntu.lease.allowed(self.cfg,self.base+250))
 
+    async def test_issuer_lost_cold_candidate_keeps_binding_and_unknown_receipt(self):
+        # A is the founder, secret issuer and current runner. Only its
+        # encrypted grant and records already received by B can survive.
+        issuer = self.a.workspace.status()["local"]
+        service = self.mac
+        cfg = self.cfg
+        root = service.prefix(cfg)
+        dest = dict(chat_id=-10)
+        service.r.put(root+"routes", {"studio": dest})
+        service.r.put(root+"cursor", 77)
+        key = root+"out/unresolved"
+        service.r.put(key, dict(status="unknown", dest=dest, reason="TimeoutError"))
+        for dt in (0, 5, 10):
+            await self.step(dt, down=(1,))
+        self.assertTrue(service.lease.allowed(cfg, self.base+10))
+        self.hosts.pop("a")
+        backup = lab.reboot(self, "b")
+        candidate = backup.chat.bridge
+        self.hosts2[1] = candidate
+        self.assertEqual(candidate.config(), cfg)
+        self.assertEqual(candidate.secret(cfg), TOKEN)
+        self.assertEqual(candidate.routes(cfg), {"studio": dest})
+        self.assertEqual(candidate.r.get(root+"cursor"), 77)
+        self.assertEqual(candidate.receipt(key)["status"], "unknown")
+        self.assertFalse(candidate.lease.allowed(cfg, self.base+10))
+        for dt in range(15, 136, 5):
+            await self.step(dt, online="bcd", alive={1, 2, 3})
+        self.assertTrue(candidate.lease.allowed(cfg, self.base+135))
+        with patch.object(candidate, "api", new=AsyncMock()) as send:
+            await candidate.deliver(cfg, key, dest, "fixture", None)
+            send.assert_not_called()
+        # A missing issuer and a revoked issuer have distinct semantics.
+        lab.edit(backup, "remove", node=issuer["node"], fingerprint=issuer["fingerprint"])
+        self.assertIsNone(candidate.config())
+        self.assertEqual(candidate.receipt(key)["status"], "unknown")
+        with self.assertRaises(KeyError):
+            candidate.secret(cfg)
+
     async def test_partition_restart(self):
         for dt in (0,5,10):
             await self.step(dt)
@@ -167,6 +205,103 @@ class Service(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.mac.lease.allowed(cfg, now, 8), dt)
                 self.assertFalse(self.ubuntu.lease.allowed(cfg, now), dt)
 
+    async def _late_probe(self, *, misses=(140,), restart=False, hold_vote=False):
+        # Two live voters, one absent. The equal-priority owner misses a probe
+        # at :20, succeeds at :26 and has only 23 clean seconds at :49.
+        pair = self.mac, self.ubuntu
+        self.mac.r.put("telegram", dict(self.cfg, voters=self.ids[:3],
+                                        priority={k: 50 for k in self.ids[:2]}))
+        await self.poll(turns=4)
+        cfg = self.mac.config()
+        start = self.base - 10
+        self.mac.lease.health(True, start - 2)
+        for dt in range(0, 169, 2):
+            now = start + dt
+            if restart and dt == 146:
+                self.mac.lease = resident.Lease(self.mac.r, "telegram")
+            for s in pair:
+                if dt == 0 or dt % 6 == 2:
+                    s.lease.health(s != self.mac or dt not in misses, now, transient=True)
+                s.lease.pulse(cfg, now, [])
+            for src, dst in (pair, pair[::-1]):
+                if hold_vote and src == self.mac and dt >= 152:
+                    continue
+                with dst.board.db() as db, db:
+                    dst.r.merge(db, src.r.rows["pulse/" + src.r.me])
+            if 146 <= dt < 152:
+                self.assertFalse(any(s.r.get("pulse/" + s.r.me)["following"] for s in pair))
+            if dt == 152 and not restart and misses == (140,):
+                local = self.mac.r.get("pulse/" + self.mac.r.me)
+                self.assertTrue(local["rechecked"])
+                self.assertEqual(local["following"], self.mac.r.me)
+                self.assertFalse(self.ubuntu.r.get("pulse/" + self.ubuntu.r.me)["following"])
+        return cfg, start + 169
+
+    async def test_isolated_miss_keeps_late_renewal_on_time(self):
+        cfg, now = await self._late_probe()
+        self.assertEqual(self.mac.lease.since, now - 23)
+        for s in self.mac, self.ubuntu:
+            self.assertEqual(s.lease.winner(cfg, now, 1), self.mac.r.me)
+            self.assertTrue(s.lease.covers(cfg, now, self.mac.r.me, 8))
+        self.assertTrue(self.mac.lease.allowed(cfg, now, 8))
+        self.assertFalse(self.ubuntu.lease.allowed(cfg, now, 8))
+
+    async def test_recovered_owner_needs_its_signed_vote_to_reach_peer(self):
+        cfg, now = await self._late_probe(hold_vote=True)
+        self.assertFalse(self.ubuntu.r.get("pulse/" + self.ubuntu.r.me)["following"])
+        self.assertFalse(self.mac.lease.allowed(cfg, now, 8))
+
+    async def test_restarted_owner_cannot_claim_an_isolated_miss(self):
+        cfg, now = await self._late_probe(restart=True)
+        self.assertFalse(self.mac.lease.allowed(cfg, now, 8))
+
+    async def test_multiple_misses_do_not_shortcut_the_stability_check(self):
+        cfg, now = await self._late_probe(misses=(140, 146))
+        self.assertFalse(self.mac.lease.allowed(cfg, now, 8))
+
+    async def test_only_an_isolated_transport_loss_shortens_two_read_only_probes(self):
+        bridge = self.mac
+        bridge.current()
+        lease = bridge.lease
+        start = self.base
+        for n in range(0, 31, 6):
+            lease.health(True, start + n)
+        healthy = {"id": self.cfg["bot"]}
+        api = AsyncMock(side_effect=[TimeoutError(), healthy, healthy, healthy])
+        with patch.object(bridge, "api", api):
+            for dt, count in ((36, 1), (37, 1), (38, 2), (40, 3), (42, 3), (46, 4)):
+                with patch("time.time", return_value=start + dt):
+                    await bridge.probe()
+                self.assertEqual(api.await_count, count)
+                self.assertEqual(lease._rechecked(start + dt), dt >= 40)
+        self.assertTrue(all(call.args[1] == "getMe" for call in api.await_args_list))
+        self.assertEqual(lease.since, start + 38)
+        self.assertEqual(lease.probe_interval, 6)
+
+    async def test_non_transport_errors_and_expired_health_do_not_accelerate_voting(self):
+        for issue, recovery in ((False, 38), (True, 54), (True, 35)):
+            lease = resident.Lease(self.mac.r, "telegram")
+            for n in range(0, 31, 6):
+                lease.health(True, self.base + n)
+            lease.health(False, self.base + 36, transient=issue)
+            self.assertEqual(lease.probe_interval, 2 if issue else 6)
+            for dt in (recovery, recovery + 2):
+                lease.health(True, self.base + dt)
+                self.assertFalse(lease._rechecked(self.base + dt))
+            self.assertEqual(lease.probe_interval, 6)
+
+    async def test_remote_recheck_requires_the_right_term_and_durable_self_vote(self):
+        cfg, now = await self._late_probe()
+        service = self.ubuntu.lease
+        term = int(now // resident.TERM)
+        owner = self.mac.r.me
+        pulse = service.r.get("pulse/" + owner)
+        self.assertTrue(service._stable_owner(owner, pulse, term, now))
+        for changed in (dict(failures=1), dict(rechecked=False), dict(rechecked=1),
+                        dict(term=term-1), dict(choice=""), dict(following="")):
+            self.assertFalse(service._stable_owner(owner, pulse | changed, term, now))
+        self.assertFalse(service.covers(cfg, now + resident.FRESH, owner, 8))
+
     async def test_early_renewal_waits_for_current_owners_signed_vote(self):
         def promises():
             return [s.r.get("pulse/" + s.r.me)["following"] for s in self.hosts2]
@@ -180,6 +315,22 @@ class Service(unittest.IsolatedAsyncioTestCase):
         await self.step(26)
         self.assertEqual(promises(), [self.ubuntu.r.me] * 4)
         self.assertTrue(self.ubuntu.lease.allowed(self.cfg, self.base + 26, 22))
+
+    async def test_first_probe_after_restart_cannot_inherit_old_process_stability(self):
+        for dt in (0, 5, 10, 15, 20):
+            await self.step(dt)
+        now = self.base + 24
+        restarted = tg.Bridge(self.b.chat)
+        self.assertEqual(restarted.config(), self.cfg)
+        old = restarted.r.get("pulse/" + restarted.r.me)
+        self.assertGreaterEqual(now - old["since"], resident.FRESH)
+        self.assertEqual(old["following"], "")
+        restarted.lease.health(True, now)
+        restarted.lease.pulse(self.cfg, now, [])
+        published = restarted.r.get("pulse/" + restarted.r.me)
+        self.assertEqual(published["since"], now)
+        self.assertFalse(published["following"] or published["rechecked"])
+        self.assertEqual(published["choice"], restarted.r.me)
 
     async def test_one_failed_probe_cannot_initiate_early_renewal(self):
         for dt in (0, 5, 10, 15, 20):

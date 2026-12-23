@@ -61,7 +61,8 @@ test("settings tabs support arrows and preserve drafts without replaying page mo
     page.evaluate(() => (window as any).framesReceived as number);
   const before = await count();
   await expect.poll(count, { timeout: 7000 }).toBeGreaterThan(before);
-  await expect(page.locator("#list-cnc .entry-hint")).toHaveCount(0);
+  await expect(page.locator("#list-3d .entry-state").first()).toContainText("打印中");
+  await expect(page.locator("#list-cnc")).toHaveCount(0);
   await expect(page.locator("main .content")).toHaveAttribute(
     "data-test-stable",
     "true",
@@ -86,10 +87,10 @@ async function mockSettingsDevices(page: import("@playwright/test").Page) {
             enabled: true,
           },
           {
-            id: "mill",
-            model: "Makera CNC",
-            templateId: "makera-cnc",
-            name: "Mill",
+            id: "photo",
+            model: "Smart 2 Pro",
+            templateId: "princiao-smart-2-pro",
+            name: "Lab photo",
             host: "192.168.1.2",
             enabled: true,
           },
@@ -104,9 +105,9 @@ test("mobile device selection and reduced motion", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 });
   await mockSettingsDevices(page);
   await page.goto("/#settings");
-  const mill = page.getByRole("button", { name: /Mill/ });
-  await mill.click();
-  await expect(page.getByLabel("设备名称")).toHaveValue("Mill");
+  const photo = page.getByRole("button", { name: /Lab photo/ });
+  await photo.click();
+  await expect(page.getByLabel("设备名称")).toHaveValue("Lab photo");
   const editor = page.getByRole("region", { name: "设备配置" });
   await expect(editor.getByText("访问码")).toHaveCount(0);
   await expect(editor.locator('input[type="password"]')).toHaveCount(0);
@@ -122,7 +123,7 @@ test("mobile device selection and reduced motion", async ({ page }) => {
     .locator("dialog.option-sheet[open] .bar")
     .getByRole("button", { name: "关闭", exact: true })
     .click();
-  await expect(mill).toBeFocused();
+  await expect(photo).toBeFocused();
   await page.getByRole("tab", { name: "看板外观" }).click();
   await expect(page.locator("#panel-1")).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.body.scrollWidth)).toBe(320);
@@ -157,9 +158,7 @@ test("type overview scopes devices, summaries and detail navigation", async ({
   await button("照片打印机总览").click();
   await expect(page.locator(".device")).toHaveCount(1);
   await expect(page.locator(".device")).toContainText("色带");
-  await button("数控机床总览").click();
-  await expect(page.locator(".device")).toHaveCount(1);
-  await expect(page.locator(".summary")).not.toContainText("工作中");
+  await expect(button("数控机床总览")).toHaveCount(0);
   await button("返回总览").click();
   await expect(page.locator(".device")).toHaveCount(1);
 });
@@ -171,7 +170,7 @@ test("mobile type navigation folds independently and dismisses on selection", as
   await page.goto("/");
   const menu = page.getByLabel("设备导航");
   await menu.click();
-  await page.getByLabel("收起数控机床").click();
+  await page.getByLabel("收起照片打印机").click();
   await expect(page.locator("aside")).toBeVisible();
   await page.getByLabel("3D 打印机总览").click();
   await expect(page.locator("aside")).toBeHidden();
@@ -210,9 +209,9 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   await page.route("**/api/v1/events*", (route) => route.abort());
   await page.route("**/api/v1/overview", async (route) => {
     const data = await (await route.fetch()).json();
-    // Settings tests can temporarily register another CNC on this demo server.
+    // Settings tests can temporarily register another device on this demo server.
     data.devices = data.devices.filter((d: { id: string }) =>
-      ["a1", "x2d", "photo", "cnc"].includes(d.id),
+      ["a1", "x2d", "photo"].includes(d.id),
     );
     const first = data.devices[0];
     data.timestamp = start;
@@ -222,7 +221,8 @@ test("sidebar separates navigation and scrolls devices independently", async ({
     });
     for (let i = 0; i < 8; i++)
       data.devices.push({ ...first, id: "demo-" + i });
-    Object.assign(data.devices[3], {
+    data.devices.push({ ...first, id: "spare" });
+    Object.assign(data.devices.at(-1), {
       online: false,
       connection: "offline",
       updated: null,
@@ -237,7 +237,8 @@ test("sidebar separates navigation and scrolls devices independently", async ({
   await expect(selected).toHaveCount(1);
   await expect(side.locator(".device-heading")).toContainText("11 / 12 在线");
   await expect(selected.locator(".entry-state")).toContainText("打印中 68%");
-  await expect(selected.locator(".entry-hint")).toHaveText("12/13 00:45 完成");
+  await expect(selected.locator(".entry-hint")).toHaveText("剩 1 小时 15 分");
+  await expect(selected.locator(".entry-hint")).toHaveAttribute("title", "12/13 00:45 完成");
   await expect(side.locator(".entry.offline")).toContainText("暂无记录");
   await expect(
     side.locator(".entry.offline .signal, .entry.offline .track"),
@@ -297,7 +298,7 @@ test("map and library selection retain focus, stable icons and rounded corners",
   await second.hover();
   expect(await icon.boundingBox()).toEqual(box);
   await second.click();
-  await expect(page.getByRole("dialog", { name: "Mill" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Lab photo" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(second).toBeFocused();
   expect(await icon.boundingBox()).toEqual(box);

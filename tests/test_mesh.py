@@ -103,6 +103,62 @@ class MeshTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.left.pull(B.id))
         self.assertTrue(await self.right.pull(A.id))
 
+    async def test_delayed_network_scan_preserves_only_a_paired_signed_overview(self):
+        await self.pair()
+        left, right = self.left, self.right
+        scope = left.views.scope()
+        right.last -= mesh.MAX_AGE + 1
+        self.assertFalse(await left.pull(B.id))
+        self.assertFalse(left.connected(B.id))
+        self.assertEqual(left.views.scope(), scope)
+        async with self.b.raw(src="100.64.0.5") as client:
+            response = await client.get(mesh.PREFIX + mesh.OVERVIEW + "?" + mesh.studio.QUERY,
+                                        headers=left.sign(B.id, "GET", mesh.OVERVIEW, mesh.studio.QUERY))
+            self.assertEqual(response.status_code, 403)
+        right.update(B, {A.id: A})
+        self.assertTrue(await left.pull(B.id))
+        self.assertTrue(left.connected(B.id))
+        self.assertEqual(left.views.scope(), scope)
+
+    async def test_peer_denial_outlives_restart_and_inflight_status_until_new_verified_poll(self):
+        await self.pair()
+        left, right = self.left, self.right
+        scope = left.views.scope()
+        link = left.links[B.id]
+        right.change(choice(right.status()["peers"][0], "remove"))
+        with patch.object(left, "persist", wraps=persist) as save:
+            self.assertFalse(await left.pull(B.id))
+            self.assertFalse(await left.pull(B.id))
+            self.assertEqual(save.call_count, 1)
+        denied = left.views.scope()
+        self.assertNotEqual(denied, scope)
+        self.assertFalse(await left.accept_status(B.id, B, A, link, b'{"devices":[]}', None))
+        self.assertFalse(left.connected(B.id) or left.can_snapshot(B.id))
+        cold = mesh.Mesh(left.path, self.a.local, persist, left.transport)
+        cold.update(A, {B.id: B})
+        self.assertEqual(cold.views.scope(), denied)
+        await right.probe(A)
+        right.change(choice(right.status()["peers"][0]))
+        with patch.object(cold, "verified_reply", return_value=False):
+            self.assertFalse(await cold.pull(B.id))
+        self.assertFalse(cold.snapshot_nodes() or cold.can_snapshot(B.id))
+        self.assertTrue(await cold.pull(B.id))
+        self.assertEqual(cold.views.scope(), scope)
+        later = mesh.Mesh(left.path, self.a.local, persist, left.transport)
+        self.assertTrue(later.can_snapshot(B.id))
+        self.assertFalse(later.connected(B.id))
+
+    async def test_failed_denial_write_blocks_immediately_and_retries_on_repeat(self):
+        await self.pair()
+        left = self.left
+        self.right.change(dict(action="pause"))
+        with patch.object(left, "persist", side_effect=OSError), self.assertLogs(level="WARNING"):
+            self.assertFalse(await left.pull(B.id))
+        self.assertFalse(left.can_snapshot(B.id))
+        self.assertFalse(await left.pull(B.id))
+        cold = mesh.Mesh(left.path, self.a.local, persist, left.transport)
+        self.assertFalse(cold.can_snapshot(B.id))
+
     async def test_camera_stream_replay_and_disconnect(self):
         await self.pair()
         app = FastAPI()

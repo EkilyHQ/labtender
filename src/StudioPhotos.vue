@@ -70,12 +70,11 @@ const files = computed(() => props.mode === "files");
 const trash = computed(() => props.mode === "trash");
 const sources = shallowRef<Source[]>([]),
   days = ref(30);
-// Private photo edits require a direct, live owner. A device relay cannot
-// authorize an old image, even if the viewer stays open during a link change.
+// Legacy edits need a direct owner. Shared revisions use a fresh studio vote.
 const direct = computed(() => new Set(props.connections.split(",")));
 const availableSources = computed(() =>
   sources.value.map((s) =>
-    s.writable && (props.offline || (!s.local && !direct.value.has(s.node)))
+    s.writable && (props.offline || (!s.local && !s.studio && !direct.value.has(s.node)))
       ? { ...s, writable: false, online: false, status: "offline" as const }
       : s,
   ),
@@ -250,7 +249,7 @@ async function source(node: string, signal: AbortSignal) {
   if (
     next?.node !== node ||
     next.local !== (node === local.value?.node) ||
-    (next.writable && !next.local && next.status !== "live") ||
+    (next.writable && !next.studio && !next.local && next.status !== "live") ||
     !Array.isArray(next.items)
   )
     throw new AccessChanged("照片来源已变化，请刷新");

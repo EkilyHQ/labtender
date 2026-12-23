@@ -244,6 +244,10 @@ def prepare(release, wheelhouse):
         raise
 
 
+class ProbeTimeout(ValueError):
+    """Only the separate read-only verifier is eligible for a cold-start retry."""
+
+
 def ready(version):
     import http.client
     for _ in range(120):
@@ -266,8 +270,27 @@ def ready(version):
     system("is-active", "--quiet", UNIT.name)
     if version != "manual":
         root = RELEASES / version
-        subprocess.run([root / "venv/bin/python", "-I", root / "deploy/verify.py", version],
-                       check=True, timeout=30)
+        try:
+            subprocess.run([root / "venv/bin/python", "-I", root / "deploy/verify.py", version],
+                           check=True, timeout=30)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 75:
+                raise
+            raise ProbeTimeout("Dashboard verifier timed out") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ProbeTimeout("Dashboard verifier exceeded its process deadline") from exc
+
+
+def start_verified(version):
+    system("start", UNIT.name)
+    try:
+        ready(version)
+    except ProbeTimeout:
+        # On slower SD cards the UI and MCP service may still be warming
+        # after /healthz is green. Don't restart or replay the installation.
+        print("Cold-start verification timed out. Rechecking in 60 seconds.", file=sys.stderr)
+        time.sleep(60)
+        ready(version)
 
 
 def snapshot():
@@ -349,8 +372,7 @@ def switch(old, new, *, rollback=False, scheduled=None):
     try:
         atomic(UNIT, unit_bytes(new))
         system("daemon-reload")
-        system("start", UNIT.name)
-        ready(new)
+        start_verified(new)
         if old:
             atomic(PRIOR, old.encode())
         else:
@@ -365,8 +387,7 @@ def switch(old, new, *, rollback=False, scheduled=None):
             UNIT.unlink(missing_ok=True)
         system("daemon-reload")
         if old:
-            system("start", UNIT.name)
-            ready(old)
+            start_verified(old)
         raise
     return saved if old else None
 

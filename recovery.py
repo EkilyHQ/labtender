@@ -8,6 +8,7 @@ import time
 from collections import Counter
 
 from device_adapters import DRIVERS, adapter
+from device_support import configured
 from discovery import Announcements, ipp_hosts, usable
 
 log = logging.getLogger(__name__)
@@ -15,10 +16,9 @@ log = logging.getLogger(__name__)
 
 def learned(row, device):
     """Private, instance-specific identity. Never accepted as a form/template field."""
-    for field in ("ipp_uuid", "broadcast_name"):
-        value = getattr(device, field, None)
-        if value and not row.get(field):
-            return row | {field: value}
+    value = getattr(device, "ipp_uuid", None)
+    if value and not row.get("ipp_uuid"):
+        return row | {"ipp_uuid": value}
     return row
 
 
@@ -64,38 +64,16 @@ class AddressRecovery:
     def describe(self, row, online):
         """Only the management API receives address hints."""
         driver = self.driver(row)
-        mode = {"bambu": "auto", "ipp": "auto" if row.get("ipp_uuid") else "manual",
-                "udp-status": "confirm"}.get(driver, "manual")
+        automatic = driver == "bambu" or (driver == "ipp" and row.get("ipp_uuid"))
+        mode = "auto" if automatic else "manual"
         result = dict(mode=mode)
         if row.get("previous_host"):
             result["previous"] = row["previous_host"]
         if online or not row["enabled"]:
             return result
-        if driver == "udp-status":
-            device = next((d for d in self.devices if d.info["id"] == row["id"]), None)
-            if not device or not self.address():
-                return result
-            offers = device.suggestions()
-            if offers is None:
-                result["status"] = "conflict"
-            elif offers and usable(offers[0], self.lan, self.local()):
-                name = device.broadcast_name or row["name"]
-                if any(d is not row and (d["host"] == offers[0] or
-                       (self.driver(d) == "udp-status" and d.get("broadcast_name", d["name"]) == name))
-                       for d in self.config["devices"]):
-                    result["status"] = "conflict"
-                else:
-                    result["suggested"] = offers[0]
-        elif mode == "auto" and row["id"] in self.status:
+        if mode == "auto" and row["id"] in self.status:
             result["status"] = self.status[row["id"]]
         return result
-
-    def confirmed(self, row, host):
-        """Check the exact, still-live offer both before testing and before saving."""
-        device = next((d for d in self.devices if d.info["id"] == row["id"]), None)
-        if not device or not host or self.driver(row) != "udp-status":
-            return False
-        return self.describe(row, device.snapshot()["online"]).get("suggested") == host
 
     async def run(self, local):
         self.local = local
@@ -113,8 +91,8 @@ class AddressRecovery:
 
     def learn(self, live):
         rows = self.config["devices"]
-        updated = [learned(row, live.get(row["id"])) if row["enabled"] else row
-                   for row in rows]
+        active = {id(row) for row in configured(self.config) if row.get("enabled") and row.get("id") in live}
+        updated = [learned(row, live[row["id"]]) if id(row) in active else row for row in rows]
         if updated != rows:
             self.save(updated, False)
 
@@ -126,8 +104,9 @@ class AddressRecovery:
             self.learn(live)
         rows = self.config["devices"]
         address = self.address()
-        watched = {row["id"]: row for row in rows
+        watched = {row["id"]: row for row in configured(self.config)
                    if row["enabled"] and row["id"] in live
+                   and not getattr(live[row["id"]], "studio_overlay", False)
                    and self.driver(row) in ("bambu", "ipp")}
         serials = {d["serial"] for d in watched.values() if self.driver(d) == "bambu"}
         if address != self.bound:
@@ -169,7 +148,7 @@ class AddressRecovery:
                 self.status[key] = "conflict"
             elif options and row["host"] not in options:
                 proposals[key] = options.pop()
-        moves = free_moves(rows, proposals)
+        moves = free_moves(configured(self.config), proposals)
         for key in proposals.keys() - moves.keys():
             self.status[key] = "conflict"
         if moves:
@@ -209,20 +188,21 @@ class AddressRecovery:
                 if address != self.address():
                     return
                 rows = self.config["devices"]
-                current = {r["id"]: r for r in rows}
+                supported = configured(self.config)
+                current = {r["id"]: r for r in supported}
                 ready = {
                     key: moves[key] for key, passed in zip(moves, results)
                     if passed and current.get(key) is offline[key] and live[key] in self.devices
                     and not live[key].snapshot()["online"] and probes[key].snapshot()["online"]
                     and usable(moves[key], self.lan, self.local())
                 }
-                safe = free_moves(rows, ready)
+                safe = free_moves(supported, ready)
                 for key in ready.keys() - safe.keys():
                     self.status[key] = "conflict"
                 if not safe:
                     return
                 updated = [row | dict(host=safe[row["id"]], previous_host=row["host"])
-                           if row["id"] in safe else row for row in rows]
+                           if current.get(row.get("id")) is row and row["id"] in safe else row for row in rows]
                 try:
                     self.save(updated, True)
                 except OSError:

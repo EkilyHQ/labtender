@@ -46,6 +46,20 @@ def remove(actor, target):
     edit(actor, "remove", node=c["node"], fingerprint=c["fingerprint"])
 
 
+def reboot(lab, key):
+    """Reopen only that host's disk state and route incoming calls to the new instance."""
+    host = lab.hosts[key]
+    host.db.db.close()
+    with patch("test_mesh.populate"):
+        restarted = Host(host.room.path.parent, host.host, key, with_identity=True)
+    lab.addCleanup(restarted.db.connection().close)
+    lab.addAsyncCleanup(restarted.room.files.close)
+    lab.hosts[key] = restarted
+    for peer in lab.hosts:
+        lab.wire(peer, lab.hosts)
+    return restarted.room
+
+
 class Members(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.hosts = {}
@@ -198,6 +212,38 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await clone.pull("c"))
         self.assertEqual(clone.workspace.log.version, a.workspace.log.version)
         self.assertFalse(d.workspace.log)
+
+    async def test_survivor_can_restart_and_admit_a_fresh_node_with_founder_permanently_absent(self):
+        create(self.a)
+        enroll(self.a, self.b)
+        enroll(self.a, self.c)
+        await self.poll("abc")
+        group = self.a.workspace.log.group
+        founder = self.a.workspace.status()["local"]
+        original = {key: mesh.public(host.room.key) for key, host in self.hosts.items()}
+        self.assertEqual(len(set(original.values())), 4)
+        # From this point no discovery, invitation or poll can consult the founder.
+        self.hosts.pop("a")
+
+        def boot(key):
+            room = reboot(self, key)
+            self.assertEqual(mesh.public(room.key), original[key])
+            self.assertEqual(room.workspace.log.group, group)
+            return room
+
+        backup = boot("b")
+        edit(backup, "remove", node=founder["node"], fingerprint=founder["fingerprint"])
+        enroll(backup, self.d)
+        await self.poll("bcd")
+        newcomer = boot("d")
+        await self.poll("bcd")
+        self.assertTrue(newcomer.connected("c"))
+        for room in (backup, self.c, newcomer):
+            self.assertEqual(room.workspace.log.version, newcomer.workspace.log.version)
+            self.assertEqual(set(room.links), set("bcd") - {room.tail.id})
+            self.assertFalse(room.can_snapshot("a"))
+            self.assertEqual({card["key"] for card in room.workspace.log.active.values()},
+                             {original[k] for k in "bcd"})
 
     async def test_discovery_never_grants_and_target_confirms(self):
         a, b = self.a, self.b

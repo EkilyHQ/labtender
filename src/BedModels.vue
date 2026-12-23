@@ -220,7 +220,7 @@ function pick(action: "activate" | "rollback" | "stop") {
             {{ d.name || "已接收 · " + d.camera.slice(0, 8) }}
           </option>
         </NativeSelect>
-        <span v-if="device?.device"
+        <span v-if="device?.device || device?.studio"
           >共享标注 · 空板 {{ device.clear }} 张 · 有物品
           {{ device.occupied }} 张</span
         >
@@ -377,7 +377,7 @@ function pick(action: "activate" | "rollback" | "stop") {
           <p v-if="message" role="status">{{ message }}</p>
         </div>
         <div>
-          <template v-if="device.device">
+          <template v-if="device.device || device.studio">
             <h3>训练主机</h3>
             <div class="bar flex-wrap min-w-0" v-if="workers.length">
               <NativeSelect
@@ -424,7 +424,8 @@ function pick(action: "activate" | "rollback" | "stop") {
               </Button>
             </div>
             <p>
-              仅使用本机采集并共享的标注照片。发送画面特征和标签，按打印任务分组验证。至少需
+              {{ device.studio ? "使用工作室内这台设备的共享标注。" : "仅使用本机采集并共享的标注照片。" }}
+              发送画面特征和标签，按打印任务分组验证。至少需
               6 组任务，训练集每类至少 3 张。
             </p>
           </template>

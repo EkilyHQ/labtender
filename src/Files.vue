@@ -385,10 +385,12 @@ async function load(force = false) {
       controller.signal,
       !items.value,
       force,
-      () => {
-        // The retry reads the current routes. Keep upload invalidations
-        // and any route changes that arrive after the new request starts.
-        linksChanged = false;
+      {
+        onInitialRetry() {
+          // The retry reads the current routes. Keep upload invalidations
+          // and any route changes that arrive after the new request starts.
+          linksChanged = false;
+        },
       },
     )) {
       const { data } = view;

@@ -10,6 +10,7 @@ import {
 } from "@lucide/vue";
 import {
   kindIcon,
+  retiredDevice,
   templateLabel,
   type DeviceTemplate,
   type Discovered,
@@ -70,9 +71,10 @@ async function find(refresh = false) {
     const result = await r.json();
     if (!r.ok || !Array.isArray(result.devices)) throw Error();
     scanning.value = result.scanning;
-    hints.value = result.devices;
-    message.value = result.unavailable?.length
-      ? result.unavailable.join("、") + "不可用，可手动添加。"
+    hints.value = result.devices.filter((d: Discovered) => !retiredDevice(d));
+    const unavailable = result.unavailable?.filter((name: string) => name !== "UDP 广播");
+    message.value = unavailable?.length
+      ? unavailable.join("、") + "不可用，可手动添加。"
       : "";
   } catch {
     hints.value = [];

@@ -8,7 +8,6 @@ export type MappedDevice = {
   online: boolean;
   host?: string;
   enabled?: boolean;
-  confirmAddress?: boolean;
   displayOnly?: boolean;
   alsoLocal?: string;
   sameAs?: { node: string; id: string };
@@ -49,7 +48,7 @@ export type NodeInfo = {
     configured: number;
     online: number;
     offline: number;
-    issues: number;
+    issues: number | null;
     disabled: number;
   };
   sharing?: Sharing;
@@ -188,7 +187,7 @@ export type Host = {
 export function deviceStatus(d: MappedDevice, ownerOnline = true) {
   if (d.enabled === false) return "停用";
   if (!ownerOnline) return "主机离线";
-  return d.online ? "在线" : d.confirmAddress ? "待确认" : "离线";
+  return d.online ? "在线" : "离线";
 }
 export function peerStatus(
   peer: SharedHost,
@@ -256,8 +255,7 @@ export function available(o: Observation) {
   return (
     o.host.online &&
     o.device.online &&
-    o.device.enabled !== false &&
-    !o.device.confirmAddress
+    o.device.enabled !== false
   );
 }
 export function pair(a: string, b: string) {

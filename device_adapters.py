@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from cnc import CNC
 from device_templates import compile_template, public_info
 from json_device import DEMO_DOCUMENT, JsonDevice, extract
 from photo import Photo
@@ -52,10 +51,6 @@ async def inspect_ipp(device, camera):
     return dict(identity=online, ipp=online)
 
 
-async def inspect_broadcast(device, camera):
-    return dict(broadcast=await wait_online(device))
-
-
 async def inspect_json(device, camera):
     await asyncio.wait_for(device.ready.wait(), 7)
     return dict(json=device.received, fields=device.snapshot()["online"])
@@ -94,13 +89,6 @@ DRIVERS = {
         lambda row, spec: dict(identity=True, ipp=True),
         "ipp",
     ),
-    "udp-status": Driver(
-        ("host",),
-        lambda row, spec, home, lan: CNC(row, spec["options"], lan),
-        inspect_broadcast,
-        lambda row, spec: dict(broadcast=True),
-        "broadcast",
-    ),
     "http-json": Driver(
         ("host", "port", "path"),
         lambda row, spec, home, lan: JsonDevice(row, lan, spec),
@@ -117,12 +105,10 @@ def bind(device, key, definition):
     device.info = device.info | public_info(key, definition)
 
 
-def adapter(row, definition, home, lan, interface=None):
+def adapter(row, definition, home, lan):
     profile = compile_template(definition)
     if row["model"] != profile.model:
         raise ValueError("Device profile mismatch")
     device = DRIVERS[profile.driver].create(row, definition, home, lan)
-    if isinstance(device, CNC):
-        device.interface = interface
     bind(device, row["templateId"], definition)
     return device

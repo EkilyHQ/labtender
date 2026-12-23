@@ -88,6 +88,7 @@ def public_capabilities(value):
                     id=provider.id,
                     name=provider.name,
                     capability=provider.capability,
+                    pluginVersion=item.get("pluginVersion") if item.get("pluginVersion") == provider.version else None,
                     compute=compute.public(item.get("compute")),
                     reslice=item.get("reslice") is True,
                     busy=item.get("busy") is True,
@@ -418,7 +419,7 @@ class Plugins:
             if d.capability == "slice" and not d.presets:
                 continue
             blocked = self.blocked(d.capability)
-            result.append(dict(id=k, name=d.name, capability=d.capability,
+            result.append(dict(id=k, name=d.name, capability=d.capability, pluginVersion=d.version,
                                presets=getattr(d, "presets", []), busy=self.busy or bool(blocked),
                                blocked=blocked, compute=self.worker_resources(d.capability, stats),
                                reslice=getattr(d, "reslice", False),
@@ -436,6 +437,7 @@ class Plugins:
                 rows.append(dict(node=node, name=name, transport=transport, provider=d["id"],
                                  **({"relays": hops} if hops else {}),
                                  engine=d["name"], capability=d["capability"], compute=d.get("compute"),
+                                 pluginVersion=d.get("pluginVersion"),
                                  reslice=d.get("reslice", False), presets=d["presets"], busy=d["busy"],
                                  blocked=d.get("blocked", ""), analysisVersion=d.get("analysisVersion")))
 
@@ -766,6 +768,22 @@ class Plugins:
                 return Response(json.dumps(info, allow_nan=False), media_type="application/json", headers=headers)
 
             async with self.preview_slot:
+                center = getattr(self.room, "center", None)
+                row = center.work.get(ident) if automatic and center else None
+                if row:
+                    center.local(req)
+                    if (row["status"] != "done" or not row["details"].get("preview")
+                            or row["parameters"].get("format") != "mesh"):
+                        raise HTTPException(409, "重切预览不可用")
+                    from types import SimpleNamespace
+                    try:
+                        data = await center.content.read(row["result"]["sha"])
+                        reply = await asyncio.to_thread(render, SimpleNamespace(data=data, result=row["details"]))
+                    except (ValueError, KeyError, RuntimeError, OSError, OverflowError):
+                        raise HTTPException(409, "无法生成重切预览") from None
+                    if center.work.get(ident) is not row:
+                        raise HTTPException(404)
+                    return reply
                 item = lookup(ident)
                 if (item.phase != "ready" or not item.data or not item.result.get("preview")
                         or item.options.get("format") != "mesh"):

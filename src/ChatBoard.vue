@@ -448,7 +448,49 @@ function inline(text: string) {
     });
 }
 
-function open(c: LinkCard) {
+// Cards are references, never permissions. Translate the old installation's
+// record only when a single verified mapping exists.
+let opening: AbortController | undefined;
+onUnmounted(() => opening?.abort());
+async function openStudio(
+  type: "task" | "device", node: string, device: string, key: string,
+  label: string, signal: AbortSignal,
+) {
+  if (!props.devices.some((d) => d.studioPhysical)) return false;
+  const params = new URLSearchParams({ node, device });
+  if (type === "task") {
+    if (!/^[1-9]\d{0,15}$/.test(key) || !Number.isSafeInteger(Number(key))) return false;
+    params.set("record", key);
+  }
+  try {
+    const response = await fetch("/manage/studio/resolve?" + params, { cache: "no-store", signal });
+    if (!response.ok) return false;
+    const result = await response.json();
+    if (signal.aborted || !result?.physical) return false;
+    const row = props.catalogDevices.find((d) => d.studioPhysical === result.physical);
+    if (!row) return false;
+    if (type === "device") emit("show", row.id);
+    else if (Number.isSafeInteger(result.id) && result.id >= 2 ** 48)
+      emit("task", { kind: "record", device: row.id, record: result.id, task: result.task || label });
+    else return false;
+    target.value = undefined;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function open(c: LinkCard) {
+  opening?.abort();
+  const request = opening = new AbortController();
+  if (c.type === "task" || c.type === "device") {
+    const found = await openStudio(c.type, c.node, c.device, c.key, c.label, request.signal);
+    if (request.signal.aborted || found) return;
+    if (resolveDevice(c)?.studioPhysical || (c.type === "task" && Number(c.key) >= 2 ** 48)) {
+      target.value = c;
+      return;
+    }
+  }
   supply.value = undefined;
   if (c.type === "material" && /^(roll|source|ribbon):/.test(c.key)) {
     supply.value = c;
@@ -562,12 +604,22 @@ watch(
       )
         return;
       const id = (d: string) => (node === local ? d : scopedId(node!, d));
+      if (type === "task" || type === "device") {
+        const mapped = await openStudio(type, node, type === "device" ? device : "",
+          type === "task" ? device : "", "", cancel.signal);
+        if (cancel.signal.aborted) return;
+        if (mapped) {
+          consumed = path;
+          linkNotice.value = "";
+          return;
+        }
+      }
       if (type === "task") {
         if (!/^[1-9]\d{0,13}$/.test(device)) return;
         const source = props.devices.find(
           (d) => address(d.id).node === (node === local ? "" : node),
         );
-        if (!source) return;
+        if (!source || source.studioPhysical) return;
         linkNotice.value = "正在读取任务详情…";
         const reply = await fetch(
           route(source.id, "/api/v1/print-history/" + device),

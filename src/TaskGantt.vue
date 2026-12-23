@@ -59,7 +59,7 @@ async function refresh(force: unknown = false) {
   const request = (controller = new AbortController());
   const peers = new Map(
     printers.value
-      .filter((d) => d.meshNode && (d.meshOnline || d.meshQuality))
+      .filter((d) => (!d.studioPhysical || d.studioHistory === false) && d.meshNode && (d.meshOnline || d.meshQuality))
       .map((d) => [d.meshNode!, { nodeId: d.meshNode!, name: d.name, offline: d.meshOnline === false }]),
   );
   try {
@@ -72,13 +72,18 @@ async function refresh(force: unknown = false) {
         const merged: TimelineTask[] = [],
           stale = new Set<string>();
         let issue = localFailure && !parts.length ? "暂时无法加载任务记录" : "";
+        const covered = new Set<string>(parts.find((p) => !p.node)?.data.covered ?? []);
         for (const { node, data, snapshot } of parts) {
           try {
             for (const row of data.items as TimelineTask[]) {
               if (snapshot && row.open) continue;
-              const device = node
-                ? scopedId(node.nodeId, row.device)
-                : row.device;
+              const route = node ? scopedId(node.nodeId, row.device) : row.device;
+              const owner = printers.value.find((d) => d.id === route);
+              if (node && owner?.studioPhysical && covered.has(owner.studioPhysical)) continue;
+              const device = !node && row.physical
+                ? printers.value.find((d) => d.studioPhysical === row.physical)?.id
+                : route;
+              if (!device) continue;
               if (snapshot) stale.add(device);
               merged.push({ ...row, device });
             }
@@ -88,7 +93,7 @@ async function refresh(force: unknown = false) {
         }
         staleDevices.value = stale;
         history.value = merged;
-        limited.value = parts.some((p) => p.data.more);
+        limited.value = parts.some((p) => p.data.more || p.data.partial);
         warning.value = issue;
       },
       force === true,

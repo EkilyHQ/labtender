@@ -36,6 +36,7 @@ type Model = {
   clearAllowed?: boolean;
 };
 export type CameraModel = {
+  studio?: boolean;
   camera: string;
   device: string | null;
   name: string | null;

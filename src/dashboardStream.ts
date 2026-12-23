@@ -8,6 +8,7 @@ type Status = {
   viewPending?: string[];
   viewScope?: string;
 };
+const FRESH_FOR = 12000;
 type Packet<T> = {
   seq: number;
   full?: T;
@@ -84,6 +85,13 @@ export function watchDashboard<T extends Status>(handlers: {
   let lastStream = 0,
     restartAt = 0,
     suspended = false;
+  let expiry = 0,
+    expired = true;
+  function expire() {
+    if (expired || suspended) return;
+    expired = true;
+    handlers.disconnected();
+  }
 
   function accept(value: T, fromStream = false) {
     if (value.timestamp < timestamp) return false;
@@ -93,7 +101,8 @@ export function watchDashboard<T extends Status>(handlers: {
       if (
         fromStream &&
         value.viewScope === scope &&
-        Date.now() - received <= 12000
+        !expired &&
+        Date.now() - received < FRESH_FOR
       )
         handlers.apply(value);
       return false;
@@ -103,14 +112,19 @@ export function watchDashboard<T extends Status>(handlers: {
     // elapsed time on each clock, not the absolute time on different hosts.
     // A fresh overview request establishes a new reference after clock changes.
     const offset = now - value.timestamp * 1000;
-    if (fromStream && received && offset - bestOffset > 12000) {
-      if (now - received > 12000) handlers.disconnected();
+    if (fromStream && received && offset - bestOffset > FRESH_FOR) {
+      if (now - received >= FRESH_FOR) expire();
       throw Error("Delayed dashboard frame");
     }
     bestOffset = fromStream && received ? Math.min(bestOffset, offset) : offset;
     timestamp = value.timestamp;
     scope = value.viewScope;
     received = now;
+    // Anchor the editing cutoff to the last new sample. The read fallback
+    // polls on an independent cadence and can run almost two seconds later.
+    expired = false;
+    clearTimeout(expiry);
+    expiry = window.setTimeout(expire, FRESH_FOR);
     retryAt = misses = 0;
     handlers.apply(value);
     updatePending(value.viewPending);
@@ -172,6 +186,8 @@ export function watchDashboard<T extends Status>(handlers: {
       if (response.status === 401 || response.status === 403) {
         stop();
         received = lastStream = 0;
+        clearTimeout(expiry);
+        expired = true;
         timestamp = -Infinity;
         handlers.denied();
       }
@@ -191,7 +207,7 @@ export function watchDashboard<T extends Status>(handlers: {
   function tick() {
     if (suspended || (document.hidden && received)) return;
     const now = Date.now();
-    if (received && now - received > 12000) handlers.disconnected();
+    if (received && now - received >= FRESH_FOR) expire();
     if (now >= restartAt && (!stream || now - lastStream > 14000)) connect();
     // Bridge short stream outages with reads before the 12 s control cutoff.
     if (!received || now - received >= 6000) void check();
@@ -199,6 +215,12 @@ export function watchDashboard<T extends Status>(handlers: {
   function resume() {
     if (document.hidden) return;
     suspended = false;
+    if (received && !expired) {
+      const left = FRESH_FOR - (Date.now() - received);
+      clearTimeout(expiry);
+      if (left <= 0 || left > FRESH_FOR) expire();
+      else expiry = window.setTimeout(expire, left);
+    }
     retryAt = misses = 0;
     if (!stream || Date.now() - lastStream > 6000) {
       checking?.abort();
@@ -210,6 +232,7 @@ export function watchDashboard<T extends Status>(handlers: {
   }
   function suspend() {
     suspended = true;
+    clearTimeout(expiry);
     stop();
     checking?.abort();
     checking = undefined;

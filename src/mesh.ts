@@ -12,8 +12,33 @@ export function address(device: string) {
   };
 }
 
+// Populate only from the authorized dashboard. Read projections follow a
+// physical identity. Writes, camera and preflight always use an explicit route.
+const physicalById = new Map<string, string>();
+export function registerStudioDevices(rows: { id: string; studioPhysical?: string; studioHistory?: boolean }[]) {
+  physicalById.clear();
+  for (const row of rows) {
+    if (row.studioHistory !== false && row.studioPhysical && /^[0-9a-f]{64}$/.test(row.studioPhysical))
+      physicalById.set(row.id, row.studioPhysical);
+  }
+}
+
 export function route(device: string, path: string) {
-  return address(device).base + path;
+  const { id, base } = address(device);
+  const physical = physicalById.get(device);
+  const record = /^\/api\/v1\/print-history\/([0-9]+)(\/archive(?:\/.*)?)?$/.exec(path);
+  if (record && Number(record[1]) >= 2 ** 48) {
+    if (record[2]) return path;
+    const query = new URLSearchParams({ device: id, physical: physical || "" });
+    return "/manage/studio/history/" + record[1] + "?" + query;
+  }
+  if (physical && path.startsWith("/api/v1/print-history?")) {
+    const params = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+    params.set("physical", physical);
+    params.set("device", id);
+    return "/manage/studio/history?" + params;
+  }
+  return base + path;
 }
 
 export function deviceUrl(device: string) {
@@ -27,6 +52,8 @@ export type SharedNode = {
   via?: string;
   offline?: boolean;
   snapshotAt?: number;
+  studioMaterials?: boolean;
+  missingViews?: ("materials" | "timeline")[];
 };
 
 export function scopedId(node: string, id: string) {
@@ -76,6 +103,13 @@ export async function sharedCatalog(
   await Promise.all(
     sources.map(async (node) => {
       const key = node?.nodeId ?? "";
+      // The local page already contains this member's complete inventory.
+      // Keep any prior snapshot in memory, including newer observations.
+      const catalog = kind === "materials" ? "materials" : "timeline";
+      const memoryOnly = node?.offline && (
+        (kind === "materials" && node.studioMaterials) ||
+        node.missingViews?.includes(catalog)
+      );
       const url = (node ? "/manage/mesh/peer/" + key : "") + "/api/v1/" + kind;
       try {
         for await (const view of readViews(
@@ -83,6 +117,7 @@ export async function sharedCatalog(
           signal,
           !results.has(key),
           force,
+          { memoryOnly },
         )) {
           const { data } = view;
           if (node && data.nodeId !== key) throw new AccessChanged();

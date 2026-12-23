@@ -25,9 +25,13 @@ def identity(link):
     return link["node"], sha(link["key"].encode())
 
 
+MANIFESTS = (("libraryVersion", mesh.LIBRARY), ("supplyVersion", mesh.SUPPLY),
+             ("studioVersion", mesh.STUDIO), ("version", mesh.BACKUP))
+
+
 def revision_of(detail):
     sync = (detail or {}).get("sync", {})
-    return sync.get("supplyVersion", sync.get("studioVersion", sync.get("version")))
+    return next((sync[field] for field, _ in MANIFESTS if sync.get(field)), None)
 
 
 class Replication:
@@ -98,6 +102,7 @@ class Replication:
             elif not receipt:
                 receipt["phase"] = "pending"
             elif receipt.get("phase") == "current" and receipt.get("version") != (
+                    self.own.get("libraryVersion") if detail["sync"].get("libraryVersion") else
                     self.own.get("supplyVersion") if detail["sync"].get("supplyVersion") else
                     self.own.get("studioVersion") if detail["sync"].get("dataset") else self.own.get("version")):
                 receipt["phase"] = "pending"
@@ -121,7 +126,8 @@ class Replication:
             self.snapshot = await asyncio.to_thread(self.capture)
             spec = self.snapshot.spec
             self.own = dict(**stats(spec), version=sha(self.snapshot.legacy),
-                            studioVersion=sha(self.snapshot.studio), supplyVersion=self.snapshot.revision,
+                            studioVersion=sha(self.snapshot.studio), supplyVersion=sha(self.snapshot.supply),
+                            libraryVersion=self.snapshot.revision,
                             dataset=True, sampled=time.time())
             if "dataset" in spec["documents"]:
                 self.own["datasetDigest"] = spec["documents"]["dataset"]
@@ -164,8 +170,8 @@ class Replication:
                     await asyncio.to_thread(self.store.scrub, node, theirs)
                     await asyncio.to_thread(self.store.refresh)
                 valid()
-            path = (mesh.SUPPLY if revision != detail["sync"].get("studioVersion", detail["sync"]["version"])
-                    else mesh.STUDIO if revision != detail["sync"]["version"] else mesh.BACKUP)
+            # Prefer the oldest compatible endpoint for an identical manifest.
+            path = next(url for field, url in reversed(MANIFESTS) if detail["sync"].get(field) == revision)
             raw = await self.room.file_request(pk, path, MAX_INDEX)
             valid()
             require(sha(raw) == revision)
@@ -292,10 +298,12 @@ class Replication:
         @admin.get(mesh.BACKUP)
         @admin.get(mesh.STUDIO)
         @admin.get(mesh.SUPPLY)
+        @admin.get(mesh.LIBRARY)
         async def manifest(req: Request):
             check(req)
             raw = (self.snapshot.legacy if req.url.path == mesh.BACKUP else
-                   self.snapshot.studio if req.url.path == mesh.STUDIO else self.snapshot.raw)
+                   self.snapshot.studio if req.url.path == mesh.STUDIO else
+                   self.snapshot.supply if req.url.path == mesh.SUPPLY else self.snapshot.raw)
             return Response(raw, media_type="application/json")
 
         @admin.get("/manage/replica/{digest}/{offset}")

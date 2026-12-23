@@ -148,16 +148,16 @@ for (const scheme of ["light", "dark"] as const) {
       await page.route("**/api/v1/overview", async (r) => {
         const data = await (await r.fetch()).json();
         // Settings tests may add a temporary device to the same demo server.
-        data.devices = ["a1", "x2d", "photo", "cnc"].map((id) =>
+        data.devices = ["a1", "x2d", "photo"].map((id) =>
           data.devices.find((d: { id: string }) => d.id === id),
         );
-        const [a1, second, , cnc] = data.devices;
+        const [a1, second, photo] = data.devices;
         Object.assign(second, {
           state: "PAUSE",
           pauseReason: "manual",
           errors: [],
         });
-        Object.assign(cnc, { online: false });
+        data.devices.push({ ...photo, id: "spare", name: "备用照片打印机", online: false });
         data.devices.push({
           ...a1,
           id: "fault",

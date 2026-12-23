@@ -214,8 +214,11 @@ class VerifiedClient(mqtt.Client):
         if self.pin and hashlib.sha256(tls.getpeercert(True)).hexdigest() != self.pin:
             tls.close()
             raise ssl.SSLError("Unexpected printer certificate")
+        # CPython 3.12 has no public chain API. Keep the validated leaf
+        # and the normal CA store in that case. Never bypass verification.
+        self.chain = (tls.get_verified_chain() if hasattr(tls, "get_verified_chain")
+                      else [tls.getpeercert(True)])
         self.verified = True
-        self.chain = tls.get_verified_chain()
         return tls
 
 
@@ -237,6 +240,7 @@ class Printer:
         self.updated = self.requested = self.state_updated = 0
         self.dispatch = None
         self.switch_next = {}
+        self.studio_observed = {}
         self.photo_light_owner = None
         self.connected = False
         # Two collectors can subscribe to one printer. Give each live client
@@ -303,6 +307,7 @@ class Printer:
             with self.lock:
                 self.data = {}
                 self.state_updated = 0
+                self.studio_observed = {}
                 self.cancel_until = 0
                 self.job_generation = getattr(self, "job_generation", 0) + 1
                 if not hasattr(self, "reports"):
@@ -341,13 +346,13 @@ class Printer:
                 return None
             return self._light_mode()
 
-    def set_chamber_light(self, on):
-        return self._switch("light", on)
+    def set_chamber_light(self, on, *, sequence=None):
+        return self._switch("light", on, sequence=sequence)
 
-    def set_prompt_sound(self, on):
-        return self._switch("sound", on)
+    def set_prompt_sound(self, on, *, sequence=None):
+        return self._switch("sound", on, sequence=sequence)
 
-    def _switch(self, control, on, *, owner=None):
+    def _switch(self, control, on, *, owner=None, sequence=None):
         """Send one fixed command only when telemetry confirms the opposite state."""
         if type(on) is not bool:
             raise ValueError
@@ -355,7 +360,7 @@ class Printer:
             if not (self.connected and self.client.verified and
                     time.time() - self.updated < 45 and "gcode_state" in self.data):
                 return False
-            sequence = str(time.time_ns() % 1000000000)
+            sequence = sequence or str(time.time_ns() % 1000000000)
             if control == "sound":
                 current = prompt_sound(self.data)
                 if current is None or current == on:
@@ -380,23 +385,27 @@ class Printer:
                     self.requested = 0
             return sent
 
-    def set_speed(self, level, job_id, previous):
+    def can_speed_locked(self, level, job_id, previous):
+        now = time.time()
+        task = self.data.get("subtask_name") or self.data.get("gcode_file")
+        return (type(level) is int and level in MODES and type(previous) is int and previous in MODES
+                and level != previous and self.connected and self.client.verified and
+                0 <= now - self.updated < 45 and 0 <= now - self.state_updated < 45 and
+                self.data.get("gcode_state") == "RUNNING" and
+                task and not is_calibration(task) and job_id and job_id == self.job.token and
+                self.job.identity and self.job.identity[0] == task and
+                self.job.identity[2] == self.job_generation and
+                integer(self.data.get("spd_lvl")) == previous)
+
+    def set_speed(self, level, job_id, previous, *, sequence=None):
         if (type(level) is not int or level not in MODES or
                 type(previous) is not int or previous not in MODES or level == previous):
             raise ValueError
         with self.lock:
-            now = time.time()
-            task = self.data.get("subtask_name") or self.data.get("gcode_file")
-            if not (self.connected and self.client.verified and
-                    now - self.updated < 45 and now - self.state_updated < 45 and
-                    self.data.get("gcode_state") == "RUNNING" and
-                    task and not is_calibration(task) and job_id and job_id == self.job.token and
-                    self.job.identity and self.job.identity[0] == task and
-                    self.job.identity[2] == self.job_generation and
-                    integer(self.data.get("spd_lvl")) == previous):
+            if not self.can_speed_locked(level, job_id, previous):
                 return False
             return self._send_control("speed", {"print": dict(
-                sequence_id=str(time.time_ns() % 1000000000), command="print_speed", param=str(level)
+                sequence_id=sequence or str(time.time_ns() % 1000000000), command="print_speed", param=str(level)
             )})
 
     def _send_control(self, control, payload):
@@ -425,6 +434,8 @@ class Printer:
                 with self.lock:
                     receipt = getattr(self, "dispatch", None)
                     if receipt and str(patch.get("sequence_id")) == receipt["sequence"]:
+                        if any(k in patch and patch[k] != v for k, v in receipt.get("expected", {}).items()):
+                            return
                         result = str(patch.get("result", "")).lower()
                         if result in ("fail", "failed", "error", "invalid", "denied", "rejected"):
                             receipt["status"] = "rejected"
@@ -526,6 +537,16 @@ class Printer:
                 if was_lit and self._light_mode() != "on":
                     self.photo_light_owner = None
                 self.updated = stamp
+                stamps = getattr(self, "studio_observed", {})
+                if "lights_report" in patch:
+                    stamps["light"] = stamp
+                if "cfg" in patch or ("home_flag" in patch and "cfg" not in merged):
+                    stamps["sound"] = stamp
+                if "spd_lvl" in patch:
+                    stamps["speed"] = stamp
+                if "subtask_name" in patch:
+                    stamps["start"] = stamp
+                self.studio_observed = stamps
                 if "gcode_state" in patch:
                     self.state_updated = stamp
                 self.reports.update(

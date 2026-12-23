@@ -13,10 +13,10 @@ from device_templates import TemplateError
 
 MAX_BYTES = 512 * 1024
 OFFICIAL_URL = (
-    "https://raw.githubusercontent.com/EkilyHQ/labtender/main/templates/registry/official.json"
+    "https://raw.githubusercontent.com/EkilyHQ/labtender/main/templates/registry/current.json"
 )
 OFFICIAL_API_URL = (
-    "https://api.github.com/repos/EkilyHQ/labtender/contents/templates/registry/official.json?ref=main"
+    "https://api.github.com/repos/EkilyHQ/labtender/contents/templates/registry/current.json?ref=main"
 )
 
 

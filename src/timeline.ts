@@ -3,6 +3,7 @@ import { active, type Device } from "./devices";
 export type TimelineTask = {
   id: number;
   device: string;
+  physical?: string;
   task: string;
   state: string;
   open: boolean;

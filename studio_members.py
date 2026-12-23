@@ -528,6 +528,8 @@ class Membership:
             if row.online and row.contact and (c := row.contact.get("candidate")) and c["node"] == row.node:
                 candidates[row.node] = c
         known = {c["node"] for c in peers.values()}
+        if getattr(self.room, "center", None):
+            state["sharing"] = self.room.center.sharing()
         return dict(state, group=self.log.group, version=self.log.version,
                     revoked=card["signing"] not in peers,
                     members=[self.member_status(c, relays) for c in peers.values()],
@@ -588,6 +590,8 @@ class Membership:
         prior = room.links
         room.state = new
         self.log = log
+        if getattr(room, "center", None):
+            room.center.refresh()
         self.tickets.clear()
         self.next_introduction.clear()
         self.versions.clear()

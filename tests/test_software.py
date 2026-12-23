@@ -253,7 +253,8 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await api.post(sw.API, json=source)).status_code, 409)
             self.assertEqual((await api.post(sw.API, json={"action": "cancel"})).json()["phase"], "available")
             self.assertEqual((await api.post("/manage/bogus", json={})).status_code, 404)
-            for action in ("save", "test", "enable", "disable", "remove", "confirm-address"):
+            self.assertEqual((await api.post("/manage/confirm-address", json={})).status_code, 404)
+            for action in ("save", "test", "enable", "disable", "remove"):
                 result = await api.post("/manage/" + action, json={"id":"missing"})
                 self.assertIn(result.status_code, (400, 409))
             self.assertFalse(mesh.permitted("POST", sw.API))

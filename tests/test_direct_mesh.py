@@ -316,6 +316,137 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(left.devices(dashboard=True))
         self.assertFalse(left.snapshot_nodes())
 
+    async def test_stalled_network_observer_keeps_offline_views_across_restart(self):
+        self.enable()
+        left, right = self.left, self.right
+        await left.views.start()
+        self.addAsyncCleanup(left.views.close)
+        await self.pair()
+        pk, = left.links
+        sender, = right.links
+        scope = left.views.scope()
+        replies = []
+
+        async def observed(response):
+            replies.append(response.status_code)
+
+        async with left.client(left.visible[pk], 3) as client:
+            client.event_hooks["response"].append(observed)
+            for _ in range(3):
+                # TLS is up and both machines can see each other. The local
+                # network observer on the slow receiver has missed its deadline.
+                right.last -= mesh.MAX_AGE + 1
+                self.assertTrue(right.direct.alive)
+                self.assertIn(sender, right.visible)
+                self.assertFalse(right.available)
+                for _ in range(2):
+                    self.assertFalse(await left.pull(pk, poll_client=client))
+                    self.assertEqual(replies[-1], 503)
+                    self.assertEqual(scope, left.views.scope())
+                    self.assertFalse(left.connected(pk))
+                    self.assertEqual(len(left.snapshot_nodes()), 1)
+                    row, = left.devices(dashboard=True)
+                    self.assertFalse(row["online"] or row["meshOnline"] or row["canReprint"])
+                    self.assertIsNone(row["printQueue"])
+                right.update(None, {})
+                self.assertTrue(await left.pull(pk))
+                self.assertTrue(left.connected(pk))
+            right.last -= mesh.MAX_AGE + 1
+            self.assertFalse(await left.pull(pk, poll_client=client))
+        await left.views.close()
+        fresh = mesh.Mesh(left.path, left.identity.copy(), left.persist)
+        await fresh.views.start()
+        self.addAsyncCleanup(fresh.views.close)
+        row, = fresh.devices(dashboard=True)
+        self.assertEqual(fresh.views.scope(), scope)
+        self.assertFalse(row["online"] or row["meshOnline"] or row["canReprint"])
+        self.assertIsNone(row["printQueue"])
+        self.assertEqual(fresh.devices(), [])
+
+    async def test_stale_local_discovery_is_not_a_new_account(self):
+        self.enable()
+        left = self.left
+        await left.views.start()
+        self.addAsyncCleanup(left.views.close)
+        await self.pair()
+        scope = left.views.scope()
+        left.last -= mesh.MAX_AGE + 1
+        self.assertFalse(left.available)
+        result = left.topology()
+        self.assertFalse(result["ready"])
+        self.assertFalse(result["mismatch"])
+        peer, = result["peers"]
+        self.assertFalse(peer["connected"])
+        device, = peer["devices"]
+        self.assertFalse(device["online"])
+        self.assertEqual(scope, left.views.scope())
+        left.here = replace(left.here, owner="different")
+        result = left.topology()
+        self.assertTrue(result["mismatch"])
+        self.assertNotIn("devices", result["peers"][0])
+        self.assertFalse(left.devices(dashboard=True))
+        self.assertNotEqual(scope, left.views.scope())
+
+    async def test_stalled_network_observer_does_not_serve_or_mask_a_denial(self):
+        self.enable()
+        await self.pair()
+        left, right = self.left, self.right
+        pk, = left.links
+        remove = choice(right.status()["peers"][0], "remove")
+        right.last -= mesh.MAX_AGE + 1
+        url = f"https://127.0.0.1:{lan_mesh.PORT}{mesh.PREFIX}"
+        query = mesh.studio.QUERY
+        endpoint = url + mesh.OVERVIEW + "?" + query
+        async with httpx.AsyncClient(transport=self.client(self.b)) as client:
+            signed = left.sign(pk, "GET", mesh.OVERVIEW, query)
+            for change in ({"x-lab-tag": "0"*64}, {"origin": "http://example.test"},
+                           {"x-lab-to": "other"}, {"x-lab-key": "f"*64}):
+                self.assertEqual((await client.get(endpoint, headers=signed | change)).status_code, 403)
+            live = "/api/v1/devices/test/live"
+            self.assertEqual((await client.get(url + live, headers=left.sign(pk, "GET", live))).status_code, 403)
+            reply = await client.get(endpoint, headers=signed)
+            self.assertEqual((reply.status_code, reply.content), (503, b""))
+            self.assertNotIn("x-lab-reply", reply.headers)
+            self.assertEqual((await client.get(endpoint, headers=signed)).status_code, 403)
+            right.update(None, {})
+            right.change(remove)
+            right.last -= mesh.MAX_AGE + 1
+            signed = left.sign(pk, "GET", mesh.OVERVIEW, query)
+            self.assertEqual((await client.get(endpoint, headers=signed)).status_code, 403)
+            self.assertFalse(await left.pull(pk))
+            self.assertFalse(left.can_snapshot(pk))
+
+    async def test_discovery_change_while_draining_an_authenticated_poll(self):
+        self.enable()
+        left, right = self.left, self.right
+        await left.views.start()
+        self.addAsyncCleanup(left.views.close)
+        await self.pair()
+        pk, = left.links
+        scope = left.views.scope()
+        remove = choice(right.status()["peers"][0], "remove")
+
+        async def interrupted(scope, receive, send):
+            async def read():
+                event = await receive()
+                if event.get("type") == "http.request" and not event.get("more_body"):
+                    change()
+                return event
+            await right.direct.incoming(scope, read, send)
+
+        left.transport = httpx.ASGITransport(app=interrupted, client=("127.0.0.1", 54123))
+        change = right.clear_direct
+        self.assertFalse(await left.pull(pk))
+        self.assertEqual(left.views.scope(), scope)
+        self.assertFalse(left.connected(pk))
+        self.assertEqual(len(left.devices(dashboard=True)), 1)
+        with patch("mesh.httpx.AsyncHTTPTransport", return_value=self.client(self.a)):
+            await right.probe_direct(self.route(left))
+        change = lambda: right.change(remove)
+        self.assertFalse(await left.pull(pk))
+        self.assertNotEqual(left.views.scope(), scope)
+        self.assertEqual(left.devices(dashboard=True), [])
+
     async def test_lan_rediscovery_only_defers_fresh_authenticated_overview(self):
         self.enable()
         await self.pair()

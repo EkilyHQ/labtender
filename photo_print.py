@@ -119,6 +119,11 @@ def prepare(p, data, media):
 
 def start(doc):
     preflight(doc.printer, doc.media, doc.identity)
+    return submit(doc)
+
+
+def submit(doc):
+    """Single Print-Job after preflight, with no retry on an unknown response."""
     submitted = False
     try:
         if os.name == "nt" or windows_host.bundled_mac():

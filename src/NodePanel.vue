@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { retiredDevice } from "./templates";
 import StudioHealth from "./StudioHealth.vue";
 import SyncBadge from "./SyncBadge.vue";
 import { Progress } from "@/components/ui/progress";
@@ -339,12 +340,35 @@ const counts = computed(() => {
     ["已配置", d.configured],
     ["在线", d.online],
     ["离线", d.offline],
-    ["异常", d.issues],
+    ["异常", d.issues ?? "—"],
     ["停用", d.disabled],
   ];
 });
 const snapshotAt = ref(0);
 let timer: number, controller: AbortController | undefined;
+function supportedNodes(nodes: NodeInfo[]) {
+  for (const node of nodes) {
+    for (const peer of node.sharing?.peers ?? []) {
+      if (!peer.devices) continue;
+      const visible = peer.devices.filter((d) => !retiredDevice(d));
+      if (visible.length === peer.devices.length) continue;
+      peer.devices = visible;
+      const counts = peer.detail?.devices;
+      if (counts) {
+        const online = counts.online;
+        counts.online = visible.filter((d) => d.online).length;
+        counts.offline = visible.length - counts.online;
+        counts.configured = visible.length + counts.disabled;
+        // Older maps lack per-device alarms. An aggregate from a mixed
+        // inventory cannot tell us which remaining printer needs attention.
+        if (!counts.online) counts.issues = 0;
+        else if (online > counts.online && counts.issues)
+          counts.issues = counts.issues === online ? counts.online : null;
+      }
+    }
+  }
+  return nodes;
+}
 async function load() {
   if (!props.active) return;
   controller?.abort();
@@ -355,7 +379,7 @@ async function load() {
   if (!rows.value.length) {
     const saved = model.previous();
     if (saved) {
-      rows.value = saved.data;
+      rows.value = supportedNodes(saved.data);
       snapshotAt.value = saved.at;
     }
   }
@@ -371,7 +395,7 @@ async function load() {
       model.forget();
     }
     if (!res.ok) throw Error();
-    const nodes: NodeInfo[] = await res.json();
+    const nodes: NodeInfo[] = supportedNodes(await res.json());
     if (c !== controller) return;
     if (!model.current() || !Array.isArray(nodes)) throw Error();
     // Preserve just the topology projection, never settings, credentials,

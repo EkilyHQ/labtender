@@ -192,29 +192,6 @@ PROTOCOLS = {
             ("色带来源", "marker-types 为 ink-ribbon 时读取 marker-levels"),
         ),
     ),
-    "udp-status": Protocol(
-        "udp-status",
-        "UDP 广播",
-        "cnc",
-        "UDP · 3333",
-        "被动接收 CNC 的 UTF-8 逗号分隔广播。列号从 1 开始，不连接广播中的端口。",
-        (),
-        (
-            section(
-                "广播格式",
-                integer("columns", "每条广播的列数", 5, 4, 16),
-                integer("timeout", "离线判定（秒）", 10, 3, 300),
-                integer("nameColumn", "设备名称列", 1, 1, 16),
-                integer("addressColumn", "设备地址列", 2, 1, 16),
-                integer("portColumn", "端口列", 3, 1, 16),
-                integer("statusColumn", "运行状态列", 5, 1, 16),
-            ),
-        ),
-        (
-            ("来源校验", "配置地址、广播来源与地址列须一致"),
-            ("记录方式", "仅显示状态、在线情况和最近上报时间。忽略未使用的列。"),
-        ),
-    ),
     "http-json": Protocol(
         "http-json",
         "HTTP JSON",

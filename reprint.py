@@ -29,6 +29,7 @@ from photo import Photo
 from device_templates import runtime, supports
 from materials import color_fields, short_code
 from print_history import ACTIVE, QueueConflict
+from studio_plans import Conflict as StudioConflict
 from slice_info import PLATES
 from printers import Printer, external_label, normalize, nozzle_sources
 from telemetry import flags, integer, numeric
@@ -171,7 +172,7 @@ def load_slice(history, record, device, entry=None, document=None, plate=None):
             obj = history.queued_upload(device, entry)
         else:
             obj = history.archived(record, device=device)
-        return obj, slice_plan(obj, uploaded=record is None)
+        return obj, slice_plan(obj, uploaded=record is None and not getattr(obj, "studio_history", False))
     except (KeyError, IndexError):
         raise HTTPException(409, BAD_SLICE) from None
     except LookupError:
@@ -405,6 +406,7 @@ class Ticket:
     check: bed_check.Check | None = None
     entry: int | None = None
     upload: str | None = None
+    studio: dict | None = None
 
 
 class Reprints:
@@ -418,7 +420,7 @@ class Reprints:
         self.tickets = {}
         self.uploads = new_jobs.Uploads()
         self.library_saved = None
-        self.shared = None
+        self.shared = self.studio = None
         self.busy = set()
         self.dispatching = {}
         if history is not None:
@@ -488,7 +490,16 @@ class Reprints:
                 raise QueueConflict("目标设备的喷嘴与切片不符，原队列已保留")
 
     async def change_queue(self, device, revision, action, *, entry=None, entries=None, target=None,
-                           target_revision=None, record=None, plate=None, upload=None, digest=None):
+                           target_revision=None, record=None, plate=None, upload=None, digest=None, op=None):
+        intent = None
+        if op is not None:
+            if not self.studio:
+                raise HTTPException(409, EXPIRED)
+            intent, prior = self.studio.intent(device, op, dict(revision=revision, action=action, entry=entry,
+                entries=entries, target=target, target_revision=target_revision, record=record, plate=plate,
+                upload=upload, digest=digest))
+            if prior:
+                return dict(prior, **(dict(targetDevice=target) if target else {}))
         printer = self.check_device(device)
         dest = self.check_device(target) if target else printer
         changes = dict(entry=entry, entries=entries)
@@ -523,7 +534,13 @@ class Reprints:
                 self.uploads.get(upload, dest)
             if action in ("replaced", "moved"):
                 self.require_fit(dest, obj, plan)
-            result = await asyncio.to_thread(self.history.change_queue, device, revision, action, **changes)
+            if self.studio and self.studio.governed(device):
+                update = action in ("replaced", "moved")
+                result = await self.studio.edit(device, revision, action=action, entry=entry, entries=entries,
+                    target=target, target_revision=target_revision, obj=obj if update else None,
+                    plan=plan if update else None, record=record, op=op, intent=intent)
+            else:
+                result = await asyncio.to_thread(self.history.change_queue, device, revision, action, **changes)
             if upload:
                 self.uploads.remove(upload)
             self.tickets = {k: v for k, v in self.tickets.items()
@@ -532,7 +549,15 @@ class Reprints:
             return result
 
     async def edit_queue(self, device, revision, *, record=None, entry=None, position=None,
-                         upload=None, plate=None):
+                         upload=None, plate=None, op=None):
+        intent = None
+        if op is not None:
+            if not self.studio:
+                raise HTTPException(409, EXPIRED)
+            intent, prior = self.studio.intent(device, op, dict(revision=revision, entry=entry,
+                position=position, record=record, upload=upload, plate=plate))
+            if prior:
+                return prior["queue"]
         printer = self.check_device(device)
         add = None
         if record is not None or upload:
@@ -546,8 +571,13 @@ class Reprints:
         async with self.lock:
             if upload:
                 self.uploads.get(upload, printer)
-            result = await asyncio.to_thread(self.history.edit_queue, device, revision, add=add,
-                                             entry=entry, position=position, upload=obj if upload else None)
+            if self.studio and self.studio.governed(device):
+                changed = await self.studio.edit(device, revision, entry=entry, position=position,
+                    obj=obj if add else None, plan=plan if add else None, record=record, op=op, intent=intent)
+                result = changed["queue"]
+            else:
+                result = await asyncio.to_thread(self.history.edit_queue, device, revision, add=add,
+                                                 entry=entry, position=position, upload=obj if upload else None)
             if upload:
                 self.uploads.remove(upload)
             return result
@@ -565,6 +595,13 @@ class Reprints:
             rows, reasons, stamp = inspect(p, plan)
         if pending:
             reasons.append(HOLD)
+        if self.studio:
+            try:
+                self.studio.execution(device)
+            except HTTPException as exc:
+                # A user can still inspect the file or add it to the old
+                # queue. Never mint an executable ticket before cutover.
+                reasons.append(exc.detail)
         if not valid_filename(runtime(p), obj):
             reasons.append("机内文件名无法安全识别，请下载原文件后使用切片软件发送")
         token = None
@@ -588,6 +625,12 @@ class Reprints:
                                          archive_copy=archive_name(runtime(p), obj) if record is not None else None,
                                          entry=entry, upload=upload)
             ticket = self.tickets[token]
+            if self.studio and self.studio.governed(device):
+                try:
+                    ticket.studio = self.studio.prepare(p, entry)
+                except (StudioConflict, QueueConflict):
+                    self.tickets.pop(token, None)
+                    raise
             if not await asyncio.to_thread(self.history.valid_ticket_source, device, ticket):
                 self.tickets.pop(token, None)
                 raise HTTPException(409, EXPIRED)
@@ -644,6 +687,8 @@ class Reprints:
         ticket = self.ticket(token, mcp)
         p = ticket.printer
         device = p.info["id"]
+        if bool(self.studio and self.studio.execution(device)) != bool(ticket.studio):
+            raise HTTPException(409, EXPIRED)
         # Invalidate the previous image before the first await, even on a failed retake.
         check = ticket.check = bed_check.Check(min(ticket.expires, time.monotonic() + bed_check.TTL))
         asyncio.get_running_loop().call_at(check.expires, self.forget, token, check.key)
@@ -715,7 +760,10 @@ class Reprints:
         # Invalidate other tabs' confirmations before the first await.
         self.tickets = {k: v for k, v in self.tickets.items() if v.printer is not p}
         try:
-            lease = self.shared.lease(device) if self.shared else None
+            guarded = bool(self.studio and self.studio.execution(device))
+            if guarded != bool(ticket.studio):
+                raise HTTPException(409, EXPIRED)
+            lease = self.studio.dispatch(ticket) if guarded else self.shared.lease(device) if self.shared else None
             if ticket.entry is not None:
                 await asyncio.to_thread(self.history.check_first, device, ticket.entry, ticket.record)
             async with self.readers:
@@ -733,13 +781,15 @@ class Reprints:
             sample = await self.save_sample(ticket, inspection, "pending" if mcp else "clear")
             if mcp and self.saving(ticket) and not inspection.image:
                 sample["sampleWarning"] = "未取得新画面，未保存清床照片"
-            if lease:
+            if guarded:
+                await lease.reserve(obj, plan, slots)
+            elif lease:
                 await lease.check("reserve")
             with p.lock:
                 self.recheck(ticket, device, plan, slots)
             try:
                 name, url = await asyncio.to_thread(
-                    transfer, p, obj, uploaded=ticket.record is None,
+                    transfer, p, obj, uploaded=guarded or ticket.record is None,
                     deadline=min(inspection.expires, ticket.expires),
                 )
             except jobs.TransferError as exc:
@@ -759,11 +809,24 @@ class Reprints:
                 sequence = str(secrets.randbelow(900000000) + 100000000)
                 command = command_for(plan, slots, obj.path, name, url, sequence)
                 receipt = dict(sequence=sequence, status="sent")
-                if not await asyncio.to_thread(self.history.reserve_reprint, device,
-                                               ticket.entry, ticket.record, digest=ticket.digest,
+                if guarded:
+                    receipt["expected"] = {k: command[k] for k in ("subtask_name", "file", "param", "url")}
+                if guarded:
+                    await lease.consume(command)
+                if not await asyncio.to_thread(self.history.note_send if guarded else self.history.reserve_reprint,
+                                               device, None if guarded else ticket.entry,
+                                               ticket.record, digest=ticket.digest,
                                                task=command["subtask_name"]):
                     raise HTTPException(409, HOLD)
                 try:
+                    if guarded:
+                        # A process may have been paused after consuming the
+                        # permit. Require a fresh quorum again before publish.
+                        # A WAN round trip may also outlive the last idle
+                        # report. Refresh telemetry only, before that final
+                        # barrier. The five-second check below still applies.
+                        await self.refresh_if_needed(ticket, device, plan, slots)
+                        await lease.check("check")
                     # The peer set can change while we await fresh telemetry
                     # and the local queue reservation. No await before publish.
                     if lease:
@@ -794,7 +857,7 @@ class Reprints:
                             receipt["selected"] = (command["subtask_name"], time.time(), choice)
                         # Only a verified, nonce-bearing copy can identify a new
                         # run without trusting a user-chosen filename.
-                        if (sent_ok and (ticket.record is None or runtime(p).files == "ftps")
+                        if (sent_ok and (guarded or ticket.record is None or runtime(p).files == "ftps")
                                 and re.search(r"-R[0-9a-f]{12}-" + ticket.digest[:8] + r"\.gcode\.3mf$", name)):
                             receipt["proof"] = (command["subtask_name"],
                                                 (ticket.digest, ticket.plate, plan["model"], time.time()))
@@ -806,7 +869,7 @@ class Reprints:
                             logging.warning("Readback receipt only available for this session")
                 except HTTPException:
                     await asyncio.to_thread(self.history.reject_dispatch, device, ticket.digest)
-                    if ticket.entry is not None:
+                    if ticket.entry is not None and not guarded:
                         await asyncio.to_thread(self.history.resolve_reprint, device,
                                                 ticket.entry, "rejected")
                     raise
@@ -816,7 +879,16 @@ class Reprints:
             if ticket.record is None and status == "rejected":
                 p.job.submitted = None
             result = dict(status=status, **sample)
-            if ticket.entry is not None:
+            if guarded:
+                try:
+                    decision = await lease.resolve(status, receipt)
+                    if decision:
+                        result["queue"] = decision["queue"]
+                    else:
+                        result["status"] = "uncertain"
+                except (StudioConflict, QueueConflict, HTTPException, sqlite3.Error, OSError):
+                    result.update(status="uncertain", queueError=True)
+            elif ticket.entry is not None:
                 try:
                     result["queue"] = await asyncio.to_thread(self.history.resolve_reprint, device,
                                                               ticket.entry, status)
@@ -899,6 +971,12 @@ def register(admin, printers, history, lock, demo, photos):
             data = json.loads(raw)
         except (ValueError, RecursionError):
             data = None
+        if (isinstance(data, dict) and "op" in data and
+                req.url.path.endswith(("/reprint/queue", "/reprint/queue/change"))):
+            if (not isinstance(data["op"], str) or not re.fullmatch("[0-9a-f]{32}", data["op"])
+                    or data.keys() - {"op"} not in shapes):
+                raise HTTPException(400, "队列请求编号无效")
+            return data
         if not isinstance(data, dict) or data.keys() not in shapes:
             raise HTTPException(400, "打印请求格式有误")
         return data
@@ -1042,6 +1120,11 @@ def register(admin, printers, history, lock, demo, photos):
         async with lock:
             if printer not in printers:
                 raise HTTPException(409, EXPIRED)
+            if service.studio and service.studio.execution(device):
+                try:
+                    return await service.studio.photo(doc)
+                except (QueueConflict, StudioConflict) as exc:
+                    raise HTTPException(409, str(exc)) from None
             return await asyncio.to_thread(photo_print.start, doc)
 
     @admin.post("/manage/reprint/queue")
@@ -1056,7 +1139,7 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(400, "队列请求格式有误")
         try:
             return await service.edit_queue(**data)
-        except QueueConflict as exc:
+        except (QueueConflict, StudioConflict) as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法更新打印队列") from None
@@ -1075,7 +1158,7 @@ def register(admin, printers, history, lock, demo, photos):
             return type(v) is int and 0 <= v < 2**63 - 1
         def device(v):
             return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v)
-        keys = data.keys()
+        keys = data.keys() - {"op"}
         action = data["action"]
         valid = device(data["device"]) and version(data["revision"])
         if keys == order:
@@ -1096,7 +1179,7 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(400, "队列请求格式有误")
         try:
             return await service.change_queue(**data)
-        except QueueConflict as exc:
+        except (QueueConflict, StudioConflict) as exc:
             raise HTTPException(409, str(exc)) from None
         except (KeyError, TypeError, ValueError, AttributeError, sqlite3.Error):
             raise HTTPException(503, "无法核对或保存排队任务，请先读取队列") from None
@@ -1112,7 +1195,7 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(400, "请选择有效的切片任务")
         try:
             return await service.prepare(**data, mcp=bool(req.scope.get("labtender.mcp")))
-        except QueueConflict as exc:
+        except (QueueConflict, StudioConflict) as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法核对打印记录，请稍后再试") from None
@@ -1124,7 +1207,7 @@ def register(admin, printers, history, lock, demo, photos):
             raise HTTPException(400, "请先核对打印任务")
         try:
             return await service.check_bed(data["token"], bool(req.scope.get("labtender.mcp")))
-        except QueueConflict as exc:
+        except (QueueConflict, StudioConflict) as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法核对打印队列") from None
@@ -1157,7 +1240,7 @@ def register(admin, printers, history, lock, demo, photos):
         try:
             return await service.start(data["token"], slots, data["check"],
                                        mcp=bool(req.scope.get("labtender.mcp")))
-        except QueueConflict as exc:
+        except (QueueConflict, StudioConflict) as exc:
             raise HTTPException(409, str(exc)) from None
         except sqlite3.Error:
             raise HTTPException(503, "无法写入打印记录，未启动打印") from None

@@ -29,8 +29,12 @@ export type QueueItem = {
   plate: number;
   review?: boolean;
 };
-export type PrintQueue = { revision: number; items: QueueItem[] };
+export type PrintQueue = { planId?: string; revision: number; items: QueueItem[] };
 export type Device = {
+  studioPhysical?: string;
+  studioHistory?: boolean;
+  studioPlan?: boolean;
+  studioPending?: "claimed" | "uncertain" | null;
   alternateOf?: string;
   connections?: {
     id: string;
@@ -127,11 +131,7 @@ export function freshness(p: Device) {
 }
 export const status = (p: Device) =>
   p.online
-    ? p.kind === "cnc"
-      ? p.state === "Idle"
-        ? "空闲"
-        : p.state
-      : p.kind === "photo" && p.state === "IDLE"
+    ? p.kind === "photo" && p.state === "IDLE"
         ? p.accepting
           ? "就绪"
           : "空闲"

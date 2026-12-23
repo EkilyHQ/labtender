@@ -12,6 +12,7 @@ import bed_check
 import bed_model as model
 import compute
 import shared_devices
+from device_support import configured
 
 API = "/manage/bed-ai"
 KEEP = 5
@@ -219,12 +220,44 @@ class Service:
         self.photos = photos
         self.history = history
 
+    def studio(self):
+        c = getattr(self.photos.room, "center", None)
+        if c and c.ready():
+            return c
+
     def devices(self):
-        return {
+        rows = {
             shared_devices.fingerprint(d): d
-            for d in self.photos.config["devices"]
+            for d in configured(self.photos.config)
             if d.get("serial") and shared_devices.fingerprint(d)
         }
+
+        if c := self.studio():
+            for camera, p in c.devices.dynamic.items():
+                if c.state.devices[camera]["kind"] == "3d":
+                    rows.setdefault(camera, dict(id=p.info["id"], name=p.info["name"]))
+        return rows
+
+    async def import_version(self, camera, version):
+        c = self.studio()
+        if not c or not version:
+            return
+        entry = c.catalog.models().get(version)
+        if not entry or entry["camera"] != camera:
+            return
+        try:
+            await asyncio.to_thread(self.store.raw, camera, version)
+            return
+        except model.Invalid:
+            pass
+        try:
+            from studio_plans import Conflict
+            raw = await c.content.read(version)
+        except Conflict:
+            raise model.Invalid("模型版本尚未完整同步，请稍后再试") from None
+        model.check(self.studio() is c and c.catalog.models().get(version) == entry)
+        model.check(model.digest(raw) == version)
+        await asyncio.to_thread(self.store.put, raw, camera)
 
     def rows(self, device):
         with self.photos.database() as db:
@@ -277,6 +310,36 @@ class Service:
 
     async def status(self):
         cameras = await asyncio.to_thread(self.cameras, self.devices())
+        jobs, attempts = [], set()
+        if c := self.studio():
+            from studio_workloads import photos
+            known = {item["camera"]: item for item in cameras}
+            for key, profile in c.state.devices.items():
+                if profile["kind"] != "3d":
+                    continue
+                samples = photos(c, key)
+                item = known.get(key)
+                if not item:
+                    item = known[key] = dict(camera=key, name=profile["name"], device=None,
+                                             versions=[], active=None, previous=None)
+                    cameras.append(item)
+                item.update(studio=True, **{label:sum(1 for s in samples if s["value"]["label"] == label)
+                                             for label in model.LABELS})
+            for uid, row in c.work.listing():
+                if row["kind"] == "train":
+                    jobs.append(dict(c.work.public(uid), camera=row["parameters"]["camera"], action="train"))
+                    attempts.update(row.get("attempts", ()))
+            for version, entry in c.catalog.models().items():
+                key = entry["camera"]
+                if key not in known:
+                    known[key] = dict(camera=key, name=c.state.devices[key]["name"], device=None,
+                                      versions=[], active=None, previous=None, clear=0, occupied=0)
+                    cameras.append(known[key])
+                versions = known[key]["versions"]
+                if not any(v["version"] == version and not v.get("damaged") for v in versions):
+                    versions[:] = [v for v in versions if v["version"] != version]
+                    versions.append(dict(entry, studio=True))
+                    versions.sort(key=lambda v: v["created"], reverse=True)
         self.scheduler.prune()
         return dict(
             cameras=cameras,
@@ -304,8 +367,8 @@ class Service:
                     action="train" if t.options["provider"] == model.Trainer.id else "distribute",
                 )
                 for t in self.scheduler.tasks.values()
-                if "camera" in t.options
-            ],
+                if "camera" in t.options and t.id not in attempts
+            ] + jobs,
         )
 
     async def assist(self, device, raw):
@@ -406,7 +469,9 @@ class Service:
                 raise HTTPException(400, "请重新选择设备或版本")
         camera = data["camera"]
         d = self.devices().get(camera)
-        if action in ("train", "queue-train", "predict") and not d:
+        c = self.studio()
+        shared = bool(c and camera in c.state.devices and c.state.devices[camera]["kind"] == "3d")
+        if not d and (action == "predict" or action in ("train", "queue-train") and not shared):
             raise HTTPException(404, "请在采集照片的主机上操作")
         if action == "predict":
             raw = await asyncio.to_thread(
@@ -416,12 +481,35 @@ class Service:
         if action in ("train", "queue-train"):
             if action == "train" and not self.scheduler.candidates({"provider": model.Trainer.id}, data["target"]):
                 raise HTTPException(409, "请先启用清床模型训练，或选择排队等待")
+            if shared:
+                from studio_plans import Conflict
+                from studio_workloads import training
+                if self.plugins.preparing:
+                    raise HTTPException(409, "正在读取标注照片")
+                self.plugins.preparing = True
+                try:
+                    raw, samples = await training(c, camera)
+                    options = dict(provider=model.Trainer.id, camera=camera)
+                    result = await c.work.create(data["id"], options, raw, samples=samples,
+                        name=c.state.devices[camera]["name"] + " 清床模型", target=data["target"])
+                    return {"id": result["id"]}
+                except Conflict as exc:
+                    raise HTTPException(409, str(exc)) from None
+                finally:
+                    self.plugins.preparing = False
             task = await self.train(data["id"], camera, d["id"], data["target"])
             return {"id": task.id}
         if action == "distribute":
+            await self.import_version(camera, data["version"])
             task = await self.distribute(data["id"], camera, data["version"], data["target"])
             return {"id": task.id}
         if action == "cancel":
+            if c and (job := c.work.get(data["id"])):
+                if (job["kind"] != "train" or job["parameters"]["camera"] != camera
+                        or job["status"] not in ("waiting", "running")):
+                    raise HTTPException(409, "计算任务已变更")
+                await c.submit("compute", dict(action="cancel", id=data["id"], previous=job["attempt"]))
+                return {"ok": True}
             task = self.scheduler.lookup(data["id"])
             if task.options.get("camera") != camera or task.expires is not None:
                 raise HTTPException(409, "计算任务已变更")
@@ -429,6 +517,7 @@ class Service:
         else:
             if model.Inspector.id not in self.plugins.drivers and data["version"]:
                 raise model.Invalid("请先在本机启用清床辅助判断插件")
+            await self.import_version(camera, data["version"])
             await asyncio.to_thread(
                 self.store.select, camera, data["version"], data["expected"], action == "rollback"
             )

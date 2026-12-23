@@ -181,6 +181,7 @@ class History:
         self.lock = Lock()
         self.paths = PathCache(path)
         self.launches = None
+        self.studio_tasks = None
         self.stats_pending = {}
         self.split_cache = {}  # Small derived portions only, never expanded path indexes.
         self.stats_dirty = True
@@ -257,6 +258,13 @@ class History:
                 sha TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', trashed INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS hidden_folders (
                 id INTEGER PRIMARY KEY, trashed INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS studio_tombstones (
+                sha TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
+             CREATE TRIGGER IF NOT EXISTS studio_removed AFTER DELETE ON slice_files
+                BEGIN INSERT OR REPLACE INTO studio_tombstones VALUES(OLD.sha,CAST(strftime('%s','now') AS INTEGER)); END;
+             CREATE TABLE IF NOT EXISTS studio_generation (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL);
+             INSERT OR IGNORE INTO studio_generation VALUES(1,lower(hex(randomblob(16))));
              CREATE TABLE IF NOT EXISTS print_queues (
                 device TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS queued_uploads (
@@ -571,6 +579,27 @@ class History:
         except Exception as exc:
             logging.getLogger("uvicorn.error").warning("Preview skipped: %s", type(exc).__name__)
 
+    def studio_source(self, device):
+        """A read-only view of local queue provenance, even after cutover."""
+        with self.lock:
+            db = self.connection()
+            gen = db.execute("SELECT generation FROM studio_generation WHERE singleton=1").fetchone()[0]
+            rev, items = self._queue(db, device)
+            pending = [dict(kind="review", entry=i["id"]) for i in items if i.get("review")]
+            for i in items:
+                try:
+                    i["sha256"] = self._queue_item(db, device, i)
+                except (ValueError, QueueConflict, KeyError):
+                    i["sha256"] = None
+            pending.extend(dict(kind="sent", **dict(r)) for r in db.execute(
+                "SELECT task,sha,sent,entry FROM dispatched_files WHERE device=?", (device,)))
+            pending.extend(dict(kind="running", **dict(r)) for r in db.execute(
+                "SELECT id,task,state,seen FROM prints WHERE device=? AND open=1", (device,)))
+            if db.execute("SELECT 1 FROM reprint_sends WHERE device=? AND sent>?",
+                          (device, time.time() - 120)).fetchone():
+                pending.append(dict(kind="sending"))
+            return gen, dict(revision=rev, items=items), pending
+
     def print_queues(self, devices):
         """A small ordered plan per printer. No slice blobs or launch permissions."""
         if not devices:
@@ -580,8 +609,17 @@ class History:
             rows = self.connection().execute(
                 f"SELECT * FROM print_queues WHERE device IN ({names})", tuple(devices)
             ).fetchall()
-        return {r["device"]: dict(revision=r["revision"], items=json.loads(r["items"]))
-                for r in rows}
+        result = {r["device"]: dict(revision=r["revision"], items=json.loads(r["items"]))
+                  for r in rows}
+        if self.studio_tasks:
+            for device in devices:
+                try:
+                    if plan := self.studio_tasks.plan(device):
+                        from studio_plans import public_queue
+                        result[device] = public_queue(plan)
+                except QueueConflict:
+                    result.pop(device, None)
+        return result
 
     @staticmethod
     def _queue(db, device):
@@ -595,6 +633,11 @@ class History:
         return dict(revision=revision + 1, items=items)
 
     def queued_upload(self, device, entry):
+        if self.studio_tasks and self.studio_tasks.governed(device):
+            return self.studio_tasks.read(device, entry)
+        return self.legacy_upload(device, entry)
+
+    def legacy_upload(self, device, entry):
         with self.lock:
             row = self.connection().execute(
                 """SELECT q.*,s.info FROM queued_uploads q LEFT JOIN queued_file_info s
@@ -673,6 +716,9 @@ class History:
         return queue
 
     def queue_details(self, device):
+        if self.studio_tasks and (plan := self.studio_tasks.plan(device)):
+            from studio_plans import public_queue
+            return public_queue(plan, detail=True)
         with self.lock:
             db = self.connection()
             revision, items = self._queue(db, device)
@@ -694,6 +740,10 @@ class History:
         """
         with self.lock, self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if self.studio_tasks:
+                self.studio_tasks.legacy(device)
+                if target:
+                    self.studio_tasks.legacy(target)
             items = self._editable(db, device, revision)
             out = dict(device=device, status=action)
             if action == "reordered":
@@ -746,6 +796,8 @@ class History:
         with self.lock, self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             current, items = self._queue(db, device)
+            if self.studio_tasks:
+                self.studio_tasks.legacy(device)
             if current != revision:
                 raise QueueConflict("队列已更新，请核对后重试")
             if add is not None:
@@ -777,11 +829,17 @@ class History:
             raise QueueConflict("队首任务已变化或需核对，请查看打印队列")
 
     def check_first(self, device, entry, record):
+        if self.studio_tasks and (plan := self.studio_tasks.plan(device)):
+            from studio_plans import public_queue
+            self._require_first(public_queue(plan)["items"], entry, record)
+            return
         with self.lock:
             _, items = self._queue(self.connection(), device)
             self._require_first(items, entry, record)
 
     def resolve_reprint(self, device, entry, status):
+        if self.studio_tasks:
+            self.studio_tasks.legacy(device)
         with self.lock, self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             revision, items = self._queue(db, device)
@@ -796,6 +854,14 @@ class History:
             return self._save_queue(db, device, revision, items)
 
     def valid_ticket_source(self, device, ticket):
+        if self.studio_tasks and ticket.entry is not None and (plan := self.studio_tasks.plan(device)):
+            return bool(plan["items"] and plan["items"][0]["id"] == ticket.entry
+                        and plan["items"][0]["file"]["sha"] == ticket.digest and not plan["active"])
+        if self.studio_tasks and ticket.record and ticket.record >= 1 << 48:
+            try:
+                return self.archived(ticket.record, device=device).info["sha256"] == ticket.digest
+            except (LookupError, ValueError):
+                return False
         # A purge may have won the write lock while the slicer was reading.
         with self.lock:
             db = self.connection()
@@ -849,6 +915,11 @@ class History:
             db.execute("DELETE FROM dispatched_files WHERE device=? AND sha=?", (device, digest))
 
     def reserve_reprint(self, device, entry=None, record=None, *, digest=None, task=None):
+        if self.studio_tasks:
+            self.studio_tasks.legacy(device)
+        return self.note_send(device, entry, record, digest=digest, task=task)
+
+    def note_send(self, device, entry=None, record=None, *, digest=None, task=None):
         """One process-independent hold per machine, including uncertain sends."""
         now = time.time()
         with self.lock, self.connection() as db:
@@ -872,6 +943,13 @@ class History:
             return reserved
 
     def reprint_pending(self, device):
+        if self.studio_tasks and self.studio_tasks.governed(device):
+            try:
+                plan = self.studio_tasks.plan(device)
+                if plan["active"] or time.time() < plan.get("holdUntil", 0):
+                    return True
+            except QueueConflict:
+                return True
         with self.lock:
             return self.connection().execute(
                 "SELECT 1 FROM reprint_sends WHERE device=? AND sent>?",
@@ -879,6 +957,8 @@ class History:
             ).fetchone() is not None
 
     def archived(self, record, *, device=None):
+        if device and self.studio_tasks and record >= 1 << 48:
+            return self.studio_tasks.c.catalog.archive(record, device)
         with self.lock:
             row = self.connection().execute(
                 """SELECT p.slice,f.sha,f.content FROM prints p

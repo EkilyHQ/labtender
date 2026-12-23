@@ -23,6 +23,7 @@ import storage_info
 import studio_dataset
 import shared_files
 import shared_devices
+from device_support import configured, retired_template
 import host_plugins
 import filament_analysis
 import compute
@@ -270,7 +271,8 @@ def management(
             or req.headers.get("x-labtender") != "manage"
             or req.headers.get("content-type") != (
                 "application/octet-stream" if req.url.path in ("/manage/files/projects", "/manage/files/upload") or (
-                    req.url.path.startswith(compute.PREFIX + "/") and not req.url.path.endswith("/cancel")
+                    (req.url.path.startswith(compute.PREFIX + "/") and not req.url.path.endswith("/cancel")
+                     or re.fullmatch(r"/manage/studio/drafts/[a-f0-9]{32}", req.url.path))
                     and req.query_params.get("format") != "mesh") or mesh.is_upload(re.sub(
                     r"^/manage/mesh/peer/[a-f0-9]{32}", "", req.url.path)) else "application/json"
             )
@@ -304,6 +306,13 @@ def management(
             raise HTTPException(403, "当前看板不支持整理文件")
         data = await mesh.settings_body(req, limit=40 * 1024)
         try:
+            if room and (center := getattr(room, "center", None)) and center.ready():
+                from studio_plans import Conflict
+                center.local(req)
+                try:
+                    return await center.catalog.organize(data)
+                except Conflict as exc:
+                    raise HTTPException(409, str(exc)) from None
             return await asyncio.to_thread(file_folders.change, history, data, references=True)
         except (ValueError, TypeError, KeyError):
             raise HTTPException(503, "暂时无法核对任务引用，请稍后重试") from None
@@ -430,7 +439,7 @@ def management(
     def list_templates():
         names = {k: v["name"] for k, v in template_catalog.subscriptions(config).items()}
         latest = {k.split("@")[0]: k for k in active_templates()}
-        used = {d.get("templateId") for d in config["devices"]}
+        used = {d.get("templateId") for d in configured(config)}
         for key, spec in templates.items():
             if key in retired and key not in used:
                 continue
@@ -448,7 +457,7 @@ def management(
     async def records():
         live = {p.info["id"]: p.snapshot() for p in printers}
         rows = []
-        for d in config["devices"]:
+        for d in configured(config):
             state = live.get(d["id"], {})
             item = {
                 k: d[k]
@@ -485,6 +494,8 @@ def management(
             profiles=[p.describe(DRIVERS[p.driver].inputs) for p in PROTOCOLS.values()],
             templateUpdates=updates.status(),
             templates=list(list_templates()),
+            studioTemplates=(room.center.catalog.templates(templates) if room and
+                             getattr(room, "center", None) and room.center.ready() else []),
         )
 
     @admin.get(mesh.TEMPLATES)
@@ -579,7 +590,7 @@ def management(
                     raise HTTPException(409, "本地模板库格式有误，原文件已保留")
                 custom = dict(config.get("templates", {}))
                 bound = (
-                    any(d["templateId"] == key for d in config["devices"])
+                    any(d["templateId"] == key for d in configured(config))
                     if key
                     else False
                 )
@@ -591,7 +602,7 @@ def management(
                     del custom[key]
                 else:
                     if key is None:
-                        if len(custom) >= MAX_TEMPLATES:
+                        if sum(not retired_template(s) for s in custom.values()) >= MAX_TEMPLATES:
                             raise HTTPException(409, "已达到自定义模板数量上限")
                         key = "custom-" + uuid.uuid4().hex
                     if bound and not same_reader(spec, templates[key]):
@@ -647,6 +658,9 @@ def management(
         room.files = shared_files.Library(home, room, history, admin.state.reprints)
         admin.state.reprints.library_saved = room.files.saved
         room.files.install(admin)
+        from studio_center import Center
+        room.center = Center(room, home, config, printers, history, admin.state.reprints, lock, recovery)
+        room.center.install(admin)
         import history_match
         room.plugins.matcher = history_match.Matcher(room.plugins, history)
         room.plugins.matcher.install(admin)
@@ -679,7 +693,10 @@ def management(
             if demo or not printer:
                 raise HTTPException(404, f"当前设备不支持{label}控制")
             try:
-                sent = send(printer, *args)
+                if room and room.center and room.center.tasks.execution(data["id"]):
+                    sent = await room.center.tasks.control(printer, req.url.path.split("/")[-1], args, send)
+                else:
+                    sent = send(printer, *args)
             except (ValueError, OSError, RuntimeError):
                 sent = False
             if not sent:
@@ -715,7 +732,6 @@ def management(
     @admin.post("/manage/enable")
     @admin.post("/manage/disable")
     @admin.post("/manage/remove")
-    @admin.post("/manage/confirm-address")
     async def change(req: Request):
         nonlocal version, edit_version
         action = req.url.path.rsplit("/", 1)[-1]
@@ -733,18 +749,12 @@ def management(
                     raise HTTPException(403)
                 if data.get("version") != version:
                     raise HTTPException(409, "配置已变更，请重新加载")
-                rows = config["devices"]
+                rows = configured(config)
                 old = next((d for d in rows if d["id"] == data.get("id")), None)
                 if not old and (data.get("id") or action not in ("save", "test")):
                     raise HTTPException(404, "设备不存在")
                 previous = next((p for p in printers if old and p.info["id"] == old["id"]), None)
-                if action == "confirm-address":
-                    if (set(data) - {"version", "nodeId", "id", "host"}
-                            or not recovery.confirmed(old, data.get("host"))):
-                        raise HTTPException(409, "新地址已失效或有冲突，请等待最新广播")
-                    row = old | dict(host=data["host"], previous_host=old["host"],
-                                     broadcast_name=previous.broadcast_name or old["name"])
-                elif action in ("save", "test"):
+                if action in ("save", "test"):
                     if config.get("local_only"):
                         iface, network = windows_host.select_lan(data.get("host") or (old or {}).get("host"))
                         if any(d is not old for d in rows) and network != config["lan"]:
@@ -793,7 +803,7 @@ def management(
             )
             candidate = None
             try:
-                if action in ("test", "enable", "confirm-address") or (action == "save" and changed):
+                if action in ("test", "enable") or (action == "save" and changed):
                     spec = templates.get(row.get("templateId"))
                     if not spec:
                         raise HTTPException(400, "设备模板不可用")
@@ -801,7 +811,7 @@ def management(
                     if demo:
                         report = driver.simulate(row, spec)
                     else:
-                        candidate = adapter(row, spec, home, network, iface)
+                        candidate = adapter(row, spec, home, network)
                         if not old and spec["driver"] == "bambu" and not row.get("certificate_sha256"):
                             try:
                                 pin = await asyncio.to_thread(candidate.enrollment_pin)
@@ -832,8 +842,6 @@ def management(
                             },
                             status_code=422,
                         )
-                    if action == "confirm-address" and not recovery.confirmed(old, row["host"]):
-                        raise HTTPException(409, "广播已过期或原设备已恢复，地址未修改")
                     row = learned(row, candidate)
                     if row.get("ipp_uuid") and any(
                         other is not old and other.get("ipp_uuid") == row["ipp_uuid"]
@@ -842,7 +850,7 @@ def management(
                         raise HTTPException(409, "此打印机已在设备列表中")
                 updated = [
                     row if d is old else d
-                    for d in rows
+                    for d in config["devices"]
                     if d is not old or action != "remove"
                 ]
                 if not old:
@@ -875,11 +883,8 @@ def management(
                 if candidate and row["enabled"]:
                     printers.append(candidate)
                     candidate = None
-                printers.sort(
-                    key=lambda p: next(
-                        i for i, d in enumerate(updated) if d["id"] == p.info["id"]
-                    )
-                )
+                order = {d["id"]: i for i, d in enumerate(configured(config))}
+                printers.sort(key=lambda p: order.get(p.info["id"], len(order)))
                 return {"ok": True, "id": row["id"]}
             except (OSError, ValueError):
                 raise HTTPException(503, "配置或连接不可用，未能完成操作") from None

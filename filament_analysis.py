@@ -375,7 +375,12 @@ class Coordinator:
         if not 0 < plate.size <= jobs.LIMIT:
             await asyncio.to_thread(self.ledger.store, plate, "null")
             return
-        if await self.reuse(plate):
+        center = getattr(self.plugins.room, "center", None)
+        if center and center.ready() and self.plugins.allow_analysis("lan"):
+            from studio_workloads import analyze
+            if await analyze(center, self, plate):
+                return
+        if plate.key not in self.local_retry and await self.reuse(plate):
             self.pending -= 1
             self.message = ""
             return

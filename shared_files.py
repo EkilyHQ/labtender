@@ -14,7 +14,7 @@ import time
 import zipfile
 import zlib
 from dataclasses import dataclass
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -161,6 +161,7 @@ class Library:
         self.cache = FileCache(cache_path(home))
         self.room, self.history, self.service = room, history, service
         self.cache.authorized = self.authorized
+        self.cache.replicas = self.replica_index
         self.filling = None
         self.offers = {}
         self.sources = {}
@@ -198,6 +199,10 @@ class Library:
             self.projects.add(sha)
         if replicas := getattr(self.room, "replication", None):
             replicas.invalidate()
+
+    def replica_index(self):
+        replicas = getattr(self.room, "replication", None)
+        return replicas.store.index() if replicas else {}
 
     def authorized(self, pairing):
         if not (isinstance(pairing, list) and len(pairing) == 2 and isinstance(pairing[0], str)):
@@ -288,7 +293,29 @@ class Library:
             # A later live directory exchange retries the remaining entries.
             return
 
+    def catalog_access(self, sha, expected=None):
+        c = getattr(self.room, "center", None)
+        if not c or not c.ready():
+            if expected:
+                raise HTTPException(404, "工作室访问权限已变化")
+            return
+        if sha in c.state.directory.retired:
+            raise HTTPException(404, "文件已从工作室移除")
+        record = c.catalog.files().get(sha)
+        if expected and (c.channel is not expected[0] or
+                         expected[1] and (not record or not c.content.visible(record))):
+            raise HTTPException(404, "工作室访问权限已变化")
+        return c.channel, bool(record and record.get("scope") == "borrowed")
+
     async def local_model(self, sha):
+        scope = self.catalog_access(sha)
+        if scope:
+            catalog = self.room.center.catalog
+            if catalog.asset(sha):
+                try:
+                    return await self.room.center.content.read(sha)
+                except (ValueError, OSError):
+                    pass
         raw = await asyncio.to_thread(self.history.original, sha)
         if raw is not None:
             return raw
@@ -406,6 +433,14 @@ class Library:
             hosts.append((details["locationName"] + " · " + (link.get("name") or node[:8]), inventory))
         for sha, item in files.items():
             item["backup"] = dict(hosts=[label for label, keys in hosts if sha in keys], pending=pending)
+
+    @staticmethod
+    def _replica_kind(saved):
+        if saved.get("attachment"):
+            return dict(attachment=True)
+        if saved.get("project"):
+            return dict(project=True, mesh={str(u["plate"]): True for u in saved["uses"]})
+        return {}
 
     @staticmethod
     def decode_catalog(raw, link):
@@ -540,6 +575,14 @@ class Library:
                 pending = list(replicas.store.pending_index()) if mode else ()
                 for sha, saved in replicas.store.index().items():
                     current = files.setdefault(sha, dict(sha256=sha, size=saved["size"], uses=[]))
+                    # An offline replica can describe its own contents, never
+                    # replace a local or live definition, or act as its source.
+                    if sha not in names and sha not in sources:
+                        current.update(self._replica_kind(saved))
+                        if current.get("attachment"):
+                            self.attachments.add(sha)
+                        if current.get("project"):
+                            self.projects.add(sha)
                     current["durable"] = current["cachedOriginal"] = True
                     present = {p for u in current["uses"] for p in plates(u)}
                     current["uses"].extend(dict(u) for u in saved["uses"] if u["plate"] not in present)
@@ -551,8 +594,13 @@ class Library:
                         if digest not in files:
                             files[digest] = dict(sha256=digest, size=saved["size"],
                                                  uses=[dict(u) for u in saved["uses"]],
-                                                 snapshotOnly=True, snapshotAt=int(stamp))
+                                                 snapshotOnly=True, snapshotAt=int(stamp),
+                                                 **self._replica_kind(saved))
                             partial = True
+            if (center := getattr(self.room, "center", None)) and center.ready():
+                files = {f["sha256"]: f for f in center.catalog.library(list(files.values()))}
+                self.attachments.update(k for k, f in files.items() if f.get("attachment"))
+                self.projects.update(k for k, f in files.items() if f.get("project"))
             self.backup_summary(files, inventories)
             ordered = sorted(files.values(), key=lambda f: f["uses"][0].get("at") or 0, reverse=True)
             return ordered, stats, partial
@@ -629,13 +677,26 @@ class Library:
     async def local(self, sha, *, owned=False):
         # A paired node can only ask us to stage one of our own originals.
         # Never forward such requests or serve them from the disposable cache.
+        self.catalog_access(sha)
         if owned or sha in self.names:
             data = await asyncio.to_thread(self.history.original, sha)
             if data:
                 return data, self.names.get(sha, f"model-{sha[:8]}.gcode.3mf")
+        if not owned and (center := getattr(self.room, "center", None)) and center.ready():
+            if name := center.catalog.asset(sha):
+                try:
+                    return await center.content.read(sha), name
+                except (ValueError, OSError):
+                    pass
         return self.staged(sha)
 
     async def asset(self, sha, plate, part, direct=None, info=None):
+        scope = self.catalog_access(sha)
+        result = await self._asset(sha, plate, part, direct, info)
+        self.catalog_access(sha, scope)
+        return result
+
+    async def _asset(self, sha, plate, part, direct=None, info=None):
         if not mesh.KEY.fullmatch(sha) or not number(plate, 9999) or part not in {*PART_LIMITS, "info"}:
             raise HTTPException(404)
         # Serialize misses for the same content, including simultaneous downloads of different plates.
@@ -671,9 +732,10 @@ class Library:
                         raw_meta = dict(saved_item, slices={})
             if local:
                 raw, name = local
+                attachment = sha in self.attachments or bool(raw_meta and raw_meta.get("attachment"))
                 if part == "download":
-                    return reprint.download(raw, name, attachment=sha in self.attachments)
-                if sha in self.attachments:
+                    return reprint.download(raw, name, attachment=attachment)
+                if attachment:
                     raise HTTPException(404)
                 async with self.local_previews:
                     if sha in self.projects and part == "cover" and raw.startswith(b"PK"):
@@ -732,7 +794,7 @@ class Library:
             raise HTTPException(400, "请一次选择 1 至 100 个原件")
         work = tempfile.SpooledTemporaryFile(max_size=4 * MIB)
         try:
-            used, keys, names = 0, set(), set()
+            used, keys, names, scopes = 0, set(), set(), {}
             with zipfile.ZipFile(work, "w") as archive:
                 for row in files:
                     if (not isinstance(row, dict) or row.keys() != {"sha256","plate","name"}
@@ -740,6 +802,7 @@ class Library:
                             or row["sha256"] in keys):
                         raise HTTPException(400, "下载参数有误")
                     key = row["sha256"]
+                    scopes[key] = self.catalog_access(key)
                     original = await self.asset(key, row["plate"], "download")
                     raw = original.body
                     if hashlib.sha256(raw).hexdigest() != key:
@@ -749,12 +812,11 @@ class Library:
                     if used > 128 * MIB:
                         raise HTTPException(413, "单次下载上限 128 MiB，请分批下载")
                     name = re.sub(r'[^\w .()+-]', "_", row["name"])[:100].strip(". ") or key[:12]
-                    if key in self.attachments:
-                        original_name = self.names[key]
-                        ext = original_name.rpartition(".")[2]
-                        suffix = "." + ext if "." in original_name and re.fullmatch(r"[A-Za-z0-9]{1,15}", ext) else ""
-                    else:
-                        suffix = ".stl" if self.names.get(key, "").lower().endswith(".stl") else ".3mf"
+                    # Use the validated download, including when the only
+                    # remaining copy is a replica. self.names is local-only.
+                    original_name = unquote(original.headers["content-disposition"].split("''")[-1])
+                    _, dot, ext = original_name.rpartition(".")
+                    suffix = "." + ext.lower() if dot and re.fullmatch(r"[A-Za-z0-9]{1,15}", ext) else ""
                     if not name.lower().endswith(suffix.lower()):
                         name += suffix
                     if re.match(r"(?i)^(?:aux|prn|nul|con|com[0-9]|lpt[0-9])(?:[. ]|$)", name):
@@ -766,6 +828,8 @@ class Library:
                         name = f"{n}-{key[:12]}-" + base
                     names.add(name.casefold())
                     await asyncio.to_thread(archive.writestr, name, raw)
+            for key, scope in scopes.items():
+                self.catalog_access(key, scope)
             work.seek(0)
             return StreamingResponse(iter(lambda: work.read(65536), b""), media_type="application/zip",
                                      headers={"Content-Disposition": 'attachment; filename="Labtender.zip"'},
@@ -794,6 +858,7 @@ class Library:
                 raise HTTPException(403)
             if not mesh.KEY.fullmatch(sha):
                 raise HTTPException(404)
+            self.catalog_access(sha)
             rows = await asyncio.to_thread(file_folders.filed_slices, self.history, sha)
             if not rows:
                 raise HTTPException(404)
@@ -885,6 +950,7 @@ class Library:
                 raise HTTPException(400, "请选择文件和目标设备")
             node = data.pop("node", "")
             device, sha, plate = data["device"], data["sha256"], data["plate"]
+            self.catalog_access(sha)
             if sha in self.attachments:
                 raise HTTPException(400, "普通文件不能用于打印")
             if own:

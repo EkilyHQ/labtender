@@ -19,7 +19,6 @@ Pi 使用配置的网卡和直连私有 IPv4 网段。新装 Windows 首次添�
 | --- | --- | --- |
 | Bambu LAN | 监听 UDP 1990、2021，按公告中的完整型号匹配，多个型号以逗号分隔 | A1 可用 `N2S`，X2D 可用 `N6` |
 | IPP | 查找端口 631 的 `_ipp._tcp`，优先使用厂商和型号，缺少型号时使用产品名 | `Princiao Smart 2 Pro` |
-| UDP 状态广播 | 监听 UDP 3333，按模板里的列数、地址、状态字段格式及可选的名称前缀匹配 | 可复制 Makera CNC 模板 |
 | HTTP JSON | 匹配 mDNS 的 TCP 服务类型及实例名称前缀。通用 `_http._tcp` 必填前缀 | `_http._tcp` 与 `Studio Meter` |
 
 模板只能描述上述驱动已经支持的发现、读取和显示能力。可以定义新的分类和读数。接入全新的协议、认证流程或控制功能仍需在主机程序中实现对应驱动。模板不能载入脚本、调用命令、提供访问码或指定扫描网段。
@@ -43,4 +42,6 @@ Pi 使用配置的网卡和直连私有 IPv4 网段。新装 Windows 首次添�
 
 ## 维护官方模板
 
-四份根目录 JSON 为首版绑定的兼容基线。新定义或修改版放在 `templates/updates/<标识>.json`，相同标识覆盖新装设备的候选定义。运行 `python deploy/template_registry.py --revision N` 生成 [official.json](registry/official.json)，再运行 `python deploy/template_registry.py` 核对。将源定义与清单一起审查。主机从仓库 main 分支该文件的固定 Raw 地址获取，清单合入后才对外可用。从 0.22.1 起，官方库连接超时、传输失败或服务端返回 5xx 时，主机会再通过 GitHub API 读取同一仓库和分支的同一文件。两次读取都校验清单，不跟随重定向。工作室订阅只请求自己配置的来源。发布前先验证新旧设备的迁移和离线恢复。
+根目录的三份打印机 JSON 是已有绑定的兼容基线。新定义或修改版放在 `templates/updates/<标识>.json`，相同标识覆盖新装设备的候选定义。运行 `python deploy/template_registry.py --revision N` 生成 [current.json](registry/current.json)，再运行 `python deploy/template_registry.py` 核对。将源定义与清单一起审查。主机从仓库 main 分支该文件的固定 Raw 地址获取，清单合入后才对外可用。从 0.22.1 起，官方库连接超时、传输失败或服务端返回 5xx 时，主机会再通过 GitHub API 读取同一仓库和分支的同一文件。两次读取都校验清单，不跟随重定向。工作室订阅只请求自己配置的来源。发布前先验证新旧设备的迁移和离线恢复。
+
+[旧版清单](registry/official.json) 仅供仍校验原四个内置标识的旧版客户端读取，保持冻结。新版本不打包这份清单，也不再为已停用的驱动注册设备。更新或取消订阅时保留旧设备绑定，避免误配给另一款设备。

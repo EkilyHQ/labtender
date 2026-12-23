@@ -8,7 +8,7 @@ const piDevices = [
   { id: "a1", name: "Bambu Lab A1", kind: "3d", openFrame: true, online: true },
   { id: "x2d", name: "Bambu Lab X2D", kind: "3d", online: true },
   { id: "photo", name: "Princiao Smart 2 Pro", kind: "photo", online: true },
-  { id: "cnc", name: "一万六与陈三千", kind: "cnc", online: false },
+  { id: "sensor", name: "温湿度计", kind: "generic", online: false },
 ];
 type Options = {
   mesh?: {down:boolean};

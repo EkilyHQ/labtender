@@ -8,15 +8,14 @@ import asyncio
 import ipaddress
 import queue
 import select
-import socket
 import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 
 import windows_host
-from cnc import parse_status
-from discovery import bambu_announcement, bind_lan, listen, usable
+from device_support import configured
+from discovery import bambu_announcement, listen, usable
 from photo import printer_uuid
 
 IPP = "_ipp._tcp.local."
@@ -34,14 +33,12 @@ class Notice:
     service: str = ""
     port: int = 0
     manufacturer: str = ""
-    # UDP layouts are tested against the actual packet, not just the device name.
-    layouts: tuple = ()
 
 
 def local_interfaces(config):
     rows = list(windows_host.networks())
     # Only a fresh Windows installation can choose its LAN on first connection.
-    if not config.get("local_only") or config.get("devices"):
+    if not config.get("local_only") or configured(config):
         rows = [
             r for r in rows if r[0] == config.get("interface") and str(r[1]) == config.get("lan")
         ]
@@ -70,9 +67,7 @@ def matches(hint, templates):
             if not any(model.casefold() in aliases for model in hint.models):
                 continue
         else:
-            if hint.driver == "udp-status" and key not in hint.layouts:
-                continue
-            if hint.driver == "http-json" and rule["service"] != hint.service:
+            if hint.driver != "http-json" or rule["service"] != hint.service:
                 continue
             if not hint.name.casefold().startswith(rule["namePrefix"].casefold()):
                 continue
@@ -82,7 +77,7 @@ def matches(hint, templates):
 
 def suggestions(notices, templates, devices):
     known_hosts = {d.get("host") for d in devices}
-    known_ids = {d.get(k) for d in devices for k in ("serial", "ipp_uuid", "broadcast_name")}
+    known_ids = {d.get(k) for d in devices for k in ("serial", "ipp_uuid")}
     hosts, identities = {}, {}
     for n in notices:
         hosts.setdefault((n.host, n.driver, n.port), set()).add(n)
@@ -98,7 +93,7 @@ def suggestions(notices, templates, devices):
         found = matches(n, templates)
         # Never list unrelated web services. Printers without reliable model
         # metadata may still be chosen manually from the same driver family.
-        if not found and driver in ("http-json", "udp-status"):
+        if not found and driver not in ("ipp", "bambu"):
             continue
         row = dict(
             host=host, driver=driver, templates=found, name=n.name, model=next(iter(n.models), "")
@@ -113,21 +108,12 @@ def suggestions(notices, templates, devices):
     )[:24]
 
 
-def from_packet(data, host, port, udp):
-    if len(data) > 4096:
+def from_packet(data, host, port):
+    if len(data) > 4096 or port not in (1990, 2021):
         return
-    if port != 3333:
-        if result := bambu_announcement(data, host):
-            serial, model = result
-            yield Notice(host, "bambu", serial, models=(model,) if model else ())
-        return
-    names = {}
-    for key, spec in udp.items():
-        row = parse_status(data, host, spec["options"])
-        if row:
-            names.setdefault(row[0], []).append(key)
-    for name, keys in names.items():
-        yield Notice(host, "udp-status", name, name[:64], layouts=tuple(keys))
+    if result := bambu_announcement(data, host):
+        serial, model = result
+        yield Notice(host, "bambu", serial, models=(model,) if model else ())
 
 
 def from_service(kind, name, info, addresses):
@@ -204,22 +190,13 @@ def browse(rows, kinds, emit, seconds=4):
             browser.cancel()
 
 
-def broadcasts(rows, bambu, udp, emit, seconds=WINDOW):
+def broadcasts(rows, emit, seconds=WINDOW):
     with ExitStack() as stack:
         sockets = {}
         for interface, _, addr in rows:
-            for port in ([1990, 2021] if bambu else []) + ([3333] if udp else []):
+            for port in (1990, 2021):
                 try:
-                    if port == 3333:
-                        if port in sockets.values():
-                            continue
-                        sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                        bind_lan(sock, interface)
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                        sock.bind(("", port))
-                        sock.setblocking(False)
-                    else:
-                        sock = stack.enter_context(listen(port, addr, interface))
+                    sock = stack.enter_context(listen(port, addr, interface))
                     sockets[sock] = port
                 except OSError:
                     continue
@@ -237,14 +214,9 @@ def broadcasts(rows, bambu, udp, emit, seconds=WINDOW):
                 except (BlockingIOError, ConnectionResetError):
                     continue
                 if on_link(host, rows):
-                    for notice in from_packet(data, host, sockets[sock], udp):
+                    for notice in from_packet(data, host, sockets[sock]):
                         emit(notice)
-        unavailable = []
-        if bambu and not {1990, 2021}.intersection(sockets.values()):
-            unavailable.append("拓竹广播")
-        if udp and 3333 not in sockets.values():
-            unavailable.append("UDP 广播")
-        return unavailable
+        return []
 
 
 class Survey:
@@ -285,12 +257,11 @@ class Survey:
         if any(s["driver"] == "ipp" for s in rules.values()):
             kinds.add(IPP)
         bambu = any(s["driver"] == "bambu" for s in rules.values())
-        udp = {k: s for k, s in rules.items() if s["driver"] == "udp-status"}
         work = []
         if kinds:
             work.append(self.collect("mDNS", browse, kinds))
-        if bambu or udp:
-            work.append(self.collect("设备广播", broadcasts, bambu, udp))
+        if bambu:
+            work.append(self.collect("拓竹广播", broadcasts))
         await asyncio.gather(*work)
 
     def snapshot(self, devices):
@@ -318,4 +289,4 @@ class Nearby:
         # model match after a change to the discovery rules or network.
         if job.templates != templates or job.rows != local_interfaces(config):
             return dict(scanning=True, devices=[], unavailable=[])
-        return job.snapshot(config["devices"])
+        return job.snapshot(configured(config))

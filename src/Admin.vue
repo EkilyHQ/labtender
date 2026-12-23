@@ -23,7 +23,6 @@ import {
   Power,
   LoaderCircle,
   RefreshCw,
-  Radio,
   Pencil,
   ChevronRight,
 } from "@lucide/vue";
@@ -39,6 +38,7 @@ import BedSamples from "./BedSamples.vue";
 import BrandEditor from "./BrandEditor.vue";
 import TemplateLibrary from "./TemplateLibrary.vue";
 import {
+  retiredDevice,
   type DeviceTemplate,
   type UpdateState,
   type LibraryAction,
@@ -75,14 +75,12 @@ const addressStates = {
 };
 const addressModes = {
   auto: { icon: RefreshCw, label: "自动跟随 IP" },
-  confirm: { icon: Radio, label: "换 IP 需确认" },
   manual: { icon: Pencil, label: "手动设置 IP" },
 };
 type Device = {
   address?: {
     mode: keyof typeof addressModes;
     previous?: string;
-    suggested?: string;
     status?: keyof typeof addressStates;
   };
   id?: string;
@@ -102,6 +100,7 @@ type Device = {
   certificate_sha256?: string;
 };
 const templates = ref<DeviceTemplate[]>([]);
+const studioTemplates = ref<DeviceTemplate[]>([]);
 const updates = ref<UpdateState>();
 const discoveryVersion = ref("");
 const profiles = ref<Protocol[]>([]);
@@ -142,7 +141,6 @@ const mapped = computed<MappedDevice[]>(() => {
       host: d.host,
       online: !!d.online && d.enabled,
       enabled: d.enabled,
-      confirmAddress: !!d.address?.suggested,
       kind: spec && kinds.get(spec.driver),
       openFrame: spec?.options?.frame === "open",
     };
@@ -288,7 +286,6 @@ const checks = ref<Record<string, boolean | null>>({});
 const labels: Record<string, string> = {
   json: "JSON 响应",
   fields: "字段匹配",
-  broadcast: "状态广播",
   ipp: "IPP 状态",
   identity: "设备身份",
   mqtt: "MQTT",
@@ -328,6 +325,20 @@ async function load(initial = false) {
     error.value = "配置已在其他窗口修改，请刷新页面";
     return;
   }
+  // A remote editor can be connected to a member running an older release.
+  // Drop retired custom bindings as well as its built-in template and protocol.
+  const hidden = new Set<string>();
+  v.templates = (v.templates ?? []).filter((t: DeviceTemplate) => {
+    if (!retiredDevice({ ...t.definition, templateId: t.id })) return true;
+    hidden.add(t.id);
+    return false;
+  });
+  v.profiles = (v.profiles ?? []).filter(
+    (p: Protocol) => !retiredDevice({ kind: p.kind, driver: p.id }),
+  );
+  v.devices = v.devices.filter(
+    (d: Device) => !retiredDevice(d) && !hidden.has(d.templateId),
+  );
   // A background move may update this device while its other fields are being edited.
   const old = activeDevice.value;
   const next = old && v.devices.find((d: Device) => d.id === old.id);
@@ -339,6 +350,9 @@ async function load(initial = false) {
   updates.value = v.templateUpdates;
   discoveryVersion.value = v.version;
   templates.value = v.templates;
+  studioTemplates.value = (v.studioTemplates ?? []).filter(
+    (t: DeviceTemplate) => !retiredDevice({ ...t.definition, templateId: t.id }),
+  );
   list.value = v.devices;
   const currentTemplate = template(form.value.templateId);
   if (!form.value.id && (!currentTemplate || currentTemplate.retired)) {
@@ -427,9 +441,7 @@ async function action(a: string) {
       body: JSON.stringify(
         a === "test" || a === "save"
           ? devicePayload()
-          : a === "confirm-address"
-            ? { id: form.value.id, version, host: address.value?.suggested }
-            : {
+          : {
                 id: form.value.id,
                 version,
                 ...(a === "remove" && hasInput("serial")
@@ -460,8 +472,7 @@ async function action(a: string) {
       return;
     }
     await load(true);
-    if (a !== "confirm-address")
-      select(list.value.find((d) => d.id === v.id) ?? list.value[0]);
+    select(list.value.find((d) => d.id === v.id) ?? list.value[0]);
     if (a === "remove") closeEditor();
     message.value = (
       {
@@ -469,7 +480,6 @@ async function action(a: string) {
         enable: "已启用",
         disable: "已停用",
         save: "已保存",
-        "confirm-address": "设备地址已更新",
       } as Record<string, string>
     )[a];
   } catch (e) {
@@ -782,35 +792,8 @@ onUnmounted(() => clearInterval(timer));
                           {{ addressModes[address.mode].label }}
                         </span>
                       </div>
-                      <div
-                        v-if="
-                          address?.suggested && form.host === activeDevice?.host
-                        "
-                        class="wide address-offer flex items-center justify-between flex-wrap gap-x-3 gap-y-2 p-3.5 rounded-lg bg-accent"
-                        role="status"
-                      >
-                        <div>
-                          <b>发现同名设备 · {{ address.suggested }}</b>
-                          <p>请核对设备上的 IP，确认后仅更新地址。</p>
-                        </div>
-                        <Button
-                          type="button"
-                          class="primary"
-                          @click="action('confirm-address')"
-                        >
-                          <LoaderCircle
-                            v-if="pending === 'confirm-address'"
-                            class="spin"
-                          />
-                          {{
-                            pending === "confirm-address"
-                              ? "正在验证"
-                              : "确认切换"
-                          }}
-                        </Button>
-                      </div>
                       <p
-                        v-else-if="address?.status"
+                        v-if="address?.status"
                         role="status"
                         class="wide address-note"
                         :class="{ error: address.status !== 'checking' }"
@@ -828,8 +811,7 @@ onUnmounted(() => clearInterval(timer));
                         /><small
                           v-if="
                             address?.previous &&
-                            form.host === activeDevice?.host &&
-                            !address.suggested
+                            form.host === activeDevice?.host
                           "
                           class="last-address"
                           aria-hidden="true"
@@ -1046,7 +1028,7 @@ onUnmounted(() => clearInterval(timer));
             <TemplateLibrary
               v-if="!target"
               ref="library"
-              :templates="templates"
+              :templates="[...templates, ...studioTemplates]"
               :profiles="profiles"
               :devices="list"
               :busy="busy"
@@ -1187,18 +1169,9 @@ details {
 .last-address {
   margin-top: 6px;
 }
-.address-offer b {
-  font-size: 14px;
-  font-weight: 600;
-}
-.address-offer p,
 .address-note {
   font-size: 13px;
   color: var(--muted-foreground);
-}
-.address-offer button {
-  margin-inline-start: auto;
-  white-space: nowrap;
 }
 .wide {
   grid-column: 1/-1;

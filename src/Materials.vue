@@ -41,6 +41,7 @@ const props = defineProps<{
 type Supply = FilamentColor & {
   id: string;
   rawId: string;
+  studioNode?: string;
   deviceId?: string;
   owner?: string;
   snapshot?: number;
@@ -205,17 +206,29 @@ async function load(force = false) {
           const project = (item: Supply) => ({
             ...item,
             rawId: item.id,
-            owner: node?.nodeId,
-            host: node?.name ?? "本机",
-            id: node ? node.nodeId + ":" + item.id : item.id,
+            owner: node?.nodeId ?? item.studioNode,
+            host: node?.name ?? (item.studioNode ? "工作室" : "本机"),
+            id: node || item.studioNode
+              ? (node?.nodeId ?? item.studioNode) + ":" + item.id
+              : item.id,
             loaded: !snapshot && item.loaded,
             snapshot,
           });
           next.push(...data.items.map(project));
           nextRibbons.push(...(data.ribbons ?? []).map(project));
         }
-        rollSources.value = next;
-        observations.value = nextRibbons;
+        const unique = (values: Supply[]) => {
+          const known = new Map<string, Supply>();
+          for (const row of values) {
+            const old = known.get(row.id);
+            if (!old || row.lastSeen > old.lastSeen ||
+                (row.lastSeen === old.lastSeen && !row.snapshot && (old.studioNode || row.loaded)))
+              known.set(row.id, row);
+          }
+          return Array.from(known.values());
+        };
+        rollSources.value = unique(next);
+        observations.value = unique(nextRibbons);
         ready.value = true;
         error.value =
           localFailure && !next.length && !nextRibbons.length

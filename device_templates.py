@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from device_support import configured
 from protocols import BINDINGS, PROTOCOLS
 
 CUSTOM_ID = re.compile(r"custom-[0-9a-f]{32}")
@@ -105,10 +106,6 @@ def parse_bindings(raw):
 def validate_options(spec):
     driver = spec["driver"]
     opts = spec["options"]
-    if driver == "udp-status":
-        indexes = [value for key, value in opts.items() if key.endswith("Column")]
-        if len(set(indexes)) != len(indexes) or max(indexes) > opts["columns"]:
-            raise TemplateError("列号不能重复或超过广播列数")
     if driver == "ipp" and any(";" in s for s in (spec["model"], opts["manufacturer"])):
         raise TemplateError("厂商和型号不能包含分号")
     if driver == "bambu":
@@ -136,7 +133,6 @@ def validate_options(spec):
 DISCOVERY_METHODS = {
     "bambu": "bambu",
     "ipp": "ipp",
-    "udp-status": "udp-status",
     "http-json": "mdns",
 }
 
@@ -156,10 +152,7 @@ def discovery_rule(raw, driver):
         ):
             raise TemplateError("请填写不重复的完整广播型号，不支持通配符或地址")
         return dict(method=method, models=models)
-    keys = {"method", "namePrefix"}
-    if method == "mdns":
-        keys.add("service")
-    check_keys(raw, keys)
+    check_keys(raw, {"method", "namePrefix", "service"})
     prefix = text(raw.get("namePrefix", ""), "名称前缀", 48, optional=True)
     if any(c in prefix for c in "*/\\:"):
         raise TemplateError("名称前缀不支持通配符或地址")
@@ -256,7 +249,7 @@ def normalize(raw):
 
 # IDs on disk are stable references for existing installations. All hardware
 # choices, including the camera and file reader, come from the JSON itself.
-for builtin_key in ("bambu-a1", "bambu-x2d", "princiao-smart-2-pro", "makera-cnc"):
+for builtin_key in ("bambu-a1", "bambu-x2d", "princiao-smart-2-pro"):
     source = Path(__file__).parent / "templates" / (builtin_key + ".json")
     definition = normalize(json.loads(source.read_text(encoding="utf-8")))
     BUILTINS[builtin_key] = definition
@@ -356,7 +349,7 @@ def catalog(config):
 def prepare(config):
     """Resolve pre-template devices in memory. Never rewrite config on startup."""
     templates = catalog(config)
-    for row in config.get("devices", []):
+    for row in configured(config):
         row.setdefault("enabled", True)
         if "templateId" not in row:
             model = row.get("model") or row["name"].split()[-1]
