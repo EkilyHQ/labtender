@@ -1,5 +1,10 @@
 import { test, expect, type Page } from "@playwright/test";
 
+// A periodic overview refresh can outlive the last topology assertion.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 const remoteId = "e".repeat(32);
 const scoped = "@" + remoteId + ":a1";
 async function setup(page: Page, mixed = false) {

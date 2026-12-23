@@ -457,12 +457,20 @@ class TestAddFromAnywhere(Lab):
         self.enterContext(patch.dict(DRIVERS, bambu=dataclasses.replace(DRIVERS["bambu"], inspect=self.observe)))
         self.ui = await self.enterAsyncContext(self.hosts["a"].browser())
 
-    async def find(self):
-        r = await self.ui.post("/manage/discover", json=dict(refresh=True))
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json()["studio"])
-        self.assertNotIn("private", r.text)
-        return r.json()["devices"]
+    async def find(self, *, refresh=True):
+        # The first response may be partial. Continue the same survey as
+        # DeviceDiscovery does, without restarting it or retrying a save.
+        async with asyncio.timeout(10):
+            while True:
+                r = await self.ui.post("/manage/discover", json=dict(refresh=refresh))
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn("private", r.text)
+                result = r.json()
+                self.assertTrue(result["studio"])
+                if not result["scanning"]:
+                    return result["devices"]
+                refresh = False
+                await asyncio.sleep(0.02)
 
     async def form(self):
         self.assertFalse(self.probes)
@@ -494,6 +502,15 @@ class TestAddFromAnywhere(Lab):
         self.assertNotIn(data["code"],json.dumps(self.mac.state.devices))
         self.assertEqual(await self.find(),[])
         self.assertFalse(self.mac.state.attempts)
+
+    async def test_empty_first_batch_does_not_restart_or_finish_an_active_search(self):
+        scan = self.pi.discovery.nearby.search
+        scan.side_effect = [dict(devices=[], scanning=True, unavailable=[]), self.results["b"]]
+        hint, = await self.find()
+        self.assertEqual(hint["serial"], self.row["serial"])
+        self.assertEqual([call.args[-1] for call in scan.await_args_list], [True, False])
+        self.backup.discovery.nearby.search.assert_awaited_once()
+        self.assertFalse(self.probes)
 
     async def test_same_ip_different_lans_equal_serial_and_same_model(self):
         self.results["c"]["devices"]=[dict(self.hint,host="192.168.30.31"),
@@ -591,7 +608,7 @@ class TestAddFromAnywhere(Lab):
         first = await self.ui.post("/manage/discover", json=dict(refresh=True))
         self.assertTrue(first.json()["scanning"])
         await asyncio.wait_for(cancelled.wait(), 3)
-        choice, = (await self.ui.post("/manage/discover", json=dict(refresh=False))).json()["devices"]
+        choice, = await self.find(refresh=False)
         self.assertEqual(reads, [pk, route])
         self.assertEqual(self.a.replica_target(pk), pk)
         self.assertEqual(self.mac.preferred_rpc[self.pi.me][0], route)
