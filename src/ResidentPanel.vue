@@ -220,6 +220,9 @@ function confirmAction(action: string, body = {}) {
             正在等待旧票和在途请求过期，并核对群组绑定与发送回执。请保持两份名单各自过半的成员在线。
           </p>
         </section>
+        <p v-else-if="state.studioVoters" class="text-muted-foreground">
+          投票成员跟随工作室。只有下方获授权的候选主机可以收发消息。
+        </p>
         <details v-else-if="state.canChange">
           <summary class="text-primary cursor-pointer">调整投票成员</summary>
           <div class="grid gap-3 pt-3">
@@ -300,7 +303,7 @@ function confirmAction(action: string, body = {}) {
             />
           </label>
           <small
-            >数字越大越优先。首次配置时固定投票成员，失去多数后暂停服务。</small
+            >数字越大越优先。无法取得多数确认时，暂停收发并保留回执。</small
           >
           <details :open="!state.enabled">
             <summary class="text-primary cursor-pointer">

@@ -72,6 +72,7 @@ class Projection:
         return result
 
     def layer(self, entry):
+        from studio_catalog import published
         if entry["id"] in self.cache:
             return self.cache[entry["id"]]
         runs, candidates, evidence = [], [], []
@@ -115,7 +116,7 @@ class Projection:
                 runs.append(current)
             if info:
                 candidates.append((not complete, not current or not current.supply or current.supply.partial,
-                                   -len(info), src["number"], info))
+                                   -len(info), published(src), info))
         chosen = min(candidates)[-1] if candidates else []
         run = runs[0] if runs else None
         if len(runs) > 1:

@@ -102,7 +102,7 @@ python -m unittest discover -s labtender-mcp/tests
 
 MCP 仅接受本机回环连接，包括查询、会话、上传和路由。请在运行客户端的电脑上启动看板，使用 `http://127.0.0.1:8080`。原来的远程地址需重新配置。本机看板通过工作室访问远端设备，连接失败时不切换到远端 MCP。
 
-先用 `list_devices` 查 entryNode、sharedNodes 和设备。完整 ID 为 `@主机ID:设备ID`，保留 connections 和 alternateOf 用于识别同一实体的多个入口。队列、历史和任务属于原主机。先用完整 ID 调 `get_job_status`，按最新 revision 和条目 ID 操作。转移仅限同一归属主机。切换后预检仍绑定原会话，原会话消失就重新预检。开印始终要求本人清床确认。写回执不明时只读核对原队列和任务，转移核对双方，不自动重发。
+先用 `list_devices` 查 entryNode、sharedNodes 和设备。完整 ID 为 `@主机ID:设备ID`，保留 connections 和 alternateOf 识别同一实体的可用连接。切换后的队列、历史和任务归工作室，连接只决定请求路径。用完整 ID 调 `get_job_status`，按最新 revision 和条目 ID 操作。旧队列未切换时先在任务中心核对，不从不同连接重复入队。转移须两端都支持。预检仍绑定原会话，会话失效就重新预检。开印始终要求本人清床确认。写回执不明时只读核对队列和任务，转移核对双方，不自动重发。
 
 - `list_files` 分页读取入口文件库。通过 `node` 可单查指定主机。使用 `prepare_job` 的 sha256、plate 和目标设备预检已切片原件，跨入口时加 source_node 指定原件所在节点。
 - `get_compute` 查看调度主机可用的插件和任务，可传 node。仅在用户明确要求切片后，使用可排队或可开印权限调用 `slice_file`。传文件归属节点 node、32 位小写十六进制任务 id、sha256、plate、provider、model、diameter、bed、material。例如 bambu-studio、A1、0.4、textured、source，实际以工作节点预设为准。只用已启用的切片插件。按返回的 coordinator 调用 `get_compute(node=coordinator)`，就绪后以 compute_id 和 source_node=coordinator 预检。切片、排队、开印分别授权。

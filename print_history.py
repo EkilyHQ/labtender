@@ -579,7 +579,15 @@ class History:
         except Exception as exc:
             logging.getLogger("uvicorn.error").warning("Preview skipped: %s", type(exc).__name__)
 
-    def studio_source(self, device):
+    @staticmethod
+    def legacy_sources(db):
+        """Include unresolved direct sends even when no queue row exists."""
+        return {r[0] for r in db.execute("""
+            SELECT device FROM print_queues UNION SELECT device FROM dispatched_files
+            UNION SELECT device FROM reprint_sends WHERE sent>?
+            UNION SELECT device FROM prints WHERE open=1""", (time.time() - 120,))}
+
+    def studio_source(self, device, *, mapped=None):
         """A read-only view of local queue provenance, even after cutover."""
         with self.lock:
             db = self.connection()
@@ -598,6 +606,17 @@ class History:
             if db.execute("SELECT 1 FROM reprint_sends WHERE device=? AND sent>?",
                           (device, time.time() - 120)).fetchone():
                 pending.append(dict(kind="sending"))
+            if mapped is not None:
+                # Do not sign an empty inventory for a removed or renamed
+                # connection with work still in its original database.
+                for unknown in self.legacy_sources(db) - mapped:
+                    if (self._queue(db, unknown)[1] or db.execute("""
+                        SELECT 1 FROM dispatched_files WHERE device=?
+                        UNION ALL SELECT 1 FROM prints WHERE device=? AND open=1
+                        UNION ALL SELECT 1 FROM reprint_sends WHERE device=? AND sent>?""",
+                        (unknown, unknown, unknown, time.time() - 120)).fetchone()):
+                        pending.append(dict(kind="unmapped"))
+                        break
             return gen, dict(revision=rev, items=items), pending
 
     def print_queues(self, devices, *, observations=False):

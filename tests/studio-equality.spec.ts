@@ -106,6 +106,7 @@ function state() {
       },
     ],
     readOnly: false,
+    localWrites: false,
     scope: group,
     changed: now - 20,
     blocked: false,
@@ -217,9 +218,8 @@ async function tasks(
     const input = r.request().postDataJSON();
     expect(r.request().headers()["x-labtender"]).toBe("manage");
     s.posts.push(input);
-    if (input.action === "preview")
-      return r.fulfill({
-        json: {
+    if (input.action === "preview" || input.action === "preview-all") {
+      const review = {
           physical: second,
           snapshot: version,
           sources: fixture.slice(1).map((f, i) => ({
@@ -231,8 +231,22 @@ async function tasks(
               .filter((_, j) => (i ? j === 2 : j < 2))
               .map((t) => ({ ...t, file: { sha: t.sha256 } })),
           })),
+      };
+      if (input.action === "preview") return r.fulfill({ json: review });
+      return r.fulfill({
+        json: {
+          plans: [
+            { ...review, kind: "3d", name: s.devices[1].name },
+            { physical: group, name: "Princiao Smart 2 Pro", kind: "photo",
+              snapshot: physical, sources: fixture.map(f => ({
+                ...f, revision: 0, pending: [], missing: [], items: [],
+              })) },
+          ],
         },
       });
+    }
+    if (input.action === "migrate-all")
+      for (const device of s.devices) device.migrated = true;
     if (input.action === "removed" || input.action === "position") {
       const plan = s.devices[0];
       const [one] = plan.items.splice(
@@ -260,7 +274,7 @@ async function tasks(
   await expect(
     nav.getByText("Bambu Lab X2D", { exact: true }).first(),
   ).toBeVisible();
-  if (!prior) {
+  if (!prior || s.localWrites) {
     await nav.getByRole("button", { name: "任务中心" }).click();
     if (!s.error)
       await expect(page.locator(".task-center .plan").first()).toBeVisible();
@@ -403,6 +417,142 @@ test("uncertain attempts stay locked, stale progress cannot count as a live stat
     expect(s.posts.map((p) => p.action)).toEqual(["preview"]);
   }
   await shot(page, "locked");
+});
+
+for (const mobile of [false, true]) {
+  const screen = mobile ? "phone" : "desktop";
+  test("studio autonomy • all plans " + screen, async ({ page }) => {
+    await page.setViewportSize(
+      mobile ? { width: 390, height: 844 } : { width: 1360, height: 900 },
+    );
+    const s = state();
+    s.localWrites = true;
+    s.devices.push({
+      ...s.devices[1],
+      physical: group,
+      name: "Princiao Smart 2 Pro",
+      kind: "photo",
+    });
+    const panel = await tasks(page, s, false, mobile);
+    await expect(panel.locator(".plan")).toHaveCount(3);
+    await shot(page, screen + "-plans");
+    if (prior) await panel.getByText("核对队列").click();
+    else await panel.getByText("核对全部").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("checkbox")).toBeVisible();
+    await shot(page, screen + "-review");
+    expect(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth)).toBeTruthy();
+    if (prior) return;
+    await expect(dialog).toContainText("Princiao Smart 2 Pro");
+    const confirm = dialog.getByText("确认统一队列");
+    await expect(confirm).toBeDisabled();
+    await expect(dialog.getByRole("button", {name:"延后"}).first()).toBeDisabled();
+    await dialog.getByRole("button", {name:"提前"}).last().click();
+    await dialog.getByRole("checkbox").check();
+    await confirm.click();
+    await expect(dialog).toHaveCount(0);
+    expect(s.posts).toEqual([
+      { action: "preview-all" },
+      {
+        action: "migrate-all",
+        confirmed: true,
+        plans: [
+          { physical: second, snapshot: version, order: [items[0].taskId, items[2].taskId, items[1].taskId] },
+          { physical: group, snapshot: physical, order: [] },
+        ],
+      },
+    ]);
+    await expect(panel.getByText("核对全部")).toHaveCount(0);
+  });
+}
+
+test("studio autonomy • missing original blocks the whole cutover", async ({page}) => {
+  const s = state();
+  s.localWrites = true;
+  s.blocked = true;
+  s.devices.push({...s.devices[1], physical:group, kind:"photo", name:"Princiao Smart 2 Pro"});
+  const panel = await tasks(page, s);
+  if (prior) await panel.getByText("核对队列").click();
+  else await panel.getByText("核对全部").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("1 项缺少原件");
+  await shot(page, "missing");
+  if (prior) return;
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  await expect(dialog.getByText("确认统一队列")).toBeDisabled();
+  expect(s.posts).toEqual([{action:"preview-all"}]);
+});
+
+test("studio autonomy • minority can resume drafts but cannot change queues", async ({page}) => {
+  const s = state();
+  s.readOnly = true;
+  s.localWrites = true;
+  const panel = await tasks(page, s);
+  await expect(panel.getByRole("button",{name:"移除 相机热靴保护盖"})).toBeDisabled();
+  await panel.getByText("计算与草稿").click();
+  await expect(panel.getByText("标签底座.3mf")).toBeVisible();
+  await shot(page,"draft");
+  if (prior) return;
+  await expect(panel).not.toContainText(/只读|投票|网络/);
+  await expect(panel.getByText("取消计算")).toBeEnabled();
+  await panel.getByText("继续切片").click();
+  await expect(panel.getByText(/等待计算/)).toBeVisible();
+  expect(s.posts).toEqual([{input:group,version:"2.6.0"}]);
+  s.error = 503;
+  await expect(panel.getByText("取消计算").first()).toBeDisabled({timeout:8000});
+});
+
+test("studio autonomy • one roster, independent delivery grant", async ({page}) => {
+  await page.setViewportSize({width: 1360, height: 900});
+  const { map } = await studioFixture(page, {automatic:true});
+  const posts: object[] = [];
+  const members = [...fixture, {name: "Ubuntu", node: "d".repeat(32), fingerprint: "37737AC86F10C757CF79"}]
+    .map((m, i) => ({...m, domain:["家","工作室","工作室","办公室"][i], revision:116,
+      voter:i!==2, authorized:true, caughtUp:i!==2, key:String(i).repeat(64), online:true,
+      priority:!i?80:null, reachable:!i, failures:0, voterReady:true}));
+  const placement = {automatic:true, distinct:3, correlated:[pi,pc], pending:false};
+  await page.route("**/manage/studio/**", r => {
+    if (r.request().method()==="POST") {
+      const body = r.request().postDataJSON();
+      posts.push(body);
+      placement.automatic = !!body.automatic;
+      return r.fulfill({json:{ok:true}});
+    }
+    return r.fulfill({json: r.request().url().endsWith("/health") ? {
+      enabled:true, ready:true, local:mac, localWrites:true, version, epoch:3, revision:116,
+      domainRevision:1, majority:2, members, placement, profiles:[], unresolved:0,
+      replicas:{listed:42,present:42,checked:42,complete:116,recovered:42,protected:42,verifiedAt:now-90,verifiedRevision:116},
+    } : []});
+  });
+  await page.route("**/manage/resident", r => r.fulfill({json:{
+    members, version, enabled:true, studioVoters:true, owner:members[0].key,
+    ballots:2, term:54, quorum:2, votes:2, voters:3, canChange:!!prior, phase:"running", routes:{}, uncertain:[],
+  }}));
+  await map.getByRole("button",{name:/运行状况/}).click();
+  const area = page.locator(".protection").first();
+  await expect(area).toContainText("Ubuntu");
+  await area.evaluate(e=>e.scrollIntoView({block:"start"}));
+  await shot(page,"placement");
+  if (!prior) {
+    await expect(area).toContainText("按故障域自动选择投票成员");
+    await expect(area).toContainText("等待同步");
+    await area.getByText("更改投票成员").click();
+    await area.getByText("确认更改投票成员").click();
+    await area.getByText("恢复自动选择").click();
+    await area.getByText("确认恢复自动选择").click();
+    await expect(area).toContainText("按故障域自动选择投票成员");
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toEqual({epoch:3, version, automatic:true});
+  }
+  await page.getByText("常驻服务",{exact:true}).click();
+  const service = page.locator(".resident");
+  await expect(service).toContainText("运行中 · Mac");
+  await service.evaluate(e=>e.scrollIntoView({block:"start"}));
+  await shot(page,"linked");
+  if (!prior) {
+    await expect(service).toContainText("投票成员跟随工作室");
+    await expect(service.getByText("调整投票成员")).toHaveCount(0);
+  }
 });
 
 test("a minority can browse tasks but cannot change a queue, resume or cancel work", async ({

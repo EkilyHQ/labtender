@@ -74,6 +74,7 @@ type Board = {
   revision: number;
   scope?: string;
   readOnly?: boolean;
+  localWrites?: boolean;
   changed?: number;
   jobCount?: number;
   workCount?: number;
@@ -96,6 +97,8 @@ type Source = {
   }[];
 };
 type Review = { sources: Source[]; snapshot: string | null; physical: string; waiting?: string[] };
+type Ordered = Source["items"][number] & { source: string; fingerprint: string };
+type ReviewedPlan = Review & { name: string; kind: string; order: Ordered[] };
 const endpoint = "/manage/studio/tasks";
 const props = defineProps<{ devices: Device[]; offline: boolean }>();
 const emit = defineEmits<{
@@ -138,6 +141,7 @@ const plans = computed<Plan[]>(() => {
 const count = computed(() =>
   plans.value.reduce((n, d) => n + d.items.length, 0),
 );
+const remaining = computed(() => plans.value.filter(p => !p.migrated && !p.provisional));
 const past = computed(
   () =>
     board.value?.jobs.filter(
@@ -238,16 +242,16 @@ const busy = ref(false),
 const offline = computed(
   () => props.offline || failed.value || !!board.value?.readOnly,
 );
-const pending = ref<{ plan: Plan; item?: Item; review?: Review }>();
+const workUnavailable = computed(
+  () => props.offline || failed.value || (!!board.value?.readOnly && !board.value.localWrites),
+);
+const pending = ref<{ plan: Plan; item?: Item; batch?: boolean; reviews?: ReviewedPlan[] }>();
 const dialog = ref<HTMLDialogElement>();
-const order = ref<
-  (Source["items"][number] & { source: string; fingerprint: string })[]
->([]);
 const accepted = ref(false);
 const blocked = computed(() =>
-  !pending.value?.review?.snapshot || !!pending.value.review.waiting?.length || pending.value.review.sources.some(
-    (s) => s.pending.length || s.missing.length,
-  ),
+  !pending.value?.reviews?.length || pending.value.reviews.some(
+    (review) => !review.snapshot || !!review.waiting?.length ||
+      review.sources.some((s) => s.pending.length || s.missing.length)),
 );
 let timer: number,
   reading = false,
@@ -259,7 +263,6 @@ function discard() {
   generation++;
   dialog.value?.close();
   pending.value = undefined;
-  order.value = [];
   error.value = "";
   board.value = undefined;
   includeAnalysis.value = false;
@@ -324,7 +327,7 @@ onBeforeUnmount(() => {
   controller.abort();
 });
 async function act(body: object, path = endpoint) {
-  if (busy.value || offline.value) return;
+  if (busy.value || (path === endpoint ? offline.value : workUnavailable.value)) return;
   generation++;
   busy.value = true;
   error.value = "";
@@ -378,40 +381,40 @@ function remove(plan: Plan, item: Item) {
   pending.value = { plan, item };
   dialog.value?.showModal();
 }
-async function review(plan: Plan) {
+async function review(plan: Plan, batch = false) {
   if (busy.value) return;
   busy.value = true;
   error.value = "";
   accepted.value = false;
-  pending.value = { plan };
+  pending.value = { plan, batch };
   dialog.value?.showModal();
   try {
-    const data = await manager<Review>(endpoint, controller.signal, {
-      action: "preview",
-      physical: plan.physical,
-    });
-    order.value = data.sources.flatMap((s) =>
-      s.items.map((i) => ({
-        ...i,
-        source: s.name,
-        fingerprint: s.fingerprint,
-      })),
-    );
-    pending.value = { plan, review: data };
+    const rows = batch
+      ? (await manager<{ plans: (Review & {name: string; kind: string})[] }>(
+          endpoint, controller.signal, { action: "preview-all" })).plans
+      : [{ name: plan.name, kind: plan.kind,
+           ...await manager<Review>(endpoint, controller.signal, {action: "preview", physical: plan.physical}) }];
+    const reviews = rows.map(row => ({
+      ...row,
+      order: row.sources.flatMap(s => s.items.map(i => ({
+        ...i, source: s.name, fingerprint: s.fingerprint,
+      }))),
+    }));
+    pending.value = { plan, batch, reviews };
   } catch (e) {
     if (!lostAccess(e)) error.value = (e as Error).message;
   } finally {
     busy.value = false;
   }
 }
-function swap(index: number, delta: number) {
-  const next = order.value[index + delta];
-  if (next && next.fingerprint !== order.value[index].fingerprint)
-    order.value.splice(index + delta, 0, ...order.value.splice(index, 1));
+function swap(order: Ordered[], index: number, delta: number) {
+  const next = order[index + delta];
+  if (next && next.fingerprint !== order[index].fingerprint)
+    order.splice(index + delta, 0, ...order.splice(index, 1));
 }
 function confirm() {
   if (!pending.value) return;
-  const { plan, item, review } = pending.value;
+  const { plan, item, batch, reviews } = pending.value;
   if (item)
     void act({
       action: "removed",
@@ -421,14 +424,13 @@ function confirm() {
       taskId: item.taskId,
       op: operationId(),
     });
-  else if (review && accepted.value && !blocked.value)
-    void act({
-      action: "migrate",
-      physical: plan.physical,
-      snapshot: review.snapshot,
-      order: order.value.map((r) => r.taskId),
-      confirmed: true,
-    });
+  else if (reviews && accepted.value && !blocked.value) {
+    const plans = reviews.map(({physical, snapshot, order}) => ({
+      physical, snapshot, order: order.map(r => r.taskId),
+    }));
+    void act(batch ? { action: "migrate-all", plans, confirmed: true }
+                   : { action: "migrate", ...plans[0], confirmed: true });
+  }
 }
 </script>
 
@@ -451,7 +453,7 @@ function confirm() {
       </button>
     </div>
     <p v-if="error && !pending" role="alert">{{ error }}</p>
-    <p v-if="offline && board" role="status">
+    <p v-if="board && (mode === 'queue' ? offline : workUnavailable)" role="status">
       {{ updatedAt(board.changed || received) }} · 只读
     </p>
     <Card v-if="!board" class="blank" as="section" size="panel">
@@ -465,6 +467,14 @@ function confirm() {
       <Button variant="outline" @click="emit('settings')">打开设置</Button>
     </Card>
     <template v-else-if="!board.enabled || mode === 'queue'">
+      <div v-if="board.localWrites && remaining.length > 1" class="line">
+        <div class="grow">
+          <b>统一管理原队列</b>
+          <p>一次核对 {{ remaining.length }} 台设备的排队顺序和发送记录。</p>
+        </div>
+        <Button variant="outline" :disabled="props.offline || failed || busy"
+          @click="review(remaining[0], true)">核对全部</Button>
+      </div>
       <Card v-if="!plans.length" class="blank" as="section" size="panel">
         <Printer /><b>还没有可用的打印机</b>
         <Button variant="outline" @click="emit('settings')"
@@ -670,14 +680,14 @@ function confirm() {
         >
         <Button
           v-if="t.status === 'saved'"
-          :disabled="busy || offline"
+          :disabled="busy || workUnavailable"
           variant="outline"
           @click="resume(t)"
           >继续切片</Button
         >
         <Button
           v-if="t.status === 'waiting' || t.status === 'running'"
-          :disabled="busy || offline"
+          :disabled="busy || workUnavailable"
           variant="outline"
           @click="cancelCalculation(t)"
           >取消计算</Button
@@ -745,6 +755,8 @@ function confirm() {
             {{
               pending.item
                 ? "移除排队任务"
+                : pending.batch
+                  ? "统一工作室队列"
                 : pending.plan.kind === "photo"
                   ? "核对照片打印连接"
                   : "核对原队列"
@@ -763,20 +775,20 @@ function confirm() {
           从 {{ pending.plan.name }} 的队列移除「{{ pending.item.task }}」第
           {{ pending.item.plate }} 盘？文件和历史记录会保留。
         </p>
-        <template v-else-if="pending.review">
-          <p v-if="pending.review.waiting?.length" role="alert">
-            还有 {{ pending.review.waiting.join("、") }} 未完成核对。已保留现有队列，暂不切换。
+        <template v-else-if="pending.reviews">
+          <section v-for="{physical, waiting, kind, name, sources, order} in pending.reviews" :key="physical">
+          <p v-if="waiting?.length" role="alert">
+            还有 {{ waiting.join("、") }} 未完成核对。已保留现有队列，暂不切换。
           </p>
-          <p v-if="pending.plan.kind === 'photo'">
-            {{ pending.plan.name }} ·
-            请确认所有原连接均无未决的打印请求。只共享发送记录，不保存原图。
+          <b>{{ name }}</b>
+          <p v-if="kind === 'photo'">请确认没有待核对的发送请求。只共享发送记录，不保存原图。</p>
+          <p v-else-if="!blocked && !order.length">原队列为空。</p>
+          <p v-else-if="!blocked && sources.filter(s => s.items.length).length > 1">
+            请核对这 {{ order.length }} 项任务的合并顺序。每个原队列内的顺序保持不变。
           </p>
-          <p v-else>
-            {{ pending.plan.name }} ·
-            已核对 {{ order.length }} 项。<template v-if="!blocked">请核对合并顺序，各原队列内的先后顺序保持不变。</template>
-          </p>
+          <p v-else-if="!blocked">保留原队列中的 {{ order.length }} 项任务及其顺序。</p>
           <div
-            v-for="source in pending.review.sources.filter(s => s.items.length || s.pending.length || s.missing.length)"
+            v-for="source in sources.filter(s => s.items.length || s.pending.length || s.missing.length)"
             :key="source.fingerprint"
             class="source"
           >
@@ -785,6 +797,7 @@ function confirm() {
               v-if="source.pending.length || source.missing.length"
               role="alert"
             >
+              <template v-if="source.pending.some(p => p.kind === 'unmapped')">有旧任务未能匹配打印机，请在原主机核对设备。 </template>
               {{ source.pending.length }} 项待核对，{{ source.missing.length }}
               项缺少原件
             </span>
@@ -805,7 +818,7 @@ function confirm() {
               :disabled="
                 busy || !i || order[i - 1].fingerprint === row.fingerprint
               "
-              @click="swap(i, -1)"
+              @click="swap(order, i, -1)"
               ><ArrowUp
             /></Button>
             <Button
@@ -817,13 +830,16 @@ function confirm() {
                 i === order.length - 1 ||
                 order[i + 1].fingerprint === row.fingerprint
               "
-              @click="swap(i, 1)"
+              @click="swap(order, i, 1)"
               ><ArrowDown
             /></Button>
           </div>
+          </section>
           <label class="agree" v-if="!blocked"
             ><input type="checkbox" v-model="accepted" :disabled="busy" />
-            <span v-if="pending.plan.kind === 'photo'"
+            <span v-if="pending.batch"
+              >我已核对任务顺序和发送记录，确认没有未决请求。原队列将设为只读，今后由工作室统一管理。此次操作不会开印。</span>
+            <span v-else-if="pending.plan.kind === 'photo'"
               >我已核对所有可发送照片的主机，确认没有未决请求。同意今后每次发送都由工作室核对。此次操作不会开印。</span
             >
             <span v-else
@@ -839,7 +855,7 @@ function confirm() {
             >取消</Button
           >
           <Button
-            v-if="pending.item || pending.review"
+            v-if="pending.item || pending.reviews"
             :variant="pending.item ? 'destructive' : 'default'"
             :disabled="
               busy || offline || (!pending.item && (!accepted || blocked))
@@ -849,6 +865,8 @@ function confirm() {
             {{
               pending.item
                 ? "确认移除"
+                : pending.batch
+                  ? "确认统一队列"
                 : pending.plan.kind === "photo"
                   ? "统一发送记录"
                   : "切换到工作室队列"
@@ -1034,6 +1052,11 @@ dialog {
 dialog::backdrop {
   background: #0e1c344d;
 }
+dialog section + section {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  margin-top: 10px;
+}
 dialog p,
 .agree {
   font-size: 14px;
@@ -1071,19 +1094,37 @@ footer {
   .plan {
     padding: 0 14px;
   }
+  dialog {
+    padding: 0 16px 16px;
+    max-height: 90dvh;
+  }
+  dialog .line {
+    padding-block: 10px;
+  }
+  dialog footer {
+    margin-top: 14px;
+  }
   .line {
     gap: 7px;
   }
   .job {
     display: grid;
-    grid-template-columns: 22px minmax(0, 1fr);
+    grid-template-columns: 22px minmax(0, 1fr) auto;
     row-gap: 6px;
+  }
+  .job > .grow {
+    grid-column: 2 / -1;
+  }
+  .job > button {
+    grid-column: 1 / 3;
+    justify-self: start;
+    padding-inline: 4px;
   }
   .index {
     width: 22px;
   }
   .actions {
-    grid-column: 2;
+    grid-column: 3;
     justify-content: end;
     gap: 7px;
   }

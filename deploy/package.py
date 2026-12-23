@@ -12,7 +12,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 # Keep a positive list. A running checkout may contain private data and test media.
 MODULES = """
-admin app bed_check bed_ai bed_model branding camera device_support device_adapters device_templates diagnostics studio_queue_view studio_discovery studio_migration
+admin app bed_check bed_ai bed_model branding camera device_support device_adapters device_templates diagnostics studio_queue_view studio_discovery studio_migration studio_council studio_events
 discovery lan_discovery template_catalog template_sources file_cache view_cache shared_files studio_folders file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info slice_stats studio_report stream telemetry release_update software_update
@@ -24,6 +24,7 @@ FILES = [
     "LICENSE", "THIRD_PARTY_NOTICES.txt", "requirements.txt", "deploy/linux.lock", "deploy/labtender.service", "deploy/host.py",
     "deploy/verify.py", "deploy/migrate_photos.py", "deploy/mark_roll_sources.py", "deploy/README.md", "deploy/macos/README.md", "deploy/RECOVERY.md", "deploy/HOST-PLUGINS.md", "dist/index.html", "dist/manage.html",
     "dist/mark.svg", "dist/sample-cover.svg", "dist/sample-top.svg",
+    "deploy/STUDIO.md", "deploy/RESIDENT.md",
     "dist/assets/labtender-mcp.zip", "templates/registry/current.json",
     *(name + ".py" for name in MODULES),
     *("agent_mcp/" + name + ".py" for name in MCP),

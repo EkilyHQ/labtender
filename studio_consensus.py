@@ -10,6 +10,7 @@ import secrets
 import time
 
 import studio_members as sm
+from studio_events import Streams
 from studio_plans import COMMAND, Conflict, Index, majority, require
 
 PROMISE = b"studio-promise"
@@ -65,6 +66,7 @@ class Journal:
         # If the last writer died after collecting accepts, any member can
         # finish its decision. Never reconstruct the writer’s send capability.
         self.accepted_at = 0.0
+        self.events = Streams(self)
 
     def pending(self):
         return bool(self.vault.get("system", "pending", {}).get("accepted"))
@@ -173,6 +175,11 @@ class Journal:
             require(self.vault.get("system", "position", [0, self.log.group]) == self.position())
             self.vault.put("log", slot_key(after.slot), decision)
             self.vault.put("system", "position", [after.slot, after.head])
+            # Checkpointed pages are already in the certified log. Move
+            # them atomically so neither a cold open nor a new member needs
+            # the retired author's storage.
+            if decision["value"]["kind"] in ("streams", "pin"):
+                self.events.seal_checkpoint(after, decision["value"]["data"].get("pages", []))
             self.vault.drop("system", "pending")
         self.state = after
         self.advanced.set()

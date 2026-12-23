@@ -126,7 +126,7 @@ def stage(target, cache, wheels, version):
         dest.write_bytes(content)
     for name in ("service.py", "tailnet.py", "updater.py", "bootstrap.py", "mark.ico", "wheels.lock", "README.md"):
         shutil.copyfile(HERE / name, target / name)
-    for name in ("RECOVERY.md", "HOST-PLUGINS.md"):
+    for name in ("RECOVERY.md", "HOST-PLUGINS.md", "STUDIO.md", "RESIDENT.md"):
         shutil.copyfile(HERE.parent / name, target / name)
     for name in MEDIA:
         shutil.copyfile(cache / name, target / name)

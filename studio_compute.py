@@ -71,7 +71,7 @@ class Work:
             self.stop()
 
     def committed(self, cmd):
-        if cmd["kind"] in ("compute", "revoke", "catalog", "annotate", "organize", "seed"):
+        if cmd["kind"] in ("compute", "pin", "revoke", "catalog", "annotate", "organize", "seed"):
             for uid, t in list(self.active.items()):
                 row = self.c.state.compute.get(uid, {})
                 if (row.get("status") != "running" or not self.c.content.visible(row) or row.get("attempt") != t.id
@@ -125,9 +125,13 @@ class Work:
         if duplicate():
             return self.public(ident)
         require(ref == await c.content.save(raw))
-        await c.content.protect(ref)
+        if not c.state.streams:
+            await c.content.protect(ref)
         for attachment in attachments:
-            await c.content.protect(attachment)
+            if c.state.streams:
+                require(len(await c.content.read(attachment["sha"])) == attachment["size"])
+            else:
+                await c.content.protect(attachment)
         require(c.channel is requestor and c.clean())
         try:
             await c.submit("compute", dict(id=ident, action="create", **intent), op=sm.digest(
@@ -213,7 +217,8 @@ class Work:
         require(actual["sha256"] == details["sha256"] and self.get(uid) is row)
         details = dict(actual, warning=details.get("warning") is True)
         ref = await c.content.save(raw)
-        await c.content.protect(ref)
+        if not c.state.streams:
+            await c.content.protect(ref)
         require(self.get(uid) is row and row["attempt"] == attempt)
         await c.submit("compute", dict(id=uid, previous=attempt, action="finish", result=ref, details=details))
 
@@ -303,7 +308,8 @@ class Work:
                 require(self.check(row["parameters"]) == row["version"], "插件版本已变化，请先核对设置")
                 for ref in [row["input"], *row["attachments"]]:
                     await c.content.read(ref["sha"])
-                    await c.content.protect(ref)
+                    if not c.state.streams:
+                        await c.content.protect(ref)
                 await c.submit("compute", dict(id=ident, action="start", previous=None, **data))
                 c.wake.set()
                 return self.public(ident)

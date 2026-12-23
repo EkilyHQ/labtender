@@ -14,6 +14,7 @@ type Member = {
   voter: boolean;
   authorized: boolean;
   revision: number | null;
+  caughtUp?: boolean;
 };
 type Profile = {
   name: string;
@@ -40,6 +41,13 @@ type Health = {
   revision: number;
   domainRevision: number;
   majority: number;
+  localWrites?: boolean;
+  placement?: {
+    automatic: boolean;
+    distinct: number;
+    correlated: string[];
+    pending: boolean;
+  };
   continuity?: {
     stage: "initializing" | "awaiting-admission" | "single-voter" | "two-voters" | "replicated";
     voterLossBudget: number;
@@ -65,7 +73,7 @@ const health = ref<Health>();
 const setup = ref("");
 const rows = ref<Manifest[]>([]);
 const showAll = ref(false);
-const active = ref<"locations" | "voters" | "rotate" | "">("");
+const active = ref<"locations" | "voters" | "automatic" | "rotate" | "">("");
 const current = ref<Profile>();
 const domains = ref<Record<string, string>>({});
 const voters = ref<string[]>([]);
@@ -184,6 +192,11 @@ async function apply(verify = false) {
         revision: state.domainRevision,
         domains: domains.value,
       });
+    } else if (active.value === "automatic") {
+      await manager(base + "voters", controller.signal, {
+        ...scope,
+        automatic: true,
+      });
     } else if (active.value === "voters") {
       await manager(base + "voters", controller.signal, {
         ...scope,
@@ -221,10 +234,10 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
     </div>
     <p class="note" v-if="disconnected || stale">上次核验结果，当前只读</p>
     <p v-if="health.continuity?.stage === 'single-voter'" class="note">
-      目前只有一台投票主机。请让另外两台受信主机完成共享，避免原机离线后无法保存更改。
+      目前只有一台投票主机。请让另外两台受信主机完成共享，避免原机离线后无法调整队列。
     </p>
     <p v-else-if="health.continuity?.stage === 'two-voters'" class="note">
-      目前需要两台投票主机同时在线才能保存更改。加入第三台投票主机后，任意两台即可继续。
+      目前需要两台投票主机同时在线才能调整队列。加入第三台投票主机后，任意两台即可继续。
     </p>
     <div class="numbers">
       <div
@@ -329,9 +342,19 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
       </div>
     </details>
     <h3 class="mt-5"><HardDrive />同步与执行权限</h3>
-    <p class="note">
-      工作室变更须至少
-      {{ health.majority }} 票。这里的名单只用于设备与任务，不改变常驻消息服务。
+    <p v-if="health.localWrites" class="note">
+      {{ health.placement?.automatic ? "按故障域自动选择投票成员" : "已手动指定投票成员" }}。
+      队列顺序、设备操作和授权变更至少需要 {{ health.majority }} 票。常驻服务沿用这份名单，单独确认收发权。
+      历史记录、耗材读数、草稿和计算任务可以先保存在本机。
+    </p>
+    <p v-else class="note">
+      当前操作至少需要 {{ health.majority }} 票。成员升级完成并开启共享后，工作室将统一选择投票成员。
+    </p>
+    <p v-if="health.placement?.pending" class="note">
+      正在核对备用成员，交接前继续使用现有名单。
+    </p>
+    <p v-else-if="health.localWrites && health.placement && health.placement.distinct < needed" class="note">
+      部分投票成员可能共用网络或电源。可以在下方标注实际故障域，帮助工作室分散风险。
     </p>
     <div v-for="m in health.members" :key="m.node" class="line">
       <label class="min-w-0 flex items-center gap-2">
@@ -362,9 +385,9 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
         placeholder="尚未指定"
       />
       <span v-else class="note">
-        {{ m.authorized ? m.domain || "故障域未指定" : "—" }}
+        {{ m.authorized ? m.domain || (health.placement?.correlated.includes(m.node) ? "可能共用网络" : "故障域未指定") : "—" }}
         <span class="block">{{
-          m.revision == null ? "暂无新记录" : "修订 " + m.revision
+          m.revision == null ? "暂无新记录" : health.localWrites && m.caughtUp === false ? "等待同步" : "修订 " + m.revision
         }}</span>
       </span>
     </div>
@@ -377,6 +400,14 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
         >划分故障域</Button
       >
       <Button
+        v-if="health.localWrites && !health.placement?.automatic"
+        variant="outline"
+        size="sm"
+        :disabled="disabled"
+        @click="edit('automatic')"
+        >恢复自动选择</Button
+      >
+      <Button
         variant="outline"
         size="sm"
         :disabled="disabled || members.length <= 3"
@@ -384,12 +415,15 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
         >更改投票成员</Button
       >
     </div>
-    <template v-if="active === 'locations' || active === 'voters'">
+    <template v-if="active === 'locations' || active === 'voters' || active === 'automatic'">
       <p class="note" v-if="active === 'locations'">
         共用电源、存储或网络出口的主机请填写相同名称。未指定的主机不计入独立保护。
       </p>
+      <p v-else-if="active === 'automatic'" class="note">
+        工作室会根据已标注的故障域、实际连接和副本状态选择投票成员。交接时仍需新旧两组分别过半。
+      </p>
       <p class="note" v-else>
-        请选择 {{ needed }} 台尽量独立的主机，更换时须同时获得新旧两组的多数票。
+        手动指定后将暂停自动选择。请选择 {{ needed }} 台尽量独立的主机，更换时须同时获得新旧两组的多数票。
       </p>
       <div class="actions">
         <Button variant="ghost" size="sm" :disabled="busy" @click="edit('')"
@@ -402,7 +436,7 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
           "
           @click="apply()"
         >
-          {{ active === "voters" ? "确认更改投票成员" : "保存故障域" }}
+          {{ active === "voters" ? "确认更改投票成员" : active === "automatic" ? "确认恢复自动选择" : "保存故障域" }}
         </Button>
       </div>
     </template>

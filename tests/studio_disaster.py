@@ -12,6 +12,7 @@ from test_new_jobs import sliced
 from deploy.package import MODULES, TEMPLATES, MCP
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--auto", action="store_true", help="automatically replace correlated voters and lose a site")
 parser.add_argument("--full", action="store_true", help="lose a separate founding member along with the source")
 parser.add_argument("--pending", action="store_true", help="withhold the only simulated print acknowledgement")
 parser.add_argument(
@@ -20,6 +21,8 @@ parser.add_argument(
 options = parser.parse_args()
 full = options.full
 pending = options.pending
+if options.auto and (full or pending):
+    parser.error("--auto is a separate no-physical-commands drill")
 q = ROOT / "artifacts/local-qa"
 q.mkdir(exist_ok=True, parents=True)
 q = Path(tempfile.mkdtemp(prefix="loss-", dir=q))
@@ -400,6 +403,86 @@ async def failure_series(keys, key, baseline):
     assert all(info["failures"].get(k, 0) >= 2 for k in ("timeout", "502", "late"))
 
 
+async def automatic_failover(keys, key, before):
+    """A and B share a location. Only the signed policy may replace a voter."""
+    ids = {v.node: k for k, v in actors.items()}
+    until = time.monotonic() + 225
+    while time.monotonic() < until:
+        await wire(keys, 1)
+        await sync(keys, 1)
+        states = await on(keys, "state")
+        roster = {ids[k] for k in states[0]["voters"]}
+        assert all(s["placement"]["automatic"] and s["majority"] == 2 and s["streams"] for s in states)
+        if {"c", "d"} <= roster and all(s["voters"] == states[0]["voters"] for s in states):
+            assert len(roster) == 3 and states[0]["placement"]["distinct"] == 3
+            break
+        await asyncio.sleep(4)
+    else:
+        raise AssertionError("No independent electorate")
+    log("placement", voters=sorted(roster))
+    await inspect_browser("before", 3, open=True)
+    await actors["a"].crash()
+    await actors["b"].crash(False)
+    await on("bcd", "net", visible="bcd")
+    await on("bcd", "startup")
+    until = time.monotonic() + 85
+    while time.monotonic() < until:
+        await on("bcd", "pull")
+        if (await do("b", "startup-state"))["paths"] == 3:
+            break
+        await asyncio.sleep(1)
+    else:
+        raise AssertionError("No automatic paths")
+    for device in rig.values():
+        device.marker = 61
+        device.push()
+    await wire("bcd")
+    await editable(key)
+    await on("bcd", "check")
+    after = await check("c", key)
+    assert after["source"] == actors["b"].node and after["temps"]["nozzle"][0] == 61
+    assert after["historyIDs"] == before["historyIDs"] and after["plans"] == before["plans"]
+    await verify_cold("b")
+    await inspect_browser("takeover", 3)
+    await edit_and_restore(key)
+    await actors["b"].crash()
+    await wire("cd")
+    await editable(key)
+    await on("cd", "check")
+    for sequence in (order[::-1], order):
+        op = secrets.token_hex(16)
+        result = await do("c", "reorder", key=key, op=op, order=sequence)
+        receipt = await do("d", "readback", key=key, op=op)
+        assert receipt == result and result["order"] == sequence
+    log("shared-domain-down", voters=sorted(roster), count=len(order), prints=command_count())
+    await inspect_browser("office-down", 0)
+    await actors["c"].crash(False)
+    await wire("c", 0)
+    await do("c", "check")
+    offline = await check("c", key)
+    assert offline["readOnly"] and offline["live"] == 0
+    draft = await do("c", "local-write")
+    await actors["c"].crash(False)
+    await wire("c", 0)
+    restored = await do("c", "get-draft", uid=draft["id"])
+    assert restored["phase"] == "saved" and restored["sha"] == draft["sha"]
+    await wire("cd")
+    await do("c", "startup")
+    until = time.monotonic() + 90
+    while time.monotonic() < until:
+        await wire("cd", 1)
+        if (await do("d", "state"))["index"] == (await do("c", "state"))["index"]:
+            await do("d", "check")
+            if reply := await do("d", "get-draft", uid=draft["id"]):
+                break
+        await asyncio.sleep(1)
+    else:
+        raise AssertionError("Draft not repaired")
+    assert restored == reply and command_count() == 0
+    log("draft-repaired", match=True, votes=0, prints=command_count())
+    await verify_cold("d")
+
+
 async def scenario():
     global hashes, order
     keys = "dabc" if full else "abc"
@@ -417,6 +500,13 @@ async def scenario():
         await do("d", "council", nodes=[actors[k].node for k in "abc"])
         await group(keys, 2)
     assert set((await do("b", "state"))["voters"]) == {actors[k].node for k in "abc"}
+    if options.auto:
+        await start("d")
+        keys = "abcd"
+        await wire(keys, 0)
+        await admit("a", "d")
+        await group(keys, 4)
+        assert actors["d"].node not in (await do("a", "state"))["voters"]
     assignment = {actors[k].node: ("pi-shelf" if k in "ab" else "mac" if k == "c" else "ubuntu") for k in keys}
     await do("b", "domains", assignment=assignment)
     await group(keys, 1)
@@ -449,10 +539,13 @@ async def scenario():
     # cutover, which legitimately requires all source inventories to be live.
     await wire(keys, 2)
     log("verified-legacy-links", reachable=[(m["me"], m["connected"]) for m in await on(keys, "state")])
-    order = await do("c", "migrate", key=key, expected=3)
-    for other in devices[1:]:
-        await wire(keys, 1)
-        assert await do("c", "migrate", key=other, expected=0) == []
+    if options.auto:
+        order = await do("c", "bulk", key=key)
+    else:
+        order = await do("c", "migrate", key=key, expected=3)
+        for other in devices[1:]:
+            await wire(keys, 1)
+            assert await do("c", "migrate", key=other, expected=0) == []
     log("migrate", order=order, plans=len(devices))
     await group(keys, 1)
     await on(keys, "check")
@@ -462,6 +555,9 @@ async def scenario():
     log("before", rows=await do("c", "view"))
     assert a["historyIDs"] == b["historyIDs"] == before["historyIDs"]
     await survey(keys)
+    if options.auto:
+        await automatic_failover(keys, key, before)
+        return
     await do("c", "startup")
     await inspect_browser("before", 3, open=True)
     await failure_series(keys, key, before)

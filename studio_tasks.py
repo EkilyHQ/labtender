@@ -176,8 +176,14 @@ class Tasks:
     def scan_local(self, key):
         c = self.c
         require(c.clean() and key in c.state.devices)
-        device = c.devices.configured().get(key, {}).get("id", "")
-        gen, queue, pending = c.history.studio_source(device)
+        configured = c.devices.configured()
+        device = configured.get(key, {}).get("id", "")
+        mapped = {row["id"] for k, row in configured.items() if k in c.state.devices}
+        mapped.update(g["device"] for k, g in self.guards.items()
+                      if g["group"] == c.log.group and c.state.plans.get(k, {}).get("migrated"))
+        gen, queue, pending = c.history.studio_source(device, mapped=mapped)
+        if not device and c.me in c.state.devices[key].get("aliases", {}):
+            pending.append(dict(kind="unreported"))
         prior = c.state.records.get(sm.digest([c.log.group, "queue-directory", c.me, key]))
         originals = {}
         if prior:
@@ -337,20 +343,81 @@ class Tasks:
             items=[dict(**item["item"], taskId=item["taskId"]) for item in row["items"]],
             pending=row["pending"], missing=row["missing"]) for row in rows])
 
+    def remaining(self):
+        state = self.c.state
+        return sorted(k for k in state.devices if not state.plans.get(k, {}).get("migrated"))
+
+    async def review_all(self):
+        c = self.c
+        require(c.clean() and c.state.streams, NO_ORIGIN)
+        channel, epoch, keys = c.channel, c.state.epoch, self.remaining()
+        plans = []
+        for k in keys:
+            review = await self.preview(k)
+            require(channel is c.channel and c.clean() and epoch == c.state.epoch and self.remaining() == keys, CHANGED)
+            info = c.state.devices[k]
+            plans.append(dict(review, name=info["name"], kind=info["kind"]))
+        return dict(plans=plans)
+
+    async def prepare_cutover(self, key, token, order):
+        require(self.views.get(key, (None,))[0] == token and token, CHANGED)
+        stamps = self.views[key][1]
+        preview = await self.sources(key)
+        require(set(stamps) == {r["by"] for r in preview} and
+                all(stamps.get(r["by"]) == snapshot(r) and not r["pending"] and not r["missing"]
+                    for r in preview), CHANGED)
+        groups = [[item["taskId"] for item in r["items"]] for r in preview]
+        require(isinstance(order, list) and len(order) == len(set(order)) == sum(map(len, groups)) <= 100
+                and all([k for k in order if k in ids] == ids for ids in groups),
+                "请先确认合并顺序，并保留每个原队列的先后顺序")
+        return stamps, self.cutover_data(key, order, preview)
+
+    @staticmethod
+    def cutover_data(key, order, rows):
+        return dict(physical=key, confirmed=True, order=order,
+                    sources=[r for r in rows if "archive" not in r], archives=[r for r in rows if "archive" in r])
+
+    def completed(self, key, token, order):
+        plan = self.c.state.plans.get(key)
+        if plan and plan.get("migrated"):
+            require(plan.get("cutover") == dict(snapshot=token, order=order), CHANGED)
+            return public_queue(plan, detail=True)
+
+    async def migrate_all(self, plans, confirmed):
+        """A single control decision. Replaying a lost reply cannot import twice."""
+        from studio_consensus import MAX_COMMAND
+        c = self.c
+        async with self.cutover:
+            require(c.clean() and c.state.streams and confirmed is True and isinstance(plans, list)
+                    and plans and all(set(p) == {"physical", "snapshot", "order"} for p in plans), CHANGED)
+            keys = [p["physical"] for p in plans]
+            require(keys == sorted(set(keys)), CHANGED)
+            done = {p["physical"]: self.completed(p["physical"], p["snapshot"], p["order"]) for p in plans}
+            if all(done.values()):
+                return dict(plans=done)
+            require(keys == self.remaining(), CHANGED)
+            # Complete every non-mutating check before fencing an old writer.
+            prepared = [await self.prepare_cutover(p["physical"], p["snapshot"], p["order"]) for p in plans]
+            preview = dict(plans=[v for _, v in prepared])
+            require(len(sm.canonical(preview)) + 2048 < MAX_COMMAND, "队列内容过大，请按设备分别核对")
+            await c.barrier()
+            require(self.remaining() == keys, CHANGED)
+            rows = []
+            for stamps, plan in prepared:
+                key = plan["physical"]
+                rows.append(self.cutover_data(key, plan["order"], await self.sources(key, stamps)))
+            return await c.submit("migrate", dict(plans=rows),
+                                  op=sm.digest([c.log.group, "migrate-all", c.me, plans])[:32])
+
     async def migrate(self, key, token, order, confirmed):
         async with self.cutover:
-            require(confirmed is True and self.views.get(key, (None,))[0] == token and token, CHANGED)
-            stamps = self.views[key][1]
-            preview = await self.sources(key)
-            require(all(stamps.get(r["by"]) == snapshot(r) and not r["pending"] and not r["missing"]
-                        for r in preview), CHANGED)
-            groups = [[item["taskId"] for item in r["items"]] for r in preview]
-            require(isinstance(order, list) and len(order) == len(set(order)) == sum(map(len, groups))
-                    and all([k for k in order if k in ids] == ids for ids in groups),
-                    "请先确认合并顺序，并保留每个原队列的先后顺序")
+            require(confirmed is True, CHANGED)
+            if prior := self.completed(key, token, order):
+                return prior
+            stamps, _ = await self.prepare_cutover(key, token, order)
+            await self.c.barrier()
             rows = await self.sources(key, stamps)
-            return await self.c.submit("migrate", dict(physical=key, confirmed=True, order=order,
-                sources=[r for r in rows if "archive" not in r], archives=[r for r in rows if "archive" in r]))
+            return await self.c.submit("migrate", self.cutover_data(key, order, rows))
 
 
     async def ready_item(self, obj, plan, *, record=None, device=None, attachments=None):
@@ -475,7 +542,7 @@ class Tasks:
         if window:
             history = [h for h in history if h["status"] not in ("queued", "confirmed", "claimed", "uncertain")]
         return dict(revision=state.slot, devices=devices, scope=sm.digest([state.group, c.me]),
-                    readOnly=not c.can_edit(), changed=state.updated,
+                    readOnly=not c.can_edit(), localWrites=bool(state.streams and c.clean()), changed=state.updated,
                     jobCount=len(history), workCount=len(work), backgroundCount=background_count,
                     jobs=history[:window or None],
                     compute=[dict(id=k, kind=r["kind"], status=r["status"], progress=r["progress"],
@@ -510,7 +577,14 @@ class Tasks:
             data = await mesh.settings_body(request, limit=32768)
             try:
                 require(c.ready(), CHECK)
-                key, action = data["physical"], data["action"]
+                action = data["action"]
+                if action == "preview-all":
+                    require(set(data) == {"action"})
+                    return await self.review_all()
+                if action == "migrate-all":
+                    require(set(data) == {"action", "plans", "confirmed"})
+                    return await self.migrate_all(data["plans"], data["confirmed"])
+                key = data["physical"]
                 require(key in c.state.devices)
                 if action == "withdraw":
                     require(set(data) == {"action", "physical", "revision", "attempt"})

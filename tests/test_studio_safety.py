@@ -305,7 +305,15 @@ class TestSafety(TaskLab):
 
     async def test_vote_does_not_rebase_over_a_new_electorate(self):
         a, b, c = await self.cut()
-        await self.behind(a, b, c, "council", dict(voters=sorted([b.me, c.me])))
+        # A quorum cannot shrink a three-seat electorate just because one
+        # voter is unreachable. Install a real, authorized replacement.
+        membership.enroll(b.room, self.d)
+        await self.poll()
+        self.d.center.enable()
+        await self.converge("abcd")
+        with self.assertRaises(Conflict):
+            await b.submit("council", dict(voters=sorted([b.me, c.me])))
+        await self.behind(a, b, c, "council", dict(voters=sorted([b.me, c.me, self.d.center.me])))
         with self.assertRaisesRegex(Conflict, "授权已变化"):
             await a.submit("queue", dict(physical=self.key, revision=self.revision,
                                          action="reordered", entries=self.entries[::-1]))

@@ -63,10 +63,7 @@ def source_rows(history, identities, names, photos, configured=()):
         feeds = studio_usage.capture(db)
         # A direct send may have no queue row. An unbound receipt must not
         # become an assertion that this installation has nothing to review.
-        queue_devices = {r[0] for r in db.execute("""
-            SELECT device FROM print_queues UNION SELECT device FROM dispatched_files
-            UNION SELECT device FROM reprint_sends WHERE sent>?
-            UNION SELECT device FROM prints WHERE open=1""", (time.time() - 120,))} | set(configured)
+        queue_devices = history.legacy_sources(db) | set(configured)
     index, before = [], 0
     while True:
         page = history.page(set(names), before=before, limit=200)
@@ -96,6 +93,12 @@ def source_rows(history, identities, names, photos, configured=()):
                 labels=notes, feeds=feeds, removed=removed, stamps=stamps, organization=organized, samples=samples)
 
 
+def published(row):
+    # Existing certified numbers are chronological. Independent event
+    # numbers encode identity only. Use causal order for display priority.
+    return row.get("published") or [0, "", row["number"]]
+
+
 def coalesce(rows):
     """A second observer is evidence only during the same physical run."""
     merged, latest = [], {}
@@ -119,8 +122,8 @@ def coalesce(rows):
                 prev["observations"].append(record["id"])
                 # Preserve the first published reference if a delayed
                 # observation started earlier but was only learned today.
-                if record["number"] < prev["number"]:
-                    prev.update(number=record["number"], id=record["id"])
+                if published(record) < published(prev):
+                    prev.update(number=record["number"], id=record["id"], published=published(record))
                 if (not before["open"] and not row["open"] and old["status"] != value["status"]):
                     prev["review"] = True
                 if (before["open"] and not row["open"] or before["open"] == row["open"] and
@@ -161,7 +164,7 @@ class Catalog:
             self.retry_at = 0
         if cmd["kind"] == "compute":
             self.usage_cache = None
-        if cmd["kind"] in ("catalog", "annotate", "correct", "revoke", "admit", "seed", "organize", "migrate"):
+        if cmd["kind"] in ("catalog", "pin", "annotate", "correct", "revoke", "admit", "seed", "organize", "migrate"):
             self.cache.clear()
             self.history_cache = self.usage_cache = None
 
@@ -432,9 +435,12 @@ class Catalog:
         await self.commit(changes, stream, dict(generation=scan["generation"], devices=sorted(covered),
                                                 inventory=inventory))
         require(channel is c.channel and c.clean())
-        await self.seed_directory(scan, channel)
         await self.stage_originals(scan, samples, channel)
         await self.share_versions(channel, stream)
+        # Folder IDs and destructive conflicts use the control log. They
+        # must not delay saving verified originals or publishing new data.
+        if not c.state.streams or c.can_edit():
+            await self.seed_directory(scan, channel)
 
     async def stage_originals(self, scan, samples, channel):
         c = self.c
@@ -491,6 +497,9 @@ class Catalog:
             return
         ff = scan["organization"]
         keys = sorted(set(ff["placements"]) | ff.get("names", {}).keys() | ff.get("trash", {}).keys())
+        if (c.state.streams and not keys and not ff["folders"]
+                and not ff.get("hidden") and not ff.get("pins")):
+            return
         entries = {sha: dict(name=ff.get("names", {}).get(sha), folder=ff["placements"].get(sha),
                              trash=ff.get("trash", {}).get(sha)) for sha in keys}
         pages = max(1, (len(keys)+199)//200)
@@ -577,11 +586,12 @@ class Catalog:
         return self.history_cache
 
     def event_number(self, record):
-        # An immutable commit position, never an ID from a different SQLite DB.
+        # Certified legacy position or stable studio event ID. Never reuse a local row ID.
         return HISTORY_BASE + record["number"]
 
     def event(self, number):
-        return next((r for r in self.events() if number - HISTORY_BASE in r["numbers"]), None)
+        matches = [r for r in self.events() if number - HISTORY_BASE in r["numbers"]]
+        return matches[0] if len(matches) == 1 else None
 
     def alias(self, physical):
         c = self.c

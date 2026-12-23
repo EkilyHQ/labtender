@@ -226,7 +226,16 @@ class IndependentService(Lab):
                 witness.change(move)
             with self.assertRaises(HTTPException):
                 spare.change(dict(move,confirm=False))
-            spare.change(move)
+            with self.assertRaises(HTTPException):
+                spare.change(move)
+            # One certified membership decision drives both rosters. This
+            # does not count as a stop, a service vote or a delivery grant.
+            await self.b.center.submit("council", dict(voters=new))
+            self.assertTrue(spare.status()["studioVoters"])
+            self.assertFalse(spare.status()["canChange"])
+            self.assertEqual(spare.config(), self.cfg)
+            for s in (spare, witness, runner):
+                await s.heartbeat()
             await self.poll("bcd")
             await spare.heartbeat()
             await runner.heartbeat()

@@ -1,9 +1,10 @@
-"""Explicit changes to the service electorate, independent of device sharing.
+"""Certified service handover to the studio electorate.
 
 The original Telegram grant stays encrypted for its own candidates. Service
 voters sign a durable stop for a *single* successor of the current roster.
 Both majorities must attest to the same delivery ledger. No ordinary device
-grant, heartbeat, or live host count can create or change an electorate.
+grant, heartbeat, or live host count can create or change an electorate. The
+legacy manual transition remains available for standalone messaging groups.
 """
 import time
 
@@ -135,6 +136,46 @@ def propose(r, cfg, data):
         if value is not None and r.rows[key]["by"] != r.me:
             r.put(key, value)
     r.put(suffix(parent)+"request/"+r.me, dict(version=cfg["version"], voters=new))
+
+
+def linked(r):
+    center = getattr(r.board.room, "center", None)
+    return bool(center and center.journal and center.log.group == r.group and center.state.streams
+                and len(center.state.voters) >= 3)
+
+
+def target(r):
+    """Read the *committed* electorate. Never select a reachable subset."""
+    center = getattr(r.board.room, "center", None)
+    if (linked(r) and center.clean()
+            and set(center.state.voters) <= r.active.keys()):
+        return center.state.voters
+
+
+def follow(r, cfg):
+    """A granted candidate requests the normal drain, never a new grant.
+
+    Wait for the same signed, caught-up configuration at the proposer and
+    fresh service participants on both sides. Existing routes, cursor and
+    receipts retain their signatures. No token, binding or priority changes.
+    """
+    if not cfg or not cfg["enabled"] or r.me not in cfg["priority"]:
+        return
+    new = target(r)
+    if not new or new == cfg["voters"] or plan(r, cfg):
+        return
+    c = r.board.room.center
+    if not c.can_edit() or c.journal.pending() or not c.placement.settled():
+        return
+    ready = participants(r, cfg)
+    if not joint(cfg["voters"], new, ready) or r.me not in ready:
+        return
+    candidates = sorted(ready & cfg["priority"].keys())
+    if r.me != candidates[0]:
+        return
+    parent, old = election(r, r.rows["telegram"]["data"])
+    if old == cfg["voters"]:
+        r.put(suffix(parent)+"request/"+r.me, dict(version=cfg["version"], voters=new))
 
 
 def participants(r, cfg):

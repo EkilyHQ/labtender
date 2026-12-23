@@ -382,6 +382,9 @@ def state():
         links=len(room.links),
         peers=len(room.workspace.log.active) if room.workspace.log else 0,
         voters=[c.log.cards[w]["node"] for w in c.state.voters] if c.state else [],
+        placement=c.placement.status() if c.ready() else None,
+        index=c.journal.events.digest() if c.ready() else None,
+        streams=bool(c.ready() and c.state.streams),
         members=len(c.state.joined) if c.state else 0,
         majority=len(c.state.voters) // 2 + 1 if c.state else 0,
         profiles=len(c.state.devices) if c.state else 0,
@@ -683,6 +686,42 @@ async def handle(job):
         if runner.done():
             runner.result()
         return state()
+    if op == "bulk":
+        path = "/manage/studio/tasks"
+        original = c.state.slot
+        reviews = (await call(path, dict(action="preview-all")))["plans"]
+        assert len(reviews) == 3 and all(r["snapshot"] and not r["waiting"] for r in reviews)
+        plans = [dict(physical=r["physical"], snapshot=r["snapshot"],
+                      order=[i["taskId"] for s in r["sources"] for i in s["items"]]) for r in reviews]
+        req = dict(confirmed=True, action="migrate-all", plans=plans)
+        reply = await call(path, req)
+        assert c.state.slot == original + 1 and reply == await call(path, req)
+        assert len({p["planId"] for p in reply["plans"].values()}) == 3
+        assert not c.state.attempts and len(c.state.tasks) == 3
+        result = next(r for r in plans if r["physical"] == job["key"])
+        assert len(set(result["order"])) == len(result["order"]) == 3
+        return result["order"]
+    if op == "local-write":
+        import secrets
+        from unittest.mock import AsyncMock, patch
+        assert me == "c" and not c.can_edit()
+        old = c.journal.position()
+        uid = secrets.token_hex(16)
+        ref = await c.content.save(b"isolated model " + uid.encode())
+        options = dict(id=uid, action="create", kind="draft", name="part.stl", input=ref,
+                       target=None, version="test", attachments=[], parameters={})
+        with patch.object(c.journal, "propose", new=AsyncMock(side_effect=AssertionError("vote"))) as votes:
+            await c.submit("compute", options)
+            assert c.work.get(uid)["status"] == "saved"
+            votes.assert_not_awaited()
+        assert c.journal.position() == old and not c.state.attempts
+        return dict(id=uid, sha=ref["sha"])
+    if op == "get-draft":
+        entry = c.work.get(job["uid"])
+        if entry:
+            raw = await c.content.read(entry["input"]["sha"])
+            return dict(sha=hashlib.sha256(raw).hexdigest(), phase=entry["status"])
+        return
     if op == "migrate":
         path = "/manage/studio/tasks"
         key = job["key"]

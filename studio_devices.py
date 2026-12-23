@@ -231,7 +231,7 @@ class Devices:
                     if not f.done():
                         f.cancel()
                 await asyncio.gather(*copies, return_exceptions=True)
-        require(c.channel is channel and c.state is state and c.clean() and self.source(row, device, template) == clean)
+        require(c.channel is channel and c.state.head == state.head and c.clean() and self.source(row, device, template) == clean)
         await c.submit("profile", descriptor)
         if c.state.devices[key]["profile"] == descriptor["profile"]:
             self.save(key, c.state.devices[key], body)

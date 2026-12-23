@@ -109,9 +109,16 @@ class Index:
         self.group = log.group
         self.founder = log.events[log.group]["card"]["signing"]
         self.voters = [self.founder]
+        self.automatic = True
+        self.streams = False
+        self.pinned = {}
+        self.placed_at = 0
+        self.policy_revision = 0
         self.epoch = 0
         self.joined = {}
         self.banned = set()
+        self.admitted_at = {}
+        self.retired_at = {}
         self.devices = {}
         # Installations that could have had a legacy plan for each device.
         # Removal cannot certify that the legacy queue had been empty.
@@ -135,6 +142,11 @@ class Index:
 
     def authorized(self, who):
         return who in self.joined and who not in self.banned
+
+    def witnessed(self, who, slot):
+        """Historical authorship never confers present-day authority."""
+        return (who in self.admitted_at and self.admitted_at[who] <= slot
+                and slot < self.retired_at.get(who, self.slot + 1))
 
     def active(self, ledger):
         return set(self.joined).intersection(ledger.active) - self.banned
@@ -163,27 +175,53 @@ class Index:
         new.head = sm.digest([self.head, new.slot, cmd])
         result = {"slot": new.slot}
         if kind == "admit":
+            if self.streams:
+                from studio_events import check_capability
+                require(set(data) == {"consent", "supports"})
+                data, proof = data["consent"], data["supports"]
             key = check_consent(data, log, live=live)
+            if self.streams:
+                check_capability(key, data, proof)
             require(key not in self.joined and key not in self.banned and (not boot or key == who))
             new.joined = self.joined | {key: data}
+            new.admitted_at = self.admitted_at | {key: new.slot}
             new.legacy_actors = {k: v | {key} for k, v in self.legacy_actors.items()}
             new.epoch += 1
+        elif kind == "streams":
+            from studio_events import check_capability
+            require(not self.streams and set(data) == set(self.joined)-self.banned)
+            for member, proof in data.items():
+                check_capability(member, self.joined[member], proof)
+            new.streams = new.slot
+        elif kind == "pin":
+            from studio_events import pin
+            require(self.streams and set(data) == {"pages"})
+            pin(new, data["pages"])
         elif kind in ("council", "revoke"):
             voters = data["voters"]
+            if "automatic" in data:
+                require(kind == "council" and type(data["automatic"]) is bool
+                        and set(data) == {"automatic", "voters"})
+                new.automatic = data["automatic"]
+                new.policy_revision += 1
             require(isinstance(voters, list) and voters == sorted(set(voters))
                     and 1 <= len(voters) <= 13 and all(self.authorized(k) for k in voters))
             if kind == "revoke":
                 target = data["target"]
                 require(self.authorized(target) and target not in voters and target != who)
                 new.banned = self.banned | {target}
+                new.retired_at = self.retired_at | {target: new.slot}
                 # No password (nor a password verifier) in this log. The old
                 # profile stays quarantined until an independent rotation.
                 new.devices = {k: dict(v, rotate=True) if v["credential"] else v
                                for k, v in self.devices.items()}
+            if self.streams:
+                require(len(voters) >= min(3, len(self.voters), len(new.joined)-len(new.banned)))
             if live:
                 require(set(voters) <= self.active(log))
-            require(voters != self.voters or kind == "revoke")
+            require(voters != self.voters or kind == "revoke" or new.automatic != self.automatic)
             new.voters = voters
+            new.placed_at = cmd["at"] if len(self.voters) >= 3 else 0
             new.epoch += 1
         elif kind == "domains":
             groups = data["domains"]
@@ -223,12 +261,26 @@ class Index:
             if not prior and data["kind"] == "3d":
                 new.legacy_actors = self.legacy_actors | {key: set(self.joined) - self.banned}
         elif kind == "migrate":
-            result = new.migrate(cmd, log, live)
+            if "plans" in data:
+                plans = data["plans"]
+                remaining = sorted(k for k in self.devices if not self.plans.get(k, {}).get("migrated"))
+                require(self.streams and set(data) == {"plans"} and remaining and isinstance(plans, list)
+                        and [row["physical"] for row in plans] == remaining)
+                # Copy-on-write. No plan is published unless all source
+                # signatures, orders, constraints and receipt checks pass.
+                result = dict(plans={})
+                for row in plans:
+                    key = row["physical"]
+                    sub = dict(cmd, data=row, op=sm.digest([cmd["op"], key])[:32])
+                    result["plans"][key] = new.migrate(sub, log, live)
+            else:
+                result = new.migrate(cmd, log, live)
         elif kind == "queue":
             result = new.queue(cmd)
         elif kind in ("claim", "consume", "release", "withdraw", "receipt"):
             result = new.attempt(cmd)
         elif kind == "compute":
+            require(not self.streams)
             result = new.calculation(cmd)
         elif kind in ("seed", "organize"):
             result = self.directory.apply(new, cmd)
@@ -239,10 +291,11 @@ class Index:
             from studio_data import annotate
             result = annotate(new, cmd, log.cards[who]["name"])
         elif kind == "catalog":
+            require(not self.streams)
             result = new.catalog(cmd)
         else:
             raise Conflict("无法识别的工作室操作")
-        new.operations = self.operations | {cmd["op"]: (sm.digest([who, kind, data]), result)}
+        new.operations = self.operations | {cmd["op"]: (sm.digest([who, kind, cmd["data"]]), result)}
         return new, result
 
     def insert(self, plan, item, uid, cmd, physical, pos=None, source=None):
@@ -324,6 +377,10 @@ class Index:
             item, who = items[uid]
             self.insert(plan, item, uid, cmd, key, source=who)
         plan.update(migrated=True, revision=PLAN_BASE + 1)
+        if self.streams:
+            stamps = {r["by"]: sm.digest({k: v for k, v in r.items()
+                      if k not in ("signature", "frozen")}) for r in [*data["sources"], *supplied]}
+            plan["cutover"] = dict(snapshot=sm.digest(stamps), order=order)
         return public_queue(plan, detail=True)
 
     def queue(self, cmd):
@@ -519,6 +576,8 @@ class Index:
     def calculation(self, cmd):
         from studio_workloads import inputs_current
         data, who = cmd["data"], cmd["by"]
+        def participant(key):
+            return self.witnessed(key, cmd["base"]) if "base" in cmd else self.authorized(key)
         uid, action = data["id"], data["action"]
         require(ID.fullmatch(uid))
         old = self.compute.get(uid)
@@ -541,7 +600,7 @@ class Index:
                         and provider == {"analysis": "filament-analysis", "train": "bed-trainer"}[kind])
             else:
                 require(provider not in ("bed-trainer", "filament-analysis"))
-            require(not data.get("target") or self.authorized(data["target"]))
+            require(not data.get("target") or participant(data["target"]))
             require(not data.get("name") or (isinstance(data["name"], str) and data["name"].isprintable()
                     and len(data["name"]) <= 120 and "/" not in data["name"] and "\\" not in data["name"]))
             row = dict(data, source=who, attempt=None, worker=None, progress=0,
@@ -557,7 +616,7 @@ class Index:
                 row = dict(old, status="cancelled")
             elif action == "assign":
                 require(old["status"] in ("waiting", "running") and ID.fullmatch(data["attempt"]) and data["attempt"] != old["attempt"]
-                        and self.authorized(data["worker"]) and old["kind"] in ("train", "slice", "analysis"))
+                        and participant(data["worker"]) and old["kind"] in ("train", "slice", "analysis"))
                 require(data["attempt"] not in old.get("attempts", [])
                         and (not old.get("target") or old["target"] == data["worker"]))
                 row = dict(old, worker=data["worker"], attempt=data["attempt"], status="running",

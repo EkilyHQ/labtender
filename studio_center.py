@@ -11,8 +11,10 @@ from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException, Request, Response
 
 import mesh
+import studio_events as events
 import studio_members as sm
 import studio_store as store
+from studio_council import Council
 from studio_devices import Devices
 from studio_content import Content
 from studio_tasks import Tasks
@@ -27,7 +29,7 @@ INVALID = "内容或授权已变化，请重新核对"
 DEGRADED = "本机副本需要核对，已暂停写入和接管"
 # Only idempotent reads may have overlapping requests. Never duplicate a
 # vote, grant, file staging write, device operation or an enrollment intent.
-READS = frozenset({"offer", "page", "probe", "inventory", "read", "scan", "profile", "find-devices"})
+READS = frozenset({"offer", "page", "probe", "inventory", "read", "scan", "profile", "find-devices", "data-page"})
 
 
 class Center:
@@ -41,6 +43,7 @@ class Center:
         self.wake = asyncio.Event()
         self.offers, self.progress = {}, {}
         self.catalog_formats = {}
+        self.capabilities = {}
         self.preferred_rpc = {}
         self.slow_rpc = {}
         self.vote_paths = {}
@@ -51,6 +54,7 @@ class Center:
         self.last_majority = 0
         self.last_full = 0
         self.discovery = None
+        self.placement = Council(self)
         self.devices = Devices(self, recovery)
         self.content = Content(self)
         self.tasks = Tasks(self)
@@ -71,7 +75,7 @@ class Center:
 
     @property
     def state(self):
-        return self.journal.state if self.journal else None
+        return self.journal.events.project() if self.journal else None
 
     @property
     def vault(self):
@@ -87,6 +91,7 @@ class Center:
                     rotation=sum(1 for d in self.state.devices.values() if d["rotate"]) if self.ready() else 0)
 
     def disconnect(self, revoke=False):
+        self.placement.reset()
         self.preferred_rpc.clear()
         self.slow_rpc.clear()
         self.vote_paths.clear()
@@ -106,6 +111,7 @@ class Center:
         self.journal = self.channel = self.consent = None
         self.offers.clear()
         self.catalog_formats.clear()
+        self.capabilities.clear()
         self.progress.clear()
         self.last_majority = self.last_full = 0
 
@@ -155,6 +161,8 @@ class Center:
                     vault.close()
                     raise
             self.channel, self.consent = channel, consent
+            self.capabilities = {me: events.capability(channel.signer, consent)}
+            self.placement.reset()
             self.vote_paths.clear()
             self.last_majority = 0
             self.progress.clear()
@@ -352,7 +360,10 @@ class Center:
             self.offers[who] = body
             admitted = self.ready() and self.state.authorized(who)
             return dict(consent=self.consent, position=self.journal.position() if admitted else None,
-                        catalogFormat=2)
+                        supports=self.capabilities.get(self.me),
+                        frontier=self.journal.events.frontier() if admitted and self.state.streams else {},
+                        index=self.journal.events.digest() if admitted else None,
+                        catalogFormat=2, placement=self.placement.local() if admitted else None)
         require(self.ready() and self.state.authorized(who))
         if method == "page":
             return self.journal.page(body["position"])
@@ -362,6 +373,13 @@ class Center:
             require(self.me in self.state.voters and not self.journal.pending())
             return dict(position=self.journal.position(), epoch=self.state.epoch)
         require(self.clean())
+        if method in ("data-page", "data-push"):
+            require(self.state.streams)
+            if method == "data-page":
+                return dict(pages=self.journal.events.missing(body))
+            require(all(page["by"] == who for page in body["pages"]))
+            self.journal.events.ingest(body["pages"])
+            return dict(frontier=self.journal.events.frontier())
         if self.discovery and method in self.discovery.methods:
             return await self.discovery.receive(who, method, body)
         for service in self.services:
@@ -407,33 +425,60 @@ class Center:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self.channel is not channel or self.state is not state or not majority(voters, verified):
+        if self.channel is not channel or journal.position() != position or not majority(voters, verified):
             raise Unavailable(NO_QUORUM)
         self.last_majority = time.monotonic()
-        return state
+        return self.state
 
     async def broadcast(self, message):
         if self.ready():
             peers = self.state.active(self.log) - {self.me}
             await asyncio.gather(*(self.call(k, "commit", message, timeout=2) for k in peers))
 
+    async def checkpoint(self):
+        """Capture only a finite prefix. New telemetry cannot starve an edit."""
+        journal = self.journal
+        frontier = journal.events.frontier()
+        while journal is self.journal:
+            batch = events.page(d for d in journal.events.sorted if d["seq"] <= frontier.get(d["by"], 0))
+            if not batch:
+                return
+            await journal.propose(self.call, self.broadcast, "pin", dict(pages=batch))
+            require(journal is self.journal and self.ready())
+            journal.events.project()
+
+    async def publish(self, kind, data, op):
+        journal = self.journal
+        doc, result = journal.events.append(kind, data, op)
+        # An unreachable member owes no acknowledgement. Pull repair is
+        # authoritative even if this low-latency notification is lost.
+        peers = self.state.active(self.log) - {self.me}
+        await asyncio.gather(*(self.call(k, "data-push", dict(pages=[doc]), timeout=.35) for k in peers))
+        require(self.journal is journal and self.ready(), INVALID)
+        return result
+
     async def submit(self, kind, data, *, op=None):
         require(self.journal and not self.problem and self.room.workspace.log is self.log, OFF)
         require(kind in ("admit", "revoke") or self.clean(), INVALID)
-        if ((kind == "migrate" and data.get("archives")) or
+        archives = kind == "migrate" and any(plan.get("archives") for plan in data.get("plans", [data]))
+        if (archives or
                 (kind == "annotate" and data.get("source") in self.state.banned)):
             require(not any(self.catalog_formats.get(key) == 1 for key in self.state.active(self.log)),
                     "请先完成工作室成员升级，再修改已移出主机留下的记录")
         journal = self.journal
+        if self.state.streams:
+            if kind in events.KINDS:
+                return await self.publish(kind, data, op)
+            if (archives or kind in ("correct", "annotate", "revoke") or
+                    kind == "organize" and data["body"]["action"] in ("empty", "purge", "trash")):
+                await self.checkpoint()
         result = await journal.propose(self.call, self.broadcast, kind, data, op=op)
         require(self.journal is journal and self.ready(), INVALID)
         self.last_majority = time.monotonic()
         return result
 
     def council(self, excluded=None):
-        keys = [k for k in self.state.joined if k in self.state.active(self.log) and k != excluded]
-        prior = [k for k in self.state.voters if k in keys]
-        return sorted((prior + [k for k in keys if k not in prior])[:max(3, len(prior))])
+        return self.placement.initial(excluded)
 
     async def revoke(self, key):
         await self.submit("revoke", dict(target=key, voters=self.council(key)))
@@ -458,16 +503,26 @@ class Center:
         if self.problem or not self.channel or self.room.paused:
             return
         channel = self.channel
+        surveys, frontiers, indexes = {}, {}, {}
         async def hello(who):
+            start = time.monotonic()
             result = await self.call(who, "offer", self.consent, timeout=3)
             if result and self.channel is channel and check_consent(result["consent"], self.log) == who:
                 self.offers[who] = result["consent"]
                 # Capability is carried inside the authenticated reply. It
                 # never grants membership, a vote or a device permission.
                 self.catalog_formats[who] = 2 if result.get("catalogFormat") == 2 else 1
+                if proof := result.get("supports"):
+                    events.check_capability(who, result["consent"], proof)
+                    self.capabilities[who] = proof
+                else:
+                    self.capabilities.pop(who, None)
+                frontiers[who] = result.get("frontier", {})
+                indexes[who] = result.get("index")
                 position = result.get("position")
                 if not valid_position(position):
                     return
+                surveys[who] = result.get("placement"), time.monotonic() - start
                 # Repair a lost final broadcast even if the peer hasn't
                 # started its own pull yet. Large gaps use normal paged pulls.
                 if (self.clean() and await self.journal.repair_next(self.call, who, position)
@@ -494,6 +549,7 @@ class Center:
             await self.submit("admit", self.consent)
         if not self.ready():
             return
+        self.placement.observe(surveys, heads, time.monotonic(), indexes)
         # Prefer one sponsor for routine housekeeping. This preference never
         # counts as a vote. Any remaining member can still propose a change.
         peers = self.state.active(self.log)
@@ -504,17 +560,58 @@ class Center:
                 await self.revoke(key)
             for who, consent in list(self.offers.items()):
                 if who in self.log.active and who not in self.state.joined and who not in self.state.banned:
-                    await self.submit("admit", consent)
+                    if self.state.streams and who not in self.capabilities:
+                        continue
+                    data = dict(consent=consent, supports=self.capabilities[who]) if self.state.streams else consent
+                    # A reconnect and the background survey can observe the
+                    # same enrollment. Reuse only this exact signed consent.
+                    op = sm.digest([self.log.group, self.me, "admit", data])[:32]
+                    try:
+                        await self.submit("admit", data, op=op)
+                    except Conflict:
+                        if (self.channel is not channel or not self.ready() or who not in self.log.active
+                                or not self.state.authorized(who) or self.state.joined[who] != consent):
+                            raise
             target = self.council()
+            if target == self.state.voters and self.state.streams:
+                target = self.placement.replacement(time.monotonic()) or target
             if target != self.state.voters and all(
                     k == self.me or heads.get(k) == self.journal.position() for k in set(target) - set(self.state.voters)):
                 await self.submit("council", dict(voters=target))
+                self.placement.choice = None
+            active = self.state.active(self.log)
+            if (not self.state.streams and self.clean() and active == set(self.log.active)
+                    and active <= self.capabilities.keys() and len(self.state.voters) >= min(len(active), 3)):
+                await self.submit("streams", {k: self.capabilities[k] for k in active})
         if not self.clean():
             return
         self.progress = {k: p[0] for k, p in heads.items() if k in self.state.active(self.log)}
         matched = {k for k, p in heads.items() if p == self.journal.position()}
         if majority(self.state.voters, matched | {self.me}) and not self.journal.pending():
             self.last_majority = time.monotonic()
+        if self.state.streams:
+            await self.repair_data(channel, frontiers)
+
+    async def repair_data(self, channel, frontiers):
+        """Ask any authorized replica, not only the producer, for missing data."""
+        for who, frontier in frontiers.items():
+            if self.channel is not channel or not self.clean():
+                return
+            if not isinstance(frontier, dict) or not self.state.authorized(who):
+                continue
+            for _ in range(4):
+                local = self.journal.events.frontier()
+                if not any(type(n) is int and n > local.get(k, 0) for k, n in frontier.items()):
+                    break
+                answer = await self.call(who, "data-page", local, timeout=3)
+                if not answer or not answer.get("pages") or self.channel is not channel or not self.clean():
+                    break
+                try:
+                    self.journal.events.ingest(answer["pages"], witness=who)
+                except sm.INVALID:
+                    # Out-of-order control page, sender change, or a damaged
+                    # response. The next source may have a complete prefix.
+                    break
 
     def reconnected(self):
         self.devices.quorum_restored()
@@ -596,11 +693,14 @@ class Center:
         state = self.state
         voters = set(state.voters)
         out.update(revision=state.slot, epoch=state.epoch, majority=len(voters)//2+1,
+                   localWrites=bool(state.streams and self.clean()),
+                   placement=self.placement.status(),
                    version=self.log.version, domainRevision=state.domain_revision,
                    local=self.log.active[self.me]["node"],
                    quorumObserved=self.can_edit(),
                    members=[dict(**sm.summary(card), voter=who in voters, authorized=state.authorized(who),
                                  domain=state.domains.get(who, ""),
+                                 caughtUp=who == self.me or who in self.placement.current,
                                  revision=state.slot if who == self.me else self.progress.get(who))
                             for who, card in self.log.active.items()],
                    devices=len(state.devices), tasks=len(state.tasks))
@@ -645,10 +745,15 @@ class Center:
             data = await mesh.settings_body(request)
             try:
                 require(self.ready() and self.state.epoch == data["epoch"] and self.log.version == data["version"])
+                if data.get("automatic") is True:
+                    require(self.clean() and set(data) == {"automatic", "epoch", "version"})
+                    if self.state.automatic:
+                        return dict(slot=self.state.slot)
+                    return await self.submit("council", dict(voters=self.state.voters, automatic=True))
                 nodes = data["nodes"]
                 voters = sorted(k for k, c in self.log.active.items() if c["node"] in nodes)
                 require(len(voters) == len(nodes) == min(3, len(self.state.active(self.log))))
-                return await self.submit("council", dict(voters=voters))
+                return await self.submit("council", dict(voters=voters, automatic=False))
             except Conflict as exc:
                 raise HTTPException(409, str(exc)) from None
             except ERRORS:

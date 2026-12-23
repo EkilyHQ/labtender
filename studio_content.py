@@ -29,7 +29,7 @@ def refs(item):
     yield from item.get("files", ())
 
 
-def cold_check(home, key, log, position, entries):
+def cold_check(home, key, log, position, entries, index_digest):
     """No network, scheduler or printer handles. Reconstruct the index first."""
     from studio_consensus import Journal
     from studio_devices import valid_profile
@@ -40,7 +40,8 @@ def cold_check(home, key, log, position, entries):
     try:
         journal = Journal(vault, sm.signer(key), log)
         require(journal.position() == position and journal.state.authorized(journal.me))
-        restored.add(position[1])
+        require(journal.events.digest() == index_digest)
+        restored.add(index_digest)
         for physical, desc in journal.state.devices.items():
             if desc["rotate"]:
                 continue
@@ -143,7 +144,7 @@ class Content:
 
     def committed(self, cmd):
         self.not_before = 0
-        if cmd["kind"] in ("catalog", "annotate", "revoke", "organize", "migrate"):
+        if cmd["kind"] in ("catalog", "pin", "annotate", "revoke", "organize", "migrate"):
             self.purge()
         if cmd["kind"] in ("council", "admit", "revoke", "domains"):
             self.peers.clear()
@@ -193,7 +194,7 @@ class Content:
             allowed = self.entries()
             return dict(checked=[k for k in body["files"] if k in allowed and k in self.checked],
                         profiles=[d["profile"] for k, d in c.state.devices.items() if c.devices.profile(k)],
-                        position=c.journal.position())
+                        position=c.journal.position(), index=c.journal.events.digest())
         ref = blob(body["ref"])
         sha, size = ref["sha"], ref["size"]
         if method == "read":
@@ -379,13 +380,18 @@ class Content:
         keys = list(entries)
         async def remote(k):
             checked = set()
+            index = None
             for start in range(0, max(1, len(keys)), 250):
                 response = await c.call(k, "inventory", dict(epoch=state.epoch, files=keys[start:start+250]))
                 if not response or c.channel is not channel or response["position"] != [state.slot, state.head]:
                     return
+                digest = response.get("index", state.head if not state.streams else None)
+                if start and index != digest:
+                    return
+                index = digest
                 checked.update(response["checked"])
             return k, dict(checked=checked, profiles=response["profiles"],
-                           at=time.monotonic(), position=response["position"])
+                           at=time.monotonic(), position=response["position"], index=index)
         surveys = await asyncio.gather(*(remote(k) for k in state.active(c.log) - {c.me}))
         if c.state is state:
             self.peers = dict(x for x in surveys if x)
@@ -445,15 +451,16 @@ class Content:
                     c.vault.discard(sha)
         if (self.entries().keys() <= self.checked and all(c.devices.profile(k)
                                                        for k in c.state.devices)):
-            c.vault.put("system", "complete", c.journal.position())
+            c.vault.put("system", "complete", [c.state.slot, c.journal.events.digest()])
 
     async def verify_recovery(self):
         require(not self.verifying.locked(), "本机正在核验副本")
         async with self.verifying:
             c, log = self.c, self.c.log
             channel, state, position = c.channel, c.state, c.journal.position()
+            digest = c.journal.events.digest()
             entries = self.entries()
-            restored = await asyncio.to_thread(cold_check, c.home, c.room.key, log, position, entries)
+            restored = await asyncio.to_thread(cold_check, c.home, c.room.key, log, position, entries, digest)
             require(c.channel is channel and c.clean() and c.state.epoch == state.epoch)
             self.audit = dict(at=int(time.time()), revision=position[0], restored=restored)
             current = self.entries()
@@ -478,6 +485,7 @@ class Content:
         audit = self.audit or {}
         completed = audit.get("restored", set())
         position = c.journal.position()
+        digest = c.journal.events.digest()
         current = {k: r for k, r in self.peers.items() if time.monotonic()-r["at"] <= 90
                    and k in state.active(c.log)}
         rows = []
@@ -492,8 +500,8 @@ class Content:
             rows.append(dict(type=kind, digest=key, label=label, complete=held, available=ok,
                              recovered=ok and key in completed, copies=len(owners),
                              domains=len(domains), protected=len(domains) >= 2))
-        add("index", position[1], "工作室索引和执行记录", True, True,
-            [k for k, r in current.items() if r["position"] == position])
+        add("index", digest, "工作室索引和执行记录", True, True,
+            [k for k, r in current.items() if r["position"] == position and r["index"] == digest])
         for key, desc in state.devices.items():
             ok = c.devices.profile(key) is not None
             add("device", desc["profile"], desc["name"], ok, ok,
@@ -506,8 +514,9 @@ class Content:
     def diagnostics(self):
         rows = self.manifest()
         missing = [r for r in rows if not r["available"]]
+        complete = self.c.vault.get("system", "complete", [0, None])
         return dict(replicas=dict(listed=len(rows), checked=len(rows)-len(missing),
-                    complete=self.c.vault.get("system", "complete", [0])[0],
+                    complete=complete[0] if complete[1] == rows[0]["digest"] and not missing else 0,
                     present=sum(r["complete"] for r in rows), recovered=sum(r["recovered"] for r in rows),
                     verifiedAt=(self.audit or {}).get("at"), verifiedRevision=(self.audit or {}).get("revision"),
                     protected=sum(r["protected"] for r in rows), missing=[r["digest"] for r in missing]))

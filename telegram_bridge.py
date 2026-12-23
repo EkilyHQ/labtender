@@ -84,7 +84,7 @@ class Bridge:
                 and isinstance(priority,dict) and 1<=len(priority)<=32
                 and all(k in r.active and type(v) is int and 0<=v<=100 for k,v in priority.items())):
             raise HTTPException(400,"请检查 Token 和候选主机")
-        voters=old["voters"] if old else sorted(r.active)
+        voters=old["voters"] if old else council.target(r) or sorted(r.active)
         resolved = council.election(r, old)[1] if old else voters
         if len(set(resolved)&r.active.keys())<=len(resolved)//2:
             raise HTTPException(409,"原投票成员不足多数")
@@ -344,6 +344,7 @@ class Bridge:
 
     async def heartbeat(self):
         cfg = self.config()
+        council.follow(self.r, cfg)
         if pending := council.plan(self.r, cfg):
             council.advance(self.r, cfg, pending)
             return
@@ -420,8 +421,10 @@ class Bridge:
             members.append(dict(key=k,name=self.board.room.identity.get("name",c["name"]) if k==r.me else online.get(c["node"],c["name"]),
                 priority=cfg["priority"].get(k) if cfg else None,voter=not cfg or k in cfg["voters"],
                 voterReady=k in participants,online=k==r.me or c["node"] in online,reachable=pulse.get("ok"),failures=pulse.get("failures",0)))
+        linked = council.linked(r)
         return dict(enabled=bool(cfg and cfg["enabled"]),daily=bool(cfg and cfg["daily"]),members=members,
-            canChange=bool(cfg and cfg["enabled"] and not pending and r.me in cfg["priority"]),
+            studioVoters=bool(linked),
+            canChange=bool(not linked and cfg and cfg["enabled"] and not pending and r.me in cfg["priority"]),
             version=cfg["version"] if cfg else None, changing=pending[2] if pending else None,
             owner=winner if not pending else None,term=int(now//TERM),quorum=quorum,phase=phase,serving=serving,
             voters=len(voters),fresh=fresh,ballots=sum(votes.values()),candidates=candidates,
@@ -442,6 +445,8 @@ class Bridge:
         if council.plan(r, cfg) and action != "stop":
             raise HTTPException(409, "投票成员正在交接，暂时不能修改服务")
         if action == "voters":
+            if council.linked(r):
+                raise HTTPException(409, "常驻服务跟随工作室，请在工作室运行状况中调整投票成员")
             council.propose(r, cfg, d)
             return {}
         if action=="configure":
