@@ -433,7 +433,7 @@ async function start(resume = false) {
   let post = !resume,
     readFailures = 0;
   const managed = auto || persistent;
-  const ends = Date.now() + (managed ? 1240000 : 630000);
+  const ends = performance.now() + (managed ? 1240000 : 630000);
   try {
     phase.value = post ? "uploading" : "checking";
     const inputHash = "sha256" in source ? source.sha256 : await digest(source);
@@ -441,7 +441,7 @@ async function start(resume = false) {
       props.library && !managed
         ? "/manage/files/reslice/" + path.split("/").pop()
         : path;
-    while (!c.signal.aborted && Date.now() < ends) {
+    while (!c.signal.aborted && performance.now() < ends) {
       let res: Response, data;
       try {
         res = await fetch(post ? submit + "?" + params.toString() : path, {

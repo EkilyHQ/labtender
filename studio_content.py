@@ -216,7 +216,7 @@ class Content:
             return dict(parts=c.vault.parts(sha))
         pending = c.vault.get("incoming", sha)
         require(pending and pending["owner"] == who and pending["ref"] == ref
-                and pending["epoch"] == c.state.epoch and time.time() - pending["time"] < 3600)
+                and pending["epoch"] == c.state.epoch and 0 <= time.time() - pending["time"] < 3600)
         if method == "piece":
             index, block = body["index"], decode(body["block"])
             require(len(block) == min(BLOCK, size - index * BLOCK))

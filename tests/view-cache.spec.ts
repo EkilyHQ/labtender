@@ -139,6 +139,42 @@ for (const width of [1340, 390])
     },
   );
 
+test("clock rollback retains a read-only directory until access changes", async ({ page }) => {
+  test.skip(before);
+  const hold = gate();
+  let reads = 0;
+  await page.route("**/api/v1/files", async (route) => {
+    const first = ++reads === 1;
+    if (!first) await hold.wait;
+    await route.fulfill({ json: { items: first ? sample : [] } });
+  });
+  const data = await open(page);
+  const fire = (viewScope: string) => page.evaluate(
+    (value) => (window as any).demoStream.onmessage({ data: JSON.stringify(value) }),
+    { ...data, viewScope, timestamp: ++data.timestamp },
+  );
+  await fire("studio-A");
+  const tiles = page.locator(".file-grid .file");
+  await go(page, "files");
+  await expect(tiles).toHaveCount(4);
+  await go(page, "materials");
+  await expect(page.locator(".supply").first()).toBeVisible();
+  await page.clock.setFixedTime(new Date("2026-12-18T05:10:00+08:00"));
+  try {
+    await go(page, "files");
+    await expect.poll(() => reads).toBe(2);
+    await expect(tiles).toHaveCount(4);
+    await expect(page.locator(".import-files")).toBeDisabled();
+    await fire("studio-B");
+    await expect.poll(() => reads).toBe(3);
+    await expect(tiles).toHaveCount(0);
+  } finally {
+    hold.release();
+  }
+  await expect(page.locator(".icon[aria-label=刷新文件]")).toBeEnabled();
+  await expect(tiles).toHaveCount(0);
+});
+
 test("history retains only finished rows while the device request is pending", async ({
   page,
 }) => {

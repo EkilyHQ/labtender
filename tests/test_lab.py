@@ -19,6 +19,21 @@ from fastapi.testclient import TestClient
 
 
 class DashboardTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_dashboard_sample_age_uses_collector_not_http_arrival_time(self):
+        state = app.Collected(time.monotonic()-8, timestamp=time.time()+1, devices=[])
+        with patch.multiple(app, sample=state,
+                            healthy=lambda: True, dashboard_sample=lambda _: state):
+            response = Response()
+            self.assertEqual(await app.overview(self.request(), response), state)
+            self.assertGreaterEqual(float(response.headers["x-lab-sample-age"]), 8)
+            peer = Response()
+            await app.overview(self.request(**{mesh.TUNNEL: lambda: True}), peer)
+            self.assertNotIn("x-lab-sample-age", peer.headers)
+            stream = (await app.events(self.request(path="/api/v1/events"))).body_iterator
+            self.assertGreaterEqual(json.loads((await anext(stream))[6:])["sampleAge"], 8)
+            await stream.aclose()
+            self.assertNotIn("sampleAge", state)
+
     async def test_interface_probe_failure_revokes_remote_access_then_recovers(self):
         here = SimpleNamespace(ip="100.90.1.2")
         peers = {"100.90.3.4": "paired"}

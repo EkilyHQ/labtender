@@ -20,7 +20,8 @@ class PrinterSwitchTests(unittest.TestCase):
         p.lock = Lock()
         p.switch_next = {}
         p.connected = True
-        p.updated = time.time()
+        p.updated = p.state_updated = time.time()
+        p.updated_tick = p.state_tick = time.monotonic()
         p.data = {"gcode_state": "RUNNING",
                   "lights_report": [{"node": "chamber_light", "mode": "on"}]}
 

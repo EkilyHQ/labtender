@@ -21,6 +21,7 @@ from shared_devices import fingerprint
 import studio_members as sm
 import studio_outcomes
 from studio_plans import Conflict, SHA, require
+from telemetry import fresh_telemetry
 
 PROFILE_FIELDS = {"name", "model", "host", "templateId"}
 BAMBU_FIELDS = {"serial", "code", "certificate_sha256"}
@@ -62,8 +63,7 @@ def fresh_report(device, row, now):
     """Check identity and report times while holding the printer lock."""
     return (device.connected and device.client.serial == row["serial"] and
             leaf(device) == row["certificate_sha256"] and device.code == row["code"]
-            and "gcode_state" in device.data and 0 <= now - device.updated < 45
-            and 0 <= now - device.state_updated < 45)
+            and "gcode_state" in device.data and fresh_telemetry(device, now=now))
 
 
 def fresh(device, row):
@@ -71,7 +71,7 @@ def fresh(device, row):
     if row.get("serial"):
         with device.lock:
             return fresh_report(device, row, time.time())
-    return (device.ipp_uuid == row["ipp_uuid"] and device.snapshot()["online"] is True)
+    return (device.snapshot()["online"] is True and device.ipp_uuid == row["ipp_uuid"])
 
 
 class Devices:
@@ -567,7 +567,7 @@ class Devices:
                         since = getattr(device, "studio_observed", {}).get("outcome", device.updated)
                         after = getattr(device, "studio_outcome_after", 0)
                         if (last and type(sampled) in (float, int) and since <= sampled <= device.updated
-                                and now - sampled < 45 and last["row"]["ended"] > after
+                                and 0 <= now - sampled < 45 and last["row"]["ended"] > after
                                 and fresh_report(device, profile["row"], now)):
                             row = studio_outcomes.display(row, device.data, last)
                 observed.append(dict(row, studioRevision=desc["revision"]))

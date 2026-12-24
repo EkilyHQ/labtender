@@ -11,6 +11,8 @@ import time
 import httpx
 import psutil
 
+from telemetry import fresh_sample
+
 MAX_BODY = 64 * 1024
 DEMO_DOCUMENT = {"data": {"temperature": 24.6, "humidity": 53}}
 
@@ -114,6 +116,7 @@ class JsonDevice:
         self.ready = asyncio.Event()
         self.wake = asyncio.Event()
         self.updated = None
+        self.updated_tick = None
         self.values = None
         self.received = False
 
@@ -139,6 +142,7 @@ class JsonDevice:
             self.received = False
             try:
                 data = await fetch_document(self.endpoint, self.network)
+                stamp, tick = time.time(), time.monotonic()
                 self.received = True
                 values = extract(data, spec["metrics"])
                 del data
@@ -156,7 +160,7 @@ class JsonDevice:
                 continue
             self.values = values
             if values:
-                self.updated = time.time()
+                self.updated, self.updated_tick = stamp, tick
             self.ready.set()
             try:
                 await asyncio.wait_for(self.wake.wait(), spec["interval"])
@@ -166,7 +170,7 @@ class JsonDevice:
     def snapshot(self):
         fresh = bool(
             self.values
-            and time.time() - self.updated < self.definition["interval"] + 10
+            and fresh_sample(self.updated, self.updated_tick, self.definition["interval"] + 10)
         )
         return self.info | dict(
             updated=self.updated,

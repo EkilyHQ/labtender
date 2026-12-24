@@ -32,7 +32,7 @@ from print_history import ACTIVE, QueueConflict
 from studio_plans import Conflict as StudioConflict
 from slice_info import PLATES
 from printers import Printer, external_label, normalize, nozzle_sources
-from telemetry import flags, integer, numeric
+from telemetry import flags, fresh_telemetry, integer, numeric
 
 EXPIRED = "设备、耗材或任务状态已变化，请重新检查"
 HOLD = "刚提交过打印请求，请先核对打印机，2 分钟内无法再次提交"
@@ -246,10 +246,8 @@ def inspect_locked(printer, plan):
     data = printer.data
     profile = runtime(printer)
     reasons = []
-    now = time.time()
     fresh = (printer.connected and printer.client.verified
-             and 0 <= now - printer.updated < 45
-             and 0 <= now - printer.state_updated < 45 and "gcode_state" in data)
+             and fresh_telemetry(printer) and "gcode_state" in data)
     if not fresh:
         reasons.append("打印机离线或状态已过期，请连接后重新检查")
         data = {}
@@ -505,9 +503,7 @@ class Reprints:
         if not Reprints.queueable(printer, obj, plan):
             raise QueueConflict("切片与目标机型不符，请重新切片")
         with printer.lock:
-            now = time.time()
-            if (not printer.connected or not printer.client.verified
-                    or not 0 <= now - printer.updated < 45 or not 0 <= now - printer.state_updated < 45):
+            if not printer.connected or not printer.client.verified or not fresh_telemetry(printer):
                 raise QueueConflict("暂时无法核对目标设备的喷嘴")
             profile = runtime(printer)
             nozzles = normalize(printer.data, profile)["readings"]["nozzles"]
@@ -861,7 +857,7 @@ class Reprints:
                         lease.ensure_peers()
                     with p.lock:
                         self.recheck(ticket, device, plan, slots)
-                        if time.time() - p.state_updated >= 5:
+                        if not fresh_telemetry(p, state_limit=5):
                             raise HTTPException(409, EXPIRED)
                         if ticket.upload:
                             self.uploads.remove(ticket.upload)
@@ -873,6 +869,7 @@ class Reprints:
                         except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
                             choice = None
                         p.dispatch = receipt
+                        receipt["sent_tick"] = time.monotonic()
                         if lease:
                             lease.sent = True
                         try:
@@ -938,9 +935,10 @@ class Reprints:
         p = ticket.printer
         with p.lock:
             self.recheck(ticket, device, plan, slots)
-            if time.time() - p.state_updated < 3:
+            if fresh_telemetry(p, state_limit=3):
                 return
-            requested = time.time()
+            client, generation = p.client, p.job_generation
+            previous, requested, tick = p.state_tick, time.time(), time.monotonic()
             try:
                 p.refresh()
             except (RuntimeError, OSError):
@@ -948,10 +946,13 @@ class Reprints:
         for _ in range(50):
             await asyncio.sleep(0.2)
             with p.lock:
-                if p.state_updated >= requested:
-                    return
-                if not p.connected:
+                if (not p.connected or p.client is not client or not client.verified
+                        or p.job_generation != generation or ticket.printer is not p or p not in self.printers):
                     break
+                if (fresh_telemetry(p, state_limit=3) and p.state_tick > previous
+                        and p.state_tick >= tick and p.state_updated >= requested):
+                    self.recheck(ticket, device, plan, slots)
+                    return
         raise HTTPException(409, "未收到最新设备状态，未启动打印，请重新检查")
 
     @staticmethod
@@ -960,7 +961,9 @@ class Reprints:
             with p.lock:
                 if receipt["status"] == "rejected":
                     return "rejected"
-                if p.data.get("subtask_name") == task and p.data.get("gcode_state") in ACTIVE:
+                if (p.data.get("subtask_name") == task and p.data.get("gcode_state") in ACTIVE
+                        and p.connected and p.client.verified and fresh_telemetry(p)
+                        and p.state_tick >= receipt.get("sent_tick", 0)):
                     return "started"
                 if receipt["status"] == "accepted":
                     return "accepted"

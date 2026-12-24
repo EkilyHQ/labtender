@@ -1238,6 +1238,7 @@ class History:
                 kind="staged", downloadable=True, device=doc["device"], printer=doc["printer"],
                 filename=doc["filename"], original=doc["original"], source=doc["source"],
                 at=doc["uploaded"], expires=doc["expires"], plates=doc["plates"],
+                **({"expiresIn": doc["expiresIn"]} if "expiresIn" in doc else {}),
             ))
             files[doc["sha256"]].setdefault("slices", {}).update(doc.get("slices") or {})
         if describe:

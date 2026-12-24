@@ -120,6 +120,7 @@ class Council:
         self.edges = {}
         self.paths = {}
         self.choice = None
+        self.placement = None
         self.hint = None
         self.expiry = 0
         self.identity = None
@@ -240,9 +241,20 @@ class Council:
         unavailable.update(k for k in peers if k in self.samples and not self.samples[k].storage)
         return choose(peers, old, self.domains(peers, now), scores, unavailable)
 
+    def cooling(self, state, now):
+        # Project the signed placement once, including after a cold start.
+        # A fast author warrants a full cooldown, not an unbounded extra wait.
+        key = state.placed_at, tuple(state.voters)
+        if self.placement != key:
+            self.placement = key
+            age = max(0, time.time() - state.placed_at)
+            self.next_change = now + max(0, COOLDOWN - age) if state.placed_at else now
+        return now < self.next_change
+
     def replacement(self, now):
         c = self.c
         state, active = c.state, c.state.active(c.log)
+        cooling = self.cooling(state, now)
         old = set(state.voters)
         if (not state.automatic or len(old) != SIZE or len(active) <= SIZE
                 or not old <= active or not majority(old, self.aligned)
@@ -275,7 +287,7 @@ class Council:
         proposed = choose(candidates, old, self.domains(active, now), scores, lost)
         if (proposed == sorted(old) or not majority(proposed, self.aligned)
                 or not set(proposed).difference(old) <= self.current
-                or (not old.intersection(lost) and time.time() - state.placed_at < COOLDOWN)):
+                or (not old.intersection(lost) and cooling)):
             self.choice = None
             return
         if not self.choice or self.choice[0] != proposed:

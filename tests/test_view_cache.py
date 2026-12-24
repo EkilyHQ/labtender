@@ -94,6 +94,29 @@ class CachedViews(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["progress"], 38)
         self.assertFalse(row["online"])
 
+    async def test_clock_rollback_keeps_authenticated_library_and_devices_read_only(self):
+        room, pk, cache = self.left, self.pk, self.cache
+        self.b.extra.update(kind="3d", state="RUNNING", progress=42)
+        self.assertTrue(await room.pull(pk))
+        data = b'{"items":[{"id":"one"}]}'
+        cache.save(pk, "materials", vc.Record(data, time.time(), True))
+        await asyncio.gather(*cache.saves)
+        with patch.object(vc.time, "time", return_value=time.time()-3600):
+            item = await cache.lookup(pk, "materials")
+            self.assertEqual(item.data, data)
+            self.assertFalse(item.live)
+            await cache.close()
+            fresh = mesh.Mesh(room.path, room.identity.copy(), room.persist)
+            await fresh.views.start()
+            self.addAsyncCleanup(fresh.views.close)
+            row, = fresh.devices(dashboard=True)
+            self.assertEqual(row["progress"], 42)
+            self.assertFalse(row["online"] or row["canReprint"])
+            self.assertEqual((await fresh.views.lookup(pk, "materials")).data, data)
+            fresh.deny_snapshot(pk, fresh.links[pk])
+            self.assertIsNone(await fresh.views.lookup(pk, "materials"))
+            self.assertEqual(fresh.devices(dashboard=True), [])
+
     async def test_offline_catalog_hints_require_confirmed_absence_in_current_scope(self):
         room, pk = self.left, self.pk
         self.assertTrue(await room.pull(pk))

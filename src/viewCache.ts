@@ -37,7 +37,16 @@ export function waitForProgress(pending: string[], signal: AbortSignal) {
     signal.addEventListener("abort", finish, { once: true });
   });
 }
-type Entry = { text: string; at: number };
+// Wall clocks can move backwards. A browser's monotonic clock can also
+// pause during system sleep. Neither should extend a freshness window.
+export function timeMark() {
+  return { wall: Date.now(), tick: performance.now() };
+}
+export type TimeMark = ReturnType<typeof timeMark>;
+export function elapsedMs(start: TimeMark, end = timeMark()) {
+  return Math.max(0, end.tick - start.tick, end.wall - start.wall);
+}
+type Entry = { text: string; saved: TimeMark };
 const cache = new Map<string, Entry>();
 const limit = 4 * 1024 * 1024; // UTF-16 code units, at most 8 MiB
 let size = 0,
@@ -66,21 +75,20 @@ export function readModel(id: string) {
     previous() {
       const entry = cache.get(id);
       if (!entry || generation !== epoch) return;
-      const age = Date.now() / 1000 - entry.at;
-      if (age < 0 || age > 1800) {
+      if (elapsedMs(entry.saved) > 1800_000) {
         drop(id);
         return;
       }
       cache.delete(id);
       cache.set(id, entry);
-      return { data: JSON.parse(entry.text), at: entry.at };
+      return { data: JSON.parse(entry.text), at: entry.saved.wall / 1000 };
     },
-    remember(data: unknown, at = Date.now() / 1000) {
+    remember(data: unknown) {
       if (epoch !== generation || !scope) return;
       const text = JSON.stringify(data);
       drop(id);
       if (text.length > limit / 2) return;
-      cache.set(id, { text, at });
+      cache.set(id, { text, saved: timeMark() });
       size += text.length;
       while (size > limit || cache.size > 48) drop(cache.keys().next().value!);
     },
@@ -180,7 +188,7 @@ export async function* readViews(
   if (memoryOnly) return;
   // Older dashboards have no progress hints and settle in one more GET.
   // Current dashboards return each available host without waiting for all.
-  const deadline = Date.now() + 45000;
+  const started = timeMark();
   let mode = force ? "refresh" : "first";
   while (!signal.aborted) {
     if (!model.current()) throw new AccessChanged();
@@ -245,7 +253,7 @@ export async function* readViews(
     const pending = id ? [id] : data.sync?.pending;
     if (!Array.isArray(pending) || !pending.length) mode = "settle";
     else {
-      if (Date.now() > deadline) throw Error();
+      if (elapsedMs(started) > 45000) throw Error();
       if (mode === "progress") await waitForProgress(pending, signal);
       mode = "progress";
     }

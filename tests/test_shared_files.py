@@ -23,12 +23,29 @@ import file_cache
 import jobs
 import mesh
 import reprint
-from shared_files import Library
+from shared_files import Library, usable_reference
 from test_mesh import A, B, Host, choice
 from test_new_jobs import sliced
 from file_cache import MIB
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 1, 1)
+
+
+class ListingClock(unittest.TestCase):
+    def test_duration_is_bounded_by_fetch_and_cache_age_not_the_peer_clock(self):
+        with patch.object(time, "time", return_value=1000), patch.object(time, "monotonic", return_value=120):
+            for offset in (-70, 70):
+                entry = dict(kind="staged", expires=1003+offset, expiresIn=3)
+                self.assertFalse(usable_reference(entry.copy(), None))
+                self.assertFalse(usable_reference(entry.copy(), 117))
+                self.assertFalse(usable_reference(entry.copy(), 121))
+                self.assertTrue(usable_reference(entry, 119))
+                self.assertEqual(entry, dict(kind="staged", expires=1002))
+            for invalid in (True, -1, 601, None, float("nan")):
+                self.assertFalse(usable_reference(dict(kind="staged", expires=1200, expiresIn=invalid), 119))
+            self.assertTrue(usable_reference(dict(kind="staged", expires=1010), 119))
+            self.assertFalse(usable_reference(dict(kind="staged", expires=900), 119))
+            self.assertTrue(usable_reference(dict(kind="archive"), None))
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +78,10 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(req.scope[mesh.TUNNEL]())
             self.calls["files"] += 1
             if getattr(self, "show_staged", False):
-                items = self.b.db.files({}, self.b.admin.state.job_uploads.staged_files())
+                staged = self.b.admin.state.job_uploads.staged_files()
+                for item in staged:
+                    item["expires"] += getattr(self, "issuer_offset", 0)
+                items = self.b.db.files({}, staged)
                 return dict(nodeId=self.b.local["nodeId"], items=items)
             uses = [dict(kind="archive", record=n, plate=n, printer="A1", device="test",
                          at=n, filename="sample.gcode.3mf", task=f"sample-{n}") for n in [2, 1]]
@@ -322,6 +342,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_staged_preview_and_same_origin_dispatch_never_pull_original(self):
         self.show_staged = True
+        self.issuer_offset = -750
         async with self.b.browser() as remote, self.a.browser() as local:
             upload = await remote.post(mesh.UPLOAD+"?device=test",content=self.raw,
                 headers={"content-type":"application/octet-stream","x-labtender-filename":"remote.3mf"})
@@ -331,6 +352,8 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 [entry] = [row for row in rows if row["sha256"] == self.sha]
                 self.assertFalse(partial)
                 self.assertEqual(entry["uses"][0]["kind"],"staged")
+                self.assertLess(time.time(),entry["uses"][0]["expires"])
+                self.assertNotIn("expiresIn",entry["uses"][0])
                 self.assertEqual((await local.get(self.base+"/cover")).content,PNG)
                 self.assertIn(b"G1 X1", (await local.get(self.base+"/paths")).content)
                 result = await local.post("/manage/files/stage",json=self.stage|dict(node="b"*32))

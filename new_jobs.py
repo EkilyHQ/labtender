@@ -81,7 +81,7 @@ class Uploads:
         return [
             dict(sha256=doc.sha256, size=len(doc.data), device=doc.printer.info["id"],
                  printer=doc.printer.info["name"], filename=doc.name, plates=doc.plates, slices=doc.slices,
-                 expires=time.time() + expires - now, **doc.upload_info)
+                 expires=time.time() + expires - now, expiresIn=expires-now, **doc.upload_info)
             for doc, expires in self.items.values()
             if expires > now and doc.plates and doc.upload_info
         ]

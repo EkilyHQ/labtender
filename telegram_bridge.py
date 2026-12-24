@@ -328,8 +328,10 @@ class Bridge:
         cfg = self.current()
         lease = self.lease
         now = time.time()
-        if (not cfg or self.r.me not in cfg["priority"] or now < self.retry_after
-                or -2 <= now - lease.last < lease.probe_interval):
+        tick = time.monotonic()
+        if (not cfg or self.r.me not in cfg["priority"] or tick < self.retry_after
+                or (lease.probed is not None and 0 <= tick - lease.probed < lease.probe_interval
+                    and -2 <= now - lease.last < lease.probe_interval)):
             return
         transient = False
         try:
@@ -339,7 +341,7 @@ class Bridge:
             ok = False
             transient = (isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError))
                          and not isinstance(exc, urllib.error.HTTPError))
-        if cfg == self.config() and self.lease is lease and time.time() >= self.retry_after:
+        if cfg == self.config() and self.lease is lease and time.monotonic() >= self.retry_after:
             lease.health(ok, time.time(), transient=transient)
 
     async def heartbeat(self):
@@ -373,7 +375,7 @@ class Bridge:
                 self.error="Telegram 请求失败，请检查网络与权限"
                 self.io_failures+=1
                 if self.io_failures>=3:
-                    self.retry_after=time.time()+90
+                    self.retry_after=time.monotonic()+90
                     self.lease.healthy=False
                     self.lease.success=0
                     self.lease.failures=self.io_failures
@@ -409,7 +411,8 @@ class Bridge:
         votes = self.lease.tally(cfg, pulses, int(now//TERM)) if cfg else {}
         candidates = sum(k in cfg["priority"] and p["ok"] for k,p in pulses.items())
         pending = council.plan(r, cfg)
-        serving = bool(not pending and winner and self.lease.covers(cfg, now, winner, REQUEST_WINDOW))
+        serving = bool(not pending and winner and (self.lease.allowed(cfg, now, REQUEST_WINDOW)
+                       if winner == r.me else self.lease.covers(cfg, now, winner, REQUEST_WINDOW)))
         phase = ("changing" if pending else "disabled" if not cfg or not cfg["enabled"] else
                  "running" if serving else "quorum" if fresh < quorum else
                  "unreachable" if not candidates else "handoff" if winner else "election")

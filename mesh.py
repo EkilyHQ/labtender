@@ -962,7 +962,7 @@ class Mesh:
                 summary["automatic"] = True
             if not peer["changed"] and not state["mismatch"]:
                 if q := self.quality.get(peer["id"]):
-                    summary["syncAge"] = max(0, int(time.time()-q["stamp"]))
+                    summary["syncAge"] = int(studio.sample_age(q, time.time()))
                 summary["name"] = studio.display_name(peer["name"], self.details.get(peer["id"]))
             if peer["connected"] and peer["id"] in self.capabilities:
                 summary["capabilities"] = self.capabilities[peer["id"]]
@@ -985,7 +985,7 @@ class Mesh:
                     summary["name"] = studio.display_name(peer["name"], cached)
                     stamp, rows = self.views.devices(pk)
                     if rows is not None:
-                        summary["syncAge"] = int(time.time()-stamp)
+                        summary["syncAge"] = max(0, int(time.time()-stamp))
             add(summary, rows)
         for member in relayed.values():
             path = member.route.nodes
@@ -1778,21 +1778,38 @@ class Mesh:
             now = time.monotonic()
             if "timestamp" in payload:
                 stamp = payload["timestamp"]
-                if type(stamp) not in (float, int) or not abs(time.time()-stamp) < 90:
+                received_at = time.time()
+                if type(stamp) not in (float, int) or not abs(received_at-stamp) < 90:
                     return
                 last = self.quality.get(pk)
-                if last and stamp < last["stamp"]:
+                clock = payload.get("sampleClock")
+                if clock is not None and not (
+                        isinstance(clock, dict) and isinstance(clock.get("session"), str)
+                        and re.fullmatch("[a-f0-9]{16}", clock["session"])
+                        and type(clock.get("number")) is int and 0 < clock["number"] < 2**63
+                        and type(clock.get("age")) in (float, int) and 0 <= clock["age"] < 12):
                     return
-                if last and stamp == last["stamp"] and self.connected(pk):
+                # Only an advancing sample from the same process can prove a
+                # clock rollback. Legacy peers still use strictly ordered stamps.
+                prior = (last or {}).get("clock")
+                ordered = prior and clock and prior["session"] == clock["session"]
+                if last and (clock["number"] < prior["number"] if ordered else stamp < last["stamp"]):
+                    return
+                if last and (clock["number"] == prior["number"] if ordered else stamp == last["stamp"]):
                     # Membership can change between two polls of one sample.
                     # A repeat must never renew the telemetry deadline.
+                    if not self.connected(pk) or stamp != last["stamp"]:
+                        return
                     self.workspace.receive(pk, link, payload)
                     return (self.links.get(pk) is link and self.connected(pk)
-                            and time.time()-stamp < 12)
-                delay = max(0, time.time()-stamp)
-                if delay > (25 if peer.overlay and not preflight else 12):
+                            and studio.sample_age(last, time.time()) < 12
+                            and not (preflight and last.get("interrupted")))
+                delay = max(0, received_at-stamp)
+                initial = delay + (clock["age"] if clock else 0)
+                if initial > (25 if peer.overlay and not preflight else 12):
                     return
-                self.quality[pk] = dict(stamp=stamp, seen=now, delay=round(delay, 1),
+                self.quality[pk] = dict(stamp=stamp, received=received_at, seen=now, delay=round(delay, 1),
+                    initialAge=initial, clock=clock,
                     gaps=(last["gaps"] + int(now-last["seen"] > 12)) if last else 0)
 
             else:
@@ -1986,16 +2003,17 @@ class Mesh:
             if link["node"] in relayed and relayed[link["node"]].online:
                 continue
             name = studio.display_name(link["name"], self.details.get(pk))
-            yield link["node"], name, self.connected(pk), self.snapshots.get(pk, []), None
+            yield link["node"], name, self.connected(pk), self.snapshots.get(pk, []), None, self.quality.get(pk)
         known = {link["node"] for link in self.links.values()}
         for member in relayed.values():
             if member.node in known and not member.online:
                 continue
-            yield member.node, member.name, member.online, member.rows, (None if self.fast(member.route) else member.route.nodes[-2])
+            via = None if self.fast(member.route) else member.route.nodes[-2]
+            yield member.node, member.name, member.online, member.rows, via, member.sample
 
     def shared_nodes(self, *, dashboard=False):
         return [dict(nodeId=node, name=name) | ({"via": via} if dashboard and via else {})
-                for node, name, online, _, via in self.device_sources() if online]
+                for node, name, online, _, via, _ in self.device_sources() if online]
 
     def snapshot_nodes(self):
         online = {m.node for m in self.members().values() if m.online}
@@ -2009,9 +2027,8 @@ class Mesh:
     def devices(self, dashboard=False):
         result = []
         by_node = {link["node"]:pk for pk, link in self.links.items()}
-        for node, name, online, rows, via in self.device_sources():
+        for node, name, online, rows, via, q in self.device_sources():
             pk = by_node.get(node)
-            q = self.quality.get(pk) if not via else None
             if dashboard and pk and not via and not online:
                 if not self.can_snapshot(pk):
                     continue
@@ -2032,7 +2049,19 @@ class Mesh:
                 if via:
                     device["meshVia"] = via
                 if q:
-                    age = max(0, int(time.time()-q["stamp"]))
+                    now = time.time()
+                    age = int(studio.sample_age(q, now))
+                    if online:
+                        adjusted = studio.display_time(q, row, now, age)
+                        if adjusted is not None:
+                            device.update(canReprint=False, jobId=None)
+                            if dashboard:
+                                device["updated"] = adjusted
+                        if age >= 10 or q.get("interrupted"):
+                            # Legacy views and MCP may not pass through the
+                            # studio projection. Membership is not telemetry.
+                            device.update(lastState=row.get("state"), state="OFFLINE", online=False,
+                                          connection="stale", canReprint=False, jobId=None, errors=[])
                     device["meshQuality"] = dict(age=age, delay=q["delay"], gaps=q["gaps"],
                         slow=age >= 10 or q["delay"] > 4, reconnecting=not online and age < 180)
                     if dashboard and q.get("interrupted"):
@@ -2055,7 +2084,8 @@ class Mesh:
         rows = self.studio.indirect()
         for node, channel in list(self.shortcuts.items()):
             if channel.connected(channel.pk):
-                rows[node] = replace(channel.member, rows=channel.snapshots[channel.pk], online=True)
+                rows[node] = replace(channel.member, rows=channel.snapshots[channel.pk], online=True,
+                                     sample=channel.quality.get(channel.pk))
         return rows
 
     def discover_shortcuts(self, schedule):

@@ -20,6 +20,23 @@ from test_studio_catalog import goods, models
 
 
 class Placement(Lab):
+    def test_local_cooldown_cannot_be_truncated_or_pinned_by_a_clock_adjustment(self):
+        council = placement.Council(None)
+        state = SimpleNamespace(placed_at=2000, voters=["a", "b", "c"])
+        with patch.object(time, "time", return_value=1900) as wall:
+            self.assertTrue(council.cooling(state, 10))
+            wall.return_value = 9000
+            self.assertTrue(council.cooling(state, 10 + placement.COOLDOWN - 1))
+            wall.return_value = 1000
+            self.assertFalse(council.cooling(state, 10 + placement.COOLDOWN))
+            state.voters = ["a", "b", "d"]
+            self.assertTrue(council.cooling(state, 11 + placement.COOLDOWN))
+            council.reset()
+            wall.return_value = 2000 + placement.COOLDOWN
+            self.assertFalse(council.cooling(state, 1))
+            state.placed_at = 0
+            self.assertFalse(council.cooling(state, 2))
+
     async def test_correlated_voters_replaced_only_by_certified_caught_up_peer(self):
         a, b, c, d = await self.start("abcd")
         self.assertTrue(a.state.streams)

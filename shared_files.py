@@ -70,9 +70,32 @@ def check_use(use, link):
     # Expose only file references on the dashboard, never unsolicited node data.
     keep = ("kind", "filename", "task", "source", "original", "at", "plate", "plates", "record",
             "open", "entry", "position", "downloadable", "expires")
+    if use["kind"] == "staged":
+        keep += ("expiresIn",)
     return {k: use[k] for k in keep if k in use} | dict(
         device=f'@{link["node"]}:{device}',
         printer=use["printer"] + " · " + link["name"], nativePrinter=use["printer"])
+
+
+def usable_reference(use, started):
+    """Bound a temporary listing by time since the request began.
+
+    Only the issuer's live, monotonic upload table can serve the actual file.
+    A snapshot has no live request and cannot authorize even a listing.
+    """
+    if use["kind"] != "staged":
+        return True
+    if started is None:
+        return False
+    now = time.time()
+    if "expiresIn" not in use:  # Older issuers only supply an absolute deadline.
+        return 0 < use["expires"] - now <= new_jobs.TTL
+    remaining = use.pop("expiresIn")
+    elapsed = time.monotonic() - started
+    if type(remaining) not in (int, float) or not 0 <= elapsed < remaining <= new_jobs.TTL:
+        return False
+    use["expires"] = now + (remaining - elapsed)
+    return True
 
 
 def addresses(sha, use):
@@ -492,6 +515,7 @@ class Library:
         # can opt into the read model. Matching, staging and MCP require live data.
         peers = [(pk, link) for pk, link in self.room.links.items()
                  if self.room.connected(pk) or (mode and self.room.can_snapshot(pk))]
+        started = time.monotonic()
         results = await asyncio.gather(*(self.catalog(pk, link, mode) for pk, link in peers))
         async with self.indexing:
             stats, cached = await asyncio.to_thread(self.cache.index)
@@ -516,9 +540,10 @@ class Library:
                 partial |= failed
                 if not failed:
                     inventories[pk] = copies
+                origin = started if not view else (view.record.seen if view.record and view.record.live else None)
                 for item in items:
                     # Even a recently fetched staging handle may have expired.
-                    item["uses"] = [u for u in item["uses"] if u["kind"] != "staged" or u["expires"] > time.time()]
+                    item["uses"] = [u for u in item["uses"] if usable_reference(u, origin)]
                     if not item["uses"]:
                         continue
                     sha = item["sha256"]
@@ -543,7 +568,7 @@ class Library:
                     sha = item["sha256"]
                     if sha in files:
                         continue
-                    item["uses"] = [u for u in item["uses"] if u["kind"] != "staged" or u["expires"] > time.time()]
+                    item["uses"] = [u for u in item["uses"] if usable_reference(u, None)]
                     if item["uses"]:
                         source = Source(pk, link, item, item["uses"][0], "", "")
                         meta = source.metadata(None)

@@ -33,6 +33,7 @@ class PhotoGate(Lab):
             p = Photo(row)
             status = dict(state="IDLE", accepting=True, ribbon=45, errors=[], media=self.media)
             p.latest = (time.time(), status)
+            p.updated_tick = time.monotonic()
             p.read_status = Mock(return_value=(status, p.ipp_uuid, {"document-format-supported": "image/jpeg"}))
             p.stop = lambda: None
             center.printers[:] = [p]

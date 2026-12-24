@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -13,7 +14,7 @@ import time
 import zlib
 from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException
@@ -37,7 +38,9 @@ def durable(name):
 
 
 def usable(name, age):
-    return age >= 0 and (age < MAX_AGE or durable(name))
+    # Durable, authenticated reads survive a receiver clock correction.
+    # A negative age is never eligible for a live hit or an ephemeral slot.
+    return 0 <= age < MAX_AGE or (durable(name) and math.isfinite(age))
 
 # Identical successful checks advance freshness in RAM. Checkpoint only
 # occasionally on the Pi's SD card. Changed data is persisted immediately.
@@ -93,10 +96,12 @@ class Record:
     data: bytes
     stamp: float
     live: bool = False
+    seen: float = field(default_factory=time.monotonic, compare=False, repr=False)
 
     @property
     def age(self):
-        return time.time() - self.stamp
+        age = time.time() - self.stamp
+        return max(age, time.monotonic() - self.seen) if self.live and age >= 0 else age
 
 
 @dataclass(frozen=True)
@@ -323,13 +328,13 @@ class Views:
 
     def devices(self, pk):
         stamp, rows, key = self.last_devices.get(pk, (0, None, None))
-        if rows is not None and stamp <= time.time() and key and self.key(pk) == key:
+        if rows is not None and key and self.key(pk) == key:
             return stamp, rows
         return 0, None
 
     def host(self, pk):
         record = self.records.get((pk, "host", self.key(pk)))
-        if record and record.age >= 0:
+        if record:
             return json.loads(record.data)
 
     def observe(self, pk, rows, stamp, detail=None):
@@ -472,6 +477,8 @@ class Views:
         value = self.records.get(k)
         if value and self.key(pk) == key:
             if usable(name, value.age):
+                if value.live and value.age < 0:
+                    self.records[k] = value = Record(value.data, value.stamp)
                 self.records.move_to_end(k)
                 return value
             self.records.pop(k, None)
@@ -486,7 +493,7 @@ class Views:
         old = self.records.get(k)
         if old and old.data == value.data:
             # Reuse bytes so a revalidation cannot invalidate an in-flight save.
-            value = Record(old.data, value.stamp, value.live)
+            value = Record(old.data, value.stamp, value.live, value.seen)
         else:
             self.written.pop(k, None)
         self._remember(k, value)
@@ -557,12 +564,13 @@ class Views:
             async with self.budget.slot(gateway):
                 if not self.online(pk) or self.key(pk) != key or self.room.links.get(pk) is not link:
                     return
+                started = time.monotonic()
                 data = await fetch(prior.data if prior else None)
                 if not isinstance(data, bytes) or not 0 < len(data) <= MAX_ENTRY:
                     raise ValueError("Invalid dashboard view")
                 if (self.pending.get(k) is asyncio.current_task() and self.online(pk)
                         and self.key(pk) == key and self.room.links.get(pk) is link):
-                    self.save(pk, name, Record(data, time.time(), True))
+                    self.save(pk, name, Record(data, time.time(), True, started))
                     self.failures.pop(k, None)
         except (HTTPException, AttributeError, *ERRORS) as exc:
             if self.pending.get(k) is asyncio.current_task() and self.key(pk) == key:
@@ -620,7 +628,7 @@ class Views:
             value = self.records.get(k)
             if value and not usable(name, value.age):
                 value = None
-            return View(value, stale=not value or not value.live or k in self.failures
+            return View(value, stale=not value or not value.live or value.age < 0 or k in self.failures
                         or not self.online(pk))
         if self.denied(k):
             return View(denied=True)

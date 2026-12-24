@@ -13,6 +13,24 @@ from test_studio_safety import Crash
 
 
 class TestDispatchFaults(TaskLab):
+    async def test_rollback_cannot_extend_local_execution_or_publish_anything(self):
+        a, b, _ = await self.cut()
+        token = (await self.prepare(a))["token"]
+        ticket = a.reprints.tickets[token]
+        sender = a.tasks.dispatch(ticket)
+        await sender.reserve(self.obj, ticket.plan, [0, 2])
+        sender.ensure_peers()
+        item = b.state.plans[self.key]["active"]
+        with patch("time.time", return_value=sender.created-1), self.assertRaises(HTTPException):
+            sender.ensure_peers()
+        sender.started -= item["expires"] - sender.created + 1
+        with self.assertRaises(HTTPException):
+            await sender.consume(dict(sequence_id="117", subtask_name="expired"))
+        self.assertEqual(item["state"], "claimed")
+        self.assertFalse(sender.consumed)
+        a.printers[0].client.publish.assert_not_called()
+        await sender.close()
+
     async def test_slow_recording_refreshes_only_telemetry_before_final_barrier(self):
         a, b, c = await self.cut()
         original, p = a.history.note_send, a.printers[0]
@@ -22,6 +40,7 @@ class TestDispatchFaults(TaskLab):
             return result
         def report():
             p.state_updated = p.updated = time.time()
+            p.state_tick = p.updated_tick = time.monotonic()
         with patch.object(a.history, "note_send", side_effect=slow), \
                 patch.object(p, "refresh", create=True, side_effect=report) as read, \
                 patch.object(a.reprints, "observe", return_value="uncertain"):
@@ -102,6 +121,7 @@ class TestDispatchFaults(TaskLab):
         p.switch_next = {}
         p.data["lights_report"] = [dict(node="chamber_light", mode="on")]
         p.studio_observed = dict(light=time.time())
+        p._field_ticks = dict(light=time.monotonic())
         async def control(on):
             return await b.tasks.control(p, "light", (on,), Printer.set_chamber_light)
 
@@ -116,6 +136,11 @@ class TestDispatchFaults(TaskLab):
             await control(False)
         self.assertFalse(a.state.attempts)
         p.studio_observed["light"] = time.time()
+        p._field_ticks["light"] -= 46
+        with self.assertRaises(Conflict):
+            await control(False)
+        self.assertFalse(a.state.attempts)
+        p._field_ticks["light"] = time.monotonic()
         self.assertTrue(await control(False))
         sent = json.loads(p.client.publish.call_args.args[1])["system"]
         plan = c.state.plans[self.key]
@@ -125,6 +150,7 @@ class TestDispatchFaults(TaskLab):
         await b.tasks.reconcile()
         self.assertTrue(c.state.plans[self.key]["active"])
         p.studio_observed["light"] = time.time()
+        p._field_ticks["light"] = time.monotonic()
         await b.tasks.reconcile()
         self.assertIsNone(c.state.plans[self.key]["active"])
         p.client.publish.assert_called_once()

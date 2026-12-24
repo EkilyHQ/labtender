@@ -3,6 +3,7 @@ import zlib
 from camera import limited_preview
 import atexit
 import ipaddress
+import itertools
 import json
 import os
 import signal
@@ -34,6 +35,7 @@ from branding import DEFAULT
 from hms_catalog import family
 from materials import Inventory, record, ribbon_batch
 from printers import mapped_report, normalize, Printer
+from telemetry import fresh_telemetry
 from json_device import DEMO_DOCUMENT, extract
 from device_adapters import adapter
 from device_templates import (
@@ -95,6 +97,23 @@ tail_destination = None
 tail_until = 0
 sample = {}
 last_tick = 0
+
+
+# A process-local sequence orders authenticated frames across wall clock
+# corrections. It is neither a host identifier nor an execution credential.
+class Collected(dict):
+    session = os.urandom(8).hex()
+    sequence = itertools.count(1)
+
+    def __init__(self, started, **data):
+        super().__init__(data)
+        # Receipt metadata must belong to this particular sample. It isn't
+        # serialized with the public dashboard, or inherited by a replacement.
+        self.started = started
+        self.number = next(self.sequence)
+
+    def age(self):
+        return max(0, time.monotonic() - self.started)
 
 
 def network():
@@ -422,6 +441,7 @@ async def collect():
     global sample, last_tick
     sampler = bed_sampler(app)
     while True:
+        started = time.monotonic()
         sources = list(printers)
         devices = fixtures() if demo else [p.snapshot() for p in sources]
         read_materials(devices, sources)
@@ -479,7 +499,8 @@ async def collect():
         )
         for device in devices:
             device.update(nodes.source(identity))
-        sample = dict(
+        sample = Collected(
+            started,
             brandingRevision=config.get("branding", DEFAULT)["revision"],
             system=system,
             devices=devices,
@@ -675,7 +696,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.39",
+    version="0.31.40",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -742,6 +763,10 @@ def health():
     return {"status": "ok", "version": app.version, "online": sum(d["online"] for d in sample["devices"])}
 
 
+def sample_key():
+    return getattr(sample, "number", None), sample["timestamp"]
+
+
 def dashboard_sample(request):
     view = sample
     observations = view.get("devices", [])
@@ -749,10 +774,12 @@ def dashboard_sample(request):
         observations = center.devices.observations(observations)
         view = view | dict(devices=observations)
     if mesh.TUNNEL in request.scope:
+        data = dict(devices=observations, timestamp=sample["timestamp"])
+        if isinstance(sample, Collected) and (mesh.CALLER in request.scope or request.scope.get("labtender.shortcut")):
+            data["sampleClock"] = dict(session=sample.session, number=sample.number, age=sample.age())
         if request.scope.get("labtender.shortcut"):
             rows = shared_devices.shared_rows(observations, room.shared.identities()) if room.shared else observations
-            return dict(devices=mesh.studio.project(rows, identity["nodeId"]), timestamp=sample["timestamp"])
-        data = dict(devices=observations, timestamp=sample["timestamp"])
+            return data | dict(devices=mesh.studio.project(rows, identity["nodeId"]))
         if room.plugins and mesh.CALLER in request.scope:
             data["capabilities"] = room.plugins.capabilities()
         if room.shared and mesh.CALLER in request.scope:
@@ -795,7 +822,7 @@ def dashboard_sample(request):
 
 
 @app.get("/api/v1/overview")
-async def overview(request: Request):
+async def overview(request: Request, response: Response = None):
     # Only authenticated peer polls can negotiate the compact transport.
     paired = mesh.CALLER in request.scope and request.scope.get(mesh.TUNNEL, lambda: False)()
     if paired and request.headers.get("accept") == mesh.FEED:
@@ -804,8 +831,8 @@ async def overview(request: Request):
             encoder = mesh.StatusEncoder(delta)
             previous = None
             while request.scope[mesh.TUNNEL]() and healthy():
-                if sample["timestamp"] != previous:
-                    previous = sample["timestamp"]
+                if sample_key() != previous:
+                    previous = sample_key()
                     raw = encoder.encode(dashboard_sample(request))
                     chunk = zlib.compress(raw, 1)
                     yield len(chunk).to_bytes(4, "big") + chunk
@@ -815,6 +842,9 @@ async def overview(request: Request):
     if paired and request.headers.get("accept") == mesh.COMPACT:
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         return Response(zlib.compress(raw, 1), media_type=mesh.COMPACT)
+    if (response is not None and isinstance(sample, Collected) and mesh.TUNNEL not in request.scope
+            and not request.scope.get("labtender.mcp")):
+        response.headers["X-Lab-Sample-Age"] = str(sample.age())
     return data
 
 
@@ -841,6 +871,11 @@ def detail(device_id: str, request: Request):
     return device
 
 
+def camera_ready(p):
+    with p.lock:
+        return p.connected and p.client.verified and fresh_telemetry(p)
+
+
 @app.get("/api/v1/devices/{device_id}/live")
 async def live(device_id: str, request: Request):
     p = next(
@@ -858,8 +893,7 @@ async def live(device_id: str, request: Request):
             and p in printers
             and (request.scope[mesh.TUNNEL]() if mesh.TUNNEL in request.scope
                  else allowed(request.client.host, request.scope["server"][0]))
-            and p.connected
-            and time.time() - p.updated < 45
+            and camera_ready(p)
         )
 
     if not valid():
@@ -887,7 +921,7 @@ async def snapshot(device_id: str, manual: bool = False):
     p = next((p for p in printers if p.info["id"] == device_id), None)
     if not isinstance(p, Printer) or not runtime(p).stream:
         raise HTTPException(404)
-    if not p.snapshot()["online"]:
+    if not p.snapshot()["online"] or not camera_ready(p):
         raise HTTPException(503, "设备离线或遥测过期")
     try:
         image, stamp = await p.camera.get(manual)
@@ -895,6 +929,8 @@ async def snapshot(device_id: str, manual: bool = False):
         raise HTTPException(503, "暂时无法获取画面") from None
     if p not in printers:
         raise HTTPException(404)
+    if not camera_ready(p):
+        raise HTTPException(503, "设备离线或遥测过期")
     return Response(
         image, media_type="image/jpeg", headers={"X-Captured-At": str(stamp)}
     )
@@ -1374,9 +1410,12 @@ async def events(request: Request):
             and allowed(request.client.host, request.scope["server"][0])
         ):
             changed = room.views.completed if encoder.delta and room.links and can_manage(request) else None
-            if previous != sample["timestamp"]:
-                previous = sample["timestamp"]
-                raw = encoder.encode(dashboard_sample(request))
+            if previous != sample_key():
+                previous = sample_key()
+                data = dashboard_sample(request)
+                if isinstance(sample, Collected):
+                    data = data | dict(sampleAge=sample.age())
+                raw = encoder.encode(data)
                 yield b"data: " + raw + b"\n\n"
             elif changed and changed is not progress:
                 # Completing a directory read does not make telemetry fresher.

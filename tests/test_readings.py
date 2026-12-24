@@ -1,6 +1,7 @@
 import os
 import json
 import unittest
+from threading import Lock
 from unittest.mock import patch
 from types import SimpleNamespace
 from fastapi.testclient import TestClient
@@ -99,7 +100,10 @@ class ReadingsTests(unittest.TestCase):
                 import time
 
                 printer.connected = True
-                printer.updated = time.time()
+                printer.lock = Lock()
+                printer.client = SimpleNamespace(verified=True)
+                printer.updated = printer.state_updated = time.time()
+                printer.updated_tick = printer.state_tick = time.monotonic()
                 for model, accept, expected in [
                     ("A1", "*/*", "multipart/x-mixed-replace"),
                     ("A1", "application/octet-stream", "application/octet-stream"),

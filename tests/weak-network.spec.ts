@@ -230,6 +230,201 @@ test("an ordered but buffered frame cannot reopen a stale dashboard", async ({
   await expect(page.locator(".task-line")).toBeVisible();
 });
 
+const clockTime = Date.parse("2026-06-01T16:01:00Z");
+async function clockFixture(page: Page) {
+  await page.clock.install({ time: new Date(clockTime - 60000) });
+  await page.clock.pauseAt(new Date(clockTime));
+  const data = await prepare(page);
+  data.timestamp = clockTime / 1000 - 300;
+  Object.assign(data.devices[0], {
+    online: true, state: "RUNNING", progress: 68, minutes: 42, updated: data.timestamp,
+  });
+  return data;
+}
+async function startClock(page: Page, data: object) {
+  await page.goto("/#a1");
+  await frame(page, { seq: 0, full: data });
+  await expect(page.locator(".task-line")).toBeVisible();
+}
+async function clockRead(page: Page, advance: number) {
+  const response = page.waitForResponse("**/api/v1/overview");
+  await page.clock.fastForward(advance);
+  await (await response).finished();
+  await page.evaluate(() => Promise.resolve());
+}
+async function clockCapture(page: Page, name: string, live: boolean) {
+  const dir = process.env.LABTENDER_CLOCK_QA;
+  const before = dir && process.env.LABTENDER_CLOCK_BASELINE === "1";
+  if (before ? !live : live) await expect(page.locator(".task-line")).toBeVisible();
+  else {
+    await expect(page.locator(".printer-head")).toContainText("更新于");
+    await expect(page.locator(".task-line")).toHaveCount(0);
+  }
+  if (dir) await page.screenshot({ path: dir + "/" + name + ".png", animations: "disabled" });
+}
+
+test("clock skew: a frame buffered exactly 12 seconds cannot restore live controls", async ({ page }) => {
+  const data = await clockFixture(page);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await startClock(page, data);
+  await clockRead(page, 14000);
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  await frame(page, { seq: 1, full: { ...data, timestamp: data.timestamp + 2 } });
+  await clockCapture(page, "buffered", false);
+});
+
+test("clock skew: independent advancing reads confirm a server clock rollback", async ({ page }) => {
+  const data = await clockFixture(page);
+  const stamp = data.timestamp;
+  await page.route("**/api/v1/overview", (r) =>
+    r.fulfill({ json: data, headers: { "X-Lab-Sample-Age": "0.2" } }),
+  );
+  await startClock(page, data);
+  data.timestamp = data.devices[0].updated = stamp - 287;
+  await clockRead(page, 13000);
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  await clockRead(page, 2000); // The same read twice is still one observation.
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  data.timestamp = data.devices[0].updated = stamp - 281;
+  await clockRead(page, 4000);
+  await clockCapture(page, "recovered", true);
+  await frame(page, { seq: 1, full: { ...data, timestamp: stamp + 1, devices: [] } }, 0);
+  await expect(page.locator(".printer-head h1")).toHaveText(data.devices[0].name);
+});
+
+test("an 11-second backlog has only one second left, even with duplicate corrections", async ({ page }) => {
+  const data = await clockFixture(page);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await startClock(page, data);
+  await clockRead(page, 13000);
+  const next = { ...data, timestamp: data.timestamp + 2 };
+  await frame(page, { seq: 1, full: next });
+  await page.clock.runFor(999);
+  await frame(page, { seq: 2, full: next });
+  await expect(page.locator(".task-line")).toBeVisible();
+  await page.clock.runFor(1);
+  await expect(page.locator(".task-line")).toHaveCount(0);
+});
+
+test("a browser clock rollback cannot postpone fallback or reconnection", async ({ page }) => {
+  const data = await clockFixture(page);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ json: data }));
+  await startClock(page, data);
+  await page.clock.setSystemTime(new Date(clockTime - 300000));
+  data.timestamp += 16;
+  data.devices[0].name = "重新读取";
+  await clockRead(page, 16000);
+  await expect(page.locator(".printer-head h1")).toHaveText("重新读取");
+  await expect(page.locator(".task-line")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).feeds[0].closed)).toBe(true);
+});
+
+test("the age of a read includes time spent in transit", async ({ page }) => {
+  const data = await clockFixture(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/overview", async (r) => {
+    await gate;
+    await r.fulfill({
+      json: { ...data, timestamp: data.timestamp + 6 },
+      headers: { "X-Lab-Sample-Age": "6.5" },
+    });
+  });
+  await startClock(page, data);
+  const request = page.waitForRequest("**/api/v1/overview");
+  const response = page.waitForResponse("**/api/v1/overview");
+  try {
+    await page.clock.fastForward(6500);
+    await request;
+    await page.clock.fastForward(5500);
+  } finally {
+    release();
+  }
+  await (await response).finished();
+  await page.clock.runFor(200);
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+});
+
+test("slow reads cannot overwrite a newer stream, but a real revocation still applies", async ({ page }) => {
+  const data = await clockFixture(page);
+  await startClock(page, data);
+  for (const seq of [1, 2]) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/v1/overview", async (r) => {
+      await gate;
+      if (seq === 2) await r.fulfill({ status: 403 });
+      else await r.fulfill({ json: { ...data, timestamp: data.timestamp + 300, devices: [] } });
+    }, { times: 1 });
+    const request = page.waitForRequest("**/api/v1/overview");
+    const response = page.waitForResponse("**/api/v1/overview");
+    try {
+      await page.clock.fastForward(6500);
+      await request;
+      await frame(page, { seq, full: { ...data, timestamp: data.timestamp + 6.5 * seq } });
+    } finally {
+      release();
+    }
+    const reply = await response;
+    expect(reply.status()).toBe(seq === 1 ? 200 : 403);
+    if (seq === 1) {
+      await reply.finished();
+      await page.clock.runFor(50);
+      await expect(page.locator(".task-line")).toBeVisible();
+    }
+  }
+  await expect(page.getByText("访问权限已失效，请重新授权。")).toBeVisible();
+  await expect(page.locator(".task-line")).toHaveCount(0);
+});
+
+test("stream setup counts once on first connection and on reconnect", async ({ page }) => {
+  const data = await clockFixture(page);
+  await page.route("**/api/v1/overview", (r) => r.fulfill({ status: 503 }));
+  await page.goto("/#a1");
+  const sample = (seq: number, offset: number, age: number) =>
+    frame(page, { seq, full: { ...data, timestamp: data.timestamp + offset, sampleAge: age } });
+  const live = page.locator(".task-line");
+  const closed = () => page.evaluate(() => (window as any).feeds.at(-1).closed);
+  await page.clock.runFor(2000);
+  await sample(0, 0, 10);
+  expect(await closed()).toBe(true);
+  await expect(live).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await sample(0, 2, 0);
+  await expect(live).toBeVisible();
+  for (let seq = 1; seq <= 4; seq++) {
+    await page.clock.runFor(4000);
+    await sample(seq, 2 + 4 * seq, 0);
+    expect(await closed()).toBe(false);
+    await expect(live).toBeVisible();
+  }
+  await page.clock.fastForward(13000);
+  await expect(live).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page.clock.runFor(2000);
+  await sample(0, 33, 10);
+  expect(await closed()).toBe(true);
+  await expect(live).toHaveCount(0);
+});
+
+test("restoring a suspended page rechecks age even when the monotonic clock paused", async ({ page }) => {
+  const data = await clockFixture(page);
+  await page.route("**/api/v1/overview", (r) =>
+    r.fulfill({ json: { ...data, timestamp: data.timestamp + 15 }, headers: { "X-Lab-Sample-Age": "-1" } }),
+  );
+  await startClock(page, data);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  await page.clock.setSystemTime(new Date(clockTime + 15000));
+  const response = page.waitForResponse("**/api/v1/overview");
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await (await response).finished();
+  await expect(page.locator(".task-line")).toHaveCount(0);
+  await expect(page.locator(".printer-head")).toContainText("更新于");
+  await frame(page, { seq: 0, full: { ...data, timestamp: data.timestamp + 15, sampleAge: 0 } });
+  await expect(page.locator(".task-line")).toBeVisible();
+});
+
 test("a fast directory appears while the slow peer is pending, completion is driven by status", async ({
   page,
 }) => {

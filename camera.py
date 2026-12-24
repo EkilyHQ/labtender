@@ -7,6 +7,7 @@ import struct
 import time
 import subprocess
 from device_templates import runtime
+from telemetry import fresh_sample
 from stream import FFMPEG, video_frames, decode
 from contextlib import closing, suppress
 
@@ -144,6 +145,7 @@ class Camera:
         self.lock = asyncio.Lock()
         self.frame = None
         self.timestamp = None
+        self.frame_tick = None
         self.attempt = 0
         self.expiry = None
         self.available = None
@@ -151,14 +153,15 @@ class Camera:
         self.worker = None
         self.init = self.key = None
         self.key_time = None
+        self.key_tick = None
         self.waiting = None
 
     def received(self, data, *, video=False):
-        stamp = time.time()
+        stamp, tick = time.time(), time.monotonic()
         if video:
-            self.key, self.key_time = data, stamp
+            self.key, self.key_time, self.key_tick = data, stamp, tick
         else:
-            self.frame, self.timestamp = data, stamp
+            self.frame, self.timestamp, self.frame_tick = data, stamp, tick
         if self.waiting is not None and not self.waiting.done():
             self.waiting.set_result((data, stamp, video))
 
@@ -247,12 +250,15 @@ class Camera:
                 self.attempt = time.monotonic()
                 try:
                     if self.key:
-                        key, stamp = self.key, self.key_time
+                        key, stamp, tick = self.key, self.key_time, self.key_tick
+                        if not fresh_sample(stamp, tick, 15):
+                            raise OSError("Stale keyframe")
                         self.frame = await asyncio.to_thread(decode, key)
-                        self.timestamp = stamp
+                        self.timestamp, self.frame_tick = stamp, tick
                     elif not (self.worker and self.frame):
-                        self.frame = await asyncio.to_thread(read_frame, self.printer)
-                        self.timestamp = time.time()
+                        # Decoding and an event-loop pause cannot renew an old capture.
+                        self.frame, self.timestamp = await asyncio.to_thread(read_sample, self.printer)
+                        self.frame_tick = self.attempt
                     self.available = True
                 except (OSError, ValueError, subprocess.SubprocessError):
                     self.available = False
@@ -262,7 +268,7 @@ class Camera:
                 self.expiry = asyncio.get_running_loop().call_later(
                     15, setattr, self, "frame", None
                 )
-            if not self.frame:
+            if not self.frame or not fresh_sample(self.timestamp, self.frame_tick, 15):
                 raise OSError("Camera unavailable")
             return self.frame, self.timestamp
 

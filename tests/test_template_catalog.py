@@ -622,7 +622,8 @@ class UpdateLoop(unittest.IsolatedAsyncioTestCase):
             return dict(revision=7, templates={"weather": METER})
 
         with (
-            patch("template_catalog.time.time", side_effect=lambda: now),
+            patch("template_catalog.time.time", side_effect=lambda: 2 * 10**9 - now),
+            patch("template_catalog.monotonic", side_effect=lambda: now),
             patch("template_catalog.download", side_effect=read),
             patch("template_catalog.asyncio.sleep", side_effect=step),
         ):

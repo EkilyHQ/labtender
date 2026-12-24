@@ -59,6 +59,10 @@ def newer_receipt(old, row):
     return incoming > 1 and (row["at"], row["by"]) > (old["at"], old["by"])
 
 
+class FuturePulse(ValueError):
+    """A verified heartbeat outside the accepted clock window is not a vote."""
+
+
 class Records:
     def __init__(self, board):
         self.board = board
@@ -132,7 +136,7 @@ class Records:
                                          and by in self.board.room.workspace.log.cards):
             return
         sm.require(row["group"] == self.group and len(key)<=240 and type(row["at"]) is int
-                   and row["at"] < time.time_ns()+10**10 and len(sm.canonical(row))<PAGE//2)
+                   and len(sm.canonical(row))<PAGE//2)
         sm.verify(by,DOMAIN,row)
         if key.startswith("pulse/"):
             sm.require(key == "pulse/"+by)
@@ -145,6 +149,10 @@ class Records:
                        and isinstance(data.get("version"),str))
         else:
             sm.require(key=="telegram" or key.startswith("tg/"))
+        timely = row["at"] < time.time_ns() + 10**10
+        if not timely and key.startswith("pulse/"):
+            raise FuturePulse()
+        sm.require(timely)
         old = self.rows.get(key)
         if council:
             import resident_council
@@ -202,13 +210,21 @@ class Records:
                        witness["epoch"] == epoch and witness["end"] == packet["end"] and
                        witness["digest"] == sm.digest(archived))
         before=self.rows.copy()
+        deferred = False
         try:
             for item in packet["rows"]:
-                self.merge(db,item,witnessed=witness is not None)
+                try:
+                    self.merge(db,item,witnessed=witness is not None)
+                except FuturePulse:
+                    # Do not install a future vote or let it starve signed chat
+                    # and receipts. Retry from the same service cursor. Any
+                    # other validation error still rolls the transaction back.
+                    deferred = True
         except Exception:
             self.rows=before
             raise
-        db.execute("INSERT OR REPLACE INTO service_history_seen VALUES(?,?,?)",(pk,epoch,packet["end"]))
+        if not deferred:
+            db.execute("INSERT OR REPLACE INTO service_history_seen VALUES(?,?,?)",(pk,epoch,packet["end"]))
 
 
 class Lease:
@@ -221,6 +237,7 @@ class Lease:
         self.since=0
         self.healthy=False
         self.last=0
+        self.probed=None
         self.last_ok = None
         self.isolated_miss = False
 
@@ -233,6 +250,7 @@ class Lease:
     def health(self,ok,now,*,transient=False):
         previous = self.last
         self.last=now
+        self.probed=time.monotonic()
         if ok:
             if not self.success:
                 # Keep "since" strict for candidate ranking and priority failback.
@@ -357,12 +375,18 @@ class Lease:
         # also publish its durable self-vote for this exact next term.
         return owner.get("rechecked") is True and owner.get("following") == key
 
+    def reachable(self, now):
+        # Keep the same two-second slot tolerance as members(). A correction
+        # to the wall clock cannot extend the running process's probe lifetime.
+        return (self.healthy and -2 <= now - self.last < FRESH and self.probed is not None
+                and 0 <= time.monotonic() - self.probed < FRESH)
+
     def pulse(self,cfg,now,acks):
         r=self.r
         term=int(now//TERM)
         current=dict(self.members(cfg,now))
         eligible=[k for k,p in current.items() if p["ok"] and k in cfg["priority"]
-                  and (k != r.me or self.healthy and now-self.last<FRESH)]
+                  and (k != r.me or self.reachable(now))]
         choice=""
         if eligible:
             stable=[k for k in eligible if now-current[k]["since"]>=STABLE
@@ -382,7 +406,7 @@ class Lease:
         previous,choice,following = self._ballots(cfg,term,choice,renew)
         r.put("pulse/"+r.me,dict(version=cfg["version"],time=now,term=term,choice=choice,council=1,
               previous=previous,following=following,rechecked=self._rechecked(now),
-              ok=self.healthy and now-self.last<FRESH,since=self.since,failures=self.failures,acks=acks))
+              ok=self.reachable(now),since=self.since,failures=self.failures,acks=acks))
 
     def covers(self, cfg, now, owner, seconds=0):
         # Only the *same* owner with independent majorities on both sides
@@ -394,5 +418,5 @@ class Lease:
                 and (phase + seconds < TERM-GUARD or self.winner(cfg,now,1) == owner))
 
     def allowed(self,cfg,now,seconds=0):
-        return (self.healthy and -2 <= now-self.last<FRESH
+        return (self.reachable(now)
                 and self.covers(cfg, now, self.r.me, seconds))

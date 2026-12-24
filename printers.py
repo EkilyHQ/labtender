@@ -18,7 +18,7 @@ from jobs import CurrentJob
 import feed_tracker
 from print_history import ACTIVE, JOB_IDS, Events, identifier
 from materials import Reports, color_fields, tray_color
-from telemetry import FIELDS, MODES, integer, objects, prompt_sound, readings
+from telemetry import FIELDS, MODES, fresh_sample, fresh_telemetry, integer, objects, prompt_sound, readings
 
 
 # Only these fields bind a dashboard failure to a particular terminal report.
@@ -245,9 +245,12 @@ class Printer:
         self.lock = Lock()
         self.data = {}
         self.updated = self.requested = self.state_updated = 0
+        self.updated_tick = self.state_tick = None
+        self.requested_tick = None
         self.dispatch = None
         self.switch_next = {}
         self.studio_observed = {}
+        self._field_ticks = {}
         self.studio_outcome_after = 0
         self._observed_job = {}
         self.photo_light_owner = None
@@ -316,7 +319,9 @@ class Printer:
             with self.lock:
                 self.data = {}
                 self.state_updated = 0
+                self.updated_tick = self.state_tick = None
                 self.studio_observed = {}
+                self._field_ticks = {}
                 self.cancel_until = 0
                 self.job_generation = getattr(self, "job_generation", 0) + 1
                 if not hasattr(self, "reports"):
@@ -330,7 +335,7 @@ class Printer:
                 self.refresh()
 
     def refresh(self):
-        self.requested = time.time()
+        self.requested, self.requested_tick = time.time(), time.monotonic()
         self.client.publish(
             f"device/{self.client.serial}/request",
             json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}),
@@ -367,7 +372,7 @@ class Printer:
             raise ValueError
         with self.lock:
             if not (self.connected and self.client.verified and
-                    time.time() - self.updated < 45 and "gcode_state" in self.data):
+                    fresh_telemetry(self) and "gcode_state" in self.data):
                 return False
             sequence = sequence or str(time.time_ns() % 1000000000)
             if control == "sound":
@@ -395,11 +400,10 @@ class Printer:
             return sent
 
     def can_speed_locked(self, level, job_id, previous):
-        now = time.time()
         task = self.data.get("subtask_name") or self.data.get("gcode_file")
         return (type(level) is int and level in MODES and type(previous) is int and previous in MODES
                 and level != previous and self.connected and self.client.verified and
-                0 <= now - self.updated < 45 and 0 <= now - self.state_updated < 45 and
+                fresh_telemetry(self) and
                 self.data.get("gcode_state") == "RUNNING" and
                 task and not is_calibration(task) and job_id and job_id == self.job.token and
                 self.job.identity and self.job.identity[0] == task and
@@ -457,6 +461,8 @@ class Printer:
         self._observed_job = known
 
     def receive(self, client, userdata, msg):
+        # A report queued behind a preflight lock predates its pushall request.
+        stamp, tick = time.time(), time.monotonic()
         try:
             patch = json.loads(msg.payload).get("print")
             if not isinstance(patch, dict) or patch.get("command") in ("print_option", "print_speed"):
@@ -507,7 +513,7 @@ class Printer:
                 # connection, but it can contradict the last terminal report.
                 if not patch.keys().isdisjoint(JOB_FIELDS):
                     with self.lock:
-                        self._observe_run(patch, time.time())
+                        self._observe_run(patch, stamp)
                 return
             with self.lock:
                 previous = self.data
@@ -566,7 +572,6 @@ class Printer:
                     merged["device"] = (self.data.get("device") or {}) | patch["device"]
                 if "ams" in patch:
                     merged["ams"] = (self.data.get("ams") or {}) | patch["ams"]
-                stamp = time.time()
                 if "gcode_state" not in previous:
                     self.events.restore_cancel(merged, stamp)
                 normalized = normalize(merged, profile, prefix=family(self.client.serial))
@@ -583,18 +588,22 @@ class Printer:
                 self.data = merged
                 if was_lit and self._light_mode() != "on":
                     self.photo_light_owner = None
-                self.updated = stamp
-                if "lights_report" in patch:
-                    stamps["light"] = stamp
-                if "cfg" in patch or ("home_flag" in patch and "cfg" not in merged):
-                    stamps["sound"] = stamp
-                if "spd_lvl" in patch:
-                    stamps["speed"] = stamp
-                if "subtask_name" in patch:
-                    stamps["start"] = stamp
+                # A state packet cannot renew a different field's receipt.
+                for field, reported in (
+                        ("light", "lights_report" in patch),
+                        ("sound", "cfg" in patch or ("home_flag" in patch and "cfg" not in merged)),
+                        ("speed", "spd_lvl" in patch),
+                        ("start", "subtask_name" in patch)):
+                    if reported:
+                        stamps[field], self._field_ticks[field] = stamp, tick
+                    elif field in stamps and (stamp < self.updated or not fresh_sample(
+                            stamps[field], self._field_ticks.get(field), 45, now=stamp)):
+                        # An absent start key would fall back to state_updated.
+                        stamps[field] = 0
+                self.updated, self.updated_tick = stamp, tick
                 self.studio_observed = stamps
                 if "gcode_state" in patch:
-                    self.state_updated = stamp
+                    self.state_updated, self.state_tick = stamp, tick
                 self.reports.update(
                     self.info["id"],
                     patch,
@@ -626,11 +635,11 @@ class Printer:
     def snapshot(self):
         with self.lock:
             now = time.time()
-            if self.connected and now - self.requested > 30:
+            if self.connected and not fresh_sample(self.requested, self.requested_tick, 30, now=now):
                 self.refresh()
             fresh = (
                 self.connected
-                and now - self.updated < 45
+                and fresh_telemetry(self, now=now)
                 and "gcode_state" in self.data
             )
             return (

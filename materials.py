@@ -204,7 +204,10 @@ class Reports:
             if row:
                 self.slots[label] = row["id"]
                 self.current[label] = row
-                self.pending[row["id"]] = combine(self.pending.get(row["id"], {}), row)
+                prior = self.pending.get(row["id"], {})
+                if row["remainingAt"] and (prior.get("remainingAt") or 0) > stamp:
+                    prior = prior | dict(remainingAt=None)
+                self.pending[row["id"]] = combine(prior, row)
             else:
                 self.slots.pop(label, None)
         present = {item["label"] for item in items}
@@ -273,7 +276,13 @@ class Inventory:
                     r["remainingSource"] = device["name"]
                 # Location and fill level have independent clocks. A report
                 # from a capable reader can arrive after a newer sighting.
-                if old and old["lastSeen"] >= r["lastSeen"]:
+                if (old and old["lastSeen"] > time.time() >= r["lastSeen"]
+                        and device.get("online") and slots.get(r["slot"]) == key):
+                    # A verified slot observation after a local clock rollback
+                    # supersedes a pre-correction location and sensor reading.
+                    prior = old | dict(remainingAt=None) if r["remainingAt"] else old
+                    latest = combine(prior, r)
+                elif old and old["lastSeen"] >= r["lastSeen"]:
                     latest = combine(r, old)
                 else:
                     latest = combine(old, r)

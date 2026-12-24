@@ -41,6 +41,7 @@ const props = defineProps<{
 type Supply = FilamentColor & {
   id: string;
   rawId: string;
+  studioId?: string;
   studioNode?: string;
   deviceId?: string;
   owner?: string;
@@ -95,6 +96,28 @@ function stamp(r: Supply) {
     ? r.remainingAt!
     : 0;
 }
+// The live slot and the most recent measurement can have different readers.
+// A replica's wall clock is not evidence that it has replaced either.
+function inSlot(r: Supply) {
+  return !r.snapshot && !r.studioId && r.loaded;
+}
+function readingRank(r: Supply) {
+  if (!stamp(r)) return 0;
+  if (r.snapshot || r.studioId || r.removed) return 1;
+  return r.kind === "ribbon" ||
+    (inSlot(r) && r.remainingSupported && stamp(r) === r.lastSeen)
+    ? 2
+    : 1;
+}
+function compareReading(a: Supply, b: Supply) {
+  return readingRank(b) - readingRank(a) || stamp(b) - stamp(a);
+}
+function newer(a: Supply, b: Supply) {
+  return Number(inSlot(b)) - Number(inSlot(a)) ||
+    b.lastSeen - a.lastSeen ||
+    Number(!!a.snapshot) - Number(!!b.snapshot) ||
+    Number(!!a.studioId) - Number(!!b.studioId);
+}
 function grouped(list: Supply[]) {
   const groups = new Map<string, Supply[]>();
   for (const r of list) {
@@ -105,7 +128,7 @@ function grouped(list: Supply[]) {
   for (const group of groups.values())
     group.sort(
       (a, b) =>
-        stamp(b) - stamp(a) ||
+        compareReading(a, b) ||
         Number(!!a.snapshot) - Number(!!b.snapshot) ||
         Number(b.loaded) - Number(a.loaded) ||
         b.lastSeen - a.lastSeen ||
@@ -137,12 +160,7 @@ function withReading(location: Supply): Supply {
 }
 const rolls = computed(() =>
   Array.from(byRoll.value.values(), (group) => {
-    const latest = group.reduce((a, b) =>
-      b.lastSeen > a.lastSeen ||
-      (a.lastSeen === b.lastSeen && a.snapshot && !b.snapshot)
-        ? b
-        : a,
-    );
+    const latest = group.reduce((a, b) => newer(a, b) > 0 ? b : a);
     return withReading(latest);
   }),
 );
@@ -180,6 +198,7 @@ const query = ref(""),
 const now = ref(Date.now() / 1000);
 function age(timestamp: number) {
   const seconds = now.value - timestamp;
+  if (seconds < -2) return updatedAt(timestamp);
   if (seconds < 60) return "刚刚";
   if (seconds < 3600) return Math.floor(seconds / 60) + " 分钟前";
   if (seconds < 86400) return Math.floor(seconds / 3600) + " 小时前";
@@ -221,9 +240,19 @@ async function load(force = false) {
           const known = new Map<string, Supply>();
           for (const row of values) {
             const old = known.get(row.id);
-            if (!old || row.lastSeen > old.lastSeen ||
-                (row.lastSeen === old.lastSeen && !row.snapshot && (old.studioNode || row.loaded)))
+            if (!old) {
               known.set(row.id, row);
+              continue;
+            }
+            const [location, other] = newer(old, row) > 0 ? [row, old] : [old, row];
+            // A local catalog can name exactly the same reader as a direct
+            // response. Keep the reader's address even without a level sensor.
+            if (compareReading(location, other) > 0 && supplyKey(location) === supplyKey(other)) {
+              known.set(row.id, { ...location, remaining: other.remaining,
+                remainingAt: other.remainingAt, remainingSource: other.remainingSource || other.device });
+            } else {
+              known.set(row.id, location);
+            }
           }
           return Array.from(known.values());
         };

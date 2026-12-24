@@ -50,6 +50,50 @@ class Service(unittest.IsolatedAsyncioTestCase):
             s.lease.pulse(self.cfg,now,s.acks(self.cfg))
         await self.poll(keys=online or "abcd",turns=4)
 
+    async def test_future_pulse_cannot_block_chat_or_vote_or_advance_service_cursor(self):
+        src, dest = self.mac, self.ubuntu
+        src.board.publish("studio", "ordinary")
+        now = time.time()
+        future = now + 13
+        with patch.object(resident.time, "time_ns", return_value=int(future*1e9)):
+            src.lease.health(True, future)
+            src.lease.pulse(self.cfg, future, [])
+        with src.board.db() as db:
+            page = src.board.page(db, ("", 0))
+            page["service"] = src.r.page(db, ("", 0))
+        key = "pulse/" + src.r.me
+        old = dest.r.rows.get(key)
+        with dest.board.db() as db, db:
+            seen = dest.r.status(db, "a")["seen"]
+            for _ in range(2):
+                dest.board.ingest(db, "a", page)
+            self.assertEqual(dest.r.status(db, "a")["seen"], seen)
+            self.assertEqual(dest.r.rows.get(key), old)
+            self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE channel='studio'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT pos FROM history_cursors WHERE peer='a'").fetchone()[0], page["end"])
+            with patch.object(resident.time, "time_ns", return_value=int(future*1e9)):
+                dest.board.ingest(db, "a", page)
+            self.assertEqual(dest.r.status(db, "a")["seen"], [page["epoch"], page["service"]["end"]])
+            self.assertEqual(dest.r.get(key)["time"], future)
+            self.assertNotIn(src.r.me, dict(dest.lease.members(self.cfg, now)))
+            self.assertIn(src.r.me, dict(dest.lease.members(self.cfg, future)))
+            invalid = dict(src.r.rows[key], at=int((future+15)*1e9))
+            with self.assertRaises(resident.sm.INVALID):
+                dest.r.ingest(db, "a", page["epoch"], dict(rows=[invalid], end=99))
+
+    async def test_local_clock_rollback_does_not_renew_probe_health(self):
+        service = self.mac
+        now = self.base + 6
+        service.lease.health(True, now)
+        with patch.object(service.lease, "covers", return_value=True):
+            self.assertTrue(service.lease.allowed(self.cfg, now))
+            self.assertTrue(service.lease.allowed(self.cfg, now-.3))
+            self.assertFalse(service.lease.allowed(self.cfg, now-2.01))
+            with patch.object(resident.time, "monotonic", return_value=service.lease.probed+24):
+                self.assertFalse(service.lease.allowed(self.cfg, now-.3))
+        service.lease.pulse(self.cfg, now-2.01, [])
+        self.assertFalse(service.r.get("pulse/"+service.r.me)["ok"])
+
     async def test_handoff(self):
         for dt in (0,5,10):
             await self.step(dt)
@@ -387,7 +431,7 @@ class Service(unittest.IsolatedAsyncioTestCase):
                 pulse = s.r.get("pulse/"+s.r.me)
                 self.assertFalse(pulse["ok"])
                 self.assertFalse(pending.done())
-                s.retry_after = time.time()+90
+                s.retry_after = time.monotonic()+90
             finally:
                 release.set()
                 await pending
@@ -484,7 +528,15 @@ class Service(unittest.IsolatedAsyncioTestCase):
             for _ in range(3):
                 await s.tick()
         self.assertFalse(s.lease.healthy)
-        self.assertGreater(s.retry_after,time.time())
+        self.assertGreater(s.retry_after,time.monotonic())
+        with patch.object(s, "api", new=AsyncMock(return_value={"id": self.cfg["bot"]})) as probe:
+            with patch("time.time", return_value=time.time()+120):
+                await s.probe()
+            probe.assert_not_called()
+            s.retry_after -= 91
+            with patch("time.time", return_value=time.time()-120):
+                await s.probe()
+            probe.assert_awaited_once()
 
     async def test_panel(self):
         async with self.hosts["a"].browser() as ui:

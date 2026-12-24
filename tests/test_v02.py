@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -56,7 +57,7 @@ class Tests(unittest.TestCase):
     def test_cache(self):
         async def run():
             c = Camera(None)
-            with patch("camera.read_frame", return_value=b"image") as capture:
+            with patch("camera.read_sample", return_value=(b"image", time.time())) as capture:
                 a, b = await asyncio.gather(c.get(), c.get())
                 self.assertEqual(a, b)
                 capture.assert_called_once()

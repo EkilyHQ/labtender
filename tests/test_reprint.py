@@ -63,6 +63,9 @@ def fake_printer(model="A1"):
     p.client.publish.return_value.rc = 0
     p.connected = True
     p.updated = p.state_updated = time.time()
+    p.updated_tick = p.state_tick = time.monotonic()
+    p.requested_tick = p.updated_tick
+    p._field_ticks = {}
     unit = dict(id="0", info="11001103", tray=[
         dict(id="0", tray_type="PLA", tray_color="FFFFFFFF", tray_info_idx="GFA00",
              tray_id_name="A00-W1", tray_uuid="PRIVATE"),
@@ -413,7 +416,8 @@ class ReprintAPI(unittest.TestCase):
 
     def test_old_telemetry_requires_new_observation_after_transfer(self):
         def refresh():
-            self.p.state_updated = time.time()
+            self.p.updated = self.p.state_updated = time.time()
+            self.p.updated_tick = self.p.state_tick = time.monotonic()
             self.p.data["gcode_state"] = "PREPARE"
         self.p.state_updated -= 6
         with patch.object(self.p, "refresh", side_effect=refresh) as ask:

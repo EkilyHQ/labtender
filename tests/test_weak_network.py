@@ -192,6 +192,77 @@ class WeakNetwork(unittest.IsolatedAsyncioTestCase):
             metadata.assert_not_called()
             chat.assert_not_called()
 
+    async def test_small_clock_lead_is_projected_only_on_the_live_dashboard(self):
+        room = self.a
+        peer = room.links["b"]
+        received = time.time() + 1
+        at = received + .013
+        row = room.snapshots["b"][0] | dict(online=True, state="IDLE", updated=at, studioRevision=1,
+                                             jobId=4, canReprint=True)
+        args = ("b", room.visible["b"], room.here, peer)
+        payload = mesh.encode_status(dict(timestamp=received + .040, devices=[row]))
+
+        def view(dashboard=True):
+            return next(r for r in room.devices(dashboard=dashboard) if r["meshNode"] == peer["node"])
+
+        with patch.object(mesh.time, "time", return_value=received):
+            self.assertTrue(await room.accept_status(*args, payload, None, preflight=True))
+            live = view()
+            self.assertAlmostEqual(live["updated"], received - .027, places=5)
+            self.assertFalse(live["canReprint"])
+            self.assertIsNone(live["jobId"])
+            self.assertEqual(view(False)["updated"], at)
+            self.assertFalse(view(False)["canReprint"])
+            self.assertIsNone(view(False)["jobId"])
+            self.assertEqual(room.snapshots["b"][0], row)
+            first = room.quality["b"].copy()
+        with patch.object(mesh.time, "time", return_value=received + .002):
+            self.assertTrue(await room.accept_status(*args, payload, None, preflight=True))
+            self.assertEqual(first, room.quality["b"])
+            self.assertEqual(live["updated"], view()["updated"])
+        with patch.object(mesh.time, "time", return_value=received + .1):
+            self.assertEqual(view()["updated"], at)
+
+    async def test_membership_does_not_extend_a_stale_sample_for_mcp_or_a_legacy_view(self):
+        room = self.a
+        row = room.snapshots["b"][0]
+        row.update(state="RUNNING", online=True, canReprint=True, jobId=4)
+        for age, interrupted in ((10, False), (.01, True)):
+            room.quality["b"] = dict(stamp=time.time(), seen=time.monotonic()-age, delay=0, gaps=0,
+                                     interrupted=interrupted)
+            self.assertTrue(room.connected("b"))
+            for dashboard in (False, True):
+                copy = next(d for d in room.devices(dashboard=dashboard)
+                            if d["meshNode"] == room.links["b"]["node"])
+                self.assertFalse(copy["online"] or copy["canReprint"] or copy["jobId"])
+                self.assertEqual((copy["state"], copy["lastState"]), ("OFFLINE", "RUNNING"))
+            self.assertTrue(row["online"] and row["canReprint"])
+
+    async def test_order_across_clock_rollback_needs_new_sample_from_same_session(self):
+        room = self.a
+        args = ("b", room.visible["b"], room.here, room.links["b"])
+        original = room.snapshots["b"][0]
+        first = time.time() + 1
+        async def read(stamp, number, session="a"*16, age=.02):
+            payload = mesh.encode_status(dict(timestamp=stamp, devices=[dict(original, progress=number)],
+                sampleClock=dict(session=session, number=number, age=age)))
+            with patch.object(mesh.time, "time", return_value=stamp):
+                return await room.accept_status(*args, payload, None, preflight=True)
+        self.assertTrue(await read(first, 41))
+        self.assertFalse(await read(first-35, 42, "b"*16))
+        self.assertFalse(await read(first-35, 42, age=12))
+        self.assertTrue(await read(first-35, 42))
+        self.assertFalse(await read(first, 41))
+        self.assertFalse(await read(first, 42))
+        seen = room.reachable["b"]
+        self.assertTrue(await read(first-35, 42))
+        self.assertEqual(room.reachable["b"], seen)
+        room.reachable.clear()
+        self.assertFalse(await read(first-35, 42))
+        self.assertFalse(room.connected("b"))
+        self.assertTrue(await read(first-35, 43))
+        self.assertEqual(room.snapshots["b"][0]["progress"], 43)
+
     async def test_duplicate_status_does_not_renew_liveness_or_undo_newer_data(self):
         room = self.a
         link = room.links["b"]

@@ -19,6 +19,7 @@ from fastapi import HTTPException, Request
 from PIL import Image
 
 from device_support import configured
+from telemetry import fresh_sample, fresh_telemetry
 
 GUIDANCE = "请本人确认打印板已装好，旧件、擦料塔和残丝都已移除，并核对板型、喷嘴和耗材槽位。"
 TTL = 90
@@ -198,18 +199,20 @@ class Check:
         try:
             async with asyncio.timeout(12), illuminated(printer):
                 for attempt in range(2):
-                    started = time.time()
+                    started, tick = time.time(), time.monotonic()
                     raw, stamp = await camera.fresh()
                     if not started <= stamp <= time.time():
                         return
                     try:
-                        self.image = await asyncio.to_thread(jpeg, raw)
+                        image = await asyncio.to_thread(jpeg, raw)
                     except DarkFrame:
                         if attempt:
                             return
                         await asyncio.sleep(0.5)
                         continue
-                    self.captured = stamp
+                    if not fresh_sample(stamp, tick, 12):
+                        return
+                    self.image, self.captured = image, stamp
                     return
         except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
             # A missing picture requires a physical check. Never fall back to a cached still.
@@ -540,7 +543,7 @@ class Sampler:
         with p.lock:
             state = p.data.get("gcode_state")
             return (p.connected and p.client.verified and p.job_generation == generation
-                    and time.time() - p.updated < 45
+                    and fresh_telemetry(p)
                     and (state == "RUNNING" if origin == "printing" else state in ENDED))
 
     async def collect(self, device, plan, origin):

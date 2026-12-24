@@ -2,8 +2,26 @@
 
 import re
 import math
+import time
 
 from device_templates import supports
+
+
+def fresh_sample(stamp, tick, limit, *, now=None):
+    """Both local clocks must agree. Never infer receipt time from a snapshot."""
+    if type(stamp) not in (int, float) or type(tick) not in (int, float):
+        return False
+    wall = time.time() if now is None else now
+    return stamp > 0 and 0 <= wall - stamp < limit and 0 <= time.monotonic() - tick < limit
+
+
+def fresh_telemetry(printer, *, state_limit=45, now=None):
+    """A partial MQTT update cannot renew the last actual machine state."""
+    wall = time.time() if now is None else now
+    return (fresh_sample(printer.updated, getattr(printer, "updated_tick", None), 45, now=wall)
+            and fresh_sample(printer.state_updated, getattr(printer, "state_tick", None),
+                             state_limit, now=wall))
+
 
 FIELDS = {
     "spd_lvl",

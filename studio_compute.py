@@ -58,6 +58,7 @@ class Work:
         self.active = {}
         self.sent = {}
         self.attempted = set()
+        self.observed = {}
 
     def stop(self):
         for task in self.active.values():
@@ -65,12 +66,32 @@ class Work:
         self.active.clear()
         self.sent.clear()
         self.attempted.clear()
+        self.observed.clear()
+
+    def _observed_at(self, uid, row):
+        # Only a newly accepted event can extend the local grace period.
+        # A reboot starts one full period, irrespective of either wall clock.
+        last = self.observed.get(uid)
+        if not last or last[0] != row["_event"]:
+            last = self.observed[uid] = (row["_event"], time.monotonic())
+        return last[1]
+
+    def _observe(self):
+        for uid, row in self.c.state.compute.items():
+            if row["status"] in ("waiting", "running"):
+                self._observed_at(uid, row)
+            else:
+                self.observed.pop(uid, None)
 
     def changed(self):
         if not self.c.clean():
             self.stop()
+        else:
+            self._observe()
 
     def committed(self, cmd):
+        if cmd["kind"] in ("compute", "pin"):
+            self._observe()
         if cmd["kind"] in ("compute", "pin", "revoke", "retire", "catalog", "annotate", "organize", "seed"):
             for uid, t in list(self.active.items()):
                 row = self.c.state.compute.get(uid, {})
@@ -276,8 +297,11 @@ class Work:
             try:
                 if row["worker"] == c.me and row["status"] == "running":
                     await self.execute(uid, row)
-                if row is not self.get(uid) or not (row["status"] == "waiting"
-                        or time.time() - row["changed"] > STALE or row["worker"] in c.state.banned):
+                if row is not self.get(uid):
+                    continue
+                observed = self._observed_at(uid, row)
+                stale = time.monotonic() - observed > STALE
+                if not (row["status"] == "waiting" or stale or row["worker"] in c.state.banned):
                     continue
                 candidates = self.candidates(row)
                 coordinator = next((k for k in c.state.joined if k in c.state.active(c.log)
@@ -285,7 +309,7 @@ class Work:
                 # Only this member may be able to see an eligible worker.
                 # After one grace period allow another proposer. Competing
                 # assignments still compare the preceding attempt atomically.
-                if candidates and (coordinator == c.me or time.time() - row["changed"] > STALE):
+                if candidates and (coordinator == c.me or stale):
                     await self.assign(uid, candidates[0])
             except (HTTPException, Conflict, OSError, KeyError, ValueError):
                 # A missing block or an incompatible worker cannot block

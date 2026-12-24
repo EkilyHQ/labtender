@@ -20,7 +20,8 @@ class SamplerTest(unittest.IsolatedAsyncioTestCase):
         self.p = SimpleNamespace(
             info={"id": "p"}, client=SimpleNamespace(verified=True, serial="A"),
             camera=SimpleNamespace(fresh=AsyncMock(side_effect=lambda: (picture(), time.time()))),
-            job_generation=1, connected=True, updated=time.time(), lock=Lock(), data={})
+            job_generation=1, connected=True, updated=time.time(), state_updated=time.time(),
+            updated_tick=time.monotonic(), state_tick=time.monotonic(), lock=Lock(), data={})
         self.s = bed_check.Sampler(self.photos, [self.p], asyncio.Lock())
         self.addAsyncCleanup(self.s.close)
 

@@ -13,6 +13,7 @@ import uuid
 from xml.parsers.expat import ExpatError
 
 from device_templates import BUILTINS
+from telemetry import fresh_sample
 
 DEFAULT = BUILTINS["princiao-smart-2-pro"]
 MODEL = DEFAULT["model"]
@@ -159,6 +160,7 @@ class Photo:
         self.ending = threading.Event()
         self.worker = threading.Thread(target=self.poll, daemon=True)
         self.latest = (None, None)
+        self.updated_tick = None
         self.lock = threading.Lock()
         self.pending_jobs = None
 
@@ -212,7 +214,8 @@ class Photo:
         while not self.ending.is_set():
             try:
                 values, uid, _ = self.read_status()
-                self.ipp_uuid = uid
+                # A slow job query must not renew the earlier status reading.
+                updated, tick = time.time(), time.monotonic()
                 if self.ending.is_set():
                     break
                 if self.options["jobs"]:
@@ -245,14 +248,18 @@ class Photo:
                         values["photoJobs"] = [
                             {k: j[k] for k in ("task", "format", "state")} for j in live
                         ]
-                self.latest = (time.time(), values)
+                with self.lock:
+                    self.ipp_uuid = uid
+                    self.latest, self.updated_tick = (updated, values), tick
             except (OSError, subprocess.SubprocessError, ValueError, KeyError):
-                self.latest = (self.latest[0], None)
+                with self.lock:
+                    self.latest, self.updated_tick = (self.latest[0], None), None
             self.ending.wait(self.options["interval"])
 
     def snapshot(self):
-        stamp, values = self.latest
-        fresh = bool(values and time.time() - stamp < 2 * self.options["interval"] + 10)
+        with self.lock:
+            (stamp, values), tick = self.latest, self.updated_tick
+        fresh = bool(values and fresh_sample(stamp, tick, 2 * self.options["interval"] + 10))
         return (
             self.info
             | dict(

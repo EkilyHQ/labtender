@@ -149,6 +149,7 @@ def net(visible):
 
 
 def sample():
+    started = time.monotonic()
     rows = []
     for device in api.printers:
         row = device.snapshot()
@@ -160,7 +161,7 @@ def sample():
         except ValueError:
             row["queueError"] = True
         rows.append(row)
-    api.sample = dict(system={}, timestamp=time.time(), devices=rows, demo=False)
+    api.sample = api.Collected(started, system={}, timestamp=time.time(), devices=rows, demo=False)
     api.last_tick = time.monotonic()
 
 

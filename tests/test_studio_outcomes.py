@@ -60,6 +60,7 @@ def live(c, job="job-1", *, code=0, stale=False):
                 total_layer_num=21, layer_num=0)
     device = SimpleNamespace(info={"id": "a1"}, lock=threading.Lock(), connected=True,
                              updated=now, state_updated=now-(60 if stale else 0),
+                             updated_tick=time.monotonic(), state_tick=time.monotonic(),
                              client=client, code="test", data=data)
     c.printers[:] = [device]
     row = dict(id="a1", name="A1", kind="3d", task=TITLE, state="FAILED", online=True, updated=now,

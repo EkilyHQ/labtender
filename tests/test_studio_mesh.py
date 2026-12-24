@@ -117,6 +117,44 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(channel.connected(channel.pk))
         return self.mac.room.shortcuts[self.desk.local["nodeId"]]
 
+    async def test_forwarded_age_uses_source_frame_and_survives_repeated_gateway_adverts(self):
+        mac, pi, node = self.mac.room, self.pi.room, self.desk.local["nodeId"]
+        def row():
+            return next(r for r in mac.devices(dashboard=True) if r["meshNode"] == node)
+        now = time.time()
+        with patch.object(studio.time, "time", return_value=now):
+            pi.snapshots["c"][0].update(online=True, updated=now+.02, state="IDLE",
+                                        studioRevision=1, canReprint=True, jobId="abc")
+            pi.quality["c"] = dict(stamp=now+.04, received=now, seen=time.monotonic(), delay=0, gaps=0)
+            ad = pi.studio.advertise("a")
+            mac.studio.receive("b", ad)
+            adjusted = row()
+            self.assertAlmostEqual(adjusted["updated"], now-.02, places=5)
+            self.assertFalse(adjusted["canReprint"])
+            self.assertIsNone(adjusted["jobId"])
+            self.assertEqual(pi.snapshots["c"][0]["updated"], now+.02)
+            mac.studio.learned["b"][node].sample["seen"] -= 11
+            mac.studio.receive("b", ad)
+            self.assertGreaterEqual(row()["meshQuality"]["age"], 11)
+            entry = next(i for i in ad["hosts"] if i["path"] == [node])
+            entry["sample"] = dict(age=-1, at=now)
+            mac.studio.receive("b", ad)
+            self.assertTrue(row()["meshQuality"]["interrupted"])
+            self.assertFalse(row()["online"] or row()["canReprint"])
+            entry.pop("sample")
+            mac.studio.receive("b", ad)
+            self.assertEqual(row()["updated"], now+.02)
+
+    async def test_shortcut_uses_its_own_clock_only(self):
+        channel = await self.shortcuts()
+        now = time.time()
+        with patch.object(studio.time, "time", return_value=now):
+            channel.snapshots[channel.pk][0].update(online=True, state="IDLE", updated=now+.01, studioRevision=1)
+            channel.quality[channel.pk] = dict(stamp=now+.02, seen=time.monotonic(), received=now, delay=0, gaps=0)
+            row = next(r for r in self.mac.room.devices(dashboard=True) if r["meshNode"] == channel.member.node)
+            self.assertAlmostEqual(row["updated"], now-.01, places=5)
+            self.assertFalse(row["canReprint"])
+
     async def test_fast_fallback(self):
         channel = await self.shortcuts()
         mac, node = self.mac.room, self.desk.local["nodeId"]

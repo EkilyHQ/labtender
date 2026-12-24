@@ -15,7 +15,7 @@ import jobs
 import photo_print
 import mesh
 from print_history import ACTIVE, QueueConflict
-from telemetry import prompt_sound
+from telemetry import fresh_sample, prompt_sound
 import reprint
 import studio_members as sm
 import studio_queue_view
@@ -803,7 +803,8 @@ class Tasks:
     def matches(p, row):
         target = row["target"]
         field_at = getattr(p, "studio_observed", {}).get(row["action"], 0)
-        if field_at <= row["checked"] or field_at < row["consumed"]:
+        if (field_at <= row["checked"] or field_at < row["consumed"]
+                or not fresh_sample(field_at, p._field_ticks.get(row["action"]), 45)):
             return False
         if row["action"] == "speed":
             return (p.data.get("spd_lvl") in (target, str(target)) and p.job.token
@@ -817,7 +818,8 @@ class Tasks:
         with p.lock:
             now = time.time()
             fresh = getattr(p, "studio_observed", {}).get(action, 0)
-            require(0 <= now - fresh < 45 and time.monotonic() >= p.switch_next.get(action, 0), CHECK)
+            require(fresh_sample(fresh, p._field_ticks.get(action), 45, now=now)
+                    and time.monotonic() >= p.switch_next.get(action, 0), CHECK)
             if action == "speed":
                 require(p.can_speed_locked(*args), CHECK)
             elif action == "light":
@@ -919,6 +921,7 @@ class Dispatch:
         self.consumed = False
         self.attempted = False
         self.inspection = None
+        self.started, self.created = time.monotonic(), time.time()
 
     def active(self):
         if self.c.channel is self.channel and self.c.ready():
@@ -928,11 +931,15 @@ class Dispatch:
 
     def ensure_peers(self):
         row = self.active()
+        # The signed expiration is shared. This one-shot sender also measures
+        # the actual elapsed interval across protection, voting and publication.
+        elapsed = time.monotonic() - self.started
         if not (row and self.c.clean() and row["epoch"] == self.epoch == self.c.state.epoch
                 and row["membership"] == self.c.log.version and row["inspection"] == self.inspection
                 and row["state"] == ("uncertain" if self.consumed else "claimed")
                 and row["profile"] == self.c.state.devices[self.key]["profile"]
-                and row["expires"] >= time.time() and not self.sent):
+                and self.created <= time.time() <= row["expires"]
+                and 0 <= elapsed <= row["expires"] - self.created and not self.sent):
             raise HTTPException(409, CHECK)
         if self.launch:
             self.c.devices.verify(self.launch.printer)

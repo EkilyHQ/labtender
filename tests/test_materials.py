@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from materials import Reports, Inventory, ribbon_batch
@@ -29,6 +30,18 @@ def batch(model, at, level, tag="abcd123456781234", slot=0, reading=False, known
 
 
 class Materials(unittest.TestCase):
+    def test_current_slot_survives_local_clock_correction(self):
+        inv = Inventory(None)
+        now = time.time()
+        inv.collect([batch("X2D", now+100, 85)])
+        actual = batch("X2D", now, 60, slot=1)
+        actual[0].update(online=True, updated=now)
+        inv.collect([actual])
+        row, = inv.response()["items"]
+        self.assertTrue(row["loaded"])
+        self.assertEqual((row["lastSeen"], row["remaining"], row["remainingAt"]), (now, 60, now))
+        self.assertEqual(row["slot"], next(iter(actual[2])))
+
     def test_dual_nozzles_follow_current_unit_slot_and_selected_tool(self):
         tools = dict(state=33042, info=[
             dict(id=1, snow=3, star=1, info=1102),

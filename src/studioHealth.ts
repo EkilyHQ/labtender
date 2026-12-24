@@ -6,6 +6,7 @@ import type { SharedNode } from "./mesh";
 // workspace only, never interpreted as a name or a destination.
 type Event = {
   time: number;
+  tick: number;
   area: string;
   detail: string;
   node?: string;
@@ -20,10 +21,10 @@ export function clearHealth() {
   disconnected = false;
 }
 export function logHealth(area: string, detail: string, node?: string) {
-  const time = Date.now();
+  const time = Date.now(), tick = performance.now();
   const last = events.value.find((e) => e.area === area && e.node === node);
-  if (last && last.detail === detail && time - last.time < 30000) return;
-  events.value = [{ time, area, detail, node }, ...events.value.slice(0, 49)];
+  if (last && last.detail === detail && tick - last.tick < 30000) return;
+  events.value = [{ time, tick, area, detail, node }, ...events.value.slice(0, 49)];
 }
 export function observeLinks(nodes: SharedNode[]) {
   const next = new Map<string, string>();

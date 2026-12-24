@@ -1,10 +1,11 @@
 import { onBeforeUnmount } from "vue";
 import type { Device } from "./devices";
-import { updatePending } from "./viewCache";
+import { elapsedMs, timeMark, type TimeMark, updatePending } from "./viewCache";
 
 type Status = {
   devices: Device[];
   timestamp: number;
+  sampleAge?: number;
   viewPending?: string[];
   viewScope?: string;
 };
@@ -68,22 +69,31 @@ function decoder<T extends Status>() {
   };
 }
 
+type Sample = {
+  timestamp: number;
+  scope?: string;
+  received: TimeMark;
+  age: number;
+};
+function ageOf(sample: Sample, now = timeMark()) {
+  return sample.age + elapsedMs(sample.received, now);
+}
+
 export function watchDashboard<T extends Status>(handlers: {
-  apply: (value: T) => void;
+  apply: (value: T, clockReset?: boolean) => void;
   disconnected: () => void;
   denied: () => void;
   checkAccess: () => void;
 }) {
   let stream: EventSource | undefined;
   let checking: AbortController | undefined;
-  let received = 0,
-    timestamp = -Infinity,
-    retryAt = 0,
+  let sample: Sample | undefined;
+  let reference: Sample | undefined;
+  let pending: Sample | undefined;
+  let retryAt = 0,
     misses = 0;
-  let scope: string | undefined;
-  let bestOffset = Infinity;
-  let lastStream = 0,
-    restartAt = 0,
+  let lastStream: TimeMark | undefined;
+  let restartAt = 0,
     suspended = false;
   let expiry = 0,
     expired = true;
@@ -93,40 +103,93 @@ export function watchDashboard<T extends Status>(handlers: {
     handlers.disconnected();
   }
 
-  function accept(value: T, fromStream = false) {
-    if (value.timestamp < timestamp) return false;
-    if (value.timestamp === timestamp) {
+  function expireAfter(left: number) {
+    clearTimeout(expiry);
+    if (left <= 0) expire();
+    else expiry = window.setTimeout(expire, left);
+  }
+  function accept(
+    value: T,
+    delivery: { read?: boolean; elapsed: number; seconds?: number },
+  ) {
+    const { read, elapsed, seconds } = delivery;
+    const now = timeMark();
+    const previousAge = sample ? ageOf(sample, now) : 0;
+    if (previousAge >= FRESH_FOR) expire();
+    const measured = elapsed + (seconds ?? 0) * 1000;
+    if (
+      (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 0)) ||
+      measured >= FRESH_FOR
+    ) {
+      if (read) pending = undefined;
+      if (sample && value.timestamp >= sample.timestamp) expire();
+      throw Error("Stale dashboard sample");
+    }
+    if (value.timestamp === sample?.timestamp) {
+      if (read) pending = undefined;
+      if (value.viewScope !== sample.scope || expired) return false;
+      if (seconds !== undefined && measured > previousAge) {
+        sample = reference = { ...sample, received: now, age: measured };
+        expireAfter(FRESH_FOR - measured);
+      }
       // An ordered status message can correct a result (e.g. a late cancel)
       // within one sample. It never extends freshness or reopens a stale UI.
-      if (
-        fromStream &&
-        value.viewScope === scope &&
-        !expired &&
-        Date.now() - received < FRESH_FOR
-      )
-        handlers.apply(value);
+      if (!read) handlers.apply(value);
       return false;
     }
-    const now = Date.now();
-    // An ordered backlog can be many seconds behind the live feed. Compare
-    // elapsed time on each clock, not the absolute time on different hosts.
-    // A fresh overview request establishes a new reference after clock changes.
-    const offset = now - value.timestamp * 1000;
-    if (fromStream && received && offset - bestOffset > FRESH_FOR) {
-      if (now - received >= FRESH_FOR) expire();
-      throw Error("Delayed dashboard frame");
+    // Compare elapsed times, never the absolute wall clocks of two hosts.
+    // A buffered frame can use only what remains of its original 12 seconds.
+    // Use a fixed reference during a backlog so rounding differences between
+    // the browser clocks don't accumulate over hours of small intervals.
+    const lag = reference
+      ? ageOf(reference, now) - (value.timestamp - reference.timestamp) * 1000
+      : 0;
+    const backwards = sample && value.timestamp < sample.timestamp;
+    const next: Sample = {
+      timestamp: value.timestamp,
+      scope: value.viewScope,
+      received: now,
+      age: measured,
+    };
+    let clockReset = false;
+    if (!read) {
+      if (backwards || Math.abs(lag) >= FRESH_FOR)
+        throw Error("Dashboard clock needs a fresh read");
+      next.age = Math.max(measured, lag);
+    } else if (backwards || (seconds === undefined && lag >= FRESH_FOR)) {
+      // A lone old response could be reordered. Only two independent,
+      // advancing reads in the same scope can establish a new reference.
+      // Older hosts without a sample-age header need this after sleep too.
+      if (
+        !pending ||
+        pending.scope !== next.scope ||
+        next.timestamp < pending.timestamp
+      ) {
+        pending = next;
+        return false;
+      }
+      if (next.timestamp === pending.timestamp) return false;
+      const delay =
+        ageOf(pending, now) - (next.timestamp - pending.timestamp) * 1000;
+      if (Math.abs(delay) >= FRESH_FOR) {
+        pending = next;
+        return false;
+      }
+      next.age = Math.max(next.age, delay);
+      clockReset = true;
+    } else if (seconds === undefined) {
+      next.age = Math.max(next.age, lag);
     }
-    bestOffset = fromStream && received ? Math.min(bestOffset, offset) : offset;
-    timestamp = value.timestamp;
-    scope = value.viewScope;
-    received = now;
+    sample = next;
+    if (clockReset || next.age === measured) reference = next;
+    pending = undefined;
+    if (clockReset) connect(); // Discard queued packets from the old timeline.
     // Anchor the editing cutoff to the last new sample. The read fallback
     // polls on an independent cadence and can run almost two seconds later.
     expired = false;
-    clearTimeout(expiry);
-    expiry = window.setTimeout(expire, FRESH_FOR);
+    expireAfter(FRESH_FOR - next.age);
     retryAt = misses = 0;
-    handlers.apply(value);
+    handlers.apply(value, clockReset);
     updatePending(value.viewPending);
     return true;
   }
@@ -138,8 +201,9 @@ export function watchDashboard<T extends Status>(handlers: {
     stop();
     if (suspended) return;
     const read = decoder<T>();
+    let opening: TimeMark | undefined = timeMark();
     const source = (stream = new EventSource("/api/v1/events?delta=1"));
-    restartAt = Date.now() + 15000;
+    restartAt = performance.now() + 15000;
     source.addEventListener?.("views", (event) => {
       if (stream !== source) return;
       try {
@@ -154,75 +218,92 @@ export function watchDashboard<T extends Status>(handlers: {
       if (stream !== source) return;
       try {
         const value = read(event.data);
-        if (accept(value, true)) lastStream = Date.now();
+        // Bound initial transit time once per connection. Later frames use
+        // observed clock progress, not the age of the whole connection.
+        const elapsed =
+          opening && value.sampleAge !== undefined ? elapsedMs(opening) : 0;
+        opening = undefined;
+        if (accept(value, { elapsed, seconds: value.sampleAge }))
+          lastStream = timeMark();
       } catch {
         // No delta is useful until a new full frame. Do not wait for a
         // browser auto-reconnect when the transport itself is still open.
         stop();
-        restartAt = Date.now() + 1000;
+        restartAt = performance.now() + 1000;
         void check();
       }
     };
     source.onerror = () => {
-      if (stream === source && (!received || Date.now() - received > 4000))
-        void check();
+      if (stream !== source) return;
+      opening = timeMark();
+      if (!sample || ageOf(sample) > 4000) void check();
     };
   }
   async function check() {
     if (
       checking ||
       suspended ||
-      (document.hidden && received) ||
-      Date.now() < retryAt
+      (document.hidden && sample) ||
+      performance.now() < retryAt
     )
       return;
     const request = (checking = new AbortController());
+    const basis = sample,
+      started = timeMark();
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
     try {
       const response = await fetch("/api/v1/overview", {
         cache: "no-store",
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)]),
+        signal,
       });
       if (checking !== request) return;
       if (response.status === 401 || response.status === 403) {
         stop();
-        received = lastStream = 0;
+        sample = reference = pending = lastStream = undefined;
         clearTimeout(expiry);
         expired = true;
-        timestamp = -Infinity;
         handlers.denied();
       }
       if (!response.ok) throw Error();
       const value = valid<T>(await response.json());
-      if (checking === request) accept(value);
+      // Never let an in-flight read override a newer stream update. Revocation
+      // above still takes effect even if a sample arrived during this request.
+      if (checking !== request || basis !== sample || signal.aborted) return;
+      const elapsed = elapsedMs(started);
+      if (elapsed >= 8000) throw Error("Late dashboard read");
+      const raw = response.headers.get("X-Lab-Sample-Age");
+      const seconds = raw === null ? undefined : Number(raw.trim() || NaN);
+      accept(value, { read: true, elapsed, seconds });
     } catch {
-      if (checking === request && !received) handlers.disconnected();
+      if (checking === request && !sample) handlers.disconnected();
     } finally {
       if (checking === request) {
         checking = undefined;
-        if (!received || Date.now() - received > 6000)
-          retryAt = Date.now() + 1000 * 2 ** Math.min(5, ++misses);
+        if (pending) retryAt = performance.now() + 1000;
+        else if (!sample || ageOf(sample) > 6000)
+          retryAt = performance.now() + 1000 * 2 ** Math.min(5, ++misses);
       }
     }
   }
   function tick() {
-    if (suspended || (document.hidden && received)) return;
-    const now = Date.now();
-    if (received && now - received >= FRESH_FOR) expire();
-    if (now >= restartAt && (!stream || now - lastStream > 14000)) connect();
+    if (suspended || (document.hidden && sample)) return;
+    const now = timeMark();
+    const age = sample && ageOf(sample, now);
+    if (age !== undefined && age >= FRESH_FOR) expire();
+    if (
+      now.tick >= restartAt &&
+      (!stream || !lastStream || elapsedMs(lastStream, now) > 14000)
+    )
+      connect();
     // Bridge short stream outages with reads before the 12 s control cutoff.
-    if (!received || now - received >= 6000) void check();
+    if (pending || age === undefined || age >= 6000) void check();
   }
   function resume() {
     if (document.hidden) return;
     suspended = false;
-    if (received && !expired) {
-      const left = FRESH_FOR - (Date.now() - received);
-      clearTimeout(expiry);
-      if (left <= 0 || left > FRESH_FOR) expire();
-      else expiry = window.setTimeout(expire, left);
-    }
+    if (sample && !expired) expireAfter(FRESH_FOR - ageOf(sample));
     retryAt = misses = 0;
-    if (!stream || Date.now() - lastStream > 6000) {
+    if (!stream || !lastStream || elapsedMs(lastStream) > 6000) {
       checking?.abort();
       checking = undefined;
       connect();
@@ -232,6 +313,7 @@ export function watchDashboard<T extends Status>(handlers: {
   }
   function suspend() {
     suspended = true;
+    pending = undefined;
     clearTimeout(expiry);
     stop();
     checking?.abort();
@@ -242,7 +324,7 @@ export function watchDashboard<T extends Status>(handlers: {
   }
   connect();
   const first = window.setTimeout(() => {
-    if (!received) void check();
+    if (!sample) void check();
   }, 350);
   const timer = window.setInterval(tick, 2000);
   document.addEventListener("visibilitychange", resume);

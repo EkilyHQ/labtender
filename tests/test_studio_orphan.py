@@ -313,6 +313,7 @@ class TestOrphan(TaskLab):
         media = "na_index-4x6_4x6in"
         status = dict(state="IDLE", accepting=True, ribbon=45, errors=[], media=media)
         p.latest = (time.time(), status)
+        p.updated_tick = time.monotonic()
         p.read_status = Mock(return_value=(status, p.ipp_uuid, {"document-format-supported": "image/jpeg"}))
         p.stop = lambda: None
         a.config["devices"].append(row)

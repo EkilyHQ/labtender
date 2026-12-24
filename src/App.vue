@@ -213,8 +213,8 @@ function updateQueue(id: string, queue: PrintQueue) {
     for (const route of row.connections ?? [])
       if (changed.has(route.id)) route.waiting = queue.items.length;
 }
-function update(v: Snapshot) {
-  if (!data.value || v.timestamp >= data.value.timestamp) {
+function update(v: Snapshot, clockReset = false) {
+  if (clockReset || !data.value || v.timestamp >= data.value.timestamp) {
     // Filtering the decoder's baseline would shift the indices of later deltas.
     v = { ...v, devices: v.devices.filter((d) => !retiredDevice(d)) };
     // A snapshot taken before a management reply can arrive afterwards.
@@ -245,7 +245,7 @@ function update(v: Snapshot) {
     failure.value = false;
     denied.value = false;
     if (manage.value) observeLinks(readable.value);
-    if (retryAccess && Date.now() >= retryAccess) void permissions();
+    if (retryAccess !== undefined && performance.now() >= retryAccess) void permissions();
   }
 }
 watch(failure, (offline) => {
@@ -364,13 +364,13 @@ function reloadDashboard() {
   window.location.reload();
 }
 let accessRequest: AbortController | undefined;
-let retryAccess = 0;
+let retryAccess: number | undefined;
 const accessUncertain = ref(false);
 const readOnly = computed(() => failure.value || accessUncertain.value);
 async function permissions() {
   accessRequest?.abort();
   const request = (accessRequest = new AbortController());
-  retryAccess = 0;
+  retryAccess = undefined;
   try {
     const r = await fetch("/api/v1/access", {
       cache: "no-store",
@@ -388,7 +388,7 @@ async function permissions() {
       // projection but pause controls until the access check succeeds.
       accessUncertain.value = true;
       if (manage.value === null) manage.value = false;
-      retryAccess = Date.now() + 4000;
+      retryAccess = performance.now() + 4000;
     }
   }
 }
@@ -402,7 +402,7 @@ watchDashboard<Snapshot>({
   denied() {
     accessRequest?.abort();
     accessRequest = undefined;
-    retryAccess = Date.now();
+    retryAccess = performance.now();
     studioReady.value = false;
     registerStudioDevices([]);
     data.value = undefined;

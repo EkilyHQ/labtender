@@ -31,6 +31,47 @@ def goods():
 
 
 class TestCatalog(StudioLab):
+    async def test_clock_rollback_requires_restaging_without_losing_partial_content(self):
+        from studio_store import encode, BLOCK
+        a, _, c = await self.devices()
+        raw = b"x" * BLOCK + b"end"
+        sha = hashlib.sha256(raw).hexdigest()
+        req = dict(epoch=c.state.epoch, ref=dict(sha=sha, size=len(raw)))
+        send = c.content.receive
+        await send(a.me, "stage", req)
+        await send(a.me, "piece", dict(req, index=0, block=encode(raw[:BLOCK])))
+        last = dict(req, index=1, block=encode(raw[BLOCK:]))
+        with patch.object(time, "time", return_value=time.time()-50):
+            with self.assertRaises(Conflict):
+                await send(a.me, "piece", last)
+            self.assertFalse(c.vault.has(sha))
+            response = await send(a.me, "stage", req)
+            self.assertEqual(list(response["parts"]), [0])
+            await send(a.me, "piece", last)
+            await send(a.me, "finish", req)
+        self.assertEqual(c.vault.read(sha), raw)
+
+    async def test_fast_archived_inventory_cannot_unload_live_roll_or_erase_its_reading(self):
+        a, _, c = await self.devices()
+        now = time.time()
+        local = goods()
+        live, other = local["items"]
+        live.update(remaining=60, remainingAt=now, lastSeen=now)
+        saved = live | dict(remaining=85, remainingAt=now+100, lastSeen=now+100, device="A1",
+                            slot="remote", physical=self.key, origin=a.me, generation="old")
+        record = dict(value=saved, id="a"*64, observed=now+100)
+        with patch.object(c.catalog, "records", return_value=[record]):
+            projected = c.catalog.materials(local)["items"]
+            self.assertEqual(projected, [live, other])
+            live.update(remaining=None, remainingAt=None)
+            first, second = c.catalog.materials(local)["items"]
+            self.assertEqual((first["remaining"], first["slot"], first["loaded"]), (85, live["slot"], True))
+            saved["remaining"] = 101
+            self.assertIsNone(c.catalog.materials(local)["items"][0]["remaining"])
+            self.assertNotIn("studioNode", first)
+            self.assertEqual(second, other)
+            self.assertIsNone(live["remaining"])
+
     async def test_preexisting_deletions_survive_sync_and_do_not_hide_an_independent_upload(self):
         a, b, c = await self.devices()
         sha = next(iter(models(b.history.connection())))
@@ -78,6 +119,44 @@ class TestCatalog(StudioLab):
         self.wire("a", "a")
         sources, _ = await studio_report.sources_for(a.history, {}, a.room)
         self.assertEqual(sum(len(s.rows) for s in sources), 1)
+
+    async def test_receiver_clock_skew_is_bounded_by_direct_authenticated_sample(self):
+        import mesh
+        a, _, c = await self.devices()
+        node = a.room.identity["nodeId"]
+        revision = c.state.devices[self.key]["revision"]
+        now = time.time()
+        tick = time.monotonic()
+        row = dict(id="test", name="A1", kind="3d", online=True, physical=self.key,
+                   studioRevision=revision, updated=now + .013, state="IDLE", canReprint=True)
+        quality = dict(stamp=now + .040, received=now, seen=tick, delay=0, gaps=0)
+
+        def view(source=node, changes=None, q=quality, via=None, direct=True):
+            rows = [row | (changes or {})]
+            room = SimpleNamespace(links={"p": dict(node=source)},
+                                   views=SimpleNamespace(devices=lambda pk: (0, [])),
+                                   device_sources=lambda: [(source, "Pi", True, rows, via, q if direct else None)])
+            with patch.object(mesh.time, "time", return_value=now):
+                remote = mesh.Mesh.devices(room, dashboard=True)
+                return c.catalog.dashboard([], remote, "Mac")[0]
+
+        live = view()
+        self.assertTrue(live["online"])
+        self.assertEqual(live["state"], "IDLE")
+        self.assertFalse(live["canReprint"])
+        self.assertLessEqual(live["updated"], now)
+        for bad in [dict(q=None), dict(q=quality | dict(interrupted=True)),
+                    dict(via="relay", direct=False), dict(source="unknown"),
+                    dict(q=quality | dict(stamp=now + .251)),
+                    dict(q=quality | dict(stamp=now + .012)),
+                    dict(q=quality | dict(received=now + .005)),
+                    dict(changes=dict(studioRevision=revision + 1)),
+                    dict(changes=dict(online=False)), dict(changes=dict(updated=now - 45)),
+                    dict(changes=dict(updated=now - 1), q=quality | dict(seen=tick - 10.01))]:
+            with self.subTest(bad=bad):
+                self.assertFalse(view(**bad)["online"])
+        self.assertTrue(view(changes=dict(updated=now - 1))["online"])
+        self.assertEqual(row["updated"], now + .013)
 
     async def test_lost_poll_hides_control_before_membership_expires(self):
         a, b, c = await self.devices()

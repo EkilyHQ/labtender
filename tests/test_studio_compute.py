@@ -38,28 +38,123 @@ def output():
 
 
 class TestWork(Lab):
-    async def test_worker_reassignment(self):
+    def clock(self):
+        # Keep the event loop, membership and authenticated transports on
+        # their own clocks. Only the local compute observer is skewed.
+        clock = self.enterContext(patch("studio_compute.time"))
+        clock.monotonic.return_value = 100
+        clock.time.return_value = 2**40
+        return clock
+
+    async def waiting(self):
         self.enterContext(patch("compute.resources", return_value=fx.METRICS))
-        self.enterContext(patch("compute.POLL", 0.01))
         self.enterContext(patch.dict(host_plugins.PROVIDERS, {"bambu-studio": fx.TestSlicer}))
         a, b, c = await self.start()
-        for node in (a, b, c):
-            self.addAsyncCleanup(node.room.plugins.close)
-        raw = output()
-        async def cli(argv, folder, item):
-            (folder / slicer.bambu.OUTPUT).write_bytes(raw)
-        run = self.enterContext(patch("host_plugins.run_cli", side_effect=cli))
+        for center in (a, b, c):
+            self.addAsyncCleanup(center.room.plugins.close)
         async with self.hosts["c"].browser() as host:
             self.assertEqual((await host.post("/manage/plugins", json=slicer.ENABLE)).status_code, 200)
+        await self.poll("abc")
         async with self.hosts["a"].browser() as host:
             result = await host.post(fx.URL + slicer.STL, headers=slicer.HEAD, content=slicer.SAMPLE)
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual(result.json()["phase"], "waiting")
+        return a, b, c
+
+    async def test_pre_stream_decision_replays_without_new_fields_or_different_receipts(self):
+        membership.create(self.a)
+        a = self.a.center
+        a.enable()
+        await a.submit("admit", a.consent)
+        self.assertFalse(a.state.streams)
+        ref = await a.content.save(slicer.SAMPLE)
+        await a.submit("compute", dict(action="create", id=fx.ID, kind="slice", input=ref,
+                       parameters=dict(provider="bambu-studio"), name="", version="test",
+                       target=None, attachments=[]))
+        with patch.object(a.work, "candidates", return_value=[a.me]):
+            await a.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["worker"], a.me)
+        data = dict(action="progress", id=fx.ID, previous=a.work.get(fx.ID)["attempt"],
+                    progress=35, checkpoint="checking")
+        receipt = await a.submit("compute", data)
+        self.assertEqual(receipt, dict(id=fx.ID, status="running"))
+        record = a.vault.get("log", f"{a.state.slot:020d}")["value"]
+        self.assertEqual(set(record), {"group", "by", "membership", "epoch", "kind", "op", "data", "at", "signature"})
+        self.assertEqual(record["data"], data)
+        before = a.journal.events.digest()
+        public = a.work.public(fx.ID)
+        self.assertNotIn("_event", public)
+        a.disconnect()
+        a = membership.reboot(self, "a").center
+        self.assertEqual(a.work.public(fx.ID), public)
+        self.assertEqual(a.state.operations[record["op"]][1], receipt)
+        self.assertEqual(a.journal.events.digest(), before)
+
+    async def test_same_progress_is_alive_but_replay_pin_and_other_jobs_are_not(self):
+        clock = self.clock()
+        a, b, c = await self.waiting()
+        await a.work.assign(fx.ID, b.me)
+        attempt = a.work.get(fx.ID)["attempt"]
+        pulse = dict(action="progress", id=fx.ID, previous=attempt, progress=35, checkpoint="checking")
+        with patch("studio_events.time") as worker:
+            worker.time.return_value = 1700000000
+            await b.submit("compute", pulse)
+            first = a.work.public(fx.ID)
+            clock.monotonic.return_value += 40
+            await b.submit("compute", pulse)
+        self.assertEqual(a.work.public(fx.ID), first)
+        pages = a.journal.events.sorted
+        self.assertEqual(len([d for d in pages if d["data"] == pulse]), 2)
+        self.assertTrue(all("_event" not in d and "_event" not in d["data"] for d in pages))
+        clock.monotonic.return_value += 40
+        await a.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["attempt"], attempt)
+        a.journal.events.ingest(pages, witness=b.me)
+        await a.checkpoint()
+        a.journal.events.ingest(pages, witness=b.me)
+        await b.work.create("d"*32, b.work.get(fx.ID)["parameters"], slicer.SAMPLE, draft=True)
+        async with self.hosts["a"].browser() as host:
+            tasks = (await host.get("/manage/studio/tasks")).json()["compute"]
+            self.assertEqual({job["id"] for job in tasks}, {fx.ID, "d"*32})
+            self.assertTrue(all("_event" not in job for job in tasks))
+        clock.time.return_value = 1
+        clock.monotonic.return_value += 5
+        await a.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["attempt"], attempt)
+        clock.monotonic.return_value += 1
+        await a.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["worker"], c.me)
+        self.assertEqual(a.work.public(fx.ID)["attempts"], 2)
+        with self.assertRaises(Conflict):
+            await b.submit("compute", pulse)
+        a.journal.events.ingest(pages, witness=b.me)
+        self.assertEqual(a.work.get(fx.ID)["worker"], c.me)
+
+    async def test_waiting_allows_other_proposers_only_after_local_grace(self):
+        clock = self.clock()
+        a, b, c = await self.waiting()
+        b.progress[a.me] = b.state.slot
+        clock.monotonic.return_value += 44
+        await b.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["status"], "waiting")
+        clock.time.return_value = 1
+        clock.monotonic.return_value += 2
+        await b.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["worker"], c.me)
+
+    async def test_worker_reassignment(self):
+        self.enterContext(patch("compute.POLL", 0.01))
+        a, b, c = await self.waiting()
+        raw = output()
+        async def cli(argv, folder, item):
+            (folder / slicer.bambu.OUTPUT).write_bytes(raw)
+        run = self.enterContext(patch("host_plugins.run_cli", side_effect=cli))
         await a.work.assign(fx.ID, b.me)
         previous = b.work.get(fx.ID)["attempt"]
         await b.submit("compute", dict(id=fx.ID, previous=previous, action="progress",
                                         progress=35, checkpoint="checking"))
         a.disconnect()
+        clock = self.clock()
         a = membership.reboot(self, "a").center
         self.addAsyncCleanup(a.room.plugins.close)
         self.assertEqual(a.work.public(fx.ID)["progress"], 35)
@@ -71,8 +166,12 @@ class TestWork(Lab):
         await self.converge("ac", 1)
         await c.content.tick()
         await a.content.tick()
-        with patch("studio_compute.STALE", -1):
-            await a.work.tick()
+        clock.monotonic.return_value += 44
+        await a.work.tick()
+        self.assertEqual(a.work.get(fx.ID)["attempt"], previous)
+        clock.time.return_value = 1
+        clock.monotonic.return_value += 2
+        await a.work.tick()
         self.assertEqual(a.work.get(fx.ID)["worker"], c.me)
         current = c.work.get(fx.ID)["attempt"]
         self.assertNotEqual(previous, current)
@@ -133,6 +232,7 @@ class TestWork(Lab):
             self.assertFalse(c.state.attempts)
 
     async def test_target_binding_and_forged_result(self):
+        clock = self.clock()
         self.enterContext(patch.dict(host_plugins.PROVIDERS, {"bambu-studio": fx.TestSlicer}))
         a,b,c = await self.start()
         for node in (a,b,c):
@@ -149,6 +249,15 @@ class TestWork(Lab):
             await a.work.assign(fx.ID, c.me)
         await a.work.assign(fx.ID, b.me)
         row = b.work.get(fx.ID)
+        clock.monotonic.return_value += 46
+        cap = dict(node=a.log.active[c.me]["node"], pluginVersion=row["version"],
+                   capability=fx.TestSlicer.capability)
+        with patch.object(a.work.scheduler, "candidates", return_value=[cap]) as choices, \
+                patch("studio_compute.compute_policy.rank") as rank:
+            await a.work.tick()
+            choices.assert_called_once()
+            rank.assert_not_called()
+        self.assertEqual(a.work.get(fx.ID)["attempt"], row["attempt"])
         data = b"looks intact"
         with self.assertRaises(Conflict):
             await b.work.finish(fx.ID,row["attempt"],data,

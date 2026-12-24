@@ -732,7 +732,10 @@ class Index:
                 else:
                     require(action == "failed")
                     row = dict(old, status="failed")
-        self.compute = self.compute | {uid: dict(row, changed=cmd["at"])}
+        # Projection only. A signed checkpoint can repeat its percentage,
+        # phase and wall time. Its identity survives replay and pinning.
+        event = (who, cmd.get("seq", cmd["op"]))
+        self.compute = self.compute | {uid: dict(row, changed=cmd["at"], _event=event)}
         return dict(id=uid, status=row["status"])
 
     def catalog(self, cmd):

@@ -678,6 +678,58 @@ test("ribbon slots merge by fingerprint and keep price selection across refresh"
   if (qa) await page.screenshot({ path: qa + "/history.png" });
 });
 
+test("a fast archive cannot replace a live RFID reading or invent a live slot", async ({ page }) => {
+  await lab(page, "paired");
+  const now = Date.now() / 1000;
+  const roll = {
+    id: "1".repeat(24), identified: true, name: "PLA Basic", type: "PLA", color: "FF9016",
+    device: "Bambu A1", model: "A1", slot: "AMS Lite 1", loaded: true, firstSeen: now - 3600,
+    lastSeen: now, remaining: 60, remainingAt: now, remainingSupported: true,
+  };
+  const other = { ...roll, id: "2".repeat(24), slot: "AMS Lite 2", remaining: null,
+    remainingAt: null, remainingSupported: false };
+  const past = { ...roll, device: "Bambu X2D", slot: "AMS 4", loaded: false,
+    remaining: 85, lastSeen: now + 120, remainingAt: now + 120, studioId: "saved-1" };
+  const fallback = { ...past, id: other.id, studioId: "saved-2", remaining: 47,
+    lastSeen: now - 300, remainingAt: now - 300 };
+  let sameOwner = false;
+  await page.route("**/api/v1/materials", (route) => {
+    const remote = route.request().url().includes(root);
+    return route.fulfill({ json: {
+      nodeId: remote ? node : "a".repeat(32),
+      items: sameOwner
+        ? (remote ? [other] : [roll, { ...fallback, studioNode: node }])
+        : (remote ? [past, fallback] : [roll, other]),
+      ribbons: [],
+    } });
+  });
+  const done = page.waitForResponse("**" + root + "/api/v1/materials");
+  await page.goto("/#materials");
+  await done;
+  const before = process.env.LABTENDER_CLOCK_QA && process.env.LABTENDER_CLOCK_BASELINE;
+  const cards = page.locator(".supply");
+  await expect(cards).toHaveCount(2);
+  await expect(cards.filter({ hasText: "47%" })).toHaveCount(1);
+  const current = cards.filter({ hasText: before ? "85%" : "60%" });
+  await expect(current).toHaveCount(1);
+  if (process.env.LABTENDER_CLOCK_QA)
+    await page.screenshot({ path: process.env.LABTENDER_CLOCK_QA + "/materials.png", animations: "disabled" });
+  if (!before) {
+    await expect(cards.filter({ hasText: "85%" })).toHaveCount(0);
+    await current.click();
+    await expect(page.getByRole("dialog")).toContainText("AMS Lite 1");
+    await page.keyboard.press("Escape");
+    sameOwner = true;
+    const refresh = page.waitForResponse("**" + root + "/api/v1/materials");
+    await page.getByLabel("刷新耗材").click();
+    await refresh;
+    const sensorless = cards.filter({ hasText: "47%" });
+    await expect(cards).toHaveCount(2);
+    await sensorless.click();
+    await expect(page.getByRole("dialog")).toContainText("AMS Lite 2");
+  }
+});
+
 test("identified rolls retain the latest level and original price key across hosts", async ({
   page,
 }) => {

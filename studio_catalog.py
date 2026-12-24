@@ -777,6 +777,15 @@ class Catalog:
         for rec in self.records("material"):
             item = rec["value"]
             previous = items.get(identity(item, item["origin"]))
+            if previous and previous.get("loaded"):
+                # A stored observation from a faster host cannot unload a
+                # verified roll. Sensorless slots can still use its last level.
+                level = item.get("remaining")
+                if (previous.get("remaining") is None and item.get("remainingAt")
+                        and type(level) is int and 0 <= level <= 100):
+                    previous.update(remaining=item.get("remaining"), remainingAt=item["remainingAt"],
+                                    remainingSource=item.get("remainingSource") or item.get("device"))
+                continue
             if previous and previous.get("lastSeen", 0) >= item.get("lastSeen", 0):
                 continue
             who = item["origin"]
@@ -1010,8 +1019,11 @@ class Catalog:
                 snapshot = {k: best[k] for k in ("updated", "progress", "state", "task", "minutes", "layer", "layers")
                             if k in best}
                 snapshot["route"] = best["id"]
-                if snapshot["updated"] >= old.get("updated", 0):
-                    if (not old or old.get("route") != best["id"] or old.get("state") != snapshot["state"]
+                # Clocks on different paths are not comparable. A real, fresh
+                # fallback must survive a subsequent outage or a local rollback.
+                reset = old.get("route") != best["id"] or old.get("updated", 0) > now
+                if reset or snapshot["updated"] >= old.get("updated", 0):
+                    if (reset or old.get("state") != snapshot["state"]
                             or snapshot["updated"] - c.devices.saved_at.get(key, 0) > 15):
                         c.vault.put("last", key, snapshot)
                         c.devices.saved_at[key] = snapshot["updated"]

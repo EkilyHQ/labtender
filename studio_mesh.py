@@ -23,6 +23,44 @@ SEAL = re.compile(r"[a-f0-9]{64}")
 DEVICE = re.compile(r"[a-zA-Z0-9_-]{1,96}")
 PREFIX = "/studio/v1/"
 INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
+# Bound the display-only correction to small differences between host clocks.
+# This is not a grace period for RPCs, printer checks, votes or write leases.
+DISPLAY_LEAD = .25
+
+
+def sample_age(q, now):
+    """A wall clock step or a forwarded update cannot reset a poll deadline."""
+    age = max(0, now - q["stamp"])
+    if "seen" in q:
+        elapsed = max(0, time.monotonic() - q["seen"])
+        age = max(age, q.get("initialAge", 0) + elapsed)
+    return age
+
+
+def display_time(q, row, now, age):
+    """Translate only a subsecond lead, bounded by the actual source frame."""
+    received, updated = q.get("received"), row.get("updated")
+    if (received is not None and row.get("online") is True and not q.get("interrupted")
+            and age < 1 and type(row.get("studioRevision")) is int
+            and type(updated) in (float, int)
+            and received <= now < updated <= q["stamp"] <= received + DISPLAY_LEAD):
+        return received - (q["stamp"] - updated)
+
+
+def forwarded_sample(value):
+    # Optional passive telemetry only. A relay's own collection timestamp does
+    # not describe the device. Old peers omit this and get no clock correction.
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        stamp, age = value.get("at"), value.get("age")
+        if (type(stamp) in (float, int) and 0 < stamp < 1e12
+                and type(age) in (float, int) and 0 <= age <= 90):
+            now = time.time()
+            return dict(stamp=stamp, seen=time.monotonic(), received=now,
+                        initialAge=max(age, now-stamp), delay=0, gaps=0)
+    # Bad telemetry must not remove a valid member or give a path live status.
+    return dict(stamp=0, delay=0, gaps=0, interrupted=True)
 
 
 def seal(link):
@@ -160,6 +198,7 @@ class Member:
     slicer: bool
     contact: dict | None = None
     neighbors: tuple = ()  # display only, never route or authorize from these
+    sample: dict | None = None
 
     @property
     def node(self):
@@ -171,7 +210,7 @@ class Member:
         detail = self.detail
         if detail:
             detail = dict(detail, receipt={}, sync={})
-        return dict(
+        result = dict(
             path=list(self.route.nodes[1:]),
             seal=self.route.seal,
             name=self.name,
@@ -182,6 +221,10 @@ class Member:
             slicer=self.slicer,
             **({"contact": self.contact} if self.contact else {}),
         )
+        if self.online and self.sample:
+            age = 90 if self.sample.get("interrupted") else sample_age(self.sample, time.time())
+            result["sample"] = dict(at=self.sample["stamp"], age=min(90, age))
+        return result
 
 
 def contact(value, digest):
@@ -240,6 +283,7 @@ def read_member(value, here, neighbour):
         value.get("slicer") is True,
         contact(value.get("contact"), value["seal"]),
         tuple(neighbors(value)),
+        forwarded_sample(value.get("sample")),
     )
 
 
@@ -257,6 +301,7 @@ class Directory:
         # Replace, don't merge. A removed path must disappear on the next
         # successful poll, even after a malformed announcement. Presence of
         # the extension forbids falling back to an unwrapped legacy command.
+        prior = self.learned.get(pk, {})
         self.learned[pk] = {}
         if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
             return
@@ -275,6 +320,12 @@ class Directory:
                 item = read_member(row, self.here, link["node"])
                 if item.node in mapped:
                     return
+                old = prior.get(item.node)
+                if (old and item.route == old.route and old.sample and item.sample
+                        and item.sample["stamp"] == old.sample["stamp"]):
+                    # A new poll of the gateway is not a new device sample.
+                    item.sample["initialAge"] = max(item.sample.get("initialAge", 0),
+                                                     sample_age(old.sample, time.time()))
                 mapped[item.node] = item
             except INVALID:
                 continue
@@ -306,6 +357,7 @@ class Directory:
                       for m in self.learned.get(pk, {}).values()
                       if len(m.route.nodes) == 3 and self.same_scope(pk, m.route.nodes)
                       and m.node not in self.blocked()) if online else (),
+                room.quality.get(pk),
             )
 
     def management_blocker(self, path):

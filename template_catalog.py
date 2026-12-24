@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from time import monotonic
 import uuid
 from pathlib import Path
 
@@ -230,6 +231,7 @@ class Updates:
         self.config, self.lock, self.save, self.room = config, lock, save, room
         self.busy = set()
         self.checked = {}
+        self.checked_tick = {}
         self.errors = {}
 
     def status(self):
@@ -327,6 +329,7 @@ class Updates:
             sources[sid] = spec | dict(catalog=catalog)
             self.save(preserve(self.config, dict(templateSubscriptions=sources)))
             self.checked[sid] = int(time.time())
+            self.checked_tick[sid] = monotonic()
 
     async def remove(self, sid):
         async with self.lock:
@@ -336,6 +339,7 @@ class Updates:
             self.save(preserve(self.config, dict(templateSubscriptions=sources)))
             self.errors.pop(sid, None)
             self.checked.pop(sid, None)
+            self.checked_tick.pop(sid, None)
 
     async def install_packaged(self):
         # Keep working offline when an application upgrade ships a newer
@@ -374,6 +378,7 @@ class Updates:
             self.errors[sid] = "更新失败，继续使用本地模板"
         finally:
             self.checked[sid] = int(time.time())
+            self.checked_tick[sid] = monotonic()
             self.busy.discard(sid)
 
     async def run(self):
@@ -383,7 +388,7 @@ class Updates:
             for sid in [OFFICIAL, *subscriptions(self.config)]:
                 if sid != OFFICIAL and sid not in subscriptions(self.config):
                     continue
-                age = time.time() - self.checked.get(sid, 0)
-                if age >= (3600 if self.errors.get(sid) else 86400):
+                since = self.checked_tick.get(sid)
+                if since is None or monotonic() - since >= (3600 if self.errors.get(sid) else 86400):
                     await self.check(sid, automatic=True)
             await asyncio.sleep(300)
