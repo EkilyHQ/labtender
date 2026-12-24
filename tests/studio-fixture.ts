@@ -87,7 +87,16 @@ export async function studioFixture(page: Page, opt: Options = {}) {
   await page.addInitScript(() =>
     Object.assign(window, { EventSource: class {} }),
   );
-  const sample = await (await page.request.get("/api/v1/overview")).json();
+  // Load the demo templates before interception. During teardown an in-flight
+  // route.fetch() can lose its route when another refresh finishes first.
+  const [overviewResponse, deviceResponse, nodeResponse] = await Promise.all([
+    page.request.get(origin + "/api/v1/overview", { failOnStatusCode: true }),
+    page.request.get(origin + "/manage/devices", { failOnStatusCode: true }),
+    page.request.get(origin + "/manage/nodes", { failOnStatusCode: true }),
+  ]);
+  const sample = await overviewResponse.json();
+  const deviceInfo = await deviceResponse.json();
+  const [info] = await nodeResponse.json();
   await page.route("**/api/v1/overview", async (route) => {
     const data = { ...sample, timestamp: Date.now() / 1000 };
     if (opt.controls) data.demo = false;
@@ -149,15 +158,13 @@ export async function studioFixture(page: Page, opt: Options = {}) {
     );
     return route.fulfill({ json: data });
   });
-  await page.route("**/manage/devices", async (r) => {
-    const data = await (await r.fetch()).json();
-    return r.fulfill({ json: { ...data, demo: false, devices: [] } });
-  });
+  await page.route("**/manage/devices", (r) =>
+    r.fulfill({ json: { ...deviceInfo, demo: false, devices: [] } }),
+  );
   await page.route("**/manage/discover", (r) =>
     r.fulfill({ json: { devices: [], scanning: false, unavailable: [] } }),
   );
-  await page.route("**/manage/nodes", async (r) => {
-    const [info] = await (await r.fetch()).json();
+  await page.route("**/manage/nodes", (r) => {
     const here = {
       ...info,
       nodeId: mac,
