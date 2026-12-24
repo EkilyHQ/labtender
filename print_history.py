@@ -20,10 +20,11 @@ from diagnostics import CANCEL, FAILED, HMS_MESSAGE, decode_history, number_code
 
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE", "SLICING"}
 ENDED = {"FINISH", "FAILED", "CANCELLED", "CANCELED"}
+JOB_IDS = ("lan_task_id", "subtask_id", "task_id")
 
 
 def identifier(data):
-    for field in ("lan_task_id", "subtask_id", "task_id"):
+    for field in JOB_IDS:
         value = data.get(field)
         if value not in (None, 0, "0", "", -1, "-1") and isinstance(value, (str, int)):
             return hashlib.sha256(f"{field}/{value}".encode()).hexdigest()[:24]

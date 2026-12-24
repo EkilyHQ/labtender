@@ -559,10 +559,16 @@ class Devices:
             if (profile and device and fresh(device, profile["row"]) and
                     (key not in self.dynamic or (self.dynamic[key] is device and self.allowed(str(device.host))))):
                 if row.get("online") and row.get("state") == "FAILED" and profile["row"].get("serial"):
-                    # Never pair a sampled row with an ID from a newer MQTT update.
                     last = c.catalog.last_cancellation(key)
                     with device.lock:
-                        if row.get("updated") == device.updated and fresh_report(device, profile["row"], time.time()):
+                        # The row and the adapter must still belong to one
+                        # uninterrupted run of identical outcome evidence.
+                        now, sampled = time.time(), row.get("updated")
+                        since = getattr(device, "studio_observed", {}).get("outcome", device.updated)
+                        after = getattr(device, "studio_outcome_after", 0)
+                        if (last and type(sampled) in (float, int) and since <= sampled <= device.updated
+                                and now - sampled < 45 and last["row"]["ended"] > after
+                                and fresh_report(device, profile["row"], now)):
                             row = studio_outcomes.display(row, device.data, last)
                 observed.append(dict(row, studioRevision=desc["revision"]))
             else:

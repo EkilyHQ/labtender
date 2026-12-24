@@ -1,14 +1,16 @@
 """One physical run can have an initial failure and a later cancellation notice."""
 from copy import deepcopy
 import hashlib
+import json
 from types import SimpleNamespace
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from diagnostics import FAILED
 from print_history import identifier
+from printers import Printer
 from studio_catalog import Catalog, coalesce
 from studio_devices import Devices
 from studio_outcomes import corrected
@@ -178,6 +180,147 @@ class Outcomes(unittest.TestCase):
         view, = c.devices.observations([row])
         self.assertEqual(view["state"], "OFFLINE")
         self.assertFalse(view["online"] or view["canReprint"])
+
+
+class SampledOutcomes(unittest.TestCase):
+    """The sampler, adapter and dashboard do not run on the same clock tick."""
+
+    def setUp(self):
+        clock = patch("time.time", return_value=120.)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
+        self.c = viewer(correction())
+        p = self.p = Printer.__new__(Printer)
+        p.info, p.model, p.code = dict(id="a1", name="X2D", kind="3d"), "X2D", "test"
+        p.lock = threading.Lock()
+        p.client = Mock(serial="unit", chain=[b"lab"], verified=True)
+        p.subscribed(p.client, None, 0, [], None)
+        p.client.reset_mock()
+        self.c.printers.append(p)
+        self.report = dict(gcode_state="FAILED", lan_task_id="job-1", subtask_name=TITLE,
+                           total_layer_num=21, layer_num=0, mc_percent=0, print_error=0,
+                           hms=[dict(attr=0x05000100, code=0x0002000B)])
+        self.send(**self.report)
+        self.row = p.snapshot()
+
+    def send(self, **fields):
+        self.now.return_value += .25
+        self.p.receive(None, None, SimpleNamespace(payload=json.dumps({"print": fields})))
+
+    def view(self, row=None):
+        return self.c.devices.observations([self.row if row is None else row])[0]
+
+    def test_interleaved_telemetry_does_not_change_a_sampled_outcome(self):
+        first = self.view()
+        self.assertEqual((first["state"], first["errors"]), ("CANCELLED", [HMS]))
+        for delta in (dict(nozzle_temper=33), dict(wifi_signal="-42dBm"), self.report,
+                      dict(gcode_state="FAILED"), dict(bed_temper=21)):
+            with self.subTest(delta=delta):
+                self.send(**delta)
+                self.assertGreater(self.p.updated, self.row["updated"])
+                self.assertEqual(self.view(), first)
+                self.assertEqual(self.view(self.p.snapshot())["state"], "CANCELLED")
+        self.assertNotIn(JOB, str(first))
+        self.assertNotIn("job-1", str(first))
+        self.assertEqual(self.p.data["gcode_state"], "FAILED")
+        self.assertEqual(self.row["state"], "FAILED")
+        self.p.client.publish.assert_not_called()
+
+    def test_intervening_change_and_reversion_cannot_bind_a_different_sample(self):
+        for field, value in (("lan_task_id", "job-2"), ("subtask_name", "new"),
+                             ("lan_task_id", "0"), ("total_layer_num", 99),
+                             ("mc_percent", 48), ("layer_num", 21), ("hms", [])):
+            with self.subTest(field=field):
+                before = self.p.snapshot()
+                self.send(**{field: value}, gcode_state="FAILED")
+                self.assertEqual(self.view(before)["state"], "FAILED")
+                self.send(**self.report)
+                self.assertEqual(self.view(before)["state"], "FAILED")
+
+    def test_specific_fault_and_freshness_always_win(self):
+        self.send(print_error=0x03004005)
+        self.assertEqual(self.view()["state"], "FAILED")
+        self.assertIn("0x03004005", str(self.view(self.p.snapshot())["errors"]))
+        self.now.return_value += 60
+        self.assertEqual(self.view()["state"], "OFFLINE")
+        self.p.subscribed(self.p.client, None, 0, [], None)
+        self.send(**self.report)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_reappearing_job_name_cannot_hide_an_intervening_task(self):
+        self.send(gcode_state="FAILED", subtask_name="different", lan_task_id="job-2")
+        self.send(**self.report)
+        self.send(nozzle_temper=42)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_reappearing_primary_id_is_ambiguous(self):
+        self.send(gcode_state="FAILED", lan_task_id="0")
+        self.send(**self.report)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_secondary_id_contradicts_a_reused_primary_id(self):
+        self.send(subtask_id="other-1", gcode_state="FAILED")
+        self.assertEqual(self.view(self.p.snapshot())["state"], "CANCELLED")
+        self.send(subtask_id="other-2")
+        self.send(nozzle_temper=42)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_file_name_changes_with_same_title_and_id(self):
+        self.send(gcode_file="part1.gcode", nozzle_temper=39)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "CANCELLED")
+        self.send(gcode_file="part2.gcode", nozzle_temper=40)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_split_identity_after_resubscribe_never_restores_the_old_cancellation(self):
+        self.p.subscribed(self.p.client, None, 0, [], None)
+        self.send(lan_task_id="job-2")
+        self.assertFalse(self.p.data)
+        self.assertEqual(self.p.state_updated, 0)
+        self.send(**self.report)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+
+    def test_supplementary_fields_and_hms_alone_do_not_invalidate_a_new_sample(self):
+        self.send(gcode_state="FAILED", subtask_id="a", task_id="b", gcode_file="part1.gcode")
+        self.send(task_id="b")
+        self.send(hms=[])
+        row = self.view(self.p.snapshot())
+        self.assertEqual((row["state"], row["errors"]), ("CANCELLED", []))
+        self.send(hms=self.report["hms"])
+        row = self.view(self.p.snapshot())
+        self.assertEqual((row["state"], row["errors"]), ("CANCELLED", [HMS]))
+
+    def test_reused_id_after_explicit_new_run_cannot_borrow_prior_cancellation(self):
+        self.send(gcode_state="PREPARE")
+        self.send(gcode_state="RUNNING")
+        self.send(**self.report)
+        self.assertEqual(self.view()["state"], "FAILED")
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+        self.p.subscribed(self.p.client, None, 0, [], None)
+        self.send(**self.report)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+        newer = history(first=121)
+        self.c.catalog = viewer(newer).catalog
+        self.now.return_value = 135.
+        self.send(**self.report)
+        self.assertEqual(self.view(self.p.snapshot())["state"], "CANCELLED")
+
+    def test_identity_only_packet_can_invalidate_but_never_create_a_history_entry(self):
+        self.p.events.drain()
+        self.send(lan_task_id="job-2")
+        self.send(nozzle_temper=42)
+        self.assertEqual(self.view()["state"], "FAILED")
+        self.assertEqual(self.view(self.p.snapshot())["state"], "FAILED")
+        self.assertTrue(all(item["identity"] == JOB for item in self.p.events.drain()))
+
+    def test_old_sample_is_not_refreshed_by_subsequent_reports_or_a_new_subscription(self):
+        self.now.return_value += 50
+        self.send(**self.report)
+        self.assertEqual(self.view()["state"], "FAILED")
+        current = self.p.snapshot()
+        self.p.subscribed(self.p.client, None, 0, [], None)
+        self.send(**self.report)
+        self.assertEqual(self.view(current)["state"], "FAILED")
+        self.assertEqual(self.view(self.p.snapshot())["state"], "CANCELLED")
 
 
 class Recovery(StudioLab):

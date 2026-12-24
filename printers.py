@@ -11,14 +11,21 @@ from threading import Lock
 import paho.mqtt.client as mqtt
 from device_templates import LEGACY_PROFILES, runtime, supports
 from camera import Camera
-from diagnostics import diagnose, is_calibration, merge_diagnostics
+from diagnostics import CANCEL, diagnose, is_calibration, merge_diagnostics, number_code
 from filament_catalog import MATERIAL_NAMES
 from hms_catalog import family
 from jobs import CurrentJob
 import feed_tracker
-from print_history import Events, identifier
+from print_history import ACTIVE, JOB_IDS, Events, identifier
 from materials import Reports, color_fields, tray_color
 from telemetry import FIELDS, MODES, integer, objects, prompt_sound, readings
+
+
+# Only these fields bind a dashboard failure to a particular terminal report.
+# Temperature, wireless signal and other unrelated MQTT deltas arrive between
+# the two-second sample and the (possibly remote) read of that sample.
+JOB_FIELDS = (*JOB_IDS, "subtask_name", "gcode_file")
+OUTCOME_FIELDS = (*JOB_FIELDS, "gcode_state", "print_error", "layer_num", "total_layer_num", "mc_percent", "hms")
 
 
 def number(value, maximum=1000000):
@@ -241,6 +248,8 @@ class Printer:
         self.dispatch = None
         self.switch_next = {}
         self.studio_observed = {}
+        self.studio_outcome_after = 0
+        self._observed_job = {}
         self.photo_light_owner = None
         self.connected = False
         # Two collectors can subscribe to one printer. Give each live client
@@ -423,6 +432,30 @@ class Printer:
             self.requested = 0
         return True
 
+    def _observe_run(self, patch, stamp):
+        """Keep contradictions across subscriptions, separate from session telemetry.
+
+        Firmware can reuse a primary ID or deliver a secondary ID on its own.
+        Missing keys are not reports. An explicit change to a known identifier,
+        even if later reversed, rules out older studio cancellations.
+        """
+        known = getattr(self, "_observed_job", {})
+        for field in JOB_FIELDS:
+            if field not in patch:
+                continue
+            value = patch[field]
+            if field in JOB_IDS:
+                value = identifier({field: value})
+            elif not isinstance(value, str) or not value:
+                continue
+            if field in known and known[field] != value:
+                self.studio_outcome_after = stamp
+            if value:
+                known[field] = value
+            else:
+                known.pop(field, None)
+        self._observed_job = known
+
     def receive(self, client, userdata, msg):
         try:
             patch = json.loads(msg.payload).get("print")
@@ -470,6 +503,11 @@ class Printer:
                     "bed_target_temper",
                 }
             ):
+                # An ID alone cannot create an observation or refresh the
+                # connection, but it can contradict the last terminal report.
+                if not patch.keys().isdisjoint(JOB_FIELDS):
+                    with self.lock:
+                        self._observe_run(patch, time.time())
                 return
             with self.lock:
                 previous = self.data
@@ -533,11 +571,19 @@ class Printer:
                     self.events.restore_cancel(merged, stamp)
                 normalized = normalize(merged, profile, prefix=family(self.client.serial))
                 was_lit = self._light_mode() == "on"
+                stamps = getattr(self, "studio_observed", {})
+                if ("outcome" not in stamps or reset_job or stamp <= self.updated
+                        or any(self.data.get(k) != merged.get(k) for k in OUTCOME_FIELDS)):
+                    stamps["outcome"] = stamp
+                self._observe_run(patch, stamp)
+                fault = (merged.get("gcode_state") == "FAILED"
+                         and number_code(merged.get("print_error")) not in (0, CANCEL))
+                if patch.get("gcode_state") in ACTIVE or fault:
+                    self.studio_outcome_after = stamp
                 self.data = merged
                 if was_lit and self._light_mode() != "on":
                     self.photo_light_owner = None
                 self.updated = stamp
-                stamps = getattr(self, "studio_observed", {})
                 if "lights_report" in patch:
                     stamps["light"] = stamp
                 if "cfg" in patch or ("home_flag" in patch and "cfg" not in merged):
