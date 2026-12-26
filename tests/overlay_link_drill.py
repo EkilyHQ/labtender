@@ -92,7 +92,7 @@ async def drill(args):
                     i = 0
                     while request.scope[mesh.TUNNEL]():
                         assert request.method == "GET"
-                        if args.drop and ident == 1 and i == 5:
+                        if ident == 1 and ((args.drop and i == 5) or (args.handoff and i == 18)):
                             return
                         now = time.time()
                         data = dict(timestamp=now, devices=[dict(id="test", name="A1", online=True,
@@ -103,7 +103,7 @@ async def drill(args):
                         await asyncio.sleep(2)
 
                 headers = {"content-type": mesh.FEED, "x-lab-delta": "1"}
-                if args.drop and ident == 1:
+                if (args.drop or args.handoff) and ident == 1:
                     headers["connection"] = "close"
                 return StreamingResponse(events(), headers=headers)
 
@@ -141,7 +141,7 @@ async def drill(args):
                 # Let ASGI observe the socket close before tearing down its loop.
                 await asyncio.sleep(.15)
             result = dict(elapsed=round(time.monotonic()-start,3), delay=args.dial, seconds=args.seconds,
-                          drop=args.drop, fail_renewal=args.fail_renewal, connections=dials,
+                          drop=args.drop, handoff=args.handoff, fail_renewal=args.fail_renewal, connections=dials,
                           accepted=accepted, frames=samples, fresh=len(samples), signed=len(stamps),
                           biggestGap=round(max((b[0]-a[0] for a,b in zip(samples, samples[1:])), default=0), 3))
             print(json.dumps(result), flush=True)
@@ -151,7 +151,9 @@ async def drill(args):
                     assert len({s[1] for s in samples}) >= 2
                 if args.fail_renewal:
                     assert len(dials) >= 3 and len(stamps) == len(dials)
-                if args.drop:
+                if args.handoff:
+                    assert len(dials) == len(stamps) == 2 and result["biggestGap"] < 8
+                elif args.drop:
                     assert len(dials) >= 2
                 else:
                     assert result["biggestGap"] < 5 and samples[-1][0] > args.seconds-4
@@ -170,6 +172,7 @@ if __name__ == "__main__":
     parser.add_argument("--dial", type=float, default=9)
     parser.add_argument("--seconds", type=int, default=66)
     parser.add_argument("--drop", action="store_true")
+    parser.add_argument("--handoff", action="store_true", help="close the original during the 9s renewal dial")
     parser.add_argument("--fail-renewal", action="store_true")
     parser.add_argument("--check", action="store_true")
     asyncio.run(drill(parser.parse_args()))

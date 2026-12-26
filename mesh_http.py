@@ -1,5 +1,6 @@
 """Bounded HTTPX transport reuse for a single paired overlay route."""
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -18,10 +19,34 @@ class Background(httpx.AsyncBaseTransport):
         )
         self.slots = asyncio.Semaphore(2)
         self.active = 0
+        self.last_response = None
         self.retired = False
 
     async def handle_async_request(self, request):
-        return await self.pool.handle_async_request(request)
+        response = await self.pool.handle_async_request(request)
+        if response.status_code == 200:
+            self.last_response = time.monotonic()
+        return response
+
+    @asynccontextmanager
+    async def keep_warm(self, probe):
+        """Do not let the four-second server keepalive lapse between surveys."""
+        async def maintain():
+            while True:
+                age = time.monotonic() - self.last_response if self.last_response is not None else float("inf")
+                if age < 2:
+                    await asyncio.sleep(2 - age)
+                else:
+                    # One bounded, read-only probe. No speculative operations.
+                    delay = await probe(age >= 3)
+                    await asyncio.sleep(delay)
+
+        worker = asyncio.create_task(maintain())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     @asynccontextmanager
     async def borrow(self, timeout, valid):

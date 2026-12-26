@@ -3,13 +3,14 @@ import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import replace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
 import lan_mesh
 import mesh
 import mesh_http
+import test_studio_center
 
 
 class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
@@ -111,16 +112,40 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
         peer = mesh.Machine("A", "owner", "127.0.0.1", "example")
         link = room.state.setdefault("links", {}).setdefault(peer.id, {})
         pool = Mock()
-        room.background[peer.id] = (peer, link, pool)
+        control = Mock()
+        room.background[peer.id] = (peer, link, pool, control)
         room.client = Mock()
         for path in [mesh.UPLOAD, mesh.START_LOCK, "/manage/reprint/start"]:
             self.assertIs(room.background_client(peer, 3, bool, "POST", path), room.client.return_value)
         pool.borrow.assert_not_called()
         self.assertIs(room.background_client(peer, 3, bool, "POST", mesh.studio_store.RPC), pool.borrow.return_value)
+        self.assertIs(room.background_client(peer, 3, bool, "POST", mesh.studio_store.RPC, True),
+                      control.borrow.return_value)
+        self.assertIs(room.background_client(replace(peer), 3, bool, "POST", mesh.studio_store.RPC, True),
+                      room.client.return_value)
+        control.borrow.assert_called_once()
         self.assertIs(room.background_client(replace(peer), 3, bool, "GET", mesh.BACKUP), room.client.return_value)
         room.links[peer.id] = {}
         self.assertIs(room.background_client(peer, 3, bool, "GET", mesh.BACKUP), room.client.return_value)
         pool.borrow.assert_called_once()
+
+    async def test_leaving_route_stops_the_only_outstanding_probe(self):
+        pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]))
+        self.addAsyncCleanup(pool.retire)
+        entered, left = asyncio.Event(), asyncio.Event()
+
+        async def probe(cold):
+            self.assertTrue(cold)
+            self.assertFalse(entered.is_set())
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                left.set()
+
+        async with pool.keep_warm(probe):
+            await asyncio.wait_for(entered.wait(), 1)
+        self.assertTrue(left.is_set())
 
     async def test_renewal_delivers_own_nonce_once_including_denial(self):
         opened = []
@@ -173,3 +198,60 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(response.is_closed)
             await renewal.close()
             self.assertTrue(response.is_closed)
+
+
+class ProbeTests(test_studio_center.Lab):
+    async def test_warm_probe_only_wakes_the_next_authenticated_survey(self):
+        a, b = await self.start("ab")
+        pk = a.peer(b.me)
+        peer, link = a.room.visible[pk], a.room.links[pk]
+        a.last_majority = 0
+        a.progress.clear()
+        a.wake.clear()
+        with patch.object(a.room, "file_request", wraps=a.room.file_request) as fetch:
+            await a.overlay_probe(pk, peer, link, True)
+        fetch.assert_awaited_once()
+        self.assertTrue(fetch.await_args.kwargs["control"])
+        self.assertTrue(a.wake.is_set())
+        self.assertFalse(a.last_majority)
+        self.assertFalse(a.can_edit())
+        self.assertEqual(a.progress, {})
+        a.wake.clear()
+        await a.overlay_probe(pk, peer, link, False)
+        self.assertFalse(a.wake.is_set())
+        self.assertFalse(a.can_edit())
+        await a.sync()
+        self.assertTrue(a.can_edit())
+
+    async def test_no_probe_for_a_changed_link_or_after_loss_of_the_route(self):
+        a, b = await self.start("ab")
+        pk = a.peer(b.me)
+        peer, link = a.room.visible[pk], a.room.links[pk]
+        a.wake.clear()
+        with patch.object(a.room, "file_request", new_callable=AsyncMock) as fetch:
+            await a.overlay_probe(pk, peer, dict(link), True)
+            await a.overlay_probe(pk, replace(peer), link, True)
+            with patch.object(a.room, "connected", return_value=False):
+                await a.overlay_probe(pk, peer, link, True)
+        fetch.assert_not_awaited()
+        self.assertFalse(a.wake.is_set())
+
+    async def test_late_signed_response_cannot_authorize_or_wake_a_new_pairing(self):
+        a, b = await self.start("ab")
+        pk = a.peer(b.me)
+        peer, link = a.room.visible[pk], a.room.links[pk]
+        a.last_majority = 0
+        a.wake.clear()
+        original = a.room.file_request
+
+        async def rotate(*args, **kwargs):
+            reply = await original(*args, **kwargs)
+            a.room.links[pk] = dict(link)
+            return reply
+
+        with patch.dict(a.room.links), patch.object(a.room, "file_request", side_effect=rotate) as fetch:
+            await a.overlay_probe(pk, peer, link, True)
+            fetch.assert_awaited_once()
+            self.assertIsNot(a.room.links[pk], link)
+        self.assertFalse(a.wake.is_set())
+        self.assertFalse(a.can_edit())

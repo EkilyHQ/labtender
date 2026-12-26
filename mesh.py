@@ -870,13 +870,15 @@ class Mesh:
         return httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout,
                                  follow_redirects=False, headers={"Accept-Encoding": "identity"})
 
-    def background_client(self, peer, timeout, valid, method, path):
+    def background_client(self, peer, timeout, valid, method, path, control=False):
         # Never queue a device command, a file upload, or a live feed behind
         # housekeeping. Only the monitor owning this exact route may lend it.
         entry = self.background.get(peer.id)
         if (entry and entry[0] is peer and entry[1] is self.links.get(peer.id)
                 and (method == "GET" or path in (studio_store.RPC, studio_chat.SYNC))):
-            return entry[2].borrow(timeout, valid)
+            # A replica download must not occupy both membership sockets.
+            pool = entry[3] if control and path == studio_store.RPC else entry[2]
+            return pool.borrow(timeout, valid)
         return self.client(peer, timeout)
 
     def headers(self, peer):
@@ -1615,7 +1617,7 @@ class Mesh:
         return route
 
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
-                           compact=False, previous=None, continuation=None):
+                           compact=False, previous=None, continuation=None, control=False):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = member_rpc(method, path)
@@ -1687,8 +1689,9 @@ class Mesh:
                 return valid() and (self.connected(pk) or (
                     continuing and self.center.vote_paths.get(pk) is continuation and self.can_snapshot(pk)))
 
-            session = self.background_client(peer, httpx.Timeout(timeout, connect=peer.connect_timeout),
-                                             may_send, method, path)
+            dial = mesh_http.OVERLAY_DIAL if peer.overlay and control else peer.connect_timeout
+            session = self.background_client(peer, httpx.Timeout(timeout, connect=dial),
+                                             may_send, method, path, control)
             async with asyncio.timeout(timeout), session as client:
                 async with client.stream(method, url, headers=headers, content=body) as res:
                     if not valid() or not self.verified_reply(pk, headers, wire, res):
@@ -1992,9 +1995,14 @@ class Mesh:
             renewal = None
             if peer.overlay and self.transport is None:
                 pool = mesh_http.Background(peer.direct.context)
-                self.background[pk] = (peer, link, pool)
+                control = mesh_http.Background(peer.direct.context)
+                self.background[pk] = (peer, link, pool, control)
                 stack.push_async_callback(pool.retire)
+                stack.push_async_callback(control.retire)
                 stack.callback(self.background.pop, pk, None)
+                if self.center:
+                    await stack.enter_async_context(control.keep_warm(
+                        lambda cold: self.center.overlay_probe(pk, peer, link, cold)))
                 renewal = mesh_http.Renewal()
                 stack.push_async_callback(renewal.close)
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
@@ -2049,7 +2057,7 @@ class Mesh:
                     signed.update({"x-lab-delta": "1", "x-lab-relay": "1"})
                 return signed
 
-            headers = None if renewal and renewal.ready else status_headers()
+            headers = None if renewal and renewal.pending is not None else status_headers()
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
             session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
             # A recent local route can fail fast. A relayed TCP handshake
@@ -2095,7 +2103,8 @@ class Mesh:
                                     return True
                                 renew_at = time.monotonic() + 3
                             if renewal and time.monotonic() >= retire_at:
-                                await renewal.close()
+                                # Retire only the original. A replacement still
+                                # in flight has its own signed request and timer.
                                 return True
                             if not await self.accept_status(pk, peer, here, link, frame, schedule, stream=True):
                                 return
@@ -2113,6 +2122,9 @@ class Mesh:
                                 if cadence and peer.overlay:
                                     gap = max(gap, 8)
                                 deadline.reschedule(asyncio.get_running_loop().time() + gap)
+                        # A clean EOF during renewal need not pay for a third dial.
+                        if renewal and renewal.pending is not None:
+                            return True
                         return
                     buf = bytearray()
                     async for chunk in res.aiter_bytes():
@@ -2133,6 +2145,10 @@ class Mesh:
                     and not self.quality[pk].get("interrupted")):
                 self.quality[pk]["interrupted"] = True
                 self.feed.notify()
+            if renewal and renewal.pending is not None:
+                # A lost primary must not cancel the new, independent dial.
+                # Re-enter the normal verification path with the original nonce.
+                return True
             # Prefer an available native Tailscale fallback to a relay.
             native = self.tail_machine(pk)
             if not (peer.direct and native) and await self.read_failover(pk, link, peer, here, seen, exc):

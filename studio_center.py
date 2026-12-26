@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException, Request, Response
 
 import mesh
+import mesh_http
 import studio_events as events
 import studio_members as sm
 import studio_store as store
@@ -263,6 +264,36 @@ class Center:
                 (value if phase == "accept" else value["decision"]).get("ballot") == ballot):
             return path
 
+    async def overlay_probe(self, pk, peer, link, cold):
+        """Warm a direct voter connection without granting a single vote.
+
+        The background request can afford a slow TLS handshake. Discard its
+        contents, even on success. Only subsequent fresh surveys and normal
+        quorum barriers use the socket. Never retry it via another voter.
+        """
+        def valid():
+            return (self.room.links.get(pk) is link and self.room.visible.get(pk) is peer
+                    and self.room.connected(pk) and self.clean() and self.room.workspace.log is self.log)
+
+        if not valid():
+            return 1
+        channel = self.channel
+        who = next((v for v in self.state.voters if self.peer(v) == pk), None)
+        if not who:
+            return 5
+        try:
+            packet, nonce = channel.packet(who, "probe", {})
+            async with asyncio.timeout(mesh_http.OVERLAY_DIAL):
+                raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet, control=True)
+            if channel is self.channel and valid() and self.peer(who) == pk and who in self.state.voters:
+                channel.open(who, raw, reply=nonce, purpose="probe")
+                if cold:
+                    self.wake.set()
+                return 2
+        except ERRORS:
+            pass
+        return 5
+
     async def call(self, who, purpose, value, timeout=5):
         channel, pk = self.channel, self.peer(who)
         if not pk or self.problem:
@@ -276,6 +307,8 @@ class Center:
             packet, nonce = channel.packet(who, purpose, value)
             link, here, peer = self.room.links.get(pk), self.room.here, self.room.visible.get(pk)
             options = dict(continuation=continuation) if continuation and route == pk else {}
+            if purpose in ("offer", "probe", "page", "data-page", "prepare", "accept", "commit"):
+                options["control"] = True
             try:
                 raw = await self.room.file_request(route, store.RPC, store.LIMIT, body=packet, **options)
             except HTTPException as exc:
