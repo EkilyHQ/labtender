@@ -916,15 +916,15 @@ class Mesh:
         return httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout,
                                  follow_redirects=False, headers={"Accept-Encoding": "identity"})
 
-    def background_client(self, peer, timeout, valid, method, path, control=False):
+    def background_client(self, peer, timeout, valid, method, path, control=None):
         # Never queue a device command, a file upload, or a live feed behind
         # housekeeping. Only the monitor owning this exact route may lend it.
         entry = self.background.get(peer.id)
         if (entry and entry[0] is peer and entry[1] is self.links.get(peer.id)
                 and (method == "GET" or path in (studio_store.RPC, studio_chat.SYNC))):
-            # Data pages share ordinary reads, leaving the membership socket free.
-            pool = entry[3] if control and path == studio_store.RPC else entry[2]
-            return pool.borrow(timeout, valid)
+            if control and path == studio_store.RPC:
+                return entry[3].borrow(timeout, valid, control)
+            return entry[2].borrow(timeout, valid)
         return self.client(peer, timeout)
 
     def headers(self, peer):
@@ -1671,7 +1671,7 @@ class Mesh:
         return route
 
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
-                           compact=False, previous=None, continuation=None, control=False, repair=False):
+                           compact=False, previous=None, continuation=None, control=None, repair=False):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = member_rpc(method, path)
@@ -2066,9 +2066,7 @@ class Mesh:
             renewal = None
             if peer.overlay and self.transport is None:
                 pool = mesh_http.Background(peer.direct.context)
-                # Serialize competing short surveys behind the long initial
-                # probe instead of repeatedly cancelling fresh TLS dials.
-                control = mesh_http.Background(peer.direct.context, capacity=1)
+                control = mesh_http.Background(peer.direct.context, lanes=mesh_http.CONTROL_LIMITS)
                 self.background[pk] = (peer, link, pool, control)
                 stack.push_async_callback(pool.retire)
                 stack.push_async_callback(control.retire)

@@ -38,16 +38,22 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
         server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=server_context)
         async with server:
             url = "https://127.0.0.1:%d/status" % server.sockets[0].getsockname()[1]
-            transport = mesh_http.Background(lan_mesh.pinned(der))
+            transport = mesh_http.Background(lan_mesh.pinned(der), lanes=mesh_http.CONTROL_LIMITS)
             try:
-                for nonce in ("first", "second", "third"):
-                    async with transport.borrow(2, lambda: True) as http:
+                for nonce, lane in zip(("first", "second", "third"),
+                                       (mesh_http.WARM, mesh_http.SURVEY, mesh_http.INTERACTIVE), strict=True):
+                    async with transport.borrow(2, lambda: True, lane) as http:
                         result = await http.get(url, headers={"X-Lab-Stamp": nonce})
                         self.assertEqual(result.content, b"ok")
             finally:
                 await transport.retire()
             await asyncio.wait_for(closed.wait(), 2)
         self.assertEqual(len(writers), 1)
+        report = transport.report()
+        self.assertEqual(report[mesh_http.WARM]["phases"]["tls"]["samples"], 1)
+        self.assertNotIn("tcp", report[mesh_http.SURVEY]["phases"])
+        self.assertEqual(report[mesh_http.INTERACTIVE]["phases"]["headers"]["samples"], 1)
+        self.assertFalse(any(needle in json.dumps(report) for needle in ("127.0.0.1", "first", "X-Lab-Stamp")))
         self.assertEqual(len(requests), 3)
         self.assertNotIn(b"cookie:", b"".join(requests))
         self.assertIn(b"x-lab-stamp: second", requests[1])
@@ -121,11 +127,11 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
             self.assertIs(room.background_client(peer, 3, bool, "POST", path), room.client.return_value)
         pool.borrow.assert_not_called()
         self.assertIs(room.background_client(peer, 3, bool, "POST", mesh.studio_store.RPC), pool.borrow.return_value)
-        self.assertIs(room.background_client(peer, 3, bool, "POST", mesh.studio_store.RPC, True),
+        self.assertIs(room.background_client(peer, 3, bool, "POST", mesh.studio_store.RPC, mesh_http.INTERACTIVE),
                       control.borrow.return_value)
-        self.assertIs(room.background_client(replace(peer), 3, bool, "POST", mesh.studio_store.RPC, True),
+        self.assertIs(room.background_client(replace(peer), 3, bool, "POST", mesh.studio_store.RPC, mesh_http.WARM),
                       room.client.return_value)
-        control.borrow.assert_called_once()
+        control.borrow.assert_called_once_with(3, bool, mesh_http.INTERACTIVE)
         self.assertIs(room.background_client(replace(peer), 3, bool, "GET", mesh.BACKUP), room.client.return_value)
         room.links[peer.id] = {}
         self.assertIs(room.background_client(peer, 3, bool, "GET", mesh.BACKUP), room.client.return_value)
@@ -163,19 +169,34 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
         pool.retire.assert_awaited_once()
         self.assertFalse(room.openings)
 
-    async def test_early_survey_timeout_does_not_cancel_a_slow_probe(self):
-        pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]), capacity=1)
+    async def test_control_reservations_survive_cancellation_and_recheck_route(self):
+        pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]), lanes=mesh_http.CONTROL_LIMITS)
         self.addAsyncCleanup(pool.retire)
         allowed = Mock(return_value=True)
-        async with pool.borrow(4, allowed):
-            with self.assertRaises(TimeoutError):
-                async with asyncio.timeout(.03), pool.borrow(1, allowed):
-                    self.fail("new dial started before probe finished")
+
+        async def queued():
+            async with pool.borrow(1, allowed, mesh_http.SURVEY):
+                self.fail("survey used a stale route")
+
+        async with AsyncExitStack() as stack:
+            for lane, limit in mesh_http.CONTROL_LIMITS.items():
+                for _ in range(limit):
+                    await asyncio.wait_for(stack.enter_async_context(pool.borrow(4, allowed, lane)), 1)
+                with self.assertRaises(TimeoutError):
+                    async with asyncio.timeout(.02), pool.borrow(1, allowed, lane):
+                        self.fail("request consumed another class's reservation")
+                self.assertEqual(pool.counts[lane]["cancelled"], 1)
+            self.assertEqual(pool.active, sum(mesh_http.CONTROL_LIMITS.values()))
+            self.assertEqual(allowed.call_count, pool.active)
+            waiting = asyncio.create_task(queued())
+            await asyncio.sleep(0)
+            self.assertFalse(waiting.done())
+            allowed.return_value = False
+        with self.assertRaises(httpx.RequestError):
+            await waiting
+        async with pool.borrow(1, lambda: True, mesh_http.SURVEY):
             self.assertEqual(pool.active, 1)
-            allowed.assert_called_once()
-        async with pool.borrow(4, allowed):
-            self.assertEqual(pool.active, 1)
-        self.assertEqual(allowed.call_count, 2)
+        self.assertEqual(pool.active, 0)
 
     async def test_leaving_route_stops_the_only_outstanding_probe(self):
         pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]))
@@ -274,7 +295,7 @@ class PageRecoveryTests(test_studio_center.Lab):
                 entered.set()
                 await release.wait()
             if purpose in ("probe", "offer"):
-                self.assertTrue(kwargs.get("control"))
+                self.assertEqual(kwargs.get("control"), mesh_http.INTERACTIVE if purpose == "probe" else mesh_http.SURVEY)
             return await original(*args, **kwargs)
 
         with (patch.object(a.room, "overlay_read", return_value=True),
@@ -362,7 +383,7 @@ class ProbeTests(test_studio_center.Lab):
         with patch.object(a.room, "file_request", wraps=a.room.file_request) as fetch:
             await a.overlay_probe(pk, peer, link, True)
         fetch.assert_awaited_once()
-        self.assertTrue(fetch.await_args.kwargs["control"])
+        self.assertEqual(fetch.await_args.kwargs["control"], mesh_http.WARM)
         self.assertTrue(a.wake.is_set())
         self.assertFalse(a.last_majority)
         self.assertFalse(a.can_edit())

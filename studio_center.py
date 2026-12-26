@@ -16,6 +16,7 @@ import studio_events as events
 import studio_members as sm
 import studio_store as store
 from studio_council import Council
+from studio_checkpoint import Checkpoints, foreground
 from studio_devices import Devices
 from studio_content import Content
 from studio_tasks import Tasks
@@ -57,6 +58,7 @@ class Center:
         self.last_full = 0
         self.discovery = None
         self.placement = Council(self)
+        self.checkpoints = Checkpoints(self)
         self.devices = Devices(self, recovery)
         self.content = Content(self)
         self.tasks = Tasks(self)
@@ -99,6 +101,7 @@ class Center:
 
     def disconnect(self, revoke=False):
         self.placement.reset()
+        self.checkpoints = Checkpoints(self)
         self.preferred_rpc.clear()
         self.slow_rpc.clear()
         self.vote_paths.clear()
@@ -168,6 +171,7 @@ class Center:
                     vault.close()
                     raise
             self.channel, self.consent = channel, consent
+            self.checkpoints = Checkpoints(self)
             self.capabilities = {me: events.capability(channel.signer, consent)}
             self.placement.reset()
             self.vote_paths.clear()
@@ -285,7 +289,7 @@ class Center:
         try:
             packet, nonce = channel.packet(who, "probe", {})
             async with asyncio.timeout(mesh_http.PROBE_DEADLINE):
-                raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet, control=True)
+                raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet, control=mesh_http.WARM)
             if channel is self.channel and valid() and self.peer(who) == pk and who in self.state.voters:
                 channel.open(who, raw, reply=nonce, purpose="probe")
                 self.record_read("warm", who, start, True)
@@ -304,7 +308,7 @@ class Center:
             self.room.feed.timing.mark(phase, card["node"], stamp=time.time() - elapsed, age=elapsed,
                                        error=None if received else "unavailable")
 
-    async def call(self, who, purpose, value, timeout=5):
+    async def call(self, who, purpose, value, timeout=5, *, traffic=None):
         channel, pk = self.channel, self.peer(who)
         if not pk or self.problem:
             return
@@ -318,7 +322,8 @@ class Center:
             link, here, peer = self.room.links.get(pk), self.room.here, self.room.visible.get(pk)
             options = dict(continuation=continuation) if continuation and route == pk else {}
             if purpose in ("offer", "probe", "page", "prepare", "accept", "commit"):
-                options["control"] = True
+                options["control"] = traffic or {"offer": mesh_http.SURVEY, "page": mesh_http.MAINTENANCE}.get(
+                    purpose, mesh_http.INTERACTIVE)
             elif purpose == "data-page" and self.room.overlay_read(pk):
                 options["repair"] = True
             try:
@@ -415,12 +420,23 @@ class Center:
                         rollout=events.rollout(self.channel.signer, self.consent, self.log.version,
                                                self.journal.state),
                         frontier=self.journal.events.frontier() if admitted and self.state.streams else {},
+                        checkpoint=self.checkpoints.hint() if admitted and self.state.streams else None,
                         index=self.journal.events.digest() if admitted else None,
                         catalogFormat=2, placement=self.placement.local() if admitted else None)
         require(self.ready() and self.state.authorized(who))
         if method == "page":
-            return self.journal.page(body["position"])
+            result = self.journal.page(body["position"])
+            if result["rows"] and body.get("prefix"):
+                result["rows"][0] = self.checkpoints.reference(result["rows"][0], body["prefix"])
+            return result
         if method in ("prepare", "accept", "commit"):
+            if method == "prepare":
+                self.checkpoints.defer()
+            elif body["position"] == self.journal.position():
+                if method == "accept":
+                    body = self.checkpoints.expand(body)
+                else:
+                    body = dict(body, decision=self.checkpoints.expand(body["decision"]))
             return self.journal.receive(who, method, body)
         if method == "probe":
             require(self.me in self.state.voters and not self.journal.pending())
@@ -457,9 +473,34 @@ class Center:
         live = {k for k in voters - {self.me} if (pk := self.peer(k)) and self.room.replica_target(pk)}
         return majority(voters, live | {self.me})
 
+    @foreground
     async def barrier(self):
         """Fresh majority read. No reusable authorization on a cached route."""
         require(self.clean(), INVALID)
+        channel, journal, before = self.channel, self.journal, self.journal.state
+        try:
+            async with asyncio.timeout(3):
+                try:
+                    return await self._verify_majority()
+                except Unavailable:
+                    # A simultaneous pin can invalidate a perfectly healthy
+                    # read. Only retry this read, once, within the original
+                    # budget. Never carry votes over to a different position.
+                    if self.channel is not channel or not self.clean() or self.room.paused:
+                        raise
+                    if journal.state is before and journal.accepted_at and journal.pending():
+                        if self.vault.get("system", "pending")["value"]["kind"] != "pin":
+                            raise
+                        await journal.advanced.wait()
+                    if (self.channel is not channel or not self.clean() or self.room.paused
+                            or journal.state.slot != before.slot + 1 or journal.state.epoch != before.epoch
+                            or journal.state.pinned is before.pinned):
+                        raise
+                    return await self._verify_majority()
+        except TimeoutError:
+            raise Unavailable(NO_QUORUM) from None
+
+    async def _verify_majority(self):
         channel = self.channel
         journal, state = self.journal, self.state
         position = journal.position()
@@ -480,7 +521,8 @@ class Center:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self.channel is not channel or journal.position() != position or not majority(voters, verified):
+        if (self.channel is not channel or self.room.paused or journal.position() != position
+                or not majority(voters, verified)):
             raise Unavailable(NO_QUORUM)
         self.last_majority = time.monotonic()
         return self.state
@@ -490,6 +532,7 @@ class Center:
             peers = self.state.active(self.log) - {self.me}
             await asyncio.gather(*(self.call(k, "commit", message, timeout=2) for k in peers))
 
+    @foreground
     async def checkpoint(self):
         """Capture only a finite prefix. New telemetry cannot starve an edit."""
         journal = self.journal
@@ -498,7 +541,15 @@ class Center:
             batch = events.page(d for d in journal.events.sorted if d["seq"] <= frontier.get(d["by"], 0))
             if not batch:
                 return
-            await journal.propose(self.call, self.broadcast, "pin", dict(pages=batch))
+            pinned = journal.state.pinned
+            try:
+                await journal.propose(self.call, self.broadcast, "pin", dict(pages=batch))
+            except Conflict:
+                # Another writer can certify part of this finite prefix while
+                # we wait. Recompute only the remaining events, never the edit.
+                if journal.state.pinned is pinned or not any(
+                        journal.state.pinned.get(d["by"], events.EMPTY)[0] >= d["seq"] for d in batch):
+                    raise
             require(journal is self.journal and self.ready())
             journal.events.project()
 
@@ -515,6 +566,12 @@ class Center:
     async def submit(self, kind, data, *, op=None):
         require(self.journal and not self.problem and self.room.workspace.log is self.log, OFF)
         require(kind in ("admit", "revoke") or self.clean(), INVALID)
+        if kind in events.KINDS and self.state.streams:
+            return await self.publish(kind, data, op)
+        with self.checkpoints.busy():
+            return await self._submit_control(kind, data, op=op)
+
+    async def _submit_control(self, kind, data, *, op=None):
         journal = self.journal
         if kind == "council" and data.get("automatic") is False:
             additions = set(data["voters"]) - set(self.state.voters)
@@ -529,8 +586,6 @@ class Center:
             require(majority(voters, await self.qualified_voters(voters, feature="catalog")),
                     "暂时无法核对已移出主机留下的记录，请稍后重试")
         if self.state.streams:
-            if kind in events.KINDS:
-                return await self.publish(kind, data, op)
             if (archives or recovery or kind in ("correct", "annotate", "revoke") or
                     kind == "organize" and data["body"]["action"] in ("empty", "purge", "trash")):
                 await self.checkpoint()
@@ -551,6 +606,7 @@ class Center:
     async def revoke(self, key):
         await self.submit("revoke", dict(target=key, voters=self.council(key)))
 
+    @foreground
     async def retirement_receipt(self, who, request):
         """Prove this survivor can use the profiles and read the frozen plans."""
         target, voters = request["target"], request["voters"]
@@ -581,6 +637,7 @@ class Center:
                 and not self.catalog.gaps.keys() - self.content.checked, RETIRE_CHECK)
         return sm.signed(channel.signer, RETIRE, dict(request=sm.digest(request), at=int(time.time())))
 
+    @foreground
     async def retire(self, data):
         """Separate, opt-in operation for hardware still under the owner's control."""
         require(self.clean() and set(data) == {"node", "group", "version", "fingerprint", "epoch",
@@ -642,23 +699,43 @@ class Center:
         return self.room.workspace.change(dict(action="remove", **{
             k: data[k] for k in ("node", "group", "version", "fingerprint")}))
 
-    async def catch_up(self, who, target):
-        journal = self.journal
+    async def catch_up(self, who, target, *, background=False):
+        channel, journal = self.channel, self.journal
+        rounds = 0
         while journal is self.journal and target[0] > journal.state.slot:
+            if channel is not self.channel or self.room.paused or (background and rounds >= 4):
+                break
             position = journal.position()
-            result = await self.call(who, "page", dict(position=position), timeout=12)
+            request = dict(position=position)
+            overlay = self.room.overlay_read(self.peer(who))
+            if overlay and self.ready() and self.state.streams:
+                request["prefix"] = self.checkpoints.preview()[2]
+            rounds += 1
+            result = await self.call(who, "page", request,
+                                     timeout=mesh_http.PAGE_DEADLINE if background and overlay else 12)
             if (not isinstance(result, dict) or not isinstance(result.get("rows"), list)
                     or not result["rows"] or not valid_position(result.get("position"))
-                    or journal is not self.journal):
+                    or journal is not self.journal or channel is not self.channel or self.room.paused):
                 break
             if journal.position() != position:
                 continue
             for decision in result["rows"]:
-                journal.learn(decision)
+                journal.learn(self.checkpoints.expand(decision))
                 if self.journal is not journal:
                     return
             target = result["position"]
             await asyncio.sleep(0)
+
+    async def repair_log(self, channel, ahead):
+        """Pull a bounded batch without stalling the next membership survey."""
+        for who, position in ahead:
+            if channel is not self.channel or self.room.paused or not self.clean():
+                return
+            before = self.journal.position()
+            with contextlib.suppress(*sm.INVALID):
+                await self.catch_up(who, position, background=True)
+            if self.channel is not channel or self.journal.position() != before:
+                return
 
     def check_offer(self, who, result):
         require(isinstance(result, dict) and check_consent(result["consent"], self.log) == who)
@@ -667,6 +744,7 @@ class Center:
             events.check_capability(who, consent, proof)
         return consent, proof
 
+    @foreground
     async def qualified_voters(self, members, *, feature=None):
         """Probe only candidates. Neither cached evidence nor this check grants a vote."""
         if not self.clean() or feature not in (None, "catalog", *events.PROTOCOLS):
@@ -678,7 +756,7 @@ class Center:
         async def qualified(who):
             if who == self.me:
                 return who
-            result = await self.call(who, "offer", self.consent, timeout=3)
+            result = await self.call(who, "offer", self.consent, timeout=3, traffic=mesh_http.INTERACTIVE)
             if self.channel is not channel:
                 return
             try:
@@ -735,7 +813,7 @@ class Center:
         if self.problem or not self.channel or self.room.paused:
             return
         channel = self.channel
-        surveys, frontiers, indexes = {}, {}, {}
+        surveys, frontiers, indexes, hints = {}, {}, {}, {}
         fresh = {self.me}
         rollout = {}
 
@@ -773,9 +851,17 @@ class Center:
                 if not valid_position(position):
                     return
                 surveys[who] = result.get("placement"), time.monotonic() - start
+                if isinstance(result.get("checkpoint"), dict):
+                    hints[who] = result["checkpoint"]
                 # Repair a lost final broadcast even if the peer hasn't
                 # started its own pull yet. Large gaps use normal paged pulls.
-                if (self.clean() and await self.journal.repair_next(self.call, who, position)
+                async def repair(peer, method, message, timeout):
+                    digest = hints.get(peer, {}).get("prefix")
+                    decision = self.checkpoints.reference(message["decision"], digest)
+                    return await self.call(peer, method, dict(message, decision=decision),
+                                           timeout=timeout, traffic=mesh_http.MAINTENANCE)
+
+                if (self.clean() and await self.journal.repair_next(repair, who, position)
                         and self.channel is channel):
                     position = self.journal.position()
                 return who, position
@@ -786,7 +872,15 @@ class Center:
         if self.channel is not channel:
             return
         heads = {k: p for response in replies if response for k, p in [response] if p}
-        for who, position in sorted(heads.items(), key=lambda t: -t[1][0]):
+        ahead = sorted(((k, p) for k, p in heads.items() if p[0] > self.state.slot), key=lambda t: -t[1][0])
+        if background and self.clean() and any(self.room.overlay_read(self.peer(k)) for k, _ in ahead):
+            pending = self.running.get("LogRepair")
+            if not pending or pending.done():
+                self.running["LogRepair"] = asyncio.create_task(self.service_tick(
+                    "LogRepair", channel, self.repair_log, channel, ahead))
+            # Do not sponsor a change or infer a majority from these stale heads.
+            return
+        for who, position in ahead:
             if self.channel is not channel:
                 return
             if self.state.slot < position[0]:
@@ -854,6 +948,8 @@ class Center:
         if majority(self.state.voters, matched | {self.me}) and not self.journal.pending():
             self.last_majority = time.monotonic()
         if self.state.streams:
+            if background and not self.room.paused:
+                self.checkpoints.schedule(matched, surveys, hints)
             # A slow page must not hold the membership loop or a voting socket.
             # Drain one batch at a time. A later survey sees any remaining gap.
             pending = self.running.get("DataRepair")
@@ -1006,6 +1102,11 @@ class Center:
                     and not request.scope.get("labtender.remote") and self.ready() and not self.room.paused):
                 nodes = {self.log.active[who]["node"] for who in self.state.active(self.log)}
                 result["timing"] = self.room.feed.timing.report(nodes)
+                result["checkpoint"] = self.checkpoints.diagnostics()
+                result["controlPools"] = {
+                    self.log.active[who]["node"]: entry[3].report() for who in self.state.active(self.log)
+                    if (pk := self.peer(who)) and (entry := self.room.background.get(pk))
+                    and entry[0] is self.room.visible.get(pk) and entry[1] is self.room.links.get(pk)}
             return result
 
         @admin.post("/manage/studio/retire")

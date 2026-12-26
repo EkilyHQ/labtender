@@ -32,6 +32,7 @@ parser.add_argument("--fleet", action="store_true", help="A1, X2D and Smart 2 Pr
 parser.add_argument("--mirror", action="store_true", help="a second monitor of the same physical A1")
 parser.add_argument("--restart-broker", action="store_true", help="restart the viewer’s local NATS process")
 parser.add_argument("--one-way", action="store_true", help="lose reverse polling, then the whole viewer link")
+parser.add_argument("--checkpoint", action="store_true", help="isolate a voter and then the checkpoint coordinator")
 parser.add_argument("--churn", action="store_true", help="alternate route failures under persistent weak links")
 parser.add_argument("--pressure", action="store_true", help="a separate replica interruption drill")
 parser.add_argument("--browser-outage", action="store_true", help="interrupt Chromium's link to its entry host")
@@ -39,6 +40,9 @@ parser.add_argument("--long-outage", action="store_true", help="also disconnect 
 parser.add_argument("--smoke", action="store_true")
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
+if args.checkpoint and (not args.toxiproxy or args.view or args.nats or args.churn or args.one_way or args.smoke
+                        or args.fleet or args.pressure or args.browser_outage or args.long_outage or args.mirror):
+    parser.error("--checkpoint needs an independent --toxiproxy run")
 if args.one_way and (args.layout != "diamond" or args.mirror or args.nats or args.churn or
                      args.pressure or args.browser_outage or args.long_outage or args.smoke):
     parser.error("--one-way uses the diamond layout without a mirror or broker")
@@ -436,9 +440,123 @@ class Drill(Lab):
                                     side_effect=lambda path: History(path.with_name(HISTORY))))
         await super().asyncSetUp()
 
+    async def checkpoint(self, clients):
+        """Actual timers, HTTP sockets, signed RPCs and four temporary homes."""
+        from studio_consensus import Journal, Unavailable
+        from studio_event_fixture import make_events
+
+        labels = dict(zip("abcd", clients, strict=True))
+        routes = [k + p for k in labels for p in labels if k != p]
+        voters = clients[0].state.voters.copy()
+        lead, second, third = [k for k, s in labels.items() if s.me in voters]
+        writer, = [s for s in clients if s.me not in voters]
+        a, b, c = (labels[k] for k in (lead, second, third))
+        start = time.monotonic()
+        initial, epoch = a.state.slot, a.state.epoch
+        uid, rows = make_events(writer, 257)
+        for s in (a, b, c):
+            for i in range(0, len(rows), 128):
+                s.journal.events.ingest(rows[i:i+128], witness=writer.me)
+        self.ports, self.writes = {}, []
+        self.volume, self.requests = dict.fromkeys(routes, 0), dict.fromkeys(routes, 0)
+        await self.start_proxy()
+        for route in routes:
+            await self.edge(route)
+        for k, host in self.hosts.items():
+            room = host.room
+            room.transport = None
+            room.url = lambda peer, path, k=k: self.ports[k+peer.id] + mesh.PREFIX + path
+            room.client = lambda peer, timeout: httpx.AsyncClient(trust_env=False, timeout=timeout,
+                headers={"Accept-Encoding": "identity", "Host": f"{peer.ip}:{mesh.PORT}"})
+
+        async def pulse():
+            while True:
+                for host in self.hosts.values():
+                    host.room.last = time.monotonic()
+                await self.poll("abcd", turns=1)
+                await asyncio.sleep(2)
+
+        history = []
+        def log(stage, **values):
+            row = dict(stage=stage, elapsed=round(time.monotonic()-start, 3),
+                       advanced=[s.state.slot-initial for s in (a, b, c, writer)],
+                       pending=[s.journal.pending() for s in (a, b, c, writer)], **values)
+            history.append(row)
+            print(json.dumps(row), flush=True)
+            (args.out / "checkpoints.json").write_text(json.dumps(history, indent=2))
+            assert all(s.state.voters == voters and s.state.epoch == epoch and not s.state.attempts for s in clients)
+            assert not self.writes
+
+        async def certify(node, slot, limit):
+            async with asyncio.timeout(limit):
+                while node.state.slot < slot:
+                    await node.sync(background=True)
+                    if task := node.running.get("Checkpoint"):
+                        await task
+                    if node.journal.pending():
+                        log("awaiting-recovery")
+                    if node.state.slot < slot:
+                        await asyncio.sleep(2)
+            self.assertEqual(node.state.slot, slot)
+            self.assertEqual(node.checkpoints.stats["committed"], 1)
+
+        weak = lead + second
+        await self.fault(weak, "latency", latency=200, jitter=40)
+        await self.fault(weak, "latency", latency=80, jitter=15, stream="upstream")
+        await self.fault(weak, "bandwidth", rate=32, stream="upstream")
+        # Block every crossing. Removing just the direct edge still permits
+        # an authenticated relay through the fourth member.
+        cut = [r for r in routes if (r[0] in (lead, second)) != (r[1] in (lead, second))]
+        for route in cut:
+            await self.fault(route, "off")
+        heartbeat = asyncio.create_task(pulse())
+        try:
+            await a.barrier()
+            log("one-voter-unreachable", upstreamKBs=32, latencyMs=[80, 200])
+            await certify(a, initial+1, 100)
+            self.assertEqual(c.state.slot, initial)
+            log("certified", **a.checkpoints.stats)
+            for route in (weak, weak[::-1]):
+                await self.fault(route, "off")
+            for route in cut:
+                if lead not in route:
+                    await self.fault(route, "on")
+            with self.assertRaises(Unavailable):
+                await a.barrier()
+            await a.sync(background=True)
+            self.assertFalse(a.journal.pending())
+            self.assertEqual(len(a.journal.events.sorted), 129)
+            log("coordinator-offline", denied=True)
+            await certify(b, initial+2, 55)
+            self.assertEqual(a.state.slot, initial+1)
+            self.assertEqual(c.state.slot, initial+2)
+            log("successor", **b.checkpoints.stats)
+            for route in routes:
+                if lead in route:
+                    await self.fault(route, "on")
+            await self.poll("abcd", turns=1)
+            await a.sync()
+            await a.barrier()
+            self.assertEqual(len(writer.journal.events.sorted), 1)
+            await writer.checkpoint()
+            await self.converge("abcd", count=1)
+            self.assertEqual(len({s.journal.events.digest() for s in clients}), 1)
+            for s in clients:
+                replay = Journal(s.vault, s.channel.signer, s.log)
+                self.assertEqual(replay.events.digest(), s.journal.events.digest())
+                self.assertEqual(replay.state.records[uid]["revision"], 257)
+                self.assertEqual(replay.state.slot, initial+3)
+                self.assertFalse(replay.events.sorted)
+            log("restored", replays=4, pinned=257, deviceWrites=len(self.writes))
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+
     async def test_network(self):
         asyncio.get_running_loop().set_debug(False)
         a, b, c, d = await self.start("abcd")
+        if args.checkpoint:
+            return await self.checkpoint((a, b, c, d))
         row = hardware()
         self.printer = virtual(row)
         a.config["devices"] = [row]

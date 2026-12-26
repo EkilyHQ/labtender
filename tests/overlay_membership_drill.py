@@ -19,6 +19,7 @@ parser.add_argument("--source", type=Path, default=Path.cwd())
 parser.add_argument("--dial", type=float, default=9)
 parser.add_argument("--seconds", type=int, default=45)
 parser.add_argument("--page-delay", type=float, default=0, help="Extra delay returning a signed data page")
+parser.add_argument("--isolation", action="store_true", help="Hold prewarm, surveys and log repair across a fresh ballot read")
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
 sys.path[:0] = [str(args.source.resolve()), str(args.source.resolve() / "tests")]
@@ -33,7 +34,7 @@ from studio_catalog import row_id
 
 
 class Trial(test_studio_center.Lab):
-    async def test_survey(self):
+    async def pair(self):
         client, server = await self.start("ab")
         a, b = self.a, self.b
         pk = client.peer(server.me)
@@ -71,6 +72,82 @@ class Trial(test_studio_center.Lab):
         self.assertTrue(a.visible[pk].overlay)
         self.assertTrue(await a.pull(pk))
         self.assertIsNotNone(await client.call(server.me, "offer", client.consent))
+        return client, server, pk
+
+    @unittest.skipUnless(args.isolation, "run with --isolation")
+    async def test_isolation(self):
+        client, server, pk = await self.pair()
+        position = client.journal.position()
+        self.assertEqual(set(client.state.voters), {client.me, server.me})
+        client.last_majority = 0
+        entered, release, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        received = []
+        receive = server.receive
+        slow = False
+
+        async def incoming(who, purpose, body):
+            self.assertIn(purpose, ("probe", "offer", "page"))
+            received.append(purpose)
+            answer = await receive(who, purpose, body)
+            if len(received) == 1 or purpose != "probe":
+                entered.set()
+                await release.wait()
+            elif slow:
+                await finish.wait()
+            return answer
+
+        self.enterContext(patch.object(server, "receive", incoming))
+        monitor = asyncio.create_task(self.a.monitor(pk, lambda *_: None))
+        tasks = []
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            self.assertEqual(received, ["probe"])
+            tasks = [asyncio.create_task(client.call(server.me, method, body, timeout=8))
+                     for method, body in (("offer", client.consent), ("offer", client.consent),
+                                          ("page", dict(position=position)))]
+            await asyncio.sleep(.15)
+            start = time.monotonic()
+            try:
+                await client.barrier()
+            except Unavailable:
+                passed = False
+            else:
+                passed = True
+            elapsed = time.monotonic() - start
+            stalled = received.copy()
+            active = self.a.background[pk][3].active
+            release.set()
+            replies = await asyncio.gather(*tasks)
+            # Even a successful, recent probe must never mask a slow voter.
+            slow = True
+            start = time.monotonic()
+            with self.assertRaises(Unavailable):
+                await client.barrier()
+            timeout = time.monotonic() - start
+            finish.set()
+            await asyncio.sleep(.1)
+            self.assertEqual(client.journal.position(), server.journal.position())
+            self.assertEqual(position, client.journal.position())
+            print(json.dumps(dict(barrier=passed, seconds=round(elapsed, 4), active=active, stalled=stalled,
+                                  slowRejected=round(timeout, 4), unchanged=True)), flush=True)
+            if args.check:
+                self.assertTrue(passed)
+                self.assertLess(elapsed, 3)
+                self.assertEqual(active, 4)
+                self.assertCountEqual(stalled, ["probe", "probe", "offer", "offer", "page"])
+                self.assertTrue(all(r and r["position"] == position for r in replies))
+                self.assertLess(timeout, 3.4)
+        finally:
+            finish.set()
+            release.set()
+            for task in [monitor, *tasks]:
+                task.cancel()
+            await asyncio.gather(monitor, *tasks, return_exceptions=True)
+
+    @unittest.skipIf(args.isolation, "running isolation drill")
+    async def test_survey(self):
+        client, server, pk = await self.pair()
+        a, b = self.a, self.b
         # One missing signed catalogue entry, no notification or ballots.
         uid = row_id(server.log.group, "mark", 1)
         entry = dict(id=uid, type="directory", value=dict(holds={}),

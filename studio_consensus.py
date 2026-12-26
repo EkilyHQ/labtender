@@ -80,7 +80,7 @@ class Journal:
         # It cannot alter membership, a device profile, a plan or a send permit.
         # An old or restored acceptance must be reconciled first.
         return (not self.accepted_at or time.monotonic() - self.accepted_at >= RECOVERY_DELAY
-                or pending["value"]["kind"] not in ("catalog", "domains", "seed", "compute", "annotate", "correct"))
+                or pending["value"]["kind"] not in ("catalog", "domains", "seed", "compute", "annotate", "correct", "pin"))
 
     def position(self):
         return [self.state.slot, self.state.head]
@@ -171,6 +171,7 @@ class Journal:
 
     def learn(self, decision):
         after, result = self.validate(decision)
+        sealed = 0
         with self.vault.decision():
             require(self.vault.get("system", "position", [0, self.log.group]) == self.position())
             self.vault.put("log", slot_key(after.slot), decision)
@@ -179,9 +180,11 @@ class Journal:
             # them atomically so neither a cold open nor a new member needs
             # the retired author's storage.
             if decision["value"]["kind"] in ("streams", "pin"):
-                self.events.seal_checkpoint(after, decision["value"]["data"].get("pages", []))
+                sealed = self.events.seal_checkpoint(after, decision["value"]["data"].get("pages", []))
             self.vault.drop("system", "pending")
         self.state = after
+        if sealed:
+            self.events.project(sealed=sealed)
         self.advanced.set()
         self.advanced = asyncio.Event()
         if self.on_commit:
@@ -303,11 +306,19 @@ class Journal:
                 and (not self.accepted_at or time.monotonic() - self.accepted_at >= RECOVERY_DELAY)):
             await self.propose(call, broadcast, None, None)
 
-    async def propose(self, call, broadcast, kind, data, *, op=None):
+    async def propose(self, call, broadcast, kind, data, *, op=None, idle=None):
+        # An opportunistic pin gets at most one round. Never queue it behind
+        # another writer, recover somebody else's request or retry a lost race.
+        if idle is not None:
+            require(kind == "pin")
+            if self.lock.locked() or self.pending() or not idle():
+                return
         op = op or secrets.token_hex(16)
         original, epoch = self.log, self.state.epoch
         async with self.lock:
-            for _ in range(4):
+            for _ in range(1 if idle is not None else 4):
+                if idle is not None and (not idle() or self.pending()):
+                    return
                 require(self.log is original and self.eligible(self.me), "共享权限已变化，请重新核对")
                 result = self.outcome(op, kind, data)
                 if result is not None:
@@ -331,6 +342,8 @@ class Journal:
                     require(self.log is original)
                     promises = [v["proof"] for v in replies.values()]
                     picked = self.leader_value(n, promises)
+                    if idle is not None and (picked or not idle()):
+                        return
                     if picked:
                         cmd = next(v["value"] for v in replies.values() if v["proof"]["value"] == picked)
                         require(sm.digest(cmd) == picked)
@@ -340,9 +353,11 @@ class Journal:
                     request.update(value=cmd, proofs=promises)
                     votes = await self.collect(call, "accept", request, old, after.voters)
                 except Unavailable as exc:
+                    if idle is not None and not self.pending() and not idle():
+                        return
                     if state is not self.state:
                         continue
-                    if isinstance(exc, Preempted):
+                    if isinstance(exc, Preempted) and idle is None:
                         # Equal counters are ordered by the author's identity.
                         # Let the winning writer finish, including over a slow
                         # link. A certificate wakes us early. The next round
@@ -359,6 +374,9 @@ class Journal:
                 require(self.log is original)
                 decision = dict(ballot=n, value=cmd, votes=[v["proof"] for v in votes.values()])
                 result = self.learn(decision)
+                if idle is not None:
+                    # Delivery to a slow minority must not own the writer lock.
+                    break
                 await broadcast(dict(position=position, decision=decision))
                 if kind is None:
                     return
@@ -366,4 +384,7 @@ class Journal:
                     return self.outcome(op, kind, data)
                 # A prior writer crashed after accept. Publish its decision
                 # first, then revalidate our own expected revision from scratch.
-            raise Unavailable(NO_QUORUM)
+            else:
+                raise Unavailable(NO_QUORUM)
+        await broadcast(dict(position=position, decision=decision))
+        return result

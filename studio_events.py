@@ -19,6 +19,7 @@ ROLLOUT = b"studio-protocol-capabilities/v1"
 PROTOCOLS = {"streams": 2, "retire": 1, "recovery": 1}
 EVENT = b"studio-data-page/v1"
 LIMIT = 410 * 1024
+PAGE_COUNT = 128
 EMPTY = (0, "", 0)
 KINDS = ("catalog", "compute")
 
@@ -195,7 +196,7 @@ def pin(index, docs):
     A fresh install can replay that operation without any external event
     cache. Only signed, contiguous input can advance a checkpoint.
     """
-    require(isinstance(docs, list) and 0 < len(docs) <= 128)
+    require(isinstance(docs, list) and 0 < len(docs) <= PAGE_COUNT)
     index.pinned = index.pinned.copy()
     for doc in docs:
         who = doc["by"]
@@ -205,15 +206,21 @@ def pin(index, docs):
         index.pinned[who] = cursor(doc)
 
 
-def page(docs):
+def sized_page(docs):
     batch, size = [], 0
     for doc in docs:
+        if len(batch) >= PAGE_COUNT:
+            break
         n = len(sm.canonical(doc)) + 1
-        if batch and (len(batch) >= 128 or n + size > LIMIT):
+        if batch and n + size > LIMIT:
             break
         batch.append(doc)
         size += n
-    return batch
+    return batch, size
+
+
+def page(docs):
+    return sized_page(docs)[0]
 
 
 class Streams:
@@ -252,6 +259,11 @@ class Streams:
             if heads.get(who, EMPTY)[0] < pos[0]:
                 heads[who] = pos
         self.journal.vault.put("system", "event-heads", sm.digest(heads))
+        # Only an exact prefix of the already projected order can be reused.
+        # Legacy borrowed imports record a control slot and must be replayed.
+        if pages and self.sorted[:len(pages)] == pages and self.base.imported == self.view.imported:
+            return len(pages)
+        return 0
 
     def rebuild(self):
         view = copy.copy(self.base)
@@ -262,7 +274,7 @@ class Streams:
                         for k, v in view.compute.items()}
         self.view = view
 
-    def project(self):
+    def project(self, *, sealed=0):
         new = self.journal.state
         if self.base is new:
             return self.view
@@ -272,11 +284,17 @@ class Streams:
                 if head[0] >= self.heads.get(who, EMPTY)[0]:
                     self.heads[who] = head
                 self.clock = max(self.clock, head[2])
-            self.rows = {k: d for k, d in self.rows.items() if k[1] > new.pinned.get(k[0], EMPTY)[0]}
-            self.sorted = sorted(self.rows.values(), key=order)
+            if sealed:
+                # learn() supplies this count only after the SQLite commit.
+                for d in self.sorted[:sealed]:
+                    del self.rows[d["by"], d["seq"]]
+                self.sorted = self.sorted[sealed:]
+            else:
+                self.rows = {k: d for k, d in self.rows.items() if k[1] > new.pinned.get(k[0], EMPTY)[0]}
+                self.sorted = sorted(self.rows.values(), key=order)
         if not self.sorted:
             self.view = new
-        elif any(getattr(new, k) is not getattr(old, k) for k in (
+        elif not sealed and any(getattr(new, k) is not getattr(old, k) for k in (
                 "records", "directory", "compute", "devices", "pinned", "banned", "joined")):
             self.rebuild()
         else:
@@ -314,7 +332,7 @@ class Streams:
 
     def ingest(self, docs, *, local=False, witness=None):
         self.project()
-        require(isinstance(docs, list) and 0 < len(docs) <= 128)
+        require(isinstance(docs, list) and 0 < len(docs) <= PAGE_COUNT)
         active = self.base.active(self.journal.log)
         if witness is not None:
             # Only a fresh authenticated pull from a surviving member may
