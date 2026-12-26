@@ -920,7 +920,7 @@ class Mesh:
         entry = self.background.get(peer.id)
         if (entry and entry[0] is peer and entry[1] is self.links.get(peer.id)
                 and (method == "GET" or path in (studio_store.RPC, studio_chat.SYNC))):
-            # A replica download must not occupy both membership sockets.
+            # Data pages share ordinary reads, leaving the membership socket free.
             pool = entry[3] if control and path == studio_store.RPC else entry[2]
             return pool.borrow(timeout, valid)
         return self.client(peer, timeout)
@@ -1669,7 +1669,7 @@ class Mesh:
         return route
 
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
-                           compact=False, previous=None, continuation=None, control=False):
+                           compact=False, previous=None, continuation=None, control=False, repair=False):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = member_rpc(method, path)
@@ -1742,6 +1742,8 @@ class Mesh:
                     continuing and self.center.vote_paths.get(pk) is continuation and self.can_snapshot(pk)))
 
             dial = mesh_http.PROBE_DEADLINE if peer.overlay and control else peer.connect_timeout
+            if peer.overlay and repair and path == studio_store.RPC:
+                dial = mesh_http.OVERLAY_DIAL
             session = self.background_client(peer, httpx.Timeout(timeout, connect=dial),
                                              may_send, method, path, control)
             async with asyncio.timeout(timeout), session as client:

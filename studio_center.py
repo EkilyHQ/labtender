@@ -317,8 +317,10 @@ class Center:
             packet, nonce = channel.packet(who, purpose, value)
             link, here, peer = self.room.links.get(pk), self.room.here, self.room.visible.get(pk)
             options = dict(continuation=continuation) if continuation and route == pk else {}
-            if purpose in ("offer", "probe", "page", "data-page", "prepare", "accept", "commit"):
+            if purpose in ("offer", "probe", "page", "prepare", "accept", "commit"):
                 options["control"] = True
+            elif purpose == "data-page" and self.room.overlay_read(pk):
+                options["repair"] = True
             try:
                 raw = await self.room.file_request(route, store.RPC, store.LIMIT, body=packet, **options)
             except HTTPException as exc:
@@ -729,7 +731,7 @@ class Center:
                 and next(k for k in state.joined if k in support) == self.me):
             await self.submit("streams", {"rolling": support})
 
-    async def sync(self):
+    async def sync(self, *, background=False):
         if self.problem or not self.channel or self.room.paused:
             return
         channel = self.channel
@@ -852,12 +854,21 @@ class Center:
         if majority(self.state.voters, matched | {self.me}) and not self.journal.pending():
             self.last_majority = time.monotonic()
         if self.state.streams:
-            await self.repair_data(channel, frontiers)
+            # A slow page must not hold the membership loop or a voting socket.
+            # Drain one batch at a time. A later survey sees any remaining gap.
+            pending = self.running.get("DataRepair")
+            if pending and not pending.done():
+                return
+            if background and any(self.room.overlay_read(self.peer(w)) for w in frontiers):
+                self.running["DataRepair"] = asyncio.create_task(self.service_tick(
+                    "DataRepair", channel, self.repair_data, channel, frontiers))
+            else:
+                await self.repair_data(channel, frontiers)
 
     async def repair_data(self, channel, frontiers):
         """Ask any authorized replica, not only the producer, for missing data."""
         for who, frontier in frontiers.items():
-            if self.channel is not channel or not self.clean():
+            if self.channel is not channel or self.room.paused or not self.clean():
                 return
             if not isinstance(frontier, dict) or not self.state.authorized(who):
                 continue
@@ -867,11 +878,12 @@ class Center:
                     break
                 overlay = self.room.overlay_read(self.peer(who))
                 start = time.monotonic()
-                answer = await self.call(who, "data-page", local, timeout=8 if overlay else 3)
+                answer = await self.call(who, "data-page", local, timeout=mesh_http.PAGE_DEADLINE if overlay else 3)
                 if overlay and self.channel is channel:
                     self.record_read("catchup", who, start, answer is not None)
                 if (not isinstance(answer, dict) or not answer.get("pages")
-                        or self.channel is not channel or not self.clean()):
+                        or self.channel is not channel or self.room.paused or not self.clean()
+                        or not self.state.authorized(who)):
                     break
                 try:
                     self.journal.events.ingest(answer["pages"], witness=who)
@@ -885,12 +897,11 @@ class Center:
         self.content.reconnected()
         self.wake.set()
 
-    async def service_tick(self, service, channel):
-        name = type(service).__name__
+    async def service_tick(self, name, channel, tick, *args):
         if channel is not self.channel or not self.clean():
             return
         try:
-            await service.tick()
+            await tick(*args)
         except (Conflict, HTTPException, TimeoutError):
             if self.channel is channel:
                 self.deferred.add(name)
@@ -907,7 +918,7 @@ class Center:
     async def tick(self, *, background=False):
         async with self.maintenance:
             try:
-                await self.sync()
+                await self.sync(background=background)
                 self.deferred.discard("Membership")
             except (Conflict, HTTPException, TimeoutError):
                 self.deferred.add("Membership")
@@ -922,10 +933,11 @@ class Center:
                 running = self.running.get(service)
                 if running and not running.done():
                     continue
+                job = self.service_tick(type(service).__name__, channel, service.tick)
                 if background:
-                    self.running[service] = asyncio.create_task(self.service_tick(service, channel))
+                    self.running[service] = asyncio.create_task(job)
                 else:
-                    await self.service_tick(service, channel)
+                    await job
 
     async def run(self):
         try:

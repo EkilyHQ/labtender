@@ -1,5 +1,6 @@
 """Real loopback TLS reuse plus deterministic overlay session lifecycle checks."""
 import asyncio
+import json
 from contextlib import AsyncExitStack
 from dataclasses import replace
 import unittest
@@ -11,6 +12,7 @@ import lan_mesh
 import mesh
 import mesh_http
 import test_studio_center
+from studio_catalog import row_id
 
 
 class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
@@ -244,6 +246,96 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(response.is_closed)
             await renewal.close()
             self.assertTrue(response.is_closed)
+
+
+class PageRecoveryTests(test_studio_center.Lab):
+    async def missing_entry(self):
+        a, b = await self.start("ab")
+        uid = row_id(b.log.group, "mark", 1)
+        entry = dict(id=uid, type="directory", value=dict(holds={}), observed=123,
+                     previous=0, scope="studio", files=[], deleted=False)
+        with patch.object(b, "call", AsyncMock(return_value=None)):
+            await b.catalog.commit([entry], "3"*64)
+        self.assertNotEqual(a.journal.events.digest(), b.journal.events.digest())
+        return a, b
+
+    async def test_slow_page_leaves_survey_and_explicit_barrier_running(self):
+        a, b = await self.missing_entry()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = a.room.file_request
+        pages = []
+
+        async def slow(*args, **kwargs):
+            purpose = json.loads(kwargs["body"])["purpose"]
+            if purpose == "data-page":
+                self.assertTrue(kwargs.get("repair"))
+                self.assertFalse(kwargs.get("control"))
+                pages.append(purpose)
+                entered.set()
+                await release.wait()
+            if purpose in ("probe", "offer"):
+                self.assertTrue(kwargs.get("control"))
+            return await original(*args, **kwargs)
+
+        with (patch.object(a.room, "overlay_read", return_value=True),
+              patch.object(a.room, "file_request", side_effect=slow)):
+            await asyncio.wait_for(a.sync(background=True), 2)
+            worker = a.running["DataRepair"]
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(a.sync(background=True), 2)
+                self.assertIs(worker, a.running["DataRepair"])
+                await asyncio.wait_for(a.barrier(), 2)
+                self.assertFalse(worker.done())
+                self.assertNotEqual(a.journal.events.digest(), b.journal.events.digest())
+            finally:
+                release.set()
+                await asyncio.wait_for(worker, 2)
+        self.assertEqual(pages, ["data-page"])
+        self.assertEqual(a.journal.events.digest(), b.journal.events.digest())
+        self.assertNotIn("DataRepair", a.deferred)
+
+    async def test_pause_after_signed_reply_prevents_late_ingest(self):
+        a, b = await self.missing_entry()
+        original = a.call
+        before = a.journal.events.digest()
+
+        async def pause(who, purpose, value, **opts):
+            response = await original(who, purpose, value, **opts)
+            if purpose == "data-page":
+                self.assertTrue(response["pages"])
+                self.assertEqual(opts["timeout"], mesh_http.PAGE_DEADLINE)
+                a.room.state["paused"] = True
+            return response
+
+        with (patch.dict(a.room.state), patch.object(a.room, "overlay_read", return_value=True),
+              patch.object(a, "call", side_effect=pause)):
+            await a.sync(background=True)
+            await asyncio.wait_for(a.running["DataRepair"], 2)
+            self.assertTrue(a.room.paused)
+            self.assertNotIn("DataRepair", a.deferred)
+            self.assertEqual(before, a.journal.events.digest())
+        await a.sync()
+        self.assertEqual(a.journal.events.digest(), b.journal.events.digest())
+
+    async def test_disconnect_cancels_pending_repair(self):
+        a, _ = await self.missing_entry()
+        started = asyncio.Event()
+
+        async def blocked(*_):
+            started.set()
+            await asyncio.Future()
+
+        with (patch.object(a.room, "overlay_read", return_value=True),
+              patch.object(a, "repair_data", side_effect=blocked)):
+            await a.sync(background=True)
+            worker = a.running["DataRepair"]
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+            finally:
+                a.disconnect()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(worker, 2)
 
 
 class ProbeTests(test_studio_center.Lab):

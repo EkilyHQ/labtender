@@ -18,12 +18,14 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--source", type=Path, default=Path.cwd())
 parser.add_argument("--dial", type=float, default=9)
 parser.add_argument("--seconds", type=int, default=45)
+parser.add_argument("--page-delay", type=float, default=0, help="Extra delay returning a signed data page")
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
 sys.path[:0] = [str(args.source.resolve()), str(args.source.resolve() / "tests")]
 import lan_mesh
 import mesh
 import studio_members
+from studio_consensus import Unavailable
 import test_studio_center
 from test_direct_mesh import Loopback
 from test_mesh import choice
@@ -100,7 +102,10 @@ class Trial(test_studio_center.Lab):
         async def incoming(who, purpose, body):
             self.assertIn(purpose, ("offer", "probe", "data-page"))
             received.append((elapsed(), purpose))
-            return await receive(who, purpose, body)
+            answer = await receive(who, purpose, body)
+            if purpose == "data-page" and args.page_delay:
+                await asyncio.sleep(args.page_delay)
+            return answer
 
         send = client.call
 
@@ -135,14 +140,18 @@ class Trial(test_studio_center.Lab):
             expected = server.journal.events.digest()
             verified = False
             if client.can_edit():
-                await client.barrier()
-                verified = True
+                try:
+                    await client.barrier()
+                except Unavailable:
+                    pass
+                else:
+                    verified = True
         finally:
             for t in monitor, cycle:
                 if t:
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
-        print(json.dumps(dict(dial=args.dial, seconds=args.seconds, dials=dials, sends=sends, received=received,
+        print(json.dumps(dict(dial=args.dial, pageDelay=args.page_delay, seconds=args.seconds, dials=dials, sends=sends, received=received,
                               matched=matched, caughtUp=caught_up, fresh=sum(checks), total=len(checks), barrier=verified)), flush=True)
         if args.check:
             self.assertTrue(matched)

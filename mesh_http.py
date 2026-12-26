@@ -10,6 +10,8 @@ OVERLAY_DIAL = 24
 # A synthetic read can wait through TCP setup, TLS and an additional RTT.
 # Ordinary control calls still have their own, shorter outer deadlines.
 PROBE_DEADLINE = 40
+# A signed catch-up page can include 128 events and require a separate dial.
+PAGE_DEADLINE = 40
 
 
 class Background(httpx.AsyncBaseTransport):
