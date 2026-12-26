@@ -52,11 +52,20 @@ async def drill(args):
             target.local = lambda _: None
             hint = choice(left.status()["peers"][0], "overlay")
             left.change(dict(hint, ip=target.overlay))
-            await left.probe_overlay(pk)
-            assert left.visible[pk].overlay
-            samples, dials, accepted = [], [], []
+            if not args.cold:
+                await left.probe_overlay(pk)
+                assert left.visible[pk].overlay
+            samples, dials, accepted, bootstraps = [], [], [], []
             start = time.monotonic()
             original = httpcore.AnyIOBackend.connect_tcp
+            direct = asyncio.open_connection
+
+            async def bootstrap(host, remote, **kw):
+                assert host == "127.0.0.1" and remote == port
+                bootstraps.append(round(time.monotonic() - start, 3))
+                await asyncio.sleep(args.dial)
+                return await direct(host, remote, **kw)
+
             streams = 0
             sign = left.sign
             stamps = set()
@@ -111,13 +120,27 @@ async def drill(args):
             # become current during the dial, even if TCP eventually succeeds.
             left.quality[pk] = dict(seen=start-18, stamp=time.time()-18, delay=0, gaps=0)
             left.reachable.pop(pk, None)
-            with patch.object(httpcore.AnyIOBackend, "connect_tcp", dial), patch.object(left, "sign", signed):
+            with (patch.object(httpcore.AnyIOBackend, "connect_tcp", dial),
+                  patch.object(left, "sign", signed), patch.object(asyncio, "open_connection", bootstrap)):
                 async def reconnect():
                     while True:
-                        if not left.trusted(pk):
-                            await left.probe_overlay(pk)
-                        if left.trusted(pk):
-                            await left.monitor(pk, lambda *_: None)
+                        probe = None
+                        try:
+                            if not left.trusted(pk):
+                                if args.cold and hasattr(left, "openings"):
+                                    probe = asyncio.create_task(left.probe_overlay(pk, True))
+                                    while not probe.done() and pk not in left.openings:
+                                        await asyncio.sleep(.02)
+                                    if probe.done():
+                                        await probe
+                                else:
+                                    await left.probe_overlay(pk)
+                            if left.trusted(pk):
+                                await left.monitor(pk, lambda *_: None)
+                        finally:
+                            if probe:
+                                probe.cancel()
+                                await asyncio.gather(probe, return_exceptions=True)
                         await asyncio.sleep(.5)
 
                 monitor = asyncio.create_task(reconnect())
@@ -141,12 +164,17 @@ async def drill(args):
                 # Let ASGI observe the socket close before tearing down its loop.
                 await asyncio.sleep(.15)
             result = dict(elapsed=round(time.monotonic()-start,3), delay=args.dial, seconds=args.seconds,
-                          drop=args.drop, handoff=args.handoff, fail_renewal=args.fail_renewal, connections=dials,
+                          bootstraps=bootstraps, drop=args.drop, handoff=args.handoff, fail_renewal=args.fail_renewal, connections=dials,
                           accepted=accepted, frames=samples, fresh=len(samples), signed=len(stamps),
                           biggestGap=round(max((b[0]-a[0] for a,b in zip(samples, samples[1:])), default=0), 3))
             print(json.dumps(result), flush=True)
             if args.check:
-                assert samples and samples[0][0] < args.dial+2
+                if args.cold:
+                    assert samples and samples[0][0] < 2*args.dial + 2
+                    assert len(bootstraps) == 1 and dials[0] >= args.dial
+                    assert len(dials) == len(stamps) == 1
+                else:
+                    assert samples and samples[0][0] < args.dial+2
                 if args.drop or args.seconds > 43 + args.dial:
                     assert len({s[1] for s in samples}) >= 2
                 if args.fail_renewal:
@@ -171,6 +199,7 @@ if __name__ == "__main__":
     parser.add_argument("--source", type=Path, default=Path.cwd())
     parser.add_argument("--dial", type=float, default=9)
     parser.add_argument("--seconds", type=int, default=66)
+    parser.add_argument("--cold", action="store_true", help="also delay certificate fetch and pinned challenge")
     parser.add_argument("--drop", action="store_true")
     parser.add_argument("--handoff", action="store_true", help="close the original during the 9s renewal dial")
     parser.add_argument("--fail-renewal", action="store_true")

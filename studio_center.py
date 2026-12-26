@@ -281,18 +281,28 @@ class Center:
         who = next((v for v in self.state.voters if self.peer(v) == pk), None)
         if not who:
             return 5
+        start = time.monotonic()
         try:
             packet, nonce = channel.packet(who, "probe", {})
-            async with asyncio.timeout(mesh_http.OVERLAY_DIAL):
+            async with asyncio.timeout(mesh_http.PROBE_DEADLINE):
                 raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet, control=True)
             if channel is self.channel and valid() and self.peer(who) == pk and who in self.state.voters:
                 channel.open(who, raw, reply=nonce, purpose="probe")
+                self.record_read("warm", who, start, True)
                 if cold:
                     self.wake.set()
                 return 2
         except ERRORS:
             pass
+        if channel is self.channel:
+            self.record_read("warm", who, start, False)
         return 5
+
+    def record_read(self, phase, who, start, received):
+        if self.channel and (card := self.log.active.get(who)):
+            elapsed = time.monotonic() - start
+            self.room.feed.timing.mark(phase, card["node"], stamp=time.time() - elapsed, age=elapsed,
+                                       error=None if received else "unavailable")
 
     async def call(self, who, purpose, value, timeout=5):
         channel, pk = self.channel, self.peer(who)
@@ -729,7 +739,12 @@ class Center:
 
         async def hello(who):
             start = time.monotonic()
-            result = await self.call(who, "offer", self.consent, timeout=3)
+            overlay = self.room.overlay_read(self.peer(who))
+            # Only scheduled surveys may wait for other members sharing the
+            # same first hop. Ballots and explicit barriers have their own bounds.
+            result = await self.call(who, "offer", self.consent, timeout=8 if overlay else 3)
+            if overlay and self.channel is channel:
+                self.record_read("survey", who, start, result is not None)
             if result is None or self.channel is not channel:
                 return
             # A downgrade or malformed reply invalidates prior observations.
@@ -850,7 +865,11 @@ class Center:
                 local = self.journal.events.frontier()
                 if not any(type(n) is int and n > local.get(k, 0) for k, n in frontier.items()):
                     break
-                answer = await self.call(who, "data-page", local, timeout=3)
+                overlay = self.room.overlay_read(self.peer(who))
+                start = time.monotonic()
+                answer = await self.call(who, "data-page", local, timeout=8 if overlay else 3)
+                if overlay and self.channel is channel:
+                    self.record_read("catchup", who, start, answer is not None)
                 if (not isinstance(answer, dict) or not answer.get("pages")
                         or self.channel is not channel or not self.clean()):
                     break

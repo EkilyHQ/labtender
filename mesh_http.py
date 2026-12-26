@@ -7,17 +7,20 @@ import httpx
 
 # Includes TCP, pinned TLS and the first HTTP response. Data age is separate.
 OVERLAY_DIAL = 24
+# A synthetic read can wait through TCP setup, TLS and an additional RTT.
+# Ordinary control calls still have their own, shorter outer deadlines.
+PROBE_DEADLINE = 40
 
 
 class Background(httpx.AsyncBaseTransport):
     """Clients borrow sockets, never another caller's cookies or authorization."""
 
-    def __init__(self, context):
+    def __init__(self, context, *, capacity=2):
         self.pool = httpx.AsyncHTTPTransport(
             verify=context, retries=0, trust_env=False,
-            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=3),
+            limits=httpx.Limits(max_connections=capacity, max_keepalive_connections=capacity, keepalive_expiry=3),
         )
-        self.slots = asyncio.Semaphore(2)
+        self.slots = asyncio.Semaphore(capacity)
         self.active = 0
         self.last_response = None
         self.retired = False

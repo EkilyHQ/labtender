@@ -129,6 +129,52 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertIs(room.background_client(peer, 3, bool, "GET", mesh.BACKUP), room.client.return_value)
         pool.borrow.assert_called_once()
 
+    async def test_unclaimed_hello_cancelled_before_monitor_is_closed(self):
+        room = mesh.Mesh(None, {}, None)
+        peer = mesh.Machine("A", "owner", "127.0.0.1", "example", Mock())
+        link = room.state.setdefault("links", {}).setdefault(peer.id, {})
+        room.visible[peer.id] = peer
+        room.trusted = Mock(return_value=True)
+        room.probe_direct = AsyncMock()
+        transport = Mock(retire=AsyncMock())
+        with patch.object(mesh_http, "Background", return_value=transport):
+            job = asyncio.create_task(room.offer_connection(peer.id, peer.direct, link))
+            try:
+                await asyncio.wait_for(room.wake.wait(), 1)
+                opening = room.openings[peer.id]
+                self.assertTrue(opening.available(peer, link, room.here))
+                self.assertFalse(opening.available(replace(peer), link, room.here))
+                self.assertFalse(opening.available(peer, dict(link), room.here))
+                self.assertFalse(opening.available(peer, link, peer))
+            finally:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        self.assertEqual(room.openings, {})
+        transport.retire.assert_awaited_once()
+
+    async def test_unverified_challenge_does_not_offer_an_open_socket(self):
+        room = mesh.Mesh(None, {}, None)
+        room.probe_direct = AsyncMock()
+        pool = Mock(retire=AsyncMock())
+        with patch.object(mesh_http, "Background", return_value=pool):
+            await room.offer_connection("A", Mock(), {})
+        pool.retire.assert_awaited_once()
+        self.assertFalse(room.openings)
+
+    async def test_early_survey_timeout_does_not_cancel_a_slow_probe(self):
+        pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]), capacity=1)
+        self.addAsyncCleanup(pool.retire)
+        allowed = Mock(return_value=True)
+        async with pool.borrow(4, allowed):
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(.03), pool.borrow(1, allowed):
+                    self.fail("new dial started before probe finished")
+            self.assertEqual(pool.active, 1)
+            allowed.assert_called_once()
+        async with pool.borrow(4, allowed):
+            self.assertEqual(pool.active, 1)
+        self.assertEqual(allowed.call_count, 2)
+
     async def test_leaving_route_stops_the_only_outstanding_probe(self):
         pool = mesh_http.Background(lan_mesh.pinned(lan_mesh.credentials()[1]))
         self.addAsyncCleanup(pool.retire)
@@ -201,6 +247,19 @@ class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
 
 
 class ProbeTests(test_studio_center.Lab):
+    async def test_slow_background_survey_does_not_extend_the_barrier(self):
+        a, b = await self.start("ab")
+        self.assertFalse(a.room.overlay_read(a.peer(b.me)))
+        with patch.object(a.room, "overlay_read", return_value=True), patch.object(a, "call", wraps=a.call) as rpc:
+            await a.sync()
+            await a.barrier()
+        deadlines = {item.args[1]: item.kwargs.get("timeout") for item in rpc.await_args_list}
+        self.assertEqual(deadlines["offer"], 8)
+        self.assertEqual(deadlines["probe"], 3)
+        self.assertFalse(any(e["phase"] == "survey" for e in a.room.feed.timing.report(set())))
+        reports = a.room.feed.timing.report({b.room.identity["nodeId"]})
+        self.assertTrue(any(e["phase"] == "survey" and "reason" not in e for e in reports))
+
     async def test_warm_probe_only_wakes_the_next_authenticated_survey(self):
         a, b = await self.start("ab")
         pk = a.peer(b.me)
