@@ -28,6 +28,7 @@ node.json
 /releases/
 
 /mesh.json
+live-nats.json
 /studio/
 
 /plugins.json

@@ -66,6 +66,7 @@ export type Device = {
   meshVia?: string;
   meshQuality?: {age:number; delay:number; gaps:number; slow:boolean; reconnecting:boolean};
   lastState?: string;
+  telemetryOnly?: boolean;
   printQueue?: PrintQueue;
   queueError?: boolean;
   pauseReason?: PauseReason;
@@ -156,11 +157,13 @@ export const status = (p: Device) =>
           : (p.calibration && calibrationLabels[p.state]) ||
             labels[p.state] ||
             p.state
-    : staleDevice(p) ? "待更新" : "离线";
+    : p.telemetryOnly && p.lastState ? (labels[p.lastState] ?? "状态") + " · 只读"
+      : staleDevice(p) ? "待更新" : "离线";
 export function lastSnapshot(p: Device) {
   if (!p.lastState || !labels[p.lastState]) return "";
-  return "上次状态 · " + labels[p.lastState] +
-    (["RUNNING", "PAUSE"].includes(p.lastState) && p.progress != null ? " " + p.progress + "%" : "");
+  const progress = ["RUNNING", "PAUSE"].includes(p.lastState) && p.progress != null;
+  if (p.telemetryOnly) return progress ? "进度 " + p.progress + "%" : "仅可查看状态";
+  return "上次状态 · " + labels[p.lastState] + (progress ? " " + p.progress + "%" : "");
 }
 export const jobUrl = (p: Device) => deviceUrl(p.id) + "/job/" + p.jobId;
 export const active = (p: Device) =>
@@ -187,6 +190,7 @@ export const neutral = (p: Device) =>
   !hasFaultMessage(p) &&
   (!!p.pauseReason || p.state === "CANCELLED" || p.state === "CANCELED");
 export const issue = (p: Device) =>
+  (p.telemetryOnly && ["FAILED", "STOPPED", "PAUSE"].includes(p.lastState ?? "")) ||
   (!p.online && !staleDevice(p)) ||
   p.accepting === false ||
   p.state === "STOPPED" ||

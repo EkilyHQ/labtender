@@ -29,6 +29,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 import compute
 import host_plugins
 import lan_mesh
+import mesh_feed
 import view_cache
 import studio_queue_view
 import studio_mesh as studio
@@ -315,10 +316,10 @@ def encode_status(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
-def status_delta(old, data, seq):
+def _changed_fields(old, data):
     # Replace arrays atomically, except for devices with stable order and identity.
     changes = {k:v for k,v in data.items() if k not in old or old[k] != v}
-    packet = dict(seq=seq, changes=changes, removed=sorted(old.keys()-data.keys()))
+    packet = dict(changes=changes, removed=sorted(old.keys()-data.keys()))
     if "devices" in changes and [d["id"] for d in old["devices"]] == [d["id"] for d in data["devices"]]:
         changes.pop("devices")
         packet["rows"] = [[i, {k:v for k,v in b.items() if k not in a or a[k]!=v}, sorted(a.keys()-b.keys())]
@@ -326,9 +327,26 @@ def status_delta(old, data, seq):
     return packet
 
 
+def status_delta(old, data, seq, *, relay=False):
+    packet = dict(seq=seq, **_changed_fields(old, data))
+    if relay and "studio" in packet["changes"] and "studio" in old:
+        before, after = old["studio"], data["studio"]
+        # Reuse the device patch format one level down. New paths, keys
+        # and membership changes always replace the entire directory.
+        def layout(value):
+            return [(host["path"], host["seal"]) for host in value["hosts"]]
+        if (before.keys() == after.keys() == {"version", "hosts"}
+                and before["version"] == after["version"] and layout(before) == layout(after)):
+            packet["changes"].pop("studio")
+            packet["hosts"] = [[i, _changed_fields(a, b)] for i, (a, b)
+                               in enumerate(zip(before["hosts"], after["hosts"])) if a != b]
+    return packet
+
+
 class StatusEncoder:
     """One independent baseline per stream, with periodic full checkpoints."""
-    def __init__(self, delta):
+    def __init__(self, delta, *, relay=False):
+        self.relay = relay
         self.delta = delta
         self.base = None
         self.seq = 0
@@ -340,7 +358,7 @@ class StatusEncoder:
         # Detach nested queues and readings that can change between samples.
         current = json.loads(raw)
         if self.seq % 60 and self.base.get("viewScope") == current.get("viewScope"):
-            packet = status_delta(self.base, current, self.seq)
+            packet = status_delta(self.base, current, self.seq, relay=self.relay)
         else:
             packet = dict(seq=self.seq, full=current)
         self.base = current
@@ -355,6 +373,18 @@ def merge_status(old, packet, seq):
         return packet["full"]
     if old is None:
         raise ValueError("Missing baseline")
+    data = _merge_fields(old, packet)
+    if "hosts" in packet:
+        hosts = list(data["studio"]["hosts"])
+        data["studio"] = dict(data["studio"], hosts=hosts)
+        for i, changes in packet["hosts"]:
+            if type(i) is not int or not 0 <= i < len(hosts):
+                raise ValueError("Unknown host")
+            hosts[i] = _merge_fields(hosts[i], changes)
+    return data
+
+
+def _merge_fields(old, packet):
     data = old | packet["changes"]
     for k in packet["removed"]:
         del data[k]
@@ -391,6 +421,10 @@ async def status_frames(response, delta=False):
             del pending[:4+n]
     if pending:
         raise ValueError("Incomplete status frame")
+
+
+class ReplicaInterrupted(HTTPException):
+    """Retry a transport interruption, never a bad reply or invalid digest."""
 
 
 class RpcInterrupted(HTTPException):
@@ -438,6 +472,8 @@ class Mesh:
         self.seen = {}
         self.snapshots = {}
         self.quality = {}
+        self.feed = mesh_feed.Feed()
+        self.live_readings = None
         self.writing = {}
         self.views = view_cache.Views(self, path.parent if path else None)
         self.details = {}
@@ -1427,7 +1463,7 @@ class Mesh:
         # Reconstruct only the allowlisted request. Never relay browser credentials,
         # proxy headers, arbitrary hosts, admin configuration or other links.
         headers = [(k, v) for k, v in scope["headers"] if k in
-                   (b"host", b"content-type", b"accept", b"x-labtender-filename", b"x-lab-delta", b"x-lab-slow", b"x-lab-base")]
+                   (b"host", b"content-type", b"accept", b"x-labtender-filename", b"x-lab-delta", b"x-lab-relay", b"x-lab-slow", b"x-lab-base")]
         headers.append((b"content-length", str(len(raw)).encode()))
         inner = dict(scope, path=operation, raw_path=operation.encode(), headers=headers)
         if lan_mesh.TLS_MARKER in scope and self.direct and self.direct.overlay_client(scope):
@@ -1666,6 +1702,8 @@ class Mesh:
                         return await asyncio.to_thread(view_cache.unpack, mime, bytes(buf), previous, limit)
                     return bytes(buf)
         except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            if method == "GET" and path.startswith("/manage/replica/") and transport_loss(exc):
+                raise ReplicaInterrupted(502, "备份连接已中断") from None
             if path == studio_store.RPC and transport_loss(exc):
                 raise RpcInterrupted(502, "工作室连接中断") from None
             if (not route and read
@@ -1749,8 +1787,43 @@ class Mesh:
         if self.weights:
             await self.weights.receive(self, pk, payload.get("weightVersion"))
 
-    async def accept_status(self, pk, peer, here, link, buf, schedule, *, preflight=False):
+    def receive_directory(self, pk, directory):
+        before = self.studio.learned.get(pk, {})
+        self.studio.receive(pk, directory)
+        after = self.studio.learned.get(pk, {})
+        changed = before.keys() != after.keys()
+        for node, item in after.items():
+            previous = before.get(node)
+            if previous and (previous.route != item.route or previous.online != item.online or
+                             (item.rows or previous.rows) and
+                             (item.sample or {}).get("stamp") != (previous.sample or {}).get("stamp")):
+                changed = True
+            if item.rows and item.sample and item.online:
+                q = item.sample
+                self.feed.timing.mark("relay", self.links[pk]["node"], source=item.node,
+                                      stamp=q["stamp"], clock=q.get("clock"),
+                                      age=studio.sample_age(q, time.time()), hops=len(item.route.nodes)-1)
+        return changed
+
+    async def accept_status(self, pk, peer, here, link, buf, schedule, *, preflight=False, stream=False):
         payload = json.loads(buf)
+        if "relayOnly" in payload:
+            # A pushed directory is only valid within the verified stream's
+            # current local frame. No heartbeat, preflight, membership or jobs.
+            last = self.quality.get(pk)
+            clock = payload.get("sampleClock")
+            prior = (last or {}).get("clock")
+            if not (stream and not preflight and payload["relayOnly"] is True
+                    and self.links.get(pk) is link and self.here == here and self.visible.get(pk) == peer
+                    and self.connected(pk) and prior and isinstance(clock, dict)
+                    and not last.get("interrupted") and studio.sample_age(last, time.time()) < mesh_feed.FRESH
+                    and last["stamp"] == payload.get("timestamp")
+                    and type(clock.get("number")) is int
+                    and clock.get("session") == prior["session"] and clock["number"] == prior["number"]):
+                return
+            self.receive_directory(pk, payload.get("studio"))
+            self.feed.notify()
+            return True
         received = payload["devices"]
         if not isinstance(received, list) or len(received) > 256:
             return
@@ -1776,6 +1849,8 @@ class Mesh:
         if (self.trusted(pk) and self.links.get(pk) is link and self.here == here
                 and self.visible.get(pk) == peer):
             now = time.monotonic()
+            notify = bool(rows or self.snapshots.get(pk) or not self.connected(pk)
+                          or self.quality.get(pk, {}).get("interrupted"))
             if "timestamp" in payload:
                 stamp = payload["timestamp"]
                 received_at = time.time()
@@ -1811,7 +1886,7 @@ class Mesh:
                 self.quality[pk] = dict(stamp=stamp, received=received_at, seen=now, delay=round(delay, 1),
                     initialAge=initial, clock=clock,
                     gaps=(last["gaps"] + int(now-last["seen"] > 12)) if last else 0)
-
+                self.feed.timing.mark("receive", link["node"], stamp=stamp, clock=clock, age=initial)
             else:
                 self.quality.pop(pk, None)
             if not self.connected(pk):
@@ -1848,7 +1923,7 @@ class Mesh:
             stamp = min(time.time(), self.quality.get(pk, {}).get("stamp", time.time()))
             self.views.observe(pk, rows, stamp, details)
             if "studio" in payload:
-                self.studio.receive(pk, payload["studio"])
+                notify = self.receive_directory(pk, payload["studio"]) or notify
                 # Only the selected, authenticated member path may refresh its
                 # own display cache. Never turn a relay into a direct snapshot.
                 if self.views.started and link.get("group") and self.studio.learned.get(pk):
@@ -1858,7 +1933,9 @@ class Mesh:
                         if item and item.online and item.route.nodes[1] == link["node"]:
                             self.views.observe(owner, item.rows, stamp, item.detail)
             else:
-                self.studio.learned.pop(pk, None)
+                notify = bool(self.studio.learned.pop(pk, None)) or notify
+            if notify:
+                self.feed.notify()
             previous = self.capabilities.get(pk, [])
             if "capabilities" in payload:
                 self.capabilities[pk] = host_plugins.public_capabilities(payload["capabilities"])
@@ -1891,12 +1968,21 @@ class Mesh:
         # A peer that ignores FEED returns one ordinary overview per poll.
         link = self.links.get(pk)
         failures = 0
+        cadence = mesh_feed.Cadence()
         async with self.client(peer, httpx.Timeout(36, connect=peer.connect_timeout)) as client:
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
                    and self.trusted(pk) and (not peer.overlay or self.overlay_target(pk) == peer.ip)):
-                ok = await self.pull(pk, poll_client=client, schedule=schedule)
-                failures = 0 if ok or self.connected(pk) else min(5, failures + 1)
-                await asyncio.sleep(2 if ok else 0.5 * 2**failures)
+                prior = self.quality.get(pk, {}).get("seen")
+                ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence)
+                last = self.quality.get(pk, {}).get("seen")
+                advanced = last is not None and last != prior
+                failures = 0 if ok or advanced else min(5, failures + 1)
+                # A planned stream renewal needs no extra collector cycle.
+                if ok and cadence.previous is not None:
+                    cadence.previous = None
+                    await asyncio.sleep(.1)
+                else:
+                    await asyncio.sleep(2 if ok else mesh_feed.retry_delay(failures, last))
 
     def deny_snapshot(self, pk, link):
         # A peer may have unpaired us before a signed roster update reaches
@@ -1917,7 +2003,7 @@ class Mesh:
                 del link["snapshotDenied"]
                 logging.warning("Could not save snapshot denial")
 
-    async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False):
+    async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False, cadence=None):
         if not self.trusted(pk):
             return
         link, here, peer = self.links[pk], self.here, self.visible[pk]
@@ -1930,9 +2016,16 @@ class Mesh:
             headers["accept"] = FEED if poll_client else COMPACT
             if poll_client:
                 headers["x-lab-delta"] = "1"
+                headers["x-lab-relay"] = "1"
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
             session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
-            async with asyncio.timeout(20 if peer.overlay else 5) as deadline, session as client:
+            # Recently active streams should not spend a whole freshness
+            # window waiting for the first byte on a dead connection.
+            last = self.quality.get(pk, {}).get("seen")
+            timeout = 20 if peer.overlay else 5
+            if cadence and last is not None and time.monotonic() - last < 180:
+                timeout = 4
+            async with asyncio.timeout(timeout) as deadline, session as client:
                 async with client.stream("GET", url, headers=headers) as res:
                     if self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here:
                         return
@@ -1941,6 +2034,8 @@ class Mesh:
                         if self.links.get(pk) is link and self.visible.get(pk) == peer:
                             self.reachable.pop(pk, None)
                             self.studio.learned.pop(pk, None)
+                            self.feed.timing.mark("loss", link["node"], error="reply")
+                            self.feed.notify()
                             if res.status_code == 403:
                                 await self.workspace.receive_notice(link["key"], res)
                                 if self.links.get(pk) is not link:
@@ -1957,12 +2052,15 @@ class Mesh:
                         return
                     if poll_client and res.headers.get("content-type") == FEED:
                         async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
-                            if not await self.accept_status(pk, peer, here, link, frame, schedule):
+                            if not await self.accept_status(pk, peer, here, link, frame, schedule, stream=True):
                                 return
-                            seen = self.reachable.get(pk)
                             if time.monotonic() >= renew_at:
                                 return True
-                            deadline.reschedule(asyncio.get_running_loop().time() + (16 if peer.overlay else 8))
+                            current = self.reachable.get(pk)
+                            if current is not None and current != seen:
+                                seen = current
+                                gap = cadence.observe(seen) if cadence else (16 if peer.overlay else 8)
+                                deadline.reschedule(asyncio.get_running_loop().time() + gap)
                         return
                     buf = bytearray()
                     async for chunk in res.aiter_bytes():
@@ -1978,8 +2076,11 @@ class Mesh:
                 return
             # Do this before seeking an alternative. Other failed peers in
             # the same poll must not fall back to this stale advertisement.
-            if self.reachable.get(pk) == seen and pk in self.quality:
+            self.feed.timing.mark("loss", link["node"], error=type(exc).__name__)
+            if (self.reachable.get(pk) == seen and pk in self.quality
+                    and not self.quality[pk].get("interrupted")):
                 self.quality[pk]["interrupted"] = True
+                self.feed.notify()
             # Prefer an available native Tailscale fallback to a relay.
             native = self.tail_machine(pk)
             if not (peer.direct and native) and await self.read_failover(pk, link, peer, here, seen, exc):
@@ -1997,8 +2098,8 @@ class Mesh:
                     return await self.pull(pk, schedule=schedule, preflight=preflight)
             return
 
-    def device_sources(self):
-        relayed = self.members()
+    def device_sources(self, *, dashboard=False):
+        relayed = self.members(telemetry=dashboard)
         for pk, link in self.links.items():
             if link["node"] in relayed and relayed[link["node"]].online:
                 continue
@@ -2008,12 +2109,14 @@ class Mesh:
         for member in relayed.values():
             if member.node in known and not member.online:
                 continue
-            via = None if self.fast(member.route) else member.route.nodes[-2]
+            channel = self.fast(member.route)
+            direct = channel and member.sample is channel.quality.get(channel.pk)
+            via = None if direct else member.route.nodes[-2]
             yield member.node, member.name, member.online, member.rows, via, member.sample
 
     def shared_nodes(self, *, dashboard=False):
         return [dict(nodeId=node, name=name) | ({"via": via} if dashboard and via else {})
-                for node, name, online, _, via, _ in self.device_sources() if online]
+                for node, name, online, _, via, _ in self.device_sources(dashboard=dashboard) if online]
 
     def snapshot_nodes(self):
         online = {m.node for m in self.members().values() if m.online}
@@ -2027,7 +2130,7 @@ class Mesh:
     def devices(self, dashboard=False):
         result = []
         by_node = {link["node"]:pk for pk, link in self.links.items()}
-        for node, name, online, rows, via, q in self.device_sources():
+        for node, name, online, rows, via, q in self.device_sources(dashboard=dashboard):
             pk = by_node.get(node)
             if dashboard and pk and not via and not online:
                 if not self.can_snapshot(pk):
@@ -2080,12 +2183,20 @@ class Mesh:
         if channel and channel.member.route == route and channel.connected(channel.pk):
             return channel
 
-    def members(self):
-        rows = self.studio.indirect()
+    def members(self, *, telemetry=False):
+        rows = self.studio.indirect(telemetry=telemetry)
         for node, channel in list(self.shortcuts.items()):
             if channel.connected(channel.pk):
-                rows[node] = replace(channel.member, rows=channel.snapshots[channel.pk], online=True,
-                                     sample=channel.quality.get(channel.pk))
+                sample = channel.quality.get(channel.pk)
+                candidate = rows.get(node)
+                if telemetry and candidate and candidate.route.seal == channel.member.route.seal:
+                    # Shortcut authorization may outlast its last device frame.
+                    gateway = next((k for k, link in self.links.items()
+                                    if link["node"] == candidate.route.nodes[1]), None)
+                    if studio.prefer_telemetry(sample, candidate, self.quality.get(gateway), time.time()):
+                        continue
+                rows[node] = replace(channel.member, rows=channel.snapshots[channel.pk],
+                                     online=True, sample=sample)
         return rows
 
     def discover_shortcuts(self, schedule):

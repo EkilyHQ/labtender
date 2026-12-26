@@ -45,7 +45,7 @@ def aggregate(local, others, identities, name):
         row.pop("connections", None)
         # Derived authority is local. A peer cannot select a plan, an edit
         # endpoint or a history binding on the viewing installation.
-        for field in ("entityId", "studioPhysical", "studioPlan", "studioHistory", "studioPending"):
+        for field in ("entityId", "studioPhysical", "studioPlan", "studioHistory", "studioPending", "telemetryOnly"):
             row.pop(field, None)
         rows.append(row)
         if isinstance(key, str) and HEX.fullmatch(key):

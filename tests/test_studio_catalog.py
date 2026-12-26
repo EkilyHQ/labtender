@@ -133,9 +133,13 @@ class TestCatalog(StudioLab):
 
         def view(source=node, changes=None, q=quality, via=None, direct=True):
             rows = [row | (changes or {})]
+            def sources(*, dashboard):
+                self.assertTrue(dashboard)
+                return [(source, "Pi", True, rows, via, q if direct else None)]
+
             room = SimpleNamespace(links={"p": dict(node=source)},
                                    views=SimpleNamespace(devices=lambda pk: (0, [])),
-                                   device_sources=lambda: [(source, "Pi", True, rows, via, q if direct else None)])
+                                   device_sources=sources)
             with patch.object(mesh.time, "time", return_value=now):
                 remote = mesh.Mesh.devices(room, dashboard=True)
                 return c.catalog.dashboard([], remote, "Mac")[0]

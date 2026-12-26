@@ -3,6 +3,7 @@ import asyncio
 import errno
 import json
 import logging
+import random
 import sqlite3
 import time
 
@@ -50,7 +51,10 @@ class Replication:
         self.next_scan = 0
         self.generation = 0
         self.photos = Photos(home, config)
-        self.transferring = False
+        self.readers = asyncio.Semaphore(2)
+        self.writer = asyncio.Lock()
+        self.active = {}
+        self.retries = {}
         self.used = None
         self.serving = asyncio.Semaphore(2)
         self.initialized = False
@@ -138,19 +142,60 @@ class Replication:
             self.next_scan = time.monotonic() + RETRY
             log.warning("Cannot prepare local backup (%s)", type(exc).__name__)
 
+    @property
+    def transferring(self):
+        return bool(self.active)
+
+    @staticmethod
+    async def write(fn, *args):
+        # A cancelled to_thread() still owns its file descriptor. Do not release
+        # the single-writer lock until the underlying operation has finished.
+        work = asyncio.create_task(asyncio.to_thread(fn, *args))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.gather(work, return_exceptions=True)
+            raise
+
     async def sync(self, pk):
-        link = self.room.links[pk]
-        node, owner = key = identity(link)
+        link = self.room.links.get(pk)
+        if not link:
+            return
+        key = identity(link)
+        async with self.readers:
+            if self.room.links.get(pk) is not link or key in self.active or self.blocked():
+                return
+            self.active[key] = {}
+            try:
+                await self.transfer(pk, link, key)
+            finally:
+                self.active.pop(key, None)
+                async with self.writer:
+                    try:
+                        self.used = await self.write(self.store.usage)
+                    except OSError:
+                        # A first read can fail before the store exists. Do not
+                        # mask its result or cancel an unrelated peer's work.
+                        self.used = None
+                        self.initialized = False
+
+    async def transfer(self, pk, link, key):
+        node, owner = key
         report = self.state[key] = dict(phase="verifying")
-        self.transferring = True
 
         def valid():
             # A newly scheduled update waits for this transfer to finish. Only an
             # active installer lease, loss of the connection or revocation interrupts it.
-            if (self.room.links.get(pk) is not link or not self.room.connected(pk)
-                    or getattr(self.room, "congested", lambda _: False)(pk)
+            if (self.room.links.get(pk) is not link or identity(link) != key or not self.room.connected(pk)
+                    or not self.room.can_snapshot(pk) or getattr(self.room, "congested", lambda _: False)(pk)
                     or self.updates.switching or self.updates.lease):
                 raise ConnectionError("Interrupted replication")
+
+        async def disk(fn, *args):
+            # A peer can be revoked while waiting for another host's fsync.
+            async with self.writer:
+                valid()
+                return await self.write(fn, *args)
 
         try:
             valid()
@@ -164,11 +209,11 @@ class Replication:
                 deletions = json.loads(raw)
                 ours = studio_data.check_tombstones(deletions["stored"])
                 theirs = studio_data.check_tombstones(deletions["own"])
-                if ours and await asyncio.to_thread(self.photos.reconcile, ours):
+                if ours and await disk(self.photos.reconcile, ours):
                     self.invalidate()
-                if theirs and not theirs.keys() <= (await asyncio.to_thread(self.store.deleted, node)).keys():
-                    await asyncio.to_thread(self.store.scrub, node, theirs)
-                    await asyncio.to_thread(self.store.refresh)
+                if theirs and not theirs.keys() <= (await disk(self.store.deleted, node)).keys():
+                    await disk(self.store.scrub, node, theirs)
+                    await disk(self.store.refresh)
                 valid()
             # Prefer the oldest compatible endpoint for an identical manifest.
             path = next(url for field, url in reversed(MANIFESTS) if detail["sync"].get(field) == revision)
@@ -177,39 +222,46 @@ class Replication:
             require(sha(raw) == revision)
             spec = validate(json.loads(raw), node)
             require(raw == encode(spec))
-            if await asyncio.to_thread(self.store.unchanged, spec, owner):
+            if await disk(self.store.unchanged, spec, owner):
                 report["phase"] = "current"
                 self.next_pull[key] = time.monotonic() + INTERVAL
                 return
             valid()
-            offsets = await asyncio.to_thread(self.store.prepare, spec, owner)
+            async with self.writer:
+                valid()
+                reserved = {k: size for sizes in self.active.values() for k, size in sizes.items()}
+                offsets = await self.write(self.store.prepare, spec, owner, reserved)
+                self.active[key] = {k: spec["sizes"][k] for k in offsets}
             sizes = spec["sizes"]
             total = sum(sizes.values())
             done = total - sum(sizes[k] - n for k, n in offsets.items())
             report.update(phase="syncing", total=total, done=done)
             metadata = spec["documents"].get("dataset")
             if metadata and metadata not in offsets:
-                await asyncio.to_thread(self.store.check_incoming, spec, owner)
+                await disk(self.store.check_incoming, spec, owner)
             for digest in sorted(offsets, key=lambda k: k != metadata):
                 valid()
                 start = offsets[digest]
                 size = sizes[digest]
                 if start == size:  # crash between the final fsync and rename
-                    await asyncio.to_thread(self.store.append, digest, size, start, b"")
-                for offset in range(start, size, CHUNK):
+                    await disk(self.store.accept_chunk, digest, size, start, b"")
+                offset = start
+                while offset < size:
                     valid()
                     path = f"/manage/replica/{digest}/{offset}"
                     chunk = await self.room.file_request(pk, path, min(size-offset, CHUNK))
                     valid()
-                    await asyncio.to_thread(self.store.append, digest, size, offset, chunk)
-                    report["done"] += len(chunk)
+                    # Advance past all chunks a faster reader has completed.
+                    end = await disk(self.store.accept_chunk, digest, size, offset, chunk)
+                    report["done"] += end - offset
+                    offset = end
                     # Leave the event loop and link available to live device traffic.
                     await asyncio.sleep(0.03)
                 if digest == metadata:
-                    await asyncio.to_thread(self.store.check_incoming, spec, owner)
+                    await disk(self.store.check_incoming, spec, owner)
             valid()
             report["phase"] = "verifying"
-            await asyncio.to_thread(self.store.commit, spec, owner)
+            await disk(self.store.commit, spec, owner)
             report["phase"] = "current"
             self.next_pull[key] = time.monotonic() + INTERVAL
         except Exception as exc:
@@ -217,34 +269,52 @@ class Replication:
                 report["phase"] = "space"
                 if isinstance(exc, CapacityError):
                     report.update(available=exc.available, required=exc.required)
-            elif not self.room.connected(pk) or self.blocked():
+            elif (isinstance(exc, (ConnectionError, mesh.ReplicaInterrupted))
+                  or self.room.links.get(pk) is not link
+                  or not self.room.connected(pk) or self.blocked()
+                  or isinstance(exc, HTTPException) and exc.status_code == 503):
                 report["phase"] = "pending"
             else:
                 report["phase"] = "error"
                 log.warning("Replica transfer incomplete (%s)", type(exc).__name__)
-            self.next_pull[key] = time.monotonic() + RETRY
+            delay = RETRY
+            if report["phase"] == "pending":
+                # A busy printer or a short outage isn't a damaged backup.
+                # The outer loop also waits four seconds between cycles.
+                count = self.retries[key] = min(5, self.retries.get(key, 0) + 1)
+                delay = random.uniform(.5, 1) * min(RETRY, 2 ** count)
+            self.next_pull[key] = time.monotonic() + delay
             if report["phase"] in ("error", "space"):
                 # Low space can prevent repair of a damaged object. Re-evaluate
                 # the previous point instead of promising it is still usable.
-                await asyncio.to_thread(self.store.refresh)
+                async with self.writer:
+                    await self.write(self.store.refresh)
         finally:
-            self.transferring = False
-            self.used = await asyncio.to_thread(self.store.usage)
+            if report["phase"] == "current":
+                self.retries.pop(key, None)
 
     async def tick(self):
+        """Run one complete batch for explicit, foreground callers."""
+        async with asyncio.TaskGroup() as tasks:
+            await self.schedule(tasks, set())
+
+    async def schedule(self, tasks, scheduled):
         if not self.initialized or time.monotonic() >= self.next_verify:
-            # Also check offline/revoked sources. Unchanged files reuse their
-            # verified stat signature for at most a day.
-            await asyncio.to_thread(self.store.refresh)
-            await asyncio.to_thread(self.store.collect)
-            self.used = await asyncio.to_thread(self.store.usage)
+            # Serialize maintenance with commits, even if a different host is
+            # still streaming the previous cycle's data.
+            async with self.writer:
+                await self.write(self.store.refresh)
+                await self.write(self.store.collect)
+                self.used = await self.write(self.store.usage)
             self.initialized = True
             self.next_verify = time.monotonic() + 3600
         if self.blocked():
             return
         if time.monotonic() >= self.next_scan:
-            await self.scan()
+            async with self.writer:
+                await self.scan()
         active = set()
+
         def priority(entry):
             location = (self.room.details.get(entry[0]) or {}).get("locationName")
             return not location or location == self.room.identity.get("locationName", "本地工作室")
@@ -264,20 +334,30 @@ class Replication:
             if (self.state.get(key, {}).get("phase") == "current"
                     and self.store.copies.get(key, {}).get("version") != revision_of(detail)):
                 self.next_pull.pop(key, None)
-            if time.monotonic() >= self.next_pull.get(key, 0) and not self.blocked():
-                await self.sync(pk)
+            if (key not in scheduled and key not in self.active
+                    and time.monotonic() >= self.next_pull.get(key, 0) and not self.blocked()):
+                scheduled.add(key)
+                task = tasks.create_task(self.sync(pk))
+                task.add_done_callback(lambda _, source=key: scheduled.discard(source))
         self.previous = active
+        self.retries = {k: n for k, n in self.retries.items() if k in active}
 
     async def run(self):
+        # A slow source may be busy for minutes. Recheck every other source
+        # independently, with one outstanding job per identity including
+        # waiters at the reader semaphore. Shutdown drains the entire group.
         while True:
             try:
-                await self.tick()
+                scheduled = set()
+                async with asyncio.TaskGroup() as tasks:
+                    while True:
+                        await self.schedule(tasks, scheduled)
+                        await asyncio.sleep(4)
             except Exception as exc:
                 log.warning("Backup cycle unavailable (%s)", type(exc).__name__)
                 self.own = dict(unavailable=True)
                 self.initialized = False
                 await asyncio.sleep(RETRY)
-            await asyncio.sleep(4)
 
     def install(self, admin):
         def check(req):

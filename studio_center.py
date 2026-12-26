@@ -937,7 +937,12 @@ class Center:
         @admin.get("/manage/studio/health")
         async def health(request: Request):
             self.local(request)
-            return self.diagnostics()
+            result = self.diagnostics()
+            if (request.query_params.get("timing") == "1" and request.client.host == "127.0.0.1"
+                    and not request.scope.get("labtender.remote") and self.ready() and not self.room.paused):
+                nodes = {self.log.active[who]["node"] for who in self.state.active(self.log)}
+                result["timing"] = self.room.feed.timing.report(nodes)
+            return result
 
         @admin.post("/manage/studio/retire")
         async def retire(request: Request):

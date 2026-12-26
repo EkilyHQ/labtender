@@ -188,30 +188,67 @@ class Store:
         current["lastSync"] = time.time()
         return True
 
-    def prepare(self, spec, owner):
+    def prepare(self, spec, owner, reserved=None):
         self.initialize()
         raw = encode(validate(spec, spec["node"]))
         # Do not evict a good point to make an unverified candidate fit.
         require_space(self.limit, sum(spec["sizes"].values()) + len(raw))
         require_space(shutil.disk_usage(self.root).free - RESERVE, len(raw))
+        # Concurrent network readers share a single writer and blob directory.
+        # Reserve the union of their unfinished bytes, including shared objects
+        # only once. Conflicting declared lengths must not truncate a live part.
+        reserved = reserved or {}
+        require(all(spec["sizes"].get(k, size) == size for k, size in reserved.items()))
         pending = self.pending(spec, owner)
+        sizes = reserved | spec["sizes"]
+        if reserved:
+            # Don't let a rejected second manifest consume bytes promised to
+            # an active reader. Until it commits, count even the partial files
+            # that GC might reclaim when replacing an older pending manifest.
+            previous = pending.stat().st_size if pending.is_file() and not pending.is_symlink() else 0
+            free = min(self.limit - self.usage() + previous, shutil.disk_usage(self.root).free - RESERVE)
+            _, needed = self.resume_offsets(sizes, repair=False)
+            require_space(free, needed + len(raw))
         atomic(pending, raw)
         self.collect()
+        missing, needed = self.resume_offsets(sizes, repair=True)
+        # The pending manifest becomes the snapshot by rename, never by copying.
+        require_space(min(self.limit - self.usage(), shutil.disk_usage(self.root).free - RESERVE), needed)
+        return {k: offset for k, offset in missing.items() if k in spec["sizes"]}
+
+    def resume_offsets(self, sizes, *, repair):
         missing = {}
-        for key, size in spec["sizes"].items():
+        for key, size in sizes.items():
             if self.check(key, size):
                 continue
             part = self.blob(key).with_suffix(".part")
             require(not part.is_symlink())
             start = part.stat().st_size if part.exists() else 0
             if start > size or (start != size and start % CHUNK):
-                part.unlink()
+                if repair:
+                    part.unlink()
                 start = 0
             missing[key] = start
-        # The pending manifest becomes the snapshot by rename, never by copying.
-        needed = sum(spec["sizes"][k] - offset for k, offset in missing.items())
-        require_space(min(self.limit - self.usage(), shutil.disk_usage(self.root).free - RESERVE), needed)
-        return missing
+        return missing, sum(sizes[k] - offset for k, offset in missing.items())
+
+    def accept_chunk(self, key, size, offset, block):
+        # A faster peer can finish a common object while this GET is in flight.
+        # Never append the same offset twice. Final promotion still verifies
+        # the whole digest, and commit rechecks the complete manifest.
+        require(0 <= offset <= size and len(block) == min(size - offset, CHUNK))
+        if self.check(key, size):
+            return size
+        tmp = self.blob(key).with_suffix(".part")
+        require(not tmp.is_symlink())
+        if block and tmp.exists():
+            written = tmp.stat().st_size
+            if written >= offset + len(block):
+                require(written <= size and (written == size or written % CHUNK == 0))
+                if written == size:
+                    self.append(key, size, size, b"")
+                return written
+        self.append(key, size, offset, block)
+        return offset + len(block)
 
     def append(self, key, size, offset, block):
         dest = self.blob(key)

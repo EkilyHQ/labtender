@@ -155,6 +155,30 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(row["updated"], now-.01, places=5)
             self.assertFalse(row["canReprint"])
 
+    async def test_dashboard_prefers_fresh_relay_while_shortcut_is_still_connected(self):
+        channel = await self.shortcuts()
+        mac, pi, node = self.mac.room, self.pi.room, channel.member.node
+        now = time.time()
+        channel.snapshots[channel.pk][0].update(online=True, state="IDLE", updated=now-11)
+        channel.quality[channel.pk] = dict(stamp=now-11, seen=time.monotonic()-11, delay=0, gaps=0)
+        pi.snapshots["c"][0].update(online=True, state="RUNNING", updated=now)
+        pi.quality["c"] = dict(stamp=now, seen=time.monotonic(), delay=0, gaps=0)
+        mac.studio.receive("b", pi.studio.advertise("a"))
+        self.assertTrue(channel.connected(channel.pk))
+
+        def row(dashboard):
+            return next(r for r in mac.devices(dashboard=dashboard) if r["meshNode"] == node)
+
+        shown = row(True)
+        self.assertTrue(shown["online"])
+        self.assertEqual(shown["state"], "RUNNING")
+        self.assertEqual(shown["meshVia"], self.pi.local["nodeId"])
+        self.assertFalse(row(False)["online"])
+        self.assertIs(mac.fast(mac.members()[node].route), channel)
+        self.assertEqual(channel.snapshots[channel.pk][0]["state"], "IDLE")
+        mac.studio.learned["b"][node].sample["seen"] -= 11
+        self.assertFalse(row(True)["online"])
+
     async def test_fast_fallback(self):
         channel = await self.shortcuts()
         mac, node = self.mac.room, self.desk.local["nodeId"]

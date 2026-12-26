@@ -1469,3 +1469,93 @@ test("failed settings download leaves the live dashboard reachable", async ({
   await page.getByRole("button", { name: "重新加载看板" }).click();
   await expect(page.locator(".topology")).toBeVisible();
 });
+
+test("read-only telemetry follows a single printer without enabling physical controls", async ({ page }) => {
+  const data = await prepare(page);
+  const [printer] = data.devices;
+  data.devices = [printer];
+  Object.assign(printer, {
+    id: "@" + lab + ":a1", meshNode: lab, meshHost: "Pi", entityId: "1".repeat(64),
+    name: "A1", state: "OFFLINE", online: false, connection: "stale", lastState: "RUNNING",
+    progress: 42, meshOnline: true, canReprint: false, jobId: null, errors: [], panels: ["camera"],
+    telemetryOnly: true, updated: data.timestamp,
+  });
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: data }));
+  await page.goto("/");
+  const nav = page.locator("#list-3d .entry");
+  await expect(nav).toHaveCount(1);
+  await expect(nav).toContainText("打印中 · 只读");
+  await expect(page.locator(".device-heading")).toContainText("1 只读");
+  await expect(nav).toContainText("42%");
+  const card = page.locator("#overview-running .printer-card");
+  await expect(card).toContainText("42%");
+  await expect(card).not.toContainText(/预计|上次状态/);
+  await frame(page, { seq: 0, full: data });
+  await frame(page, { seq: 1, changes: {}, removed: [], rows: [[0, { progress: 45 }, []]] });
+  await expect(card).toContainText("45%");
+  await card.click();
+  await expect(page.locator(".printer-page")).toContainText("暂不可操作");
+  await expect(page.locator(".printer-page .new-job")).toHaveCount(0);
+  // Browser alerts are a local preference. No enabled physical switch may survive.
+  const switches = page.locator(".printer-page [role=switch]:enabled");
+  await expect(switches).toHaveCount(1);
+  await expect(switches).toHaveAccessibleName("浏览器提醒");
+  await expect(page.locator(".printer-page .speed-control")).toHaveCount(0);
+  await frame(page, { seq: 2, changes: { timestamp: data.timestamp + 1 }, removed: [],
+    rows: [[0, {}, ["telemetryOnly"]]] });
+  await expect(nav).toContainText("待更新");
+  await expect(nav).not.toContainText("只读");
+  await expect(page.locator(".printer-page")).toContainText("上次状态 · 打印中 45%");
+  await frame(page, { seq: 3, changes: { timestamp: data.timestamp + 2 }, removed: [],
+    rows: [[0, { state: "RUNNING", online: true, connection: "live", meshOnline: true, progress: 48 }, []]] });
+  await expect(nav).toHaveCount(1);
+  await expect(nav).toContainText("打印中 48%");
+  await expect(page.locator(".device-heading")).toContainText("1 / 1 在线");
+});
+
+test("a read-only photo printer does not hide the online count or enable uploads", async ({ page }) => {
+  const data = await prepare(page);
+  const [first, , photo] = data.devices;
+  data.devices = [first, photo];
+  Object.assign(photo, {
+    telemetryOnly: true, online: false, connection: "stale", state: "OFFLINE",
+    lastState: "IDLE", updated: data.timestamp, meshOnline: true, photoJobs: [],
+  });
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: data }));
+  await page.goto("/");
+  await expect(page.locator(".device-heading")).toContainText("1 在线 · 1 只读");
+  await expect(page.locator(".row.title .summary")).toContainText("1 / 2 在线");
+  await expect(page.locator(".row.title .summary")).toContainText("1 只读");
+  await page.locator("#list-photo .entry").click();
+  await expect(page.locator(".photo-identity")).toContainText("空闲 · 只读");
+  await expect(page.locator(".new-job")).toHaveCount(0);
+});
+
+test("the overview retains a waiting card until a fresh observation replaces it", async ({ page }) => {
+  const data = await prepare(page);
+  const [printer, idle] = data.devices;
+  data.devices = [printer, idle];
+  for (const d of data.devices) {
+    Object.assign(d, {
+      online: false, connection: "stale", meshOnline: false, state: "OFFLINE",
+      lastState: d === printer ? "RUNNING" : "IDLE", canReprint: false, jobId: null,
+      errors: [], panels: [], updated: data.timestamp - 60,
+    });
+  }
+  printer.progress = 43;
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: data }));
+  await page.goto("/");
+  const waiting = page.locator("#overview-waiting .printer-card");
+  await expect(waiting).toHaveCount(1);
+  await expect(waiting).toContainText("上次状态 · 打印中 43%");
+  await expect(page.locator(".row.title .summary")).toContainText("2 待更新");
+  await expect(page.locator(".row.title .summary")).not.toContainText("工作中");
+  await expect(page.locator("#overview-running")).toHaveCount(0);
+  await frame(page, { seq: 0, full: data });
+  await frame(page, { seq: 1, changes: { timestamp: data.timestamp + 2 }, removed: [],
+    rows: [[0, { state: "RUNNING", online: true, meshOnline: true, connection: "live",
+      progress: 51, updated: data.timestamp + 2 }, ["lastState"]]] });
+  await expect(waiting).toHaveCount(0);
+  await expect(page.locator("#overview-running .printer-card")).toContainText("51%");
+  await expect(page.locator(".device-group .printer-card")).toHaveCount(1);
+});

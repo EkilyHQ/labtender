@@ -135,6 +135,13 @@ const subtitle = computed(() => {
       </div>
     </div>
     <div
+      v-else-if="device.telemetryOnly && device.progress != null && ['RUNNING', 'PAUSE'].includes(device.lastState ?? '')"
+      class="progress mt-auto border-t border-t-border flex flex-col justify-between gap-2.5"
+    >
+      <b>{{ device.progress }}%</b>
+      <Progress class="h-[7px]" aria-hidden="true" :model-value="device.progress" />
+    </div>
+    <div
       v-else-if="device.online && (active(device) || device.state === 'FINISH')"
       class="progress mt-auto border-t border-t-border flex flex-col justify-between gap-2.5"
     >
@@ -170,7 +177,7 @@ const subtitle = computed(() => {
       class="placeholder mt-auto border-t border-t-border flex items-center whitespace-nowrap gap-2 text-muted-foreground"
     >
       <template v-if="!device.online"
-        ><Unplug aria-hidden="true" />{{
+        ><Unplug v-if="!device.telemetryOnly" aria-hidden="true" />{{
           lastSnapshot(device) || "暂不可操作"
         }}</template
       >

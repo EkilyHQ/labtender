@@ -37,6 +37,16 @@ def sample_age(q, now):
     return age
 
 
+def prefer_telemetry(prior, candidate, gateway, now):
+    """Choose a fresh dashboard observation without promoting a control route."""
+    def lagging(q):
+        return q and (q.get("interrupted") or sample_age(q, now) >= 6)
+
+    return (lagging(prior) and candidate.online and candidate.sample
+            and not candidate.sample.get("interrupted") and sample_age(candidate.sample, now) < 4
+            and not lagging(gateway))
+
+
 def display_time(q, row, now, age):
     """Translate only a subsecond lead, bounded by the actual source frame."""
     received, updated = q.get("received"), row.get("updated")
@@ -57,8 +67,16 @@ def forwarded_sample(value):
         if (type(stamp) in (float, int) and 0 < stamp < 1e12
                 and type(age) in (float, int) and 0 <= age <= 90):
             now = time.time()
-            return dict(stamp=stamp, seen=time.monotonic(), received=now,
-                        initialAge=max(age, now-stamp), delay=0, gaps=0)
+            result = dict(stamp=stamp, seen=time.monotonic(), received=now,
+                          initialAge=max(age, now-stamp), delay=0, gaps=0)
+            # Correlation metadata only. Never use a relay's sequence for
+            # direct freshness, preflight or replay protection.
+            clock = value.get("clock")
+            if (isinstance(clock, dict) and isinstance(clock.get("session"), str)
+                    and re.fullmatch("[a-f0-9]{16}", clock["session"])
+                    and type(clock.get("number")) is int and 0 < clock["number"] < 2**63):
+                result["clock"] = dict(session=clock["session"], number=clock["number"])
+            return result
     # Bad telemetry must not remove a valid member or give a path live status.
     return dict(stamp=0, delay=0, gaps=0, interrupted=True)
 
@@ -224,6 +242,8 @@ class Member:
         if self.online and self.sample:
             age = 90 if self.sample.get("interrupted") else sample_age(self.sample, time.time())
             result["sample"] = dict(at=self.sample["stamp"], age=min(90, age))
+            if clock := self.sample.get("clock"):
+                result["sample"]["clock"] = dict(session=clock["session"], number=clock["number"])
         return result
 
 
@@ -375,7 +395,7 @@ class Directory:
                 role = "目标主机" if node == path[-1] else "中转主机"
                 return f"{role}「{detail['name']}」v{version} 不支持远程管理，请升级至 v0.31.8 或更新版本。"
 
-    def indirect(self, *, management=False, alongside=None):
+    def indirect(self, *, management=False, alongside=None, telemetry=False):
         room = self.room
         if not room.available:
             return {}
@@ -385,6 +405,11 @@ class Directory:
         blocked = self.blocked()
         known = {link["node"]: pk for pk, link in room.links.items()}
         candidates, identities = [], {}
+        wall = time.time()
+
+        def fresher(old, item, gateway):
+            return telemetry and prefer_telemetry(old, item, room.quality.get(gateway), wall)
+
         for pk, members in self.learned.items():
             # A paired socket may still be in its grace period after a
             # failed poll. Do not promote its cached advertisement as the
@@ -398,7 +423,9 @@ class Directory:
                 if node in known:
                     direct = known[node]
                     link = room.links[direct]
-                    if (not link.get("group") or not item.online or (node != alongside and room.connected(direct))
+                    if (not link.get("group") or not item.online
+                            or (node != alongside and room.connected(direct)
+                                and not fresher(room.quality.get(direct), item, pk))
                             or not room.can_snapshot(direct) or seal(link) != item.route.seal):
                         continue
                 elif known.keys() & set(path[2:]):
@@ -429,7 +456,8 @@ class Directory:
                 parent = result.get(path[-2])
                 if not parent or not parent.online or parent.route.nodes != path[:-1]:
                     continue
-            if node not in result or not result[node].online and item.online:
+            if (node not in result or not result[node].online and item.online
+                    or fresher(result[node].sample, item, known[path[1]])):
                 result[node] = item
             if len(result) >= MAX_HOSTS:
                 break

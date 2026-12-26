@@ -109,6 +109,53 @@
 4. 明确撤权、配对密钥变化、身份不符时停用相应连接，丢弃在途读取，清除临时授权和未迁入的来源缓存。保留已由本工作室签名确认的实体、原件、事件、标注、模型及历史卡片。成员历史公钥用于验签和追溯，不能签发新的访问权。未共享照片、其他工作室的档案、私人备份及本机服务秘密不能被整库导入。
 5. 网络分区时，尚未收到撤权通知的节点不能知道新决定。重新建立联系后先核对成员、密钥和删除记录，再合并业务数据。实际控制始终需要在线复核。
 
+### 弱网与只读进度
+
+默认只需现有的工作室连接。新版本之间协商状态流扩展，收到更近的设备样本时合并约 120 毫秒的变化并立即转发。目录按路径和身份增量编码，路径或成员发生变化时替换目录，定期发送完整帧。旧端继续按原协议收发。转发不刷新中继的本机采样时钟，不经过执行预检。
+
+接收端用最近 64 次推进的采样间隔计算 φ 故障检测阈值，等候后续新帧的上限在 3.5 到 6.5 秒之间。最近三分钟内活跃的连接重试带随机抖动，间隔最多 1.5 秒。再往后逐渐放慢，最长 16 秒。可用的其他已验证观测可以接替看板显示。原有的 10 秒设备帧龄、45 秒设备报告时限、成员、修订、控制预检和开印确认继续生效。没有新观测时保留上次状态和实际更新时间。
+
+工作室副本同时读取至多两台主机，落盘和提交串行。后台每 4 秒检查可用来源，每个来源至多排一个下载。较慢的主机仍在传输时，其他主机的新版本也能被发现。两个正在下载的索引按缺少的对象并集预留空间。断线后保留完整分块，继续前重新核对清单和来源，只有对象摘要与清单全都通过才提交新恢复点。分块策略参考 [Syncthing 的块交换协议](https://docs.syncthing.net/specs/bep-v1.html)，没有引入数据库文件级的双向同步。
+
+#### 可选的独立只读通道
+
+当多条工作室路径共用一段容易中断的上游时，可以在采集端和查看端各运行一台受控的 [NATS Server](https://github.com/nats-io/nats-server)，通过独立出口建立 [Leaf Node 连接](https://docs.nats.io/reference/config/leafnodes)。如果两条链路共用同一断点，不能获得这层保护。应用自带 Python 客户端，不会安装服务、修改网络或开启远端监听。未配置时不会连接 NATS。
+
+1. 在本机 NATS Server 上为 Labtender 提供只监听 `127.0.0.1` 的客户端端口和本机随机令牌。不同主机分别生成令牌。跨主机 Leaf 连接单独配置认证、TLS、访问控制和允许的出口，只传递 `labtender.live.v1.>`。检查 Leaf 广播的地址也符合策略。服务端和 Leaf 凭据归部署方管理。
+2. 在各自主机的数据目录中建立 `live-nats.json`，仅允许服务账户读取。该文件与 `mesh.json` 同目录。macOS 应用位于 `~/Library/Application Support/Labtender`，Linux 服务位于其服务账户的 `~/.config/labtender`，Windows 使用服务的 `LABTENDER_DATA`。以下是格式示意，请替换端口和令牌。
+
+```json
+{"port":4222,"token":"<replace-with-local-random-token>"}
+```
+
+3. 在主机可以安全重启时加载配置。只允许两个字段，端口为 1 至 65535 的整数，令牌为 16 至 1024 个可打印字符。仅在已启用工作室共享、身份和成员记录有效、未暂停且未限制为仅 Tailscale 时使用。移除该文件并重启主机即可停用。服务或 Leaf 断开时原有 Mesh 独立运行。
+4. 应用启动或刚断线后的三分钟内，客户端会快速重试本机代理，随机间隔上限 1.5 秒。长时间不可用时，间隔上限为 16 秒。两端仍应保持校时。已认证的采集时钟最多可领先 250 毫秒，显示时抵扣相应时间，过期判定不会因此延后。
+5. 正常时优先显示 Mesh。仅有独立通道时显示「只读」，不开放打印、任务提交或设备控制。独立观测过期后显示「待更新」。实际展示过的只读状态可在加密库留存最近检查点，重启时重新核对成员和设备修订，历史检查点不会恢复实时资格。若进程在写入下一检查点前意外退出，最后几秒进度可能缺失。
+
+[Core NATS](https://docs.nats.io/learn/core-nats) 只发送当前状态，不建立补发队列。应用按工作室成员分别签名和加密。每条观测只有物理设备标识、设备修订、状态、进度和观测时间，外层含会话、序号和时效信息。通道不发送文件名、访问码、图片、队列、执行指令或回执。主题包含成员标识的摘要，代理仍可观察消息时间和大小。没有来自这条通道的消息可以更新成员、控制路由或授权。
+
+演练中的两个代理只监听回环地址，使用一次性独立令牌。Leaf 连接由专用的临时 CA 为两端分别签发证书，双端均开启 [TLS](https://docs.nats.io/reference/config/tls) 的 `handshake_first`，接收端设置 `verify: true` 要求客户端证书，并单独校验 Leaf 口令。测试还会切断 Leaf 后核验订阅端确实收不到新帧，避免备用广播地址绕过断点。现场证书需要对应实际连接的主机名或地址，不能复用演练证书。
+
+#### 现场定位与复测
+
+本机已授权管理入口的 `GET /manage/studio/health?timing=1` 可返回最近 512 条内存计时记录，普通健康检查没有这项数据。按源会话 `session` 和采集序号 `number` 对齐 `collect`、`receive`、`send`、`relay` 与 `nats`。在同一进程内比较单调时钟 `tick`，不要直接相减不同主机的单调时钟。时间单位为秒，`interval` 表示同一来源同一阶段的间隔，`restoredAfter` 从检测到断流算到收到新的直连帧。记录不含任务、IP、读数或令牌。失去授权的成员不出现在导出结果中。
+
+以下命令在仓库根目录使用本机回环网络和模拟打印机。先按 README 构建界面并安装 Chromium，另备 [Toxiproxy](https://github.com/Shopify/toxiproxy) 和用于可选试验的 NATS Server。每次演练指定全新的输出目录。可用 `--source` 指向已经构建的旧版源码目录做对照，旧版不加 `--check`。
+
+```sh
+python -B tests/mesh_link_drill.py --fleet --layout diamond --view --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/dual
+python -B tests/mesh_link_drill.py --fleet --layout direct --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/direct
+python -B tests/mesh_link_drill.py --fleet --layout chain --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/chain
+python -B tests/mesh_link_drill.py --fleet --layout chain --mirror --nats "$NATS_SERVER" --restart-broker --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/leaf
+python -B tests/mesh_link_drill.py --fleet --churn --layout diamond --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/churn
+python -B tests/mesh_link_drill.py --fleet --long-outage --layout chain --view --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/long
+python -B tests/mesh_link_drill.py --fleet --browser-outage --layout chain --view --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/browser
+python -B tests/mesh_link_drill.py --fleet --pressure --layout diamond --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/replicas
+python -B tests/studio_disaster.py --pending --view
+```
+
+`trace.jsonl` 是看板轮询结果，`sse.jsonl` 是实际事件流，`timing.json` 保留各跳计时，`metrics.json` 汇总样本与故障分段。恢复时间以收到故障结束后采集的新观测为准。启用 `--view` 还会保留两种视口的页面截图和 `rendered.json`。`--churn` 在双路径上交替模拟静默丢包和直接断开，`--mirror` 增加同一设备的第二个采集端，`--restart-broker` 会重启演练进程创建的代理。`--long-outage` 增加 210 秒完全断网，覆盖三分钟后的退避。`--browser-outage` 只切断 Chromium 到入口主机的连接，HTTP 与事件流观察器留在主机一侧对照。副本试验另存 `replicas.json`，检查慢主机传输期间另一个来源的两次更新、重连请求偏移和最终摘要。
+
 ### 受控退役
 
 0.31.37 增加本机维护操作，适用于本人持有旧盘、已停用原服务和自启动、准备妥善清除旧介质的情形。保留设备访问码意味着旧盘在清除前仍可能直接访问打印机。遗失、失控、疑似泄露或无法确认停用时，按普通撤权处理，更换并重新核验设备访问码。受控退役不能解除已有的换码要求。

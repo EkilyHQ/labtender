@@ -108,6 +108,7 @@ const displayDevices = computed(() => {
     id: d.id,
     name: d.name,
     model: d.model,
+    openFrame: d.openFrame,
     kind: d.kind,
     alternateOf: d.alternateOf,
     entityId: d.entityId,
@@ -600,17 +601,35 @@ const overview = computed(
     !dataset.value,
 );
 const collapsedSections = ref<Record<string, boolean>>({});
-const working = (p: Device) => p.online && active(p);
+const wasWorking = (p: Device) =>
+  ["RUNNING", "PAUSE", "PREPARE", "SLICING"].includes(p.lastState ?? "");
+const working = (p: Device) =>
+  (p.online && active(p)) || (p.telemetryOnly && wasWorking(p));
+const waiting = (p: Device) => !p.telemetryOnly && staleDevice(p);
+const deviceSummary = computed(() => {
+  const devices = distinct.value;
+  const connected = devices.filter((p) => p.online && !outdated(p)).length;
+  const passive = devices.filter((p) => p.telemetryOnly).length;
+  if (devices.length && devices.every(waiting)) return devices.length + " 待更新";
+  if (!passive) return connected + " / " + devices.length + " 在线";
+  return (connected ? connected + " 在线 · " : "") + passive + " 只读";
+});
+const readOnlyCount = computed(() =>
+  visibleDevices.value.filter((p) => p.telemetryOnly).length,
+);
 const overviewSections = computed(() => {
   const running: Device[] = [],
-    attention: Device[] = [];
+    attention: Device[] = [],
+    pending: Device[] = [];
   for (const p of visibleDevices.value) {
-    if (issue(p)) attention.push(p);
+    if (waiting(p) && (wasWorking(p) || p.studioPending === "uncertain")) pending.push(p);
+    else if (issue(p)) attention.push(p);
     else if (working(p)) running.push(p);
   }
   return [
     { id: "running", name: "进行中", items: running },
     { id: "attention", name: "需关注", items: attention },
+    { id: "waiting", name: "待更新", items: pending },
   ].filter((group) => group.items.length);
 });
 function outdated(p: Device) {
@@ -624,6 +643,7 @@ function showProgress(p: Device) {
 function entryStatus(p: Device) {
   if (p.studioPending === "uncertain" && (outdated(p) || !p.online))
     return "发送待核对";
+  if (p.telemetryOnly) return status(p);
   if (outdated(p)) return "待更新";
   const label = status(p);
   const fault = p.online && issue(p) && !["PAUSE", "FAILED", "STOPPED"].includes(p.state);
@@ -631,6 +651,8 @@ function entryStatus(p: Device) {
     (p.studioPending === "uncertain" ? " · 发送待核对" : "");
 }
 function hint(p: Device) {
+  if (p.telemetryOnly && p.progress != null && ["RUNNING", "PAUSE"].includes(p.lastState ?? ""))
+    return p.progress + "%";
   if (outdated(p) || !p.online) return freshness(p) || updatedAt(p.updated);
   if (p.kind === "generic") {
     const metric = p.metrics?.find((m) => m.value != null);
@@ -717,10 +739,7 @@ function hint(p: Device) {
       <div v-if="data && groups.length" class="device-heading">
         <span>设备</span>
         <span v-if="failure">{{ updatedAt(data.timestamp) }}</span>
-        <span v-else-if="overview || category || current"
-          >{{ distinct.filter((p) => p.online && !outdated(p)).length }} /
-          {{ distinct.length }} 在线</span
-        >
+        <span v-else-if="overview || category || current">{{ deviceSummary }}</span>
       </div>
       <nav class="device-nav" aria-label="按类型浏览设备">
         <div class="group" v-for="group in groups" :key="group.kind">
@@ -820,11 +839,11 @@ function hint(p: Device) {
     <PrinterDetail
       v-if="data && current?.kind === '3d'"
       :key="accessEpoch"
-      :disconnected="readOnly"
+      :disconnected="readOnly || !!current.telemetryOnly"
       :device="current"
       @queue="updateQueue"
       :demo="data.demo"
-      :manage="!readOnly && manage === true && current.meshOnline !== false"
+      :manage="!readOnly && manage === true && !current.telemetryOnly && current.meshOnline !== false"
       :eta="eta(current)"
       :now="data.timestamp"
       :back-label="category ? '返回' + category.label + '总览' : '返回总览'"
@@ -979,13 +998,17 @@ function hint(p: Device) {
               </Button>
               <h1>{{ overviewTitle }}</h1>
               <small v-if="failure" class="muted">{{ updatedAt(data.timestamp) }}</small>
-              <div v-if="visibleDevices.length && !failure" class="summary">
-                <span data-tone="ready"
+              <div v-else-if="visibleDevices.length && visibleDevices.every(waiting)" class="summary">
+                <span data-tone="neutral"><b>{{ visibleDevices.length }}</b> 待更新</span>
+              </div>
+              <div v-else-if="visibleDevices.length" class="summary">
+                <span v-if="readOnlyCount < visibleDevices.length" data-tone="ready"
                   ><b
                     >{{ visibleDevices.filter((p) => p.online).length }} /
                     {{ visibleDevices.length }}</b
                   >
                   在线</span
+                ><span v-if="readOnlyCount" data-tone="neutral"><b>{{ readOnlyCount }}</b> 只读</span
                 ><span
                   data-tone="printing"
                   v-if="
@@ -998,6 +1021,7 @@ function hint(p: Device) {
                   <b>{{ visibleDevices.filter(working).length }}</b>
                   工作中</span
                 ><span
+                  v-if="!readOnlyCount || visibleDevices.some(issue)"
                   :data-tone="
                     visibleDevices.some(issue) ? 'offline' : 'neutral'
                   "
@@ -1095,6 +1119,7 @@ function hint(p: Device) {
               <NewJobButton
                 v-if="
                   current.kind === 'photo' &&
+                  !current.telemetryOnly &&
                   !failure &&
                   manage &&
                   current.meshOnline !== false &&
@@ -1207,10 +1232,10 @@ function hint(p: Device) {
     <TaskViewer
       v-if="task"
       :target="task"
-      :disconnected="readOnly || taskDevice?.meshOnline === false"
+      :disconnected="readOnly || !!taskDevice?.telemetryOnly || taskDevice?.meshOnline === false"
       :device="taskDevice"
       :eta="taskDevice ? eta(taskDevice) : ''"
-      :manage="!!manage && !readOnly && !!data && !data.demo"
+      :manage="!!manage && !readOnly && !taskDevice?.telemetryOnly && !!data && !data.demo"
       @queue="updateQueue"
       @close="task = undefined"
     />

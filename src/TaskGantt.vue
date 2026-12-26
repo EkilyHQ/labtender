@@ -20,7 +20,7 @@ import {
 } from "@lucide/vue";
 import TaskDialog from "./TaskDialog.vue";
 import { date } from "./taskDetails";
-import { active, type Device } from "./devices";
+import { active, staleDevice, status, type Device } from "./devices";
 import { useTimelineScroll } from "./useTimelineScroll";
 import { kindIcon } from "./templates";
 import {
@@ -352,7 +352,9 @@ const vTip = {
 };
 function note(device: Device) {
   if (!history.value) return warning.value ? "" : "加载中…";
-  if (!device.online) return device.meshOnline === false ? "暂无当前任务信息" : "离线";
+  if (device.telemetryOnly) return status(device);
+  if (staleDevice(device)) return "暂无当前任务信息";
+  if (!device.online) return "离线";
   if (device.jobsError) return "任务暂不可用";
   if (browsing.value) return "此时段无任务";
   if (active(device)) return "等待任务记录";

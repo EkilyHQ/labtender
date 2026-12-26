@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import secrets
 import ssl
@@ -13,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 
-def fixtures(count=3):
+def fixtures(count=3, *, loopback=False):
     """Ephemeral lab CA, one signed test leaf per simulated device."""
     ca = ec.generate_private_key(ec.SECP256R1())
     issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Labtender simulation')])
@@ -31,9 +32,12 @@ def fixtures(count=3):
     for i in range(count):
         key = ec.generate_private_key(ec.SECP256R1())
         serial = f"QADEMOA1{i:03d}"
+        names = [x509.DNSName(serial)]
+        if loopback:
+            names.append(x509.IPAddress(ipaddress.ip_address("127.0.0.1")))
         cert = (builder.subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, serial)]))
                 .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .add_extension(x509.SubjectAlternativeName([x509.DNSName(serial)]), False)
+                .add_extension(x509.SubjectAlternativeName(names), False)
                 .add_extension(x509.BasicConstraints(ca=False, path_length=None), True).sign(ca, hashes.SHA256()))
         serials[serial] = dict(leaf=cert.public_bytes(pem).decode(),
             pin=hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest(),

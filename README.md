@@ -51,6 +51,8 @@ npx playwright install chromium
 npm test
 ```
 
+多跳状态更新和副本续传默认生效。独立只读通道的配置、逐跳定位及可复现的断网演练见[工作室弱网说明](deploy/STUDIO.md#弱网与只读进度)。
+
 ### 看板前端维护
 
 看板和独立管理页共用 Vue 3、shadcn-vue 和 Tailwind CSS 4。优先复用 [界面组件](src/components/ui) 和已有变体，在 [主题入口](src/style.css) 统一修改浅色、深色和设备状态色。原生表单、弹窗和图形沿用项目的基础样式。时间线、拓扑图与切片预览的专用布局留在各自的组件内。

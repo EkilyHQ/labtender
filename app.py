@@ -21,8 +21,10 @@ from fastapi.staticfiles import StaticFiles
 import nodes
 import peer_details
 import mesh
+import mesh_feed
 import shared_devices
 import studio_report
+import studio_telemetry
 import view_cache
 import windows_host
 from agent_mcp.gateway import Gateway
@@ -44,6 +46,7 @@ from device_templates import (
     LEGACY,
     prepare,
     public_info,
+    supports,
     runtime,
     compile_template,
 )
@@ -507,6 +510,7 @@ async def collect():
             demo=demo,
             timestamp=time.time(),
         )
+        room.feed.collected(sample)
         room.chat.observe(devices)
         last_tick = time.monotonic()
         await asyncio.sleep(2)
@@ -608,6 +612,8 @@ async def lifespan(app):
     mesh_task = None if demo else asyncio.create_task(room.run())
     studio_task = asyncio.create_task(room.center.run()) if not demo and room.center else None
     syncing = asyncio.create_task(room.replication.run()) if room.replication else None
+    room.live_readings = studio_telemetry.configured(room, home) if not demo and room.center else None
+    live_task = asyncio.create_task(room.live_readings.run()) if room.live_readings else None
     task = asyncio.create_task(collect())
     replication = None if demo else asyncio.create_task(room.views.maintain())
     warmer = None if demo else asyncio.create_task(warm_previews())
@@ -644,6 +650,10 @@ async def lifespan(app):
             compute_task.cancel()
             with suppress(asyncio.CancelledError):
                 await compute_task
+        if live_task:
+            live_task.cancel()
+            await asyncio.gather(live_task, return_exceptions=True)
+            room.live_readings = None
         if studio_task:
             studio_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -696,7 +706,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.40",
+    version="0.31.41",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -807,12 +817,20 @@ def dashboard_sample(request):
                              entryNode=identity["nodeId"])
     if ((room.links or room.center and room.center.ready()) and mesh.TUNNEL not in request.scope and not request.scope.get("labtender.mcp")
             and can_manage(request)):
-        return view | dict(hostName=identity.get("name"),
-            devices=(room.center.catalog.dashboard(observations, room.devices(dashboard=True),
-                                                    identity.get("name", "本机")) if room.center else
-                     shared_devices.aggregate(observations, room.devices(dashboard=True),
-                                              room.shared.identities() if room.shared else {},
-                                              identity.get("name", "本机"))),
+        name = identity.get("name", "本机")
+        remote = room.devices(dashboard=True)
+        rows = (room.center.catalog.dashboard(observations, remote, name) if room.center else
+                shared_devices.aggregate(observations, remote,
+                                         room.shared.identities() if room.shared else {}, name))
+        # An offline studio alias may have only a model and no live template.
+        # Restore the illustration without reviving panels or device controls.
+        for row in rows:
+            if (row.get("studioPhysical") and row.get("kind") == "3d" and "openFrame" not in row
+                    and isinstance(row.get("model"), str)):
+                row["openFrame"] = supports(row["model"], "openFrame")
+        if room.live_readings:
+            room.live_readings.display(rows)
+        return view | dict(hostName=identity.get("name"), devices=rows,
             studioTasks=bool(room.center and room.center.ready()),
             libraryScope=room.center.library_scope() if room.center else None,
             sharedNodes=room.shared_nodes(dashboard=True), snapshotNodes=room.snapshot_nodes(),
@@ -827,16 +845,42 @@ async def overview(request: Request, response: Response = None):
     paired = mesh.CALLER in request.scope and request.scope.get(mesh.TUNNEL, lambda: False)()
     if paired and request.headers.get("accept") == mesh.FEED:
         delta = request.headers.get("x-lab-delta") == "1"
+        push = (delta and isinstance(sample, Collected) and request.headers.get("x-lab-relay") == "1"
+                and request.scope["query_string"] == mesh.studio.QUERY.encode()
+                and not request.scope.get("labtender.shortcut"))
+
         async def updates():
-            encoder = mesh.StatusEncoder(delta)
-            previous = None
+            encoder = mesh.StatusEncoder(delta, relay=push)
+            previous = revision = local_frame = None
             while request.scope[mesh.TUNNEL]() and healthy():
+                signal = room.feed.changed
+                data = None
                 if sample_key() != previous:
                     previous = sample_key()
-                    raw = encoder.encode(dashboard_sample(request))
-                    chunk = zlib.compress(raw, 1)
+                    data = dashboard_sample(request)
+                    if push:
+                        local_frame = data
+                        revision = mesh_feed.revision(data.get("studio", {}))
+                elif push:
+                    # Coalesce changes across neighbors, excluding the receiver's
+                    # own branch. Never manufacture a new local collection time.
+                    directory = room.studio.advertise(request.scope[mesh.CALLER])
+                    current = mesh_feed.revision(directory)
+                    if current != revision:
+                        revision = current
+                        data = dict(local_frame, relayOnly=True, studio=directory)
+                if data is not None:
+                    chunk = zlib.compress(encoder.encode(data), 1)
+                    if push:
+                        room.feed.timing.advertised(room.links[request.scope[mesh.CALLER]]["node"],
+                                                    data.get("studio", {}))
                     yield len(chunk).to_bytes(4, "big") + chunk
-                await asyncio.sleep(2)
+                if push:
+                    await mesh_feed.wait_for_change(signal, timeout=mesh_feed.PERIOD)
+                    if signal.is_set():
+                        await asyncio.sleep(mesh_feed.COALESCE)
+                else:
+                    await asyncio.sleep(2)
         return StreamingResponse(updates(), media_type=mesh.FEED, headers={"x-lab-delta":"1"} if delta else {})
     data = dashboard_sample(request)
     if paired and request.headers.get("accept") == mesh.COMPACT:
@@ -1402,7 +1446,7 @@ def system():
 async def events(request: Request):
     async def stream():
         encoder = mesh.StatusEncoder(request.query_params.get("delta") == "1")
-        previous = progress = None
+        previous = progress = observed = None
         stopping = getattr(app.state, "stopping", lambda: False)
         while (
             not stopping()
@@ -1410,8 +1454,10 @@ async def events(request: Request):
             and allowed(request.client.host, request.scope["server"][0])
         ):
             changed = room.views.completed if encoder.delta and room.links and can_manage(request) else None
-            if previous != sample_key():
-                previous = sample_key()
+            feed = getattr(room, "feed", None) if room.links and can_manage(request) else None
+            signal = feed.dashboard if feed else None
+            if previous != sample_key() or observed is not signal:
+                previous, observed = sample_key(), signal
                 data = dashboard_sample(request)
                 if isinstance(sample, Collected):
                     data = data | dict(sampleAge=sample.age())
@@ -1421,7 +1467,11 @@ async def events(request: Request):
                 # Completing a directory read does not make telemetry fresher.
                 yield b"event: views\ndata: " + mesh.encode_status(room.views.pending_ids()) + b"\n\n"
             progress = changed
-            if progress:
+            if signal:
+                await mesh_feed.wait_for_change(signal, timeout=1, views=progress)
+                if signal.is_set() or (progress and progress.is_set()):
+                    await asyncio.sleep(mesh_feed.COALESCE)
+            elif progress:
                 with suppress(TimeoutError):
                     async with asyncio.timeout(1):
                         await progress.wait()
