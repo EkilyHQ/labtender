@@ -706,7 +706,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.45",
+    version="0.31.46",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -828,8 +828,8 @@ def dashboard_sample(request):
             if (row.get("studioPhysical") and row.get("kind") == "3d" and "openFrame" not in row
                     and isinstance(row.get("model"), str)):
                 row["openFrame"] = supports(row["model"], "openFrame")
-        if room.live_readings:
-            room.live_readings.display(rows)
+        if any(d.get("studioPhysical") and not d.get("online") for d in rows):
+            room.passive.view.display(rows)
         return view | dict(hostName=identity.get("name"), devices=rows,
             studioTasks=bool(room.center and room.center.ready()),
             libraryScope=room.center.library_scope() if room.center else None,
@@ -849,27 +849,33 @@ async def overview(request: Request, response: Response = None):
                 and request.scope["query_string"] == mesh.studio.QUERY.encode()
                 and not request.scope.get("labtender.shortcut"))
 
+        passive = push and request.headers.get("x-lab-passive") == "1"
+
         async def updates():
             encoder = mesh.StatusEncoder(delta, relay=push)
             previous = revision = local_frame = None
             while request.scope[mesh.TUNNEL]() and healthy():
                 signal = room.feed.changed
+                extension = (room.passive.outgoing(request.scope[mesh.CALLER], overlay=request.scope.get(mesh.OVERLAY))
+                             if passive else None)
                 data = None
                 if sample_key() != previous:
                     previous = sample_key()
                     data = dashboard_sample(request)
                     if push:
                         local_frame = data
-                        revision = mesh_feed.revision(data.get("studio", {}))
+                        revision = mesh_feed.revision(data.get("studio", {})), extension
                 elif push:
                     # Coalesce changes across neighbors, excluding the receiver's
                     # own branch. Never manufacture a new local collection time.
                     directory = room.studio.advertise(request.scope[mesh.CALLER])
-                    current = mesh_feed.revision(directory)
+                    current = mesh_feed.revision(directory), extension
                     if current != revision:
                         revision = current
                         data = dict(local_frame, relayOnly=True, studio=directory)
                 if data is not None:
+                    if extension:
+                        data = dict(data, passive=extension)
                     chunk = zlib.compress(encoder.encode(data), 1)
                     if push:
                         room.feed.timing.advertised(room.links[request.scope[mesh.CALLER]]["node"],

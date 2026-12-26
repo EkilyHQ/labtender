@@ -37,6 +37,7 @@ import studio_mesh as studio
 import studio_members
 import studio_store
 import studio_chat
+import studio_telemetry
 import device_support
 from shared_devices import START_LOCK
 import peer_details
@@ -489,6 +490,7 @@ class Mesh:
         self.background = {}
         self.openings = {}
         self.live_readings = None
+        self.passive = studio_telemetry.Relay(self)
         self.writing = {}
         self.views = view_cache.Views(self, path.parent if path else None)
         self.details = {}
@@ -1520,7 +1522,7 @@ class Mesh:
         # Reconstruct only the allowlisted request. Never relay browser credentials,
         # proxy headers, arbitrary hosts, admin configuration or other links.
         headers = [(k, v) for k, v in scope["headers"] if k in
-                   (b"host", b"content-type", b"accept", b"x-labtender-filename", b"x-lab-delta", b"x-lab-relay", b"x-lab-slow", b"x-lab-base")]
+                   (b"host", b"content-type", b"accept", b"x-labtender-filename", b"x-lab-delta", b"x-lab-relay", b"x-lab-passive", b"x-lab-slow", b"x-lab-base")]
         headers.append((b"content-length", str(len(raw)).encode()))
         inner = dict(scope, path=operation, raw_path=operation.encode(), headers=headers)
         if lan_mesh.TLS_MARKER in scope and self.direct and self.direct.overlay_client(scope):
@@ -1896,6 +1898,7 @@ class Mesh:
                     and clock.get("session") == prior["session"] and clock["number"] == prior["number"]):
                 return
             self.receive_directory(pk, payload.get("studio"))
+            self.passive.incoming(pk, payload.get("passive"))
             self.feed.notify()
             return True
         received = payload["devices"]
@@ -1925,6 +1928,7 @@ class Mesh:
             now = time.monotonic()
             notify = bool(rows or self.snapshots.get(pk) or not self.connected(pk)
                           or self.quality.get(pk, {}).get("interrupted"))
+            clock = None
             if "timestamp" in payload:
                 stamp = payload["timestamp"]
                 received_at = time.time()
@@ -1998,6 +2002,8 @@ class Mesh:
             self.views.observe(pk, rows, stamp, details)
             if "studio" in payload:
                 notify = self.receive_directory(pk, payload["studio"]) or notify
+                if stream and not preflight and clock and initial < mesh_feed.FRESH:
+                    notify = self.passive.incoming(pk, payload.get("passive")) or notify
                 # Only the selected, authenticated member path may refresh its
                 # own display cache. Never turn a relay into a direct snapshot.
                 if self.views.started and link.get("group") and self.studio.learned.get(pk):
@@ -2122,6 +2128,8 @@ class Mesh:
                 signed["accept"] = FEED if poll_client else COMPACT
                 if poll_client:
                     signed.update({"x-lab-delta": "1", "x-lab-relay": "1"})
+                    if link.get("group") and self.center:
+                        signed["x-lab-passive"] = "1"
                 return signed
 
             headers = None if renewal and renewal.pending is not None else status_headers()

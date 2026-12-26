@@ -31,6 +31,7 @@ parser.add_argument("--view", action="store_true", help="capture the real built 
 parser.add_argument("--fleet", action="store_true", help="A1, X2D and Smart 2 Pro")
 parser.add_argument("--mirror", action="store_true", help="a second monitor of the same physical A1")
 parser.add_argument("--restart-broker", action="store_true", help="restart the viewer’s local NATS process")
+parser.add_argument("--one-way", action="store_true", help="lose reverse polling, then the whole viewer link")
 parser.add_argument("--churn", action="store_true", help="alternate route failures under persistent weak links")
 parser.add_argument("--pressure", action="store_true", help="a separate replica interruption drill")
 parser.add_argument("--browser-outage", action="store_true", help="interrupt Chromium's link to its entry host")
@@ -38,6 +39,9 @@ parser.add_argument("--long-outage", action="store_true", help="also disconnect 
 parser.add_argument("--smoke", action="store_true")
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
+if args.one_way and (args.layout != "diamond" or args.mirror or args.nats or args.churn or
+                     args.pressure or args.browser_outage or args.long_outage or args.smoke):
+    parser.error("--one-way uses the diamond layout without a mirror or broker")
 if args.browser_outage and (not args.view or args.churn or args.pressure or args.smoke or args.long_outage):
     parser.error("--browser-outage is a separate --view drill")
 if args.long_outage and (args.churn or args.pressure or args.smoke):
@@ -358,10 +362,11 @@ class Drill(Lab):
             self.assertFalse(row["online"] and row.get("telemetryOnly"))
         d = next(row for row in rows if row["model"] == "A1")
         frame = self.d.live_readings.frames.get(self.a.center.me) if args.nats else None
+        passive = "nats" if args.nats else "passive"
         return dict(t=round(now-self.started, 3), phase=name, offset=round(now-start, 3),
                     independentAge=round(time.time()-frame["stamp"], 3) if frame else None,
                     sources={row["model"]: ("mesh" if row["online"] else
-                             "nats" if row.get("telemetryOnly") else "last") for row in rows},
+                             passive if row.get("telemetryOnly") else "last") for row in rows},
                     activePaths=sum(r["online"] for r in devices if r["model"] == "A1"),
                     online=d["online"], state=d["state"], progress=d.get("progress"),
                     last=d.get("lastState"), readOnly=d.get("telemetryOnly", False),
@@ -407,6 +412,7 @@ class Drill(Lab):
         events = [r for r in self.events if r["phase"] == name]
         row = dict(phase=name, samples=len(window), live=len(ages), visible=len(seen),
                    unavailable=len(window)-len(seen), ageP95=percentile(ages, 95),
+                   readOnlyAgeP95=percentile([r["age"] for r in seen if r["readOnly"]], 95),
                    firstNew=new_sample(seen), events=len(events), sseFirstNew=new_sample(events),
                    cpuSeconds=round(time.process_time()-cpu, 3), seconds=round(time.monotonic()-start, 3),
                    allVisible=sum("last" not in r["sources"].values() for r in window),
@@ -550,6 +556,8 @@ class Drill(Lab):
                         self.assertEqual(value["allVisible"], value["samples"], phase)
         elif args.pressure:
             await self.pressure()
+        elif args.one_way:
+            await self.one_way()
         elif args.churn:
             await self.churn()
         else:
@@ -664,6 +672,54 @@ class Drill(Lab):
                     self.assertEqual(row["allVisible"], row["samples"], phase)
                     self.assertIsNotNone(row["sseFirstNew"], phase)
                     self.assertLess(row["ageP95"], 6, phase)
+
+    async def one_way(self):
+        # D can read B and C, both of which can still poll the device owner
+        # A. Break only the independent streams initiated in the other direction.
+        links = ("bd", "cd")
+        for edge in links:
+            await self.fault(edge, "off")
+        await self.observe("reverseCut", 24)
+        for edge in links:
+            await self.fault(edge[::-1], "latency", latency=550, jitter=175)
+            await self.fault(edge[::-1], "bandwidth", rate=16)
+        await self.observe("onlyOutbound", 25)
+        state = {k+p: self.hosts[k].room.connected(p) for k,p in self.requests}
+        (args.out / "links.json").write_text(json.dumps(state))
+        for edge in links:
+            self.assertFalse(state[edge])
+            self.assertTrue(state[edge[::-1]])
+            self.assertTrue(state[edge[0]+"a"])
+            self.assertEqual(self.hosts[edge[0]].room.studio.advertise("d")["hosts"], [])
+        # Neither the route table nor command selection gets a new path.
+        self.assertNotIn("a"*32, self.d.studio.indirect())
+        self.assertIsNone(self.d.replica_target("a"))
+        for edge in links:
+            await self.fault(edge[::-1], "off")
+        await self.observe("fullyDown", 19)
+        for edge in links:
+            await self.fault(edge[::-1], "on")
+        await self.observe("returnReadOnly", 18)
+        for edge in links:
+            for name in ("latency", "bandwidth"):
+                await self.fault(edge[::-1], "clear", name=name)
+            await self.fault(edge, "on")
+        await self.observe("returnBoth", 16)
+        if args.check:
+            for phase in ("onlyOutbound", "returnReadOnly", "returnBoth"):
+                self.assertIsNotNone(self.results[phase]["sseFirstNew"], phase)
+            self.assertEqual(self.results["onlyOutbound"]["allVisible"],
+                             self.results["onlyOutbound"]["samples"])
+            for row in self.all_rows + self.events:
+                if row["phase"] == "onlyOutbound" or row["phase"] == "returnReadOnly" and row["offset"] > 10:
+                    self.assertEqual(set(row["sources"].values()), {"passive"})
+                    self.assertEqual(row["activePaths"], 0)
+                    self.assertLess(row["age"], 10)
+                if row["phase"] == "fullyDown" and row["offset"] >= 10:
+                    self.assertEqual(set(row["sources"].values()), {"last"})
+                    self.assertIsNotNone(row["progress"])
+                if row["phase"] == "returnBoth" and row["offset"] > 10:
+                    self.assertEqual(set(row["sources"].values()), {"mesh"})
 
     async def sequence(self):
         primary = "cd" if args.layout == "chain" else "ad" if args.layout == "direct" else "bd"

@@ -1,7 +1,7 @@
-"""Optional independent, display-only Core NATS path for authorized studios.
+"""Display-only readings for authorized studios.
 
-Both endpoints use a local NATS server. Leaf links are configured by the
-operator. Nothing learned here is a Mesh route, receipt, lease or RPC.
+Core NATS and the single-hop fallback use the same recipient-bound frames.
+Nothing learned here is a Mesh route, receipt, lease or RPC.
 """
 import asyncio
 import contextlib
@@ -64,13 +64,16 @@ def valid(row, devices, now, *, historical=False):
             and (progress is None or number(progress) and 0 <= progress <= 100))
 
 
-class Live:
-    def __init__(self, room, port, token):
-        self.room, self.port, self.token = room, port, token
+class Readings:
+    mesh_only = True
+
+    def __init__(self, room):
+        self.room = room
         self.channel = None
         self.version = None
         self.frames = {}
         self.peers = {}
+        self.pairings = {}
         self.last = {}
         self.checkpoint = {}
 
@@ -78,10 +81,11 @@ class Live:
         room = self.room
         c = room.center
         if not ((display or room.available) and not room.identity_mismatch
-                and not room.paused and not room.overlay_only and c and c.ready()):
+                and not room.paused and (self.mesh_only or not room.overlay_only) and c and c.ready()):
             self.channel = None
             self.frames.clear()
             self.peers.clear()
+            self.pairings.clear()
             self.last.clear()
             self.checkpoint.clear()
             return False
@@ -93,13 +97,15 @@ class Live:
             self.frames.clear()
             self.last.clear()
             self.checkpoint.clear()
-        peers = {}
+        peers, pairings = {}, {}
         for who in c.state.active(c.log) - {c.me}:
             card = c.log.active[who]
             pk = room.compute_member(card["node"])
             if pk and room.links[pk]["key"] == card["key"] and not room.links[pk].get("snapshotDenied"):
                 peers[subject(c.log.group, who)] = who
+                pairings[pk] = who
         self.peers = peers
+        self.pairings = pairings
         for who in self.frames.keys() - set(peers.values()):
             del self.frames[who]
         return True
@@ -121,7 +127,7 @@ class Live:
         return dict(session=sample.session, number=sample.number, stamp=sample["timestamp"],
                     age=sample.age(), rows=list(readings.values()))
 
-    def receive(self, topic, raw):
+    def receive(self, topic, raw, *, gateway=None):
         if len(raw) > LIMIT:
             return False
         try:
@@ -157,8 +163,11 @@ class Live:
                                     expires=tick + mesh_feed.FRESH - age)
             if rows or old and old["rows"]:
                 node = self.room.center.log.active[who]["node"]
-                self.room.feed.timing.mark("nats", node, stamp=frame["stamp"], clock=frame,
-                                           age=age)
+                if gateway:
+                    self.room.feed.timing.mark("passive", gateway, source=node, hops=2,
+                                               stamp=frame["stamp"], clock=frame, age=age)
+                else:
+                    self.room.feed.timing.mark("nats", node, stamp=frame["stamp"], clock=frame, age=age)
                 self.room.feed.notify(dashboard_only=True)
             return True
         except INVALID:
@@ -225,6 +234,14 @@ class Live:
                          progress=current["progress"], minutes=None)
                 if d.get("printQueue"):
                     d["printQueue"] = dict(d["printQueue"], readOnly=True)
+
+
+class Live(Readings):
+    mesh_only = False
+
+    def __init__(self, room, port, token):
+        super().__init__(room)
+        self.port, self.token = port, token
 
     async def session(self, client):
         channel = self.channel
@@ -296,3 +313,151 @@ class Live:
                         async with asyncio.timeout(2):
                             await client.close()
             await asyncio.sleep(mesh_feed.retry_delay(failures, recent))
+
+
+# A stream can be healthy in just one direction. Keep the route directory
+# strictly bidirectional. When D can poll B but B cannot poll D, B asks
+# its direct monitors A for envelopes sealed to D. Only A can originate a
+# reading. B may pass it on once, unchanged, to the intended subscriber.
+MAX_TARGETS = 8
+OPTIONAL_ERRORS = (OSError, sqlite3.Error, *INVALID)
+
+
+class Relay:
+    def __init__(self, room):
+        self.room = room
+        self.fallback = Readings(room)
+        self.channel = None
+        self.viewers = {}
+        self.requests = {}
+        self.mail = {}
+        self.sample = None
+        self.sealed = {}
+
+    @property
+    def view(self):
+        return (self.room.live_readings if self.room.live_readings and not self.room.overlay_only
+                else self.fallback)
+
+    def reset(self):
+        self.viewers.clear()
+        self.requests.clear()
+        self.mail.clear()
+        self.sample = None
+        self.sealed.clear()
+
+    def partners(self):
+        view = self.view
+        ready = view.refresh()
+        if not ready or self.channel is not view.channel:
+            self.reset()
+            self.channel = view.channel
+        if not ready:
+            return {}
+        # A viewer need not be dialable by this host. Require its original
+        # pairing, current key, active membership and snapshot permission.
+        peers = view.pairings
+        tick = time.monotonic()
+        for cache in (self.viewers, self.requests, self.mail):
+            for who, (until, _) in list(cache.items()):
+                if until <= tick or who not in peers.values():
+                    del cache[who]
+        return peers
+
+    def one_way(self, pk):
+        return not self.room.connected(pk) or self.room.quality.get(pk, {}).get("interrupted", False)
+
+    def local_packet(self, target):
+        sample = self.room.feed.latest
+        if not sample or sample.age() >= mesh_feed.FRESH:
+            return
+        key = sample.session, sample.number
+        if key != self.sample:
+            self.sample = key
+            self.sealed.clear()
+        frame = self.view.local(sample)
+        if not frame or not frame["rows"]:
+            return
+        # A profile or monitor can be withdrawn within a collector period.
+        # Revalidate it even when reusing the ciphertext on another link.
+        prior = self.sealed.get(target)
+        if not prior or prior[0] != frame["rows"]:
+            raw, _ = self.channel.packet(target, PURPOSE, frame)
+            if len(raw) > LIMIT:
+                return
+            self.sealed[target] = frame["rows"], raw.decode("utf-8")
+        return self.sealed[target][1]
+
+    def outgoing(self, pk, *, overlay=False):
+        """Only called inside an authenticated, negotiated overview stream."""
+        try:
+            peers = self.partners()
+            # The caller has already rechecked TUNNEL. A verified inbound
+            # overlay may have no discoverable address in the reverse direction.
+            if pk not in peers or not (self.room.trusted(pk) or overlay and pk not in self.room.visible):
+                return
+            who = peers[pk]
+            self.viewers[who] = time.monotonic() + mesh_feed.FRESH, None
+            result = {}
+            if not self.one_way(pk) and self.room.snapshots.get(pk):
+                want = [other for k, other in peers.items()
+                        if k != pk and other in self.viewers and self.one_way(k)]
+                if want:
+                    result["want"] = sorted(want)[:MAX_TARGETS]
+            # Only an active, direct peer can solicit sealed LOCAL data.
+            # Never re-export a delivered or cached frame to another relay.
+            if who in self.requests and not self.one_way(pk):
+                for target in self.requests[who][1]:
+                    if target != who and target in peers.values() and (packet := self.local_packet(target)):
+                        result.setdefault("pass", {})[target] = packet
+            if self.one_way(pk):
+                for k, origin in peers.items():
+                    if k != pk and origin in self.mail and not self.one_way(k):
+                        if packet := self.mail[origin][1].get(who):
+                            result.setdefault("read", {})[origin] = packet
+                            if len(result["read"]) >= MAX_TARGETS:
+                                break
+            if result and len(sm.canonical(result)) <= LIMIT:
+                return result
+        except OPTIONAL_ERRORS:
+            return
+
+    def incoming(self, pk, data):
+        """A hint cannot create a route, renew a host or authorize a write."""
+        if data is None and not (self.requests or self.mail):
+            return False
+        try:
+            peers = self.partners()
+            if pk not in peers or self.one_way(pk):
+                return False
+            who = peers[pk]
+            old = self.requests.pop(who, (0, []))[1], self.mail.pop(who, (0, {}))[1]
+            if not isinstance(data, dict) or not data or len(sm.canonical(data)) > LIMIT:
+                return old != ([], {})
+            want, packets, reads = (data.get("want", []), data.get("pass", {}), data.get("read", {}))
+            sm.require(isinstance(want, list) and isinstance(packets, dict) and isinstance(reads, dict)
+                       and max(len(want), len(packets), len(reads)) <= MAX_TARGETS)
+            allowed = set(peers.values()) - {who}
+            want = sorted({target for target in want if isinstance(target, str) and target in allowed})
+            mail = {}
+            for target, raw in packets.items():
+                if target not in allowed or target not in self.viewers or not isinstance(raw, str):
+                    continue
+                # Authenticate before transit. The destination independently
+                # opens the sealed reading and checks the original sample time.
+                with contextlib.suppress(*INVALID):
+                    packet = self.channel.verified_envelope(who, target, raw, purpose=PURPOSE)
+                    if isinstance(packet["box"], str) and sm.canonical(packet) == raw.encode("utf-8"):
+                        mail[target] = raw
+            until = time.monotonic() + mesh_feed.FRESH
+            if want:
+                self.requests[who] = until, want
+            if mail:
+                self.mail[who] = until, mail
+            for origin, raw in reads.items():
+                if origin in allowed and isinstance(raw, str):
+                    topic = subject(self.channel.log.group, origin)
+                    self.view.receive(topic, raw.encode("utf-8"), gateway=self.room.links[pk]["node"])
+            return old != (want, mail)
+        except OPTIONAL_ERRORS:
+            return False

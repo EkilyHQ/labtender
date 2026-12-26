@@ -123,6 +123,16 @@
 
 工作室副本同时读取至多两台主机，落盘和提交串行。后台每 4 秒检查可用来源，每个来源至多排一个下载。较慢的主机仍在传输时，其他主机的新版本也能被发现。两个正在下载的索引按缺少的对象并集预留空间。断线后保留完整分块，继续前重新核对清单和来源，只有对象摘要与清单全都通过才提交新恢复点。分块策略参考 [Syncthing 的块交换协议](https://docs.syncthing.net/specs/bep-v1.html)，没有引入数据库文件级的双向同步。
 
+#### 单向连接的只读回退
+
+普通设备目录要求双向连通。查看端能访问中继，但中继无法主动连回查看端时，三台已授权的新版主机可以通过原有 Mesh 状态流交接读数。采集端与中继之间仍需双向连接。无需额外端口、服务、路由或重新配对。旧版主机仍使用原来的目录。
+
+1. 查看端通过已配对的签名订阅协商 `x-lab-passive: 1`。中继只为最近 10 秒有订阅的成员请求读数。跨网订阅可以没有反向发现地址，接收请求时仍须通过原来的固定证书、身份与签名校验。请求和数据按成员及密钥重新核对。
+2. 采集端只为有权限的接收者加密并签名本机观测，复用下文的读数格式。中继验证签名、用途和收件人，只转交给指定查看端，不解密或多次转发。单帧扩展不超过 128 KiB，每类最多 8 个目标。超限时丢弃可选扩展。默认没有独立网络流量。
+3. 查看端独立验证后检查设备修订、原始采样时刻、会话和序号。可选 NATS 与 Mesh 共用读数去重和过期判断。进度仅补充离线卡片，保持 `online=false`，标记 `telemetryOnly=true`。重复帧无法续期。满 10 秒后只保留上次状态。撤权、暂停及身份不匹配会阻止读数进入看板。只读读数不提供控制路径、文件访问、任务回执或多数派资格。
+
+`--one-way` 先切断两台中继主动连向查看端的连接，再给查看端的出站连接加延迟和限速。全部断开 19 秒后先恢复查看端出站方向，最后恢复双向通信。比较 `metrics.json` 中的实时路径数 `live`、含只读读数的 `visible` 和 `readOnlyAgeP95`，用 `links.json` 和 `trace.jsonl` 核对反向连接确实已断。
+
 #### 可选的独立只读通道
 
 当多条工作室路径共用一段容易中断的上游时，可以在采集端和查看端各运行一台受控的 [NATS Server](https://github.com/nats-io/nats-server)，通过独立出口建立 [Leaf Node 连接](https://docs.nats.io/reference/config/leafnodes)。如果两条链路共用同一断点，不能获得这层保护。应用自带 Python 客户端，不会安装服务、修改网络或开启远端监听。未配置时不会连接 NATS。
@@ -144,11 +154,12 @@
 
 #### 现场定位与复测
 
-本机已授权管理入口的 `GET /manage/studio/health?timing=1` 可返回最近 512 条内存计时记录，普通健康检查没有这项数据。按源会话 `session` 和采集序号 `number` 对齐 `collect`、`receive`、`send`、`relay` 与 `nats`。在同一进程内比较单调时钟 `tick`，不要直接相减不同主机的单调时钟。时间单位为秒，`interval` 表示同一来源同一阶段的间隔，`restoredAfter` 从检测到断流算到收到新的直连帧。记录不含任务、IP、读数或令牌。失去授权的成员不出现在导出结果中。
+本机已授权管理入口的 `GET /manage/studio/health?timing=1` 可返回最近 512 条内存计时记录，普通健康检查没有这项数据。按源会话 `session` 和采集序号 `number` 对齐 `collect`、`receive`、`send`、`relay`、`passive` 与 `nats`。在同一进程内比较单调时钟 `tick`，不要直接相减不同主机的单调时钟。时间单位为秒，`interval` 表示同一来源同一阶段的间隔，`restoredAfter` 从检测到断流算到收到新的直连帧。记录不含任务、IP、读数或令牌。失去授权的成员不出现在导出结果中。
 
 以下命令在仓库根目录使用本机回环网络和模拟打印机。先按 README 构建界面并安装 Chromium，另备 [Toxiproxy](https://github.com/Shopify/toxiproxy) 和用于可选试验的 NATS Server。每次演练指定全新的输出目录。可用 `--source` 指向已经构建的旧版源码目录做对照，旧版不加 `--check`。
 
 ```sh
+python -B tests/mesh_link_drill.py --fleet --one-way --view --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/one-way
 python -B tests/mesh_link_drill.py --fleet --layout diamond --view --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/dual
 python -B tests/mesh_link_drill.py --fleet --layout direct --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/direct
 python -B tests/mesh_link_drill.py --fleet --layout chain --check --toxiproxy "$TOXIPROXY" --out artifacts/local-qa/chain

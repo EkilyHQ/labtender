@@ -336,3 +336,190 @@ class IndependentReadings(Lab):
         with patch.object(type(self.c), "overlay_only", property(lambda _: True)):
             self.assertFalse(self.view.refresh())
             self.assertFalse(self.view.receive(self.topic, self.packet()))
+
+    def source_sample(self):
+        with patch.dict("os.environ", LABTENDER_DEMO="1"):
+            from app import Collected
+        now = time.time()
+        self.a.feed.collected(Collected(time.monotonic(), timestamp=now, devices=[
+            dict(id="test", updated=now, online=True, task="never disclose", state="RUNNING",
+                 progress=61, jobId="never", errors=[], serial="secret", printQueue={"items": [1]})]))
+        self.b.snapshots["a"] = [{"id": "test"}]
+        self.b.reachable.pop("c", None)
+        self.c.reachable.pop("a", None)
+        self.c.studio.learned.clear()
+
+    def solicit(self):
+        self.source_sample()
+        # B can no longer initiate a connection to C. C has a verified stream
+        # to B. The direct A/B pair is still healthy in both directions.
+        self.assertIsNone(self.b.passive.outgoing("a"))
+        self.assertIsNone(self.b.passive.outgoing("c"))
+        demand = self.b.passive.outgoing("a")
+        self.assertEqual(demand, {"want": [self.cc.me]})
+        self.assertTrue(self.a.passive.incoming("b", demand))
+        return self.a.passive.outgoing("b")
+
+    async def test_one_way_packets_do_not_grant_a_route_or_refresh_a_host(self):
+        envelope = self.solicit()
+        self.assertEqual(set(envelope["pass"]), {self.cc.me})
+        raw = envelope["pass"][self.cc.me]
+        self.assertEqual(envelope, self.a.passive.outgoing("b"))
+        for secret in (self.key, "never disclose", "RUNNING", "jobId"):
+            self.assertNotIn(secret, raw)
+        self.assertFalse(self.b.passive.view.receive(self.topic, raw.encode()))
+        for wrong in (raw[:120], raw + " ", self.packet(to=self.cb.me).decode(),
+                      self.packet(purpose="compute").decode()):
+            self.assertFalse(self.b.passive.incoming("a", {"pass": {self.cc.me: wrong}}))
+            self.assertIsNone(self.b.passive.outgoing("c"))
+        self.assertTrue(self.b.passive.incoming("a", envelope))
+        reading = self.b.passive.outgoing("c")
+        self.assertEqual(reading, {"read": {self.ca.me: raw}})
+        self.assertEqual(self.b.studio.advertise("c")["hosts"], [])
+        before = self.c.reachable.copy(), self.c.quality.copy(), self.c.studio.learned.copy()
+        self.c.passive.incoming("b", reading)
+        view = self.c.passive.view
+        row = self.row(view)
+        self.assertTrue(row["telemetryOnly"])
+        self.assertEqual((row["lastState"], row["progress"]), ("RUNNING", 61))
+        self.assertFalse(row["online"] or row["canReprint"] or row["jobId"])
+        self.assertTrue(row["printQueue"]["readOnly"])
+        self.assertEqual((self.c.reachable, self.c.quality, self.c.studio.learned), before)
+        self.assertIsNone(self.c.replica_target("a"))
+        self.assertIsNone(self.c.passive.outgoing("b"))
+        self.assertFalse(self.c.passive.mail)
+        expiry = view.frames[self.ca.me]["expires"]
+        self.c.passive.incoming("b", reading)
+        self.assertEqual(view.frames[self.ca.me]["expires"], expiry)
+        with patch.object(time, "monotonic", return_value=expiry + .1):
+            self.assertNotIn("telemetryOnly", self.row(view))
+            self.assertIsNone(self.b.passive.outgoing("c"))
+        self.printer.client.publish.assert_not_called()
+
+    async def test_one_way_denial_at_each_hop_and_no_stale_ciphertext(self):
+        envelope = self.solicit()
+        self.b.passive.incoming("a", envelope)
+        reading = self.b.passive.outgoing("c")
+        self.printer.state_updated -= 60
+        self.assertIsNone(self.a.passive.outgoing("b"))
+        self.printer.state_updated += 60
+        self.a.deny_snapshot("c", self.a.links["c"])
+        self.assertIsNone(self.a.passive.outgoing("b"))
+        self.b.deny_snapshot("a", self.b.links["a"])
+        self.assertIsNone(self.b.passive.outgoing("c"))
+        self.c.deny_snapshot("a", self.c.links["a"])
+        self.c.passive.incoming("b", reading)
+        self.assertNotIn("progress", self.row(self.c.passive.view))
+
+    async def test_one_way_invalid_or_unrequested_packets_do_not_amplify(self):
+        self.source_sample()
+        valid = self.packet().decode()
+        self.assertFalse(self.b.passive.incoming("a", {"pass": {self.cc.me: valid}}))
+        for data in (None, [], {"want": [42, None, self.cb.me, self.ca.me, "x"*64]},
+                     {"want": [self.cc.me] * (live.MAX_TARGETS + 1)}, {"pass": []},
+                     {"read": {self.ca.me: "x"*live.LIMIT}}, {"read": []}):
+            self.assertFalse(self.a.passive.incoming("b", data))
+            self.assertIsNone(self.a.passive.outgoing("b"))
+        for data in ({"read": {self.ca.me: valid[:120]}}, {"read": {self.cb.me: valid}},
+                     {"read": {self.ca.me: self.packet(to=self.cb.me).decode()}},
+                     {"read": {self.ca.me: self.packet(purpose="job").decode()}}):
+            self.c.passive.incoming("b", data)
+            self.assertFalse(self.c.passive.view.frames)
+        self.b.passive.outgoing("c")
+        self.b.reachable["c"] = time.monotonic()
+        self.assertIsNone(self.b.passive.outgoing("a"))
+        self.b.reachable.pop("c")
+        with patch.object(time, "monotonic", return_value=time.monotonic() + 11):
+            self.assertIsNone(self.b.passive.outgoing("a"))
+
+    async def test_one_way_uses_same_watermark_as_configured_nats(self):
+        self.c.live_readings = self.view
+        envelope = self.solicit()
+        self.b.passive.incoming("a", envelope)
+        reading = self.b.passive.outgoing("c")
+        self.c.passive.incoming("b", reading)
+        self.assertTrue(self.row()["telemetryOnly"])
+        self.assertFalse(self.view.receive(self.topic, envelope["pass"][self.cc.me].encode()))
+        self.c.state["paused"] = True
+        self.assertNotIn("progress", self.row())
+        self.assertFalse(self.c.passive.incoming("b", reading))
+        self.assertFalse(self.view.frames)
+
+    async def test_outbound_only_tls_stream_without_reverse_discovery(self):
+        """No direct address for C at B. Use real pinned TLS and a signed subscription."""
+        import hashlib
+        import ipaddress
+        import socket
+        from dataclasses import replace
+        import lan_mesh
+        import studio_members
+        from test_direct_mesh import Loopback
+        from test_mesh import choice
+        with patch.dict("os.environ", LABTENDER_DEMO="1"):
+            import app
+
+        private = mesh.NET
+        loopback = ipaddress.ip_network("127.0.0.0/8")
+
+        class Networks:
+            def __contains__(self, ip):
+                return ip in loopback or ip in private
+
+        self.enterContext(patch.object(mesh, "NET", Networks()))
+        self.enterContext(patch.object(studio_members, "OVERLAY", Networks()))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.enterContext(patch.object(lan_mesh, "PORT", port))
+        b, c = self.b, self.c
+        for key in "bc":
+            host = self.hosts[key]
+            host.room.transport = None
+            direct = host.room.direct = Loopback(host.room, {}, host.inbound)
+            host.room.change(dict(action="overlayOnly"))
+            direct.alive = True
+            _, direct.der = lan_mesh.credentials()
+            direct.pin = hashlib.sha256(direct.der).hexdigest()
+        c.surge_until = time.monotonic() + 90
+        c.update(self.hosts["c"].host, {})
+        b.direct.overlay = "127.0.0.1"
+        b.direct.local = lambda _: None
+        b.update(replace(self.hosts["b"].host, ip=b.direct.overlay), {"a": self.hosts["a"].host})
+        await b.direct.open()
+        self.addAsyncCleanup(b.direct.close)
+        hint = choice(next(p for p in c.status()["peers"] if p["id"] == "b"), "overlay")
+        c.change(dict(hint, ip=b.direct.overlay))
+        await c.probe_overlay("b")
+        self.assertTrue(c.visible["b"].overlay)
+        self.assertNotIn("c", b.visible)
+        self.source_sample()
+        b.reachable["a"] = time.monotonic()
+        self.assertIsNone(b.passive.outgoing("c"))
+        self.assertIsNone(b.passive.outgoing("a"))
+        self.hosts["b"].dashboard = app.app
+        now = time.monotonic()
+        self.enterContext(patch.object(app, "room", b))
+        self.enterContext(patch.object(app, "last_tick", now))
+        self.enterContext(patch.object(app, "sample", app.Collected(now, timestamp=time.time(), devices=[])))
+        worker = asyncio.create_task(c.monitor("b", lambda *_: None))
+        try:
+            async with asyncio.timeout(6):
+                while not (demand := b.passive.outgoing("a")):
+                    if worker.done():
+                        self.fail(str(worker.exception()))
+                    await asyncio.sleep(.05)
+                self.assertEqual(demand, {"want": [self.cc.me]})
+                self.a.passive.incoming("b", demand)
+                b.passive.incoming("a", self.a.passive.outgoing("b"))
+                b.feed.notify()
+                while not self.row(c.passive.view).get("telemetryOnly"):
+                    await asyncio.sleep(.05)
+            self.assertEqual(self.row(c.passive.view)["progress"], 61)
+            self.assertFalse(b.connected("c"))
+            self.assertTrue(c.connected("b"))
+            self.assertIsNone(c.replica_target("a"))
+            self.assertFalse(b.studio.advertise("c")["hosts"])
+            self.assertNotIn("c", b.visible)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)

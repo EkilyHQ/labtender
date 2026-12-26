@@ -75,19 +75,29 @@ class Channel:
         packet = sm.signed(self.signer, DOMAIN, dict(**header, box=encode(seal(key, aad, raw))))
         return sm.canonical(packet), header["nonce"]
 
-    def open(self, sender, packet, *, reply="", purpose=None):
-        sm.require(len(packet) <= LIMIT and sender in self.log.active and sender != self.me)
+    def verified_envelope(self, sender, to, packet, *, reply="", purpose=None):
+        """Check the sender and intended recipient without opening the payload.
+
+        Relays may check a sealed reading. Only open() accepts it for use,
+        after checking the local recipient, authentication tag and replay cache.
+        """
+        sm.require(len(packet) <= LIMIT and sender in self.log.active and sender != to)
         row = json.loads(packet)
         now = time.time()
         sm.require(set(row) == {"group", "membership", "sender", "to", "purpose", "at",
                                 "nonce", "reply", "box", "signature"}
                    and row["group"] == self.log.group and row["membership"] == self.log.version
-                   and row["sender"] == sender and row["to"] == self.me
+                   and row["sender"] == sender and row["to"] == to
                    and row["reply"] == reply and (purpose is None or row["purpose"] == purpose)
                    and isinstance(row["purpose"], str) and len(row["purpose"]) <= 32
                    and isinstance(row["at"], int) and abs(now - row["at"]) < 90
                    and sm.studio.NODE.fullmatch(row["nonce"]))
         sm.verify(sender, DOMAIN, row)
+        return row
+
+    def open(self, sender, packet, *, reply="", purpose=None):
+        row = self.verified_envelope(sender, self.me, packet, reply=reply, purpose=purpose)
+        now = time.time()
         row.pop("signature")
         box = decode(row.pop("box"))
         aad = sm.canonical(row)
