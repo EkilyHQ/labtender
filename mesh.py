@@ -30,6 +30,7 @@ import compute
 import host_plugins
 import lan_mesh
 import mesh_feed
+import mesh_http
 import view_cache
 import studio_queue_view
 import studio_mesh as studio
@@ -473,6 +474,7 @@ class Mesh:
         self.snapshots = {}
         self.quality = {}
         self.feed = mesh_feed.Feed()
+        self.background = {}
         self.live_readings = None
         self.writing = {}
         self.views = view_cache.Views(self, path.parent if path else None)
@@ -867,6 +869,15 @@ class Mesh:
         )
         return httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout,
                                  follow_redirects=False, headers={"Accept-Encoding": "identity"})
+
+    def background_client(self, peer, timeout, valid, method, path):
+        # Never queue a device command, a file upload, or a live feed behind
+        # housekeeping. Only the monitor owning this exact route may lend it.
+        entry = self.background.get(peer.id)
+        if (entry and entry[0] is peer and entry[1] is self.links.get(peer.id)
+                and (method == "GET" or path in (studio_store.RPC, studio_chat.SYNC))):
+            return entry[2].borrow(timeout, valid)
+        return self.client(peer, timeout)
 
     def headers(self, peer):
         sender = self.here if peer.direct else self.tail
@@ -1672,7 +1683,13 @@ class Mesh:
         if peer.overlay:
             timeout = max(timeout, 20)
         try:
-            async with asyncio.timeout(timeout), self.client(peer, httpx.Timeout(timeout, connect=peer.connect_timeout)) as client:
+            def may_send():
+                return valid() and (self.connected(pk) or (
+                    continuing and self.center.vote_paths.get(pk) is continuation and self.can_snapshot(pk)))
+
+            session = self.background_client(peer, httpx.Timeout(timeout, connect=peer.connect_timeout),
+                                             may_send, method, path)
+            async with asyncio.timeout(timeout), session as client:
                 async with client.stream(method, url, headers=headers, content=body) as res:
                     if not valid() or not self.verified_reply(pk, headers, wire, res):
                         raise HTTPException(502, "无法核实文件来源")
@@ -1969,11 +1986,23 @@ class Mesh:
         link = self.links.get(pk)
         failures = 0
         cadence = mesh_feed.Cadence()
-        async with self.client(peer, httpx.Timeout(36, connect=peer.connect_timeout)) as client:
+        async with contextlib.AsyncExitStack() as stack:
+            dial = mesh_http.OVERLAY_DIAL if peer.overlay else peer.connect_timeout
+            client = await stack.enter_async_context(self.client(peer, httpx.Timeout(36, connect=dial)))
+            renewal = None
+            if peer.overlay and self.transport is None:
+                pool = mesh_http.Background(peer.direct.context)
+                self.background[pk] = (peer, link, pool)
+                stack.push_async_callback(pool.retire)
+                stack.callback(self.background.pop, pk, None)
+                renewal = mesh_http.Renewal()
+                stack.push_async_callback(renewal.close)
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
                    and self.trusted(pk) and (not peer.overlay or self.overlay_target(pk) == peer.ip)):
                 prior = self.quality.get(pk, {}).get("seen")
-                ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence)
+                ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence, renewal=renewal)
+                if renewal and not ok:
+                    await renewal.close()
                 last = self.quality.get(pk, {}).get("seen")
                 advanced = last is not None and last != prior
                 failures = 0 if ok or advanced else min(5, failures + 1)
@@ -2003,7 +2032,7 @@ class Mesh:
                 del link["snapshotDenied"]
                 logging.warning("Could not save snapshot denial")
 
-    async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False, cadence=None):
+    async def pull(self, pk, *, poll_client=None, schedule=None, preflight=False, cadence=None, renewal=None):
         if not self.trusted(pk):
             return
         link, here, peer = self.links[pk], self.here, self.visible[pk]
@@ -2012,21 +2041,30 @@ class Mesh:
             # A signed overview gives the native peer a 90 s reverse-route hint.
             # Refresh via a new signed GET even when deltas arrive continuously.
             renew_at = time.monotonic() + (40 if peer.overlay else 120)
-            headers = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
-            headers["accept"] = FEED if poll_client else COMPACT
-            if poll_client:
-                headers["x-lab-delta"] = "1"
-                headers["x-lab-relay"] = "1"
+            retire_at = renew_at + 35
+            def status_headers():
+                signed = self.sign(pk, "GET", OVERVIEW, studio.QUERY)
+                signed["accept"] = FEED if poll_client else COMPACT
+                if poll_client:
+                    signed.update({"x-lab-delta": "1", "x-lab-relay": "1"})
+                return signed
+
+            headers = None if renewal and renewal.ready else status_headers()
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
             session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
-            # Recently active streams should not spend a whole freshness
-            # window waiting for the first byte on a dead connection.
+            # A recent local route can fail fast. A relayed TCP handshake
+            # may take several normal collection intervals.
             last = self.quality.get(pk, {}).get("seen")
             timeout = 20 if peer.overlay else 5
-            if cadence and last is not None and time.monotonic() - last < 180:
+            if peer.overlay and poll_client:
+                # A fresh TLS connection over an overlay relay can take much
+                # longer than a sample interval. Never extend sample lifetime.
+                timeout = mesh_http.OVERLAY_DIAL
+            elif cadence and last is not None and time.monotonic() - last < 180:
                 timeout = 4
             async with asyncio.timeout(timeout) as deadline, session as client:
-                async with client.stream("GET", url, headers=headers) as res:
+                opening = renewal or mesh_http.Renewal()
+                async with opening.stream(client, url, headers) as (res, headers):
                     if self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here:
                         return
                     if (res.status_code != 200 or res.headers.get("content-encoding")
@@ -2052,14 +2090,28 @@ class Mesh:
                         return
                     if poll_client and res.headers.get("content-type") == FEED:
                         async for frame in status_frames(res, res.headers.get("x-lab-delta") == "1"):
+                            if renewal and renewal.ready:
+                                if not renewal.dial_failed(transport_loss):
+                                    return True
+                                renew_at = time.monotonic() + 3
+                            if renewal and time.monotonic() >= retire_at:
+                                await renewal.close()
+                                return True
                             if not await self.accept_status(pk, peer, here, link, frame, schedule, stream=True):
                                 return
                             if time.monotonic() >= renew_at:
-                                return True
+                                if not renewal:
+                                    return True
+                                # Renewal retains its own nonce and response.
+                                # Keep consuming this verified stream during dial.
+                                renewal.start(client, url, status_headers())
+                                renew_at = time.monotonic() + 40
                             current = self.reachable.get(pk)
                             if current is not None and current != seen:
                                 seen = current
                                 gap = cadence.observe(seen) if cadence else (16 if peer.overlay else 8)
+                                if cadence and peer.overlay:
+                                    gap = max(gap, 8)
                                 deadline.reschedule(asyncio.get_running_loop().time() + gap)
                         return
                     buf = bytearray()
@@ -2092,6 +2144,10 @@ class Mesh:
             # Only a host owns a route table. A Shortcut has a pinned
             # identity and tries its own alternatives in refresh(). Rebuilding
             # its routes here would erase that identity and stop discovery.
+            if peer.overlay and not native and pk in self.routes:
+                # Retry the already authenticated TLS route until its original
+                # expiry. A timeout cannot extend the route or grant freshness.
+                return
             if self.direct is not None and peer.direct and self.visible.get(pk) == peer:
                 if self.withdraw_direct(pk, peer):
                     # Only this read-only poll may be attempted on a second path.

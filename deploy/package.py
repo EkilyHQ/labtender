@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Keep a positive list. A running checkout may contain private data and test media.
 MODULES = """
 admin app bed_check bed_ai bed_model branding camera device_support device_adapters device_templates diagnostics studio_queue_view studio_discovery studio_migration studio_council studio_events studio_outcomes
-discovery lan_discovery template_catalog template_sources file_cache view_cache shared_files studio_folders file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh mesh_feed windows_host
+discovery lan_discovery template_catalog template_sources file_cache view_cache shared_files studio_folders file_folders storage_info studio_dataset studio_data filament_catalog hms_catalog ipp_client jobs json_device materials new_jobs nodes mesh mesh_feed mesh_http windows_host
 path_cache photo photo_print print_history printers protocols recovery reprint serve
 slice_info slice_stats studio_report stream telemetry release_update software_update
 host_plugins compute compute_policy compute_profile compute_center filament_analysis history_match feed_tracker extrusion_index supply_records supply_backup library_backup bambu_slicer model_mesh shared_devices lan_mesh studio_mesh studio_telemetry studio_chat resident resident_council telegram_bridge telegram_cards studio_members studio_store studio_plans studio_consensus studio_center studio_devices studio_content studio_tasks studio_catalog studio_directory studio_usage studio_compute studio_workloads peer_details replica_data replica_recover replica_store replication

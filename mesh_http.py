@@ -1,0 +1,100 @@
+"""Bounded HTTPX transport reuse for a single paired overlay route."""
+import asyncio
+from contextlib import asynccontextmanager
+
+import httpx
+
+# Includes TCP, pinned TLS and the first HTTP response. Data age is separate.
+OVERLAY_DIAL = 24
+
+
+class Background(httpx.AsyncBaseTransport):
+    """Clients borrow sockets, never another caller's cookies or authorization."""
+
+    def __init__(self, context):
+        self.pool = httpx.AsyncHTTPTransport(
+            verify=context, retries=0, trust_env=False,
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=3),
+        )
+        self.slots = asyncio.Semaphore(2)
+        self.active = 0
+        self.retired = False
+
+    async def handle_async_request(self, request):
+        return await self.pool.handle_async_request(request)
+
+    @asynccontextmanager
+    async def borrow(self, timeout, valid):
+        async with self.slots:
+            # Route or membership may have changed while waiting for capacity.
+            if self.retired or not valid():
+                raise httpx.RequestError("Peer route changed")
+            self.active += 1
+            try:
+                async with httpx.AsyncClient(transport=self, timeout=timeout, trust_env=False,
+                                             follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
+                    yield client
+            finally:
+                self.active -= 1
+                if self.retired and not self.active:
+                    await self.pool.aclose()
+
+    async def retire(self):
+        self.retired = True
+        if not self.active:
+            await self.pool.aclose()
+
+
+class Renewal:
+    """Open one signed replacement before giving up a working status stream.
+
+    Only headers may be staged. The normal verifier must accept the matching
+    signature and every frame before anything reaches a snapshot.
+    """
+
+    def __init__(self):
+        self.pending = None
+
+    async def _open(self, client, url, headers):
+        async with asyncio.timeout(OVERLAY_DIAL):
+            response = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+            return response, headers
+
+    def start(self, client, url, headers):
+        if self.pending is None:
+            self.pending = asyncio.create_task(self._open(client, url, headers))
+
+    @property
+    def ready(self):
+        return self.pending is not None and self.pending.done()
+
+    def dial_failed(self, transport_loss):
+        # A failed dial is not evidence against the established stream. A
+        # received response (even 403) always goes to the normal verifier.
+        if not self.ready or self.pending.cancelled():
+            return False
+        if transport_loss(self.pending.exception()):
+            self.pending = None
+            return True
+        return False
+
+    @asynccontextmanager
+    async def stream(self, client, url, headers):
+        if self.pending is None:
+            async with client.stream("GET", url, headers=headers) as response:
+                yield response, headers
+        else:
+            pending, self.pending = self.pending, None
+            response, signed = await pending
+            try:
+                yield response, signed
+            finally:
+                await response.aclose()
+
+    async def close(self):
+        if self.pending is not None:
+            task, self.pending = self.pending, None
+            task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, tuple):
+                await result[0].aclose()
