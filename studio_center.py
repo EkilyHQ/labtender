@@ -16,6 +16,7 @@ import studio_events as events
 import studio_members as sm
 import studio_store as store
 from studio_council import Council
+from studio_recovery import Recovery, Survey
 from studio_checkpoint import Checkpoints, foreground
 from studio_devices import Devices
 from studio_content import Content
@@ -55,6 +56,7 @@ class Center:
         self.deferred = set()
         self.channels = asyncio.Semaphore(8)
         self.last_majority = 0
+        self.recovery = Recovery(self, ERRORS)
         self.last_full = 0
         self.discovery = None
         self.placement = Council(self)
@@ -269,11 +271,12 @@ class Center:
             return path
 
     async def overlay_probe(self, pk, peer, link, cold):
-        """Warm a direct voter connection without granting a single vote.
+        """Warm one first hop without granting a single vote.
 
         The background request can afford a slow TLS handshake. Discard its
         contents, even on success. Only subsequent fresh surveys and normal
-        quorum barriers use the socket. Never retry it via another voter.
+        quorum barriers use the socket. An authenticated relay need not hold
+        a seat. Address a real voter through that exact hop without hedging.
         """
         def valid():
             return (self.room.links.get(pk) is link and self.room.visible.get(pk) is peer
@@ -283,16 +286,27 @@ class Center:
             return 1
         channel = self.channel
         who = next((v for v in self.state.voters if self.peer(v) == pk), None)
+        target, route = pk, pk
         if not who:
-            return 5
+            for voter in self.state.voters:
+                target = self.peer(voter)
+                route = self.room.replica_target(target) if target else None
+                if isinstance(route, mesh.studio.Route) and self.room.studio.gateway(route) == pk:
+                    who = voter
+                    break
+            else:
+                return 2
+        remote = self.room.links[target]
         start = time.monotonic()
         try:
             packet, nonce = channel.packet(who, "probe", {})
             async with asyncio.timeout(mesh_http.PROBE_DEADLINE):
-                raw = await self.room.file_request(pk, store.RPC, store.LIMIT, body=packet, control=mesh_http.WARM)
-            if channel is self.channel and valid() and self.peer(who) == pk and who in self.state.voters:
+                raw = await self.room.file_request(route, store.RPC, store.LIMIT, body=packet, control=mesh_http.WARM)
+            if (channel is self.channel and valid() and self.peer(who) == target and who in self.state.voters
+                    and self.room.links.get(target) is remote and self.room.replica_target(target) == route):
                 channel.open(who, raw, reply=nonce, purpose="probe")
                 self.record_read("warm", who, start, True)
+                self.recovery.changed.set()
                 if cold:
                     self.wake.set()
                 return 2
@@ -470,8 +484,7 @@ class Center:
             return True
         if not self.last_majority or time.monotonic() - self.last_majority >= 15:
             return False
-        live = {k for k in voters - {self.me} if (pk := self.peer(k)) and self.room.replica_target(pk)}
-        return majority(voters, live | {self.me})
+        return self.recovery.reachable()
 
     @foreground
     async def barrier(self):
@@ -500,13 +513,36 @@ class Center:
         except TimeoutError:
             raise Unavailable(NO_QUORUM) from None
 
-    async def _verify_majority(self):
+    async def _verify_majority(self, *, recovery=False):
+        started = time.monotonic()
         channel = self.channel
         journal, state = self.journal, self.state
         position = journal.position()
+        network = self.room.network_generation
+        # The projected data view can differ from the underlying control
+        # state whenever there are events awaiting a checkpoint.
+        index = journal.state
+        replies = {}
+
         async def verify(peer):
-            res = await self.call(peer, "probe", {}, timeout=3)
-            return peer if (res and res.get("position") == position and res.get("epoch") == state.epoch) else None
+            pk = self.peer(peer)
+            if recovery and (not pk or not self.room.replica_target(pk)):
+                pk = await self.recovery.wait_for_voter(peer, channel, index, network)
+            if not pk:
+                return
+            link = self.room.links[pk]
+            start = time.monotonic()
+            options = {"traffic": mesh_http.RECOVERY} if recovery else {}
+            res = await self.call(peer, "probe", {}, timeout=3, **options)
+            match = (isinstance(res, dict) and valid_position(res.get("position"))
+                     and res["position"] == position and type(res.get("epoch")) is int
+                     and res["epoch"] == state.epoch)
+            if recovery and self.channel is channel:
+                self.record_read("recovery", peer, start, match)
+            if match and self.room.links.get(pk) is link:
+                replies[peer] = pk, link
+                return peer
+
         voters = set(state.voters)
         verified = set() if self.journal.pending() else {self.me} & voters
         tasks = [asyncio.create_task(verify(k)) for k in voters - verified]
@@ -522,9 +558,14 @@ class Center:
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         if (self.channel is not channel or self.room.paused or journal.position() != position
-                or not majority(voters, verified)):
+                or network != self.room.network_generation or not self.clean()
+                or set(self.state.voters) != voters or self.state.epoch != state.epoch
+                or not majority(voters, verified) or recovery and journal.pending()
+                or any(self.peer(who) != pk or self.room.links.get(pk) is not link
+                       or recovery and not self.room.replica_target(pk)
+                       for who, (pk, link) in replies.items() if who in verified)):
             raise Unavailable(NO_QUORUM)
-        self.last_majority = time.monotonic()
+        self.last_majority = max(self.last_majority, started)
         return self.state
 
     async def broadcast(self, message):
@@ -814,18 +855,22 @@ class Center:
             return
         channel = self.channel
         surveys, frontiers, indexes, hints = {}, {}, {}, {}
+        observation = Survey(self)
         fresh = {self.me}
         rollout = {}
 
         async def hello(who):
             start = time.monotonic()
-            overlay = self.room.overlay_read(self.peer(who))
+            pk = self.peer(who)
+            link = self.room.links.get(pk)
+            overlay = self.room.overlay_read(pk)
             # Only scheduled surveys may wait for other members sharing the
             # same first hop. Ballots and explicit barriers have their own bounds.
             result = await self.call(who, "offer", self.consent, timeout=8 if overlay else 3)
             if overlay and self.channel is channel:
                 self.record_read("survey", who, start, result is not None)
-            if result is None or self.channel is not channel:
+            if (result is None or self.channel is not channel or self.peer(who) != pk
+                    or self.room.links.get(pk) is not link):
                 return
             # A downgrade or malformed reply invalidates prior observations.
             # Never read a rolling activation proof from an earlier survey.
@@ -850,6 +895,12 @@ class Center:
                 position = result.get("position")
                 if not valid_position(position):
                     return
+                # Observe the first matching quorum while slow peers, repairs
+                # and placement checks continue. No early promotion or write.
+                if (position[0] > observation.position[0] or result.get("rollout") is None or who in rollout
+                        and rollout[who]["position"] == position
+                        and rollout[who]["epoch"] == observation.index.epoch):
+                    observation.observe(who, position, link)
                 surveys[who] = result.get("placement"), time.monotonic() - start
                 if isinstance(result.get("checkpoint"), dict):
                     hints[who] = result["checkpoint"]
@@ -864,11 +915,14 @@ class Center:
                 if (self.clean() and await self.journal.repair_next(repair, who, position)
                         and self.channel is channel):
                     position = self.journal.position()
+                    observation.observe(who, position, link)
                 return who, position
             except sm.INVALID:
                 return
 
-        replies = await asyncio.gather(*(hello(w) for w in self.log.active if self.peer(w)))
+        # A non-voting gateway and several voters may share two survey slots.
+        peers = sorted((w for w in self.log.active if self.peer(w)), key=lambda w: w not in observation.voters)
+        replies = await asyncio.gather(*(hello(w) for w in peers))
         if self.channel is not channel:
             return
         heads = {k: p for response in replies if response for k, p in [response] if p}
@@ -945,8 +999,6 @@ class Center:
             return
         self.progress = {k: p[0] for k, p in heads.items() if k in self.state.active(self.log)}
         matched = {k for k, p in heads.items() if p == self.journal.position()}
-        if majority(self.state.voters, matched | {self.me}) and not self.journal.pending():
-            self.last_majority = time.monotonic()
         if self.state.streams:
             if background and not self.room.paused:
                 self.checkpoints.schedule(matched, surveys, hints)
@@ -991,6 +1043,7 @@ class Center:
     def reconnected(self):
         self.devices.quorum_restored()
         self.content.reconnected()
+        self.recovery.notify()
         self.wake.set()
 
     async def service_tick(self, name, channel, tick, *args):
@@ -1036,6 +1089,7 @@ class Center:
                     await job
 
     async def run(self):
+        recovery = asyncio.create_task(self.recovery.run())
         try:
             while True:
                 self.wake.clear()
@@ -1044,9 +1098,10 @@ class Center:
                     await asyncio.wait_for(self.wake.wait(), 5 if self.channel else 60)
                 await asyncio.sleep(0.15)
         finally:
+            recovery.cancel()
             for worker in self.running.values():
                 worker.cancel()
-            await asyncio.gather(*self.running.values(), return_exceptions=True)
+            await asyncio.gather(recovery, *self.running.values(), return_exceptions=True)
             self.running.clear()
             self.disconnect()
 

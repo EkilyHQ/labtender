@@ -170,8 +170,8 @@ async def drill(args):
             print(json.dumps(result), flush=True)
             if args.check:
                 if args.cold:
-                    assert samples and samples[0][0] < 2*args.dial + 2
-                    assert len(bootstraps) == 1 and dials[0] >= args.dial
+                    assert samples and samples[0][0] < args.dial + 2
+                    assert len(bootstraps) == 1 and abs(dials[0] - bootstraps[0]) < .5
                     assert len(dials) == len(stamps) == 1
                 else:
                     assert samples and samples[0][0] < args.dial+2

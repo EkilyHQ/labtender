@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import HTTPException, Request
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 import compute
@@ -31,6 +32,7 @@ import host_plugins
 import lan_mesh
 import mesh_feed
 import mesh_http
+import mesh_overlay
 import view_cache
 import studio_queue_view
 import studio_mesh as studio
@@ -257,6 +259,7 @@ class Opening:
     local: Machine
     pool: mesh_http.Background
     claimed: asyncio.Event
+    warmup: mesh_overlay.Warmup | None = None
 
     def available(self, peer, link, local):
         return self.peer is peer and self.link is link and self.local == local and not self.claimed.is_set()
@@ -467,6 +470,8 @@ class Mesh:
         self.tail, self.tail_peers = None, {}
         self.direct = None
         self.routes, self.aliases, self.backoff = {}, {}, {}
+        self.network_generation = 0
+        self.dialing, self.overlay_failures = {}, {}
         self.files = None
         self.shared = None
         self.center = None
@@ -501,6 +506,7 @@ class Mesh:
         self.offset = 0
         self.wake = asyncio.Event()
         self.pending = asyncio.Semaphore(6)
+        self.overlay_slots = asyncio.Semaphore(6)
         self.prices = self.weights = None
         self.branding = None
         self.chat = studio_chat.Board(self)
@@ -522,8 +528,15 @@ class Mesh:
 
     async def refresh_proxy(self):
         result = await asyncio.to_thread(surge_ready)
+        previous = self.surge_ip
         self.surge_ip = result if isinstance(result, str) else None
         self.surge_until = time.monotonic() + 90 if result else 0
+        if self.direct and previous != self.surge_ip:
+            if previous and self.surge_ip:
+                self.uplink_changed()
+            self.direct.rescan.set()
+            self.refresh_routes()
+            self.wake.set()
 
     def overlay_candidate(self, ip):
         # The OS chooses the outbound route. A hint grants no access:
@@ -562,10 +575,28 @@ class Mesh:
         return bool(self.key and self.here and not self.identity_mismatch and time.monotonic() - self.last < MAX_AGE)
 
     def update(self, here, visible, backend=None):
+        was_available = self.available
         self.backend, self.last = backend, time.monotonic()
+        if self.direct and (not was_available or self.tail != here):
+            self.direct.rescan.set()
         self.tail, self.tail_peers = here, visible
         self.aliases = {k: v for k, v in self.aliases.items() if visible.get(k) == v[0]}
         self.refresh_routes()
+        if not was_available and self.available:
+            self.wake.set()
+
+    def uplink_changed(self):
+        """Invalidate only overlay attempts, not the LAN or durable views."""
+        if not self.tls_enabled:
+            return
+        self.direct.rescan.set()
+        self.network_generation += 1
+        self.overlay_failures.clear()
+        for pk, (peer, _) in list(self.routes.items()):
+            if peer.overlay:
+                del self.routes[pk]
+        self.refresh_routes()
+        self.wake.set()
 
     def remember_overlay(self, pk, ip):
         if not isinstance(ip, str) or not ip or self.links[pk].get("overlay") == ip:
@@ -579,54 +610,67 @@ class Mesh:
         except (ValueError, OSError):
             return
 
+    def overlay_retry(self, pk):
+        retry = self.overlay_failures.get(pk)
+        if retry and retry[0].current() and pk not in self.visible:
+            return retry[1], retry[2]
+        self.overlay_failures.pop(pk, None)
+        return 0, 0
+
     async def probe_overlay(self, pk, handoff=False):
-        # Bootstrap only the certificate. probe_direct binds its hash to the
-        # existing pairing and a fresh challenge before any application data.
-        link = self.links.get(pk)
         ip = self.overlay_target(pk)
-        if (not ip or not self.tls_enabled or not self.direct.alive
+        if (not ip or not self.available or not self.tls_enabled or not self.direct.alive
                 or pk in self.visible or self.backoff.get(ip, 0) > time.monotonic()):
             return
+        attempt = mesh_overlay.Dial(self, pk)
+        self.dialing[pk] = attempt
+        started = time.monotonic()
         try:
-            if ipaddress.IPv4Address(ip) not in NET:
-                return
-            async with asyncio.timeout(mesh_http.OVERLAY_DIAL):
-                bootstrap = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                bootstrap.check_hostname = False
-                bootstrap.verify_mode = ssl.CERT_NONE
-                _, writer = await asyncio.open_connection(ip, lan_mesh.PORT, ssl=bootstrap)
-                try:
-                    der = writer.get_extra_info("ssl_object").getpeercert(True)
-                finally:
-                    writer.close()
-            # The certificate fetch and the pinned challenge are distinct
-            # connections. Neither consumes the other's handshake budget.
-            route = lan_mesh.Route(None, ip, link["node"], link["key"],
-                                   hashlib.sha256(der).hexdigest(), lan_mesh.pinned(der))
-            if self.links.get(pk) is not link or self.overlay_target(pk) != ip:
-                return
-            if handoff and self.transport is None:
-                await self.offer_connection(pk, route, link)
+            try:
+                async with self.overlay_slots:
+                    if not attempt.current() or pk in self.visible:
+                        return
+                    await attempt.connect(handoff)
+            except (OSError, *mesh_overlay.INVALID_LEAF):
+                pass
+            if attempt.current():
+                elapsed = time.monotonic() - started
+                self.feed.timing.mark("dial", attempt.link["node"], stamp=time.time() - elapsed, age=elapsed,
+                                      error=None if self.trusted(pk) else "unavailable")
+            if pk not in self.visible and attempt.current():
+                failures = min(5, self.overlay_retry(pk)[0] + 1)
+                # Quick initial recovery, then equal jitter for sleeping hosts.
+                delay = mesh_feed.retry_delay(failures, None)
+                self.overlay_failures[pk] = attempt, failures, time.monotonic() + delay
             else:
-                await self.probe_direct(route)
-        except (OSError, TimeoutError, ValueError, lan_mesh.InvalidSignature, lan_mesh.x509.DuplicateExtension,
-                lan_mesh.UnsupportedAlgorithm, lan_mesh.x509.ExtensionNotFound):
-            pass
-        if pk not in self.visible:
-            self.backoff[ip] = time.monotonic() + 15
+                self.overlay_failures.pop(pk, None)
+        finally:
+            if self.dialing.get(pk) is attempt:
+                del self.dialing[pk]
+                self.wake.set()
 
-    async def offer_connection(self, pk, route, link):
+    def can_warm_control(self, link):
+        return (link.get("group") and self.center and self.center.channel
+                and not self.center.problem and self.center.log is self.workspace.log
+                and self.center.log.group == link["group"])
+
+    async def offer_connection(self, pk, route, link, *, dial=None):
         """Hand only the pinned /hello socket to its matching status monitor."""
         pool = mesh_http.Background(route.context)
         claimed = asyncio.Event()
         local = self.here
+        warmup = mesh_overlay.Warmup(dial, route) if dial and self.can_warm_control(link) else None
         try:
-            await self.probe_direct(route, transport=pool)
+            await self.probe_direct(route, transport=pool, dial=dial)
+            if dial and not route.pin:
+                route = dial.bound
             peer = self.visible.get(pk)
-            if (not peer or peer.direct is not route or self.links.get(pk) is not link
+            if (not route or not peer or peer.direct is not route or self.links.get(pk) is not link
                     or self.here != local or not self.trusted(pk) or pk in self.openings):
                 return
-            self.openings[pk] = Opening(peer, link, local, pool, claimed)
+            self.openings[pk] = Opening(peer, link, local, pool, claimed, warmup)
+            if warmup:
+                warmup.ready.set()
             try:
                 self.wake.set()
                 with contextlib.suppress(TimeoutError):
@@ -635,6 +679,8 @@ class Mesh:
                 self.openings.pop(pk, None)
         finally:
             if not claimed.is_set():
+                if warmup:
+                    await warmup.close()
                 await pool.retire()
 
     def refresh_routes(self):
@@ -668,6 +714,9 @@ class Mesh:
             visible.clear()
         changed = self.here != here or self.visible != visible
         if self.here != here:
+            self.network_generation += 1
+            self.overlay_failures.clear()
+            self.backoff.clear()
             self.found.clear()
             self.studio.learned.clear()
             self.reachable.clear()
@@ -694,6 +743,8 @@ class Mesh:
         if changed:
             self.next_search = 0
             self.next_alias_search = 0
+            if self.center and self.center.last_majority and not self.center.recovery.reachable():
+                self.center.last_majority = 0
             self.wake.set()
 
     @property
@@ -717,9 +768,12 @@ class Mesh:
         return bool(self.direct and (self.tail or self.outbound_overlay or self.surge_ip))
 
     def clear_direct(self):
+        self.network_generation += 1
+        self.overlay_failures.clear()
         self.routes.clear()
         self.backoff.clear()
         self.refresh_routes()
+        self.wake.set()
 
     def direct_hello(self, req):
         service = self.direct
@@ -745,27 +799,39 @@ class Mesh:
                                  **self.workspace.hello(req.headers)),
                             headers={"Cache-Control": "no-store"})
 
-    async def probe_direct(self, route, *, transport=None):
+    async def probe_direct(self, route, *, transport=None, dial=None):
         """Never use a route from a beacon until the peer proves the TLS pin."""
-        async with self.pending:
+        # A slow overlay has its own limit and must not occupy LAN discovery.
+        async with (contextlib.nullcontext() if dial else self.pending):
             if (not self.available or not self.tls_enabled or not self.direct.alive
                     or (self.overlay_only and route.source is not None)):
                 return
-            if self.backoff.get(route.ip, 0) > time.monotonic():
+            if (self.backoff.get(route.ip, 0) > time.monotonic()
+                    or dial and (not dial.current() or dial.pk in self.visible)):
                 return
             key, node, nonce = self.key, self.identity["nodeId"], secrets.token_hex(16)
             try:
                 headers = {"x-lab-key": public(key), "x-lab-node": node, "x-lab-nonce": nonce,
                            "x-lab-members": "2" if self.workspace.log else "1"}
+                hooks = {"request": [dial.preconnect] if dial and not route.pin else []}
                 if transport is None:
+                    hooks["request"].append(mesh_http.guard_handshake)
                     transport = httpx.AsyncHTTPTransport(local_address=route.source, verify=route.context,
                                                          trust_env=False, retries=0)
                 budget = mesh_http.OVERLAY_DIAL if route.source is None else 3
                 async with asyncio.timeout(budget), httpx.AsyncClient(
-                        transport=transport, trust_env=False, timeout=budget) as client:
+                        transport=transport, trust_env=False, timeout=budget, event_hooks=hooks) as client:
                     async with client.stream("GET", route.url("/hello"), headers=headers) as res:
+                        if dial and (not dial.current() or dial.pk in self.visible):
+                            return
+                        if dial and not route.pin:
+                            route = dial.bound
+                            if not route:
+                                return
                         if res.status_code == 403:
                             await self.workspace.receive_notice(route.key, res)
+                            if dial and not dial.current():
+                                return
                             if route.source is None and any(
                                     link.get("group") and link["key"] == route.key and
                                     self.overlay_target(pk) == route.ip for pk, link in self.links.items()):
@@ -780,6 +846,8 @@ class Mesh:
                             buf.extend(chunk)
                 data = json.loads(buf)
                 pk, owner, other = data["host"]
+                if dial and (pk != dial.pk or not dial.current()):
+                    return
                 name, accepts = data["name"], data["accepts"]
                 if (not TOKEN.fullmatch(pk) or not TOKEN.fullmatch(owner)
                         or not isinstance(name, str) or not name.isprintable() or not 1 <= len(name) <= 64
@@ -813,7 +881,9 @@ class Mesh:
                     self.workspace.observe(data, pk, owner, other, route.key)
                     self.found[pk] = dict(machine=machine, key=route.key, node=other,
                                           accepts=accepts, at=time.monotonic())
-            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, RecursionError):
+            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, RecursionError) as exc:
+                if dial and mesh_overlay.certificate_changed(exc):
+                    raise ssl.SSLCertVerificationError() from exc
                 return
 
     def url(self, peer, path):
@@ -914,7 +984,8 @@ class Mesh:
             retries=0, trust_env=False, verify=peer.direct.context if peer.direct else self.ssl_context,
         )
         return httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout,
-                                 follow_redirects=False, headers={"Accept-Encoding": "identity"})
+                                 follow_redirects=False, headers={"Accept-Encoding": "identity"},
+                                 event_hooks={"request": [mesh_http.guard_handshake]} if peer.direct else {})
 
     def background_client(self, peer, timeout, valid, method, path, control=None):
         # Never queue a device command, a file upload, or a live feed behind
@@ -1202,7 +1273,10 @@ class Mesh:
                     raise ValueError
             except ValueError:
                 raise HTTPException(400, "请输入对方的 Tailscale IPv4 地址")
-            key, new = self.key, self.state | {"links": self.links | {pk: link | {"overlay": ip}}}
+            changed = link | {"overlay": ip}
+            if ip != link.get("overlay"):
+                changed.pop("overlayTLS", None)
+            key, new = self.key, self.state | {"links": self.links | {pk: changed}}
         elif data == {"action": "disable"}:
             key, new = None, {}
         elif (set(data) == {"action", "id", "key", "node"} and self.key
@@ -1284,6 +1358,8 @@ class Mesh:
             self.forget(pk)
         self.refresh_routes()
         self.next_search = 0
+        if self.direct:
+            self.direct.rescan.set()
         self.wake.set()
 
     def sign(self, pk, method, path, query="", filename="", body=b""):
@@ -1427,7 +1503,11 @@ class Mesh:
         req = Request(scope, receive)
         path = scope["path"][len(PREFIX):]
         if path == INTRODUCE:
-            return await (await self.introduction(req))(scope, receive, send)
+            try:
+                response = await self.introduction(req)
+            except ClientDisconnect:
+                return
+            return await response(scope, receive, send)
         if req.method == "GET" and path == "/hello":
             return await self.hello(req)(scope, receive, send)
         sender = req.headers.get("x-lab-from", "")
@@ -1512,6 +1592,11 @@ class Mesh:
                     if chunk:
                         raise HTTPException(413)
             raw = await payload(req, operation)
+        except ClientDisconnect:
+            # A cancelled sibling probe or a network switch can stop the
+            # stream mid-body. The signed tag stays spent, nothing reaches
+            # the next hop, and the departed client needs no response.
+            return
         except HTTPException as exc:
             return await Response(status_code=exc.status_code)(scope, receive, send)
         if hashlib.sha256(raw).hexdigest() != req.headers["x-lab-digest"]:
@@ -1531,7 +1616,11 @@ class Mesh:
             # Require a fresh pinned TLS challenge before dialing application traffic.
             if (self.tail and path == OVERVIEW and req.method == "GET"
                     and any(m.ip == req.client.host for m in self.tail_peers.values())):
+                previous = self.overlay_target(peer.id)
                 self.reverse_hints[peer.id] = (link, time.monotonic() + 90, req.client.host)
+                if self.overlay_target(peer.id) != previous:
+                    self.refresh_routes()
+                    self.wake.set()
         inner[TUNNEL] = valid
         inner[CALLER] = origin if work else peer.id
         if target:
@@ -1870,6 +1959,12 @@ class Mesh:
         changed = before.keys() != after.keys()
         for node, item in after.items():
             previous = before.get(node)
+            if (item.online and (not previous or not previous.online or previous.route != item.route)
+                    and self.center and self.center.channel):
+                # A first hop may have been live long before this voter
+                # appeared. The directory itself never counts as a reply.
+                self.center.recovery.notify()
+                self.center.wake.set()
             if previous and (previous.route != item.route or previous.online != item.online or
                              (item.rows or previous.rows) and
                              (item.sample or {}).get("stamp") != (previous.sample or {}).get("stamp")):
@@ -2053,11 +2148,15 @@ class Mesh:
             dial = mesh_http.OVERLAY_DIAL if peer.overlay else peer.connect_timeout
             timeout = httpx.Timeout(36, connect=dial)
             offer = self.openings.get(pk)
+            warmup = None
             if (offer and offer.available(peer, link, self.here)
                     and peer.overlay and self.overlay_target(pk) == peer.ip):
                 # Claim before yielding. Only the transport moves across,
                 # never cookies, headers or credentials from discovery.
                 stack.push_async_callback(offer.pool.retire)
+                warmup = offer.warmup
+                if warmup:
+                    stack.push_async_callback(warmup.close)
                 offer.claimed.set()
                 session = offer.pool.borrow(timeout, lambda: self.trusted(pk))
             else:
@@ -2066,10 +2165,12 @@ class Mesh:
             renewal = None
             if peer.overlay and self.transport is None:
                 pool = mesh_http.Background(peer.direct.context)
-                control = mesh_http.Background(peer.direct.context, lanes=mesh_http.CONTROL_LIMITS)
+                control = (warmup.pool if warmup else
+                           mesh_http.control_pool(peer.direct))
                 self.background[pk] = (peer, link, pool, control)
                 stack.push_async_callback(pool.retire)
-                stack.push_async_callback(control.retire)
+                if not warmup:
+                    stack.push_async_callback(control.retire)
                 stack.callback(self.background.pop, pk, None)
                 if self.center:
                     await stack.enter_async_context(control.keep_warm(
@@ -2079,6 +2180,11 @@ class Mesh:
             while (self.visible.get(pk) == peer and self.links.get(pk) is link
                    and self.trusted(pk) and (not peer.overlay or self.overlay_target(pk) == peer.ip)):
                 prior = self.quality.get(pk, {}).get("seen")
+                # A retained, pinned route can outlive both sockets. Overlap
+                # the next two handshakes without renewing any peer deadline.
+                if (renewal and failures and self.quality.get(pk, {}).get("interrupted")
+                        and not link.get("snapshotDenied") and peer.direct.pin and self.can_warm_control(link)):
+                    renewal.warmup = mesh_overlay.Warmup(mesh_overlay.Dial(self, pk), peer.direct, control)
                 ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence, renewal=renewal)
                 if renewal and not ok:
                     await renewal.close()
@@ -2181,6 +2287,8 @@ class Mesh:
                                 return True
                             if not await self.accept_status(pk, peer, here, link, frame, schedule, stream=True):
                                 return
+                            if renewal:
+                                renewal.verified()
                             if time.monotonic() >= renew_at:
                                 if not renewal:
                                     return True
@@ -2206,8 +2314,20 @@ class Mesh:
                         buf.extend(chunk)
                     if res.headers.get("content-type") == COMPACT:
                         buf = expand_overview(buf)
-            return await self.accept_status(pk, peer, here, link, buf, schedule, preflight=preflight)
+            ok = await self.accept_status(pk, peer, here, link, buf, schedule, preflight=preflight)
+            if ok and renewal:
+                renewal.verified()
+            return ok
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
+            # A restarted listener has a new public leaf. Retire only the
+            # exact failed route, never a concurrent renewal or a newer poll.
+            if (peer.overlay and self.direct and mesh_overlay.certificate_changed(exc)
+                    and self.links.get(pk) is link and self.visible.get(pk) is peer
+                    and self.here == here and self.reachable.get(pk) == seen):
+                self.routes.pop(pk, None)
+                link.pop("overlayTLS", None)
+                self.refresh_routes()
+                return
             if (not transport_loss(exc) or self.links.get(pk) is not link or self.visible.get(pk) != peer
                     or self.here != here or self.reachable.get(pk) not in (None, seen)):
                 return
@@ -2362,7 +2482,8 @@ class Mesh:
                 pk = registered[node]
                 link = self.links[pk]
                 if (link.get("group") and pk not in self.visible
-                        and (not link.get("overlay") or self.backoff.get(link["overlay"], 0) > now)):
+                        and (not link.get("overlay") or self.backoff.get(link["overlay"], 0) > now
+                             or self.overlay_retry(pk)[1] > now)):
                     ip = self.workspace.route_hint(pk, member.contact)
                     if ip and ip != self.surge_ip:
                         self.reverse_hints[pk] = (link, now + 90, ip)
@@ -2404,6 +2525,16 @@ class Mesh:
         try:
             while True:
                 self.wake.clear()
+                delay = 2.5
+                # Interrupt a blackholed bootstrap as well as an established
+                # monitor. A successful /hello may still own the handoff.
+                for pk, dial in list(self.dialing.items()):
+                    task = tasks.get(("overlay", pk))
+                    if task and (not dial.current() or pk in self.visible and pk not in self.openings):
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                for pk in list(self.overlay_failures):
+                    self.overlay_retry(pk)
                 # A blackholed socket on the old Wi-Fi must not occupy the
                 # monitor slot after a route, pairing or local address change.
                 for pk, (local, peer, link) in list(monitors.items()):
@@ -2420,9 +2551,15 @@ class Mesh:
                     schedule("surge", self.refresh_proxy)
                 if self.available and not self.paused:
                     self.discover_shortcuts(schedule)
-                    for pk in self.links:
-                        if pk not in self.visible and self.overlay_target(pk):
-                            schedule(("overlay", pk), self.probe_overlay, pk, True)
+                    voters = self.center.recovery.voter_hosts() if self.center else set()
+                    for pk in sorted(self.links, key=lambda key: key not in voters):
+                        if (pk not in self.visible and self.tls_enabled and self.direct.alive
+                                and self.overlay_target(pk)):
+                            wait = self.overlay_retry(pk)[1] - time.monotonic()
+                            if wait > 0:
+                                delay = min(delay, wait)
+                            else:
+                                schedule(("overlay", pk), self.probe_overlay, pk, True)
                         if pk not in monitors and self.trusted(pk):
                             monitors[pk] = self.here, self.visible[pk], self.links[pk]
                             schedule(("pull", pk), self.monitor, pk, schedule)
@@ -2445,7 +2582,7 @@ class Mesh:
                             for peer in window:
                                 schedule(("probe", peer.id), self.probe, peer)
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self.wake.wait(), 2.5)
+                    await asyncio.wait_for(self.wake.wait(), delay)
         finally:
             for task in list(tasks.values()):
                 task.cancel()

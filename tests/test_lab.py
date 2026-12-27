@@ -19,6 +19,38 @@ from fastapi.testclient import TestClient
 
 
 class DashboardTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_wifi_change_wakes_overlay_even_when_tail_address_is_unchanged(self):
+        here = SimpleNamespace(ip="100.90.1.2")
+        before = {here.ip: "tailscale0", "192.168.10.9": "en0"}
+        after = {here.ip: "tailscale0", "192.168.40.7": "en0"}
+        self.assertEqual(app.uplinks(before),
+                         app.uplinks(before | {"127.0.0.1": "lo0", "10.9.1.4": "utun7"}))
+        previous = (before, {}, "Running", here, {})
+        current = (after, {}, "Running", here, {})
+        room = Mock()
+        waits = []
+
+        async def pause(seconds):
+            waits.append(seconds)
+            if len(waits) > 1:
+                raise asyncio.CancelledError
+
+        def status():
+            if not room.update.called:
+                return previous
+            room.uplink_changed.assert_called_once_with()
+            self.assertEqual(app.tail_until, 0)
+            return current
+
+        with (patch.multiple(app, local={}, peers={}, tail_state=None, tail_destination=None, tail_until=0,
+                             room=room, network=status),
+              patch.object(app, "local_addresses", return_value=after),
+              patch.object(asyncio, "sleep", pause), self.assertRaises(asyncio.CancelledError)):
+            await app.watch_network()
+        self.assertEqual(waits, [2, 2])
+        room.uplink_changed.assert_called_once_with()
+        self.assertEqual(room.update.call_count, 2)
+
     async def test_dashboard_sample_age_uses_collector_not_http_arrival_time(self):
         state = app.Collected(time.monotonic()-8, timestamp=time.time()+1, devices=[])
         with patch.multiple(app, sample=state,

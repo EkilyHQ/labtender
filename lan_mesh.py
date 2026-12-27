@@ -8,6 +8,7 @@ ephemeral TLS certificate against the paired installation key in Mesh.
 import asyncio
 import base64
 import contextlib
+import copy
 import hashlib
 import ipaddress
 import json
@@ -46,7 +47,7 @@ def interfaces(config):
     ]
 
 
-def credentials():
+def credentials(overlay=None):
     """The TLS key lives for one sharing session, separate from mesh.json."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Labtender direct")])
@@ -74,25 +75,38 @@ def credentials():
             )
         )
         ctx.load_cert_chain(pem)
+        if overlay is not None:
+            overlay.load_cert_chain(pem)
     return ctx, cert.public_bytes(serialization.Encoding.DER)
 
 
-def pinned(der):
+def empty_trust_store():
+    # TLS cannot authenticate anything until bind_leaf installs the only leaf.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    return ctx
+
+
+def bind_leaf(ctx, der):
     # A purpose-built trust store containing exactly one non-CA leaf. Its
     # SHA-256 is also bound into the X25519 hello, independent of DNS/IP.
     cert = x509.load_der_x509_certificate(der)
     if (
-        cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+        ctx.verify_mode != ssl.CERT_REQUIRED or ctx.cert_store_stats()["x509"] != 0
+        or cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
         or cert.issuer != cert.subject
         or not isinstance(cert.public_key(), ec.EllipticCurvePublicKey)
         or cert.public_bytes(serialization.Encoding.DER) != der
     ):
         raise ValueError
     cert.verify_directly_issued_by(cert)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.check_hostname = False
     ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
+
+
+def pinned(der):
+    ctx = empty_trust_store()
+    bind_leaf(ctx, der)
     return ctx
 
 
@@ -104,6 +118,7 @@ class Route:
     key: str
     pin: str
     context: ssl.SSLContext
+    control: ssl.SSLContext | None = None
 
     def url(self, path):
         return f"https://{self.ip}:{PORT}/mesh/v1{path}"
@@ -129,8 +144,10 @@ class Direct:
         self.pin = ""
         self.alive = False
         self.hints = {}
+        self.rescan = asyncio.Event()
         self.probing = {}
         self.listeners = []
+        self.multiplex = None
         self.sockets = []
         self.last_seen = {}
         self.round = 0
@@ -249,7 +266,11 @@ class Direct:
 
     async def open(self):
         loop = asyncio.get_running_loop()
-        ctx, self.der = await asyncio.to_thread(credentials)
+        import mesh_h2
+        overlay = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        overlay.minimum_version = ssl.TLSVersion.TLSv1_2
+        overlay.set_alpn_protocols(["h2", "http/1.1"])
+        ctx, self.der = await asyncio.to_thread(credentials, overlay)
         self.pin = hashlib.sha256(self.der).hexdigest()
         config = uvicorn.Config(
             self.incoming,
@@ -260,10 +281,15 @@ class Direct:
             ws="none",
             log_config=None,
             limit_concurrency=48,
-            timeout_keep_alive=4,
+            timeout_keep_alive=18,
         )
         config.load()
+        # Keep the ordinary LAN listener's short idle budget. All listeners
+        # continue to share the same upper bound on server connections.
+        local_config = copy.copy(config)
+        local_config.timeout_keep_alive = 4
         state = uvicorn.Server(config).server_state
+        self.multiplex = mesh_h2.Listener(self.incoming, config, state)
         # In overlay-only mode never bind the campus interface or a UDP
         # discovery socket. The macOS loopback listener is for Surge.
         local = self.nics if self.room.lan_enabled else []
@@ -272,14 +298,18 @@ class Direct:
         if (self.forwarding
                 and not any(ip == "127.0.0.1" for _, ip in local + extra)):
             extra.append((None, "127.0.0.1"))
+        def local_protocol():
+            return local_config.http_protocol_class(config=local_config, server_state=state, app_state={})
+
         for network, ip in local + extra:
             try:
                 server = await loop.create_server(
-                    lambda: config.http_protocol_class(config=config, server_state=state, app_state={}),
+                    self.multiplex.protocol if network is None else local_protocol,
                     ip,
                     PORT,
-                    ssl=ctx,
-                    ssl_handshake_timeout=4,
+                    ssl=overlay if network is None else ctx,
+                    ssl_handshake_timeout=12 if network is None else 4,
+                    ssl_shutdown_timeout=1 if network is None else None,
                 )
                 self.listeners.append(server)
                 if network is None:
@@ -308,12 +338,15 @@ class Direct:
         self.alive = True
         self.failure = False
         self.round = time.monotonic()
+        self.room.wake.set()
 
     def stop(self):
         self.alive = False
         self.pin = ""
         for item in self.listeners:
             item.close()
+        if self.multiplex:
+            self.multiplex.stop()
         for tx, _ in self.sockets:
             tx.close()
         self.sockets.clear()
@@ -326,12 +359,16 @@ class Direct:
     async def close(self):
         tasks = list(self.probing.values())
         self.stop()
+        if listener := self.multiplex:
+            self.multiplex = None
+            tasks.append(listener.drain())
         await asyncio.gather(*tasks, return_exceptions=True)
         self.room.clear_direct()
 
     async def run(self):
         try:
             while True:
+                self.rescan.clear()
                 try:
                     nics = await asyncio.to_thread(interfaces, self.config)
                     if (
@@ -366,6 +403,7 @@ class Direct:
                 except (OSError, ValueError, RuntimeError):
                     self.failure = True
                     await self.close()
-                await asyncio.sleep(INTERVAL)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.rescan.wait(), INTERVAL)
         finally:
             await self.close()

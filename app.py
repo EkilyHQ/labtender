@@ -119,13 +119,26 @@ class Collected(dict):
         return max(0, time.monotonic() - self.started)
 
 
-def network():
-    addrs = {
+def local_addresses():
+    return {
         a.address: name
         for name, items in psutil.net_if_addrs().items()
         for a in items
         if a.family == socket.AF_INET
     }
+
+
+def uplinks(addresses):
+    # A laptop can change physical networks while keeping its overlay IP.
+    # Never use this set to discover peers or authorize incoming requests.
+    return frozenset((name, addr) for addr, name in addresses.items()
+                     if not name.casefold().startswith(("tailscale", "utun", "awdl", "llw", "p2p"))
+                     and (ip := ipaddress.IPv4Address(addr)) not in mesh.NET
+                     and not ip.is_loopback and not ip.is_link_local)
+
+
+def network():
+    addrs = local_addresses()
     status = mesh.tail_status()
     here, visible = mesh.topology(status, addrs)
     if here:
@@ -427,6 +440,7 @@ def bed_sampler(dashboard):
 async def watch_network():
     """Never stall the local sampler on a slow tailscale status command."""
     global local, peers, tail_state, tail_destination, tail_until
+    previous = None
     while True:
         try:
             local, peers, tail_state, here, visible = await asyncio.to_thread(network)
@@ -437,7 +451,31 @@ async def watch_network():
         tail_destination = here.ip if here else None
         tail_until = time.monotonic() + 16
         room.update(here, visible, tail_state)
-        await asyncio.sleep(10)
+        current = uplinks(local)
+        if previous is not None and current != previous:
+            room.uplink_changed()
+        previous = current
+        # Keep the expensive Tailscale status query on its normal cadence.
+        # An IP change can interrupt an old 24s dial before the next query.
+        if not room.tls_enabled or not room.outbound_overlay:
+            await asyncio.sleep(10)
+            continue
+        for tick in range(5):
+            await asyncio.sleep(2)
+            if tick == 4:
+                break
+            try:
+                observed = uplinks(await asyncio.to_thread(local_addresses))
+                if observed == current:
+                    continue
+            except OSError:
+                observed = frozenset()
+            # Invalidate the old transport before a potentially slow status
+            # command. Do not publish new inbound peers from an address hint.
+            tail_until = 0
+            room.uplink_changed()
+            previous = observed
+            break
 
 
 async def collect():
@@ -706,7 +744,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.47",
+    version="0.31.50",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
