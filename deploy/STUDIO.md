@@ -131,9 +131,13 @@
 
 并发请求各用独立的 HTTPX 客户端。单个 HTTP/2 连接上过多慢读取可能阻塞 [httpcore 的读取锁](https://github.com/encode/httpx/discussions/1766)。每条路径的主要控制连接最多同时容纳两个读取，第二个留给前台。如果首次公开挑战还在接收回包，允许第一份签名调查或复核同时进行。握手未完成时前台直接使用独立的固定证书连接。额外并发请求从有上限的 HTTP/1.1 池分流，不重复发送已开始的请求。取消或断网后的迟到回复不能满足下次校验。
 
-遇到旧版主机或主要连接关闭时，优先复用同一路径上已验证且空闲的分流连接。只读取 [httpcore 连接状态](https://www.encode.io/httpcore/connection-pools/)，无法读取时交由 HTTPX 正常拨号。后台多数派复核可在原有时限内等最多 550 毫秒，让快结束的调查释放连接，前台没有这段等待。
+遇到旧版主机或主要连接关闭时，优先复用同一路径上已验证且空闲的分流连接。只读取 [httpcore 连接状态](https://www.encode.io/httpcore/connection-pools/)，无法读取时交由 HTTPX 正常拨号。普通路径上的后台多数派复核可在原有时限内等最多 550 毫秒，让快结束的调查释放连接，前台没有这段等待。
+
+如果从发起建连到 TLS 握手结束耗时至少 1 秒，且已协商 HTTP/2，接下来 180 秒内遇到并发需求可用原预热名额准备第二条同路径控制连接。持续竞争时保留到最近一次需求后 45 秒。每条连接可同时服务一个后台读取和一个前台校验。后台调查和多数派复核可以等连接空闲，等待计入各自的 8 秒和 3 秒时限，醒来后重新检查路径和授权。前台不排这支队伍。慢速 HTTP/2 主连接空闲约 6 秒才保活，备用连接按需保活。退出路径会唤醒等待者，空闲连接立即关闭，使用中的连接在请求结束后关闭。
 
 已验证的状态流中断后，如果配对和固定证书路径仍有效，可以在重试状态请求时并行准备一条控制连接。只使用已有的预热名额，等新的签名状态通过验证后才发公开挑战。状态失败、路径变化或授权失效时放弃这次准备，不关闭其他请求使用的连接池。
+
+跨网状态流超过 8 秒没有新样本时，仍按时把旧读数标记为中断。若没有其他可用路径，可在原连接上继续等新样本，最长额外等待 12 秒，且不超过原连接的退役时刻。同时只允许一份新的签名读取。收到替换请求的响应头后沿用这份请求的随机数和常规验证流程，拒绝响应也要处理。取消 TLS 读取时可能留下等待输入或输出的信号，超时判定会跳过这两种信号，并继续检查完整的证书错误链。
 
 已授权的跨网首跳空闲约 2 秒后可用只读探测保持连接。非投票网关仅向经该路径可达的投票成员转发端到端签名探测。预热独立限时 40 秒，结果只能唤醒复核。路径恢复后，若 300 毫秒内仍无近期多数派观测，后台使用独立名额发起只读校验。其他投票成员在前 3 秒内连通时可加入同一轮，每个成员单次请求限 3 秒，整轮最多 6 秒。判断是否属于同一轮时比较控制日志状态，未进入检查点的业务事件不会阻止新路径加入。常规调查每次最多等 8 秒，同轮已验证的投票成员满足当前日志位置和多数派要求时即可更新提示，其余成员继续同步。调查或只读复核的 15 秒提示从本轮发起时算起，慢成员的回复不会给较早的回复续期，也不会覆盖较新的校验结果。跨轮、换网、换组或过期的答复不能拼成一次观测。提示不改变投票分母、成员资格或前台行为。实际变更仍需当次投票，前台多数派读校验仍独立限时 3 秒。数据事件与控制日志分别在后台分页补齐，每页各限 40 秒，同类任务不会并行重复启动。收到回复后重新检查工作室、暂停状态和成员授权，离开工作室时终止补齐。
 
@@ -144,7 +148,10 @@
 ```sh
 python -B tests/overlay_recovery_drill.py --toxiproxy "$TOXIPROXY" --rounds 3 --watch-switch --stall-read --check
 python -B tests/overlay_gateway_drill.py --toxiproxy "$TOXIPROXY" --dial 6 --latency 155 --jitter 40 --rate 16 --rounds 2 --watch-switch --check
+python -B tests/overlay_congestion_drill.py --toxiproxy "$TOXIPROXY" --dial 14 --latency 560 --jitter 110 --rate 12 --seed 5311 --rounds 0 --cold-only --check
 python -B tests/overlay_link_drill.py --cold --dial 18 --seconds 53 --check
+python -B tests/overlay_link_drill.py --dial 12 --seconds 46 --silence 9 --check
+python -B tests/overlay_link_drill.py --dial 6 --seconds 38 --silence 28 --check
 python -B tests/overlay_link_drill.py --dial 9 --seconds 80 --fail-renewal --check
 python -B tests/overlay_link_drill.py --dial 9 --seconds 40 --drop --check
 python -B tests/overlay_link_drill.py --dial 9 --seconds 62 --handoff --check

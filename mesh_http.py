@@ -20,6 +20,11 @@ PAGE_DEADLINE = 40
 WARM, SURVEY, INTERACTIVE, MAINTENANCE = "warm", "survey", "interactive", "maintenance"
 RECOVERY = "recovery"
 CONTROL_LIMITS = {WARM: 1, SURVEY: 2, INTERACTIVE: 2, MAINTENANCE: 1, RECOVERY: 2}
+# Adapt for a few survey rounds when a dial alone used at least a third
+# of a short probe deadline. Never change the signed request's deadline.
+SLOW_DIAL = 1
+SLOW_WINDOW = 180
+STANDBY_WINDOW = 45
 
 
 async def guard_handshake(request):
@@ -103,16 +108,22 @@ def control_pool(route):
 class Background(httpx.AsyncBaseTransport):
     """Clients borrow sockets, never another caller's cookies or authorization."""
 
-    def __init__(self, context, *, capacity=2, lanes=None, fallback=None, keepalive=3):
+    def __init__(self, context, *, capacity=2, lanes=None, fallback=None, keepalive=3, standby=False):
         limits = lanes or {None: capacity}
         capacity = sum(limits.values())
         self.secondary = Background(fallback, capacity=capacity - 1, keepalive=14) if fallback else None
+        self.standby = Background(context, capacity=1, keepalive=14, standby=True) if fallback else None
+        self.multiplex = standby or fallback is not None
+        self.negotiated = False
+        self.slow_until = 0
+        self.demand_until = 0
+        self.changed = asyncio.Event()
         self.primary = 0
         self.free = asyncio.Event()
         self.free.set()
         self.bootstrap = False
         self.pool = httpx.AsyncHTTPTransport(
-            verify=context, retries=0, trust_env=False, http2=fallback is not None,
+            verify=context, retries=0, trust_env=False, http2=self.multiplex,
             # A survey starts every 5s, with up to 8s for a slow sibling.
             # Do not discard a working control connection between rounds.
             limits=httpx.Limits(max_connections=2 if fallback else capacity,
@@ -120,7 +131,8 @@ class Background(httpx.AsyncBaseTransport):
                                 keepalive_expiry=14 if lanes else keepalive),
         )
         self.slots = {key: asyncio.BoundedSemaphore(limit) for key, limit in limits.items()}
-        self.counts = {key: dict(limit=limit, requests=0, queued=0, cancelled=0, maxWaitMs=0, independent=0)
+        self.counts = {key: dict(limit=limit, requests=0, queued=0, cancelled=0, maxWaitMs=0, independent=0,
+                                 standby=0, reuseWaits=0, maxReuseWaitMs=0)
                        for key, limit in limits.items()}
         self.timings = {key: Timings() for key in limits if key}
         self.active = 0
@@ -154,17 +166,82 @@ class Background(httpx.AsyncBaseTransport):
             return True
         if self.bootstrap and lane in (SURVEY, RECOVERY):
             return False
-        return lane != INTERACTIVE or bool(self.opening) or not self.http2
+        return lane != INTERACTIVE or bool(self.opening) or not self.negotiated
+
+    def spare_needed(self):
+        if not self.standby or self.demand_until <= time.monotonic() or self.standby.primary:
+            return False
+        return (not self.standby.idle() or time.monotonic() - (self.standby.last_response or 0) >= 8)
+
+    def costly(self):
+        # Pool inspection is only an optimization. Unknown transports keep
+        # HTTPX's standard connection selection and independent fallback.
+        return (self.standby is not None
+                and time.monotonic() < max(self.slow_until, self.standby.slow_until, self.demand_until)
+                and (self.negotiated or self.standby.negotiated)
+                and hasattr(getattr(self.pool, "_pool", None), "connections"))
+
+    def reuse(self, lane):
+        # At most one background reader per H2 socket. One stream remains
+        # available for an immediate foreground probe on *each* connection.
+        for pool in (self, self.standby):
+            if not pool.primary and pool.idle():
+                return pool
+        if lane == INTERACTIVE:
+            for pool in (self, self.standby):
+                if pool.primary == 1 and pool.negotiated and not pool.opening:
+                    return pool
+        if self.secondary.idle():
+            return self.secondary
+
+    async def select(self, lane, metrics, bootstrap, valid):
+        if not self.standby or bootstrap:
+            return self.secondary if self.independent(lane) else self
+        if lane == WARM and self.spare_needed() and (self.primary or self.idle()):
+            return self.standby
+        if lane in (RECOVERY, SURVEY, INTERACTIVE) and self.costly():
+            # A fresh TLS connection can take longer than the entire probe
+            # budget. One long-lived warmup can pay that cost. Short-lived
+            # background reads only borrow the next available verified path.
+            available = self.reuse(lane)
+            if available is not self:
+                self.demand_until = time.monotonic() + STANDBY_WINDOW
+            if available:
+                return available
+            if lane != INTERACTIVE and (self.primary or self.standby.primary):
+                start = time.monotonic()
+                metrics["reuseWaits"] += 1
+                try:
+                    async with asyncio.timeout(3 if lane == RECOVERY else 8):
+                        while not available and (self.primary or self.standby.primary):
+                            await self.changed.wait()
+                            if self.retired or not valid():
+                                raise httpx.RequestError("Peer route changed")
+                            available = self.reuse(lane)
+                        if available:
+                            return available
+                finally:
+                    metrics["maxReuseWaitMs"] = max(metrics["maxReuseWaitMs"],
+                                                    round(1000 * (time.monotonic() - start)))
+        return self.secondary if self.independent(lane) else self
+
+    def notify(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
 
     async def handle_async_request(self, request):
         await guard_handshake(request)
         token = object()
-        if self.fallback is not None:
+        if self.multiplex:
             previous = request.extensions["trace"]
+            started = time.monotonic()
 
             async def mark(name, info):
                 if name == "connection.connect_tcp.started":
                     self.opening.add(token)
+                    self.negotiated = False
+                if name == "connection.start_tls.complete" and time.monotonic() - started >= SLOW_DIAL:
+                    self.slow_until = time.monotonic() + SLOW_WINDOW
                 await previous(name, info)
 
             request.extensions["trace"] = mark
@@ -172,6 +249,7 @@ class Background(httpx.AsyncBaseTransport):
             response = await self.pool.handle_async_request(request)
         finally:
             self.opening.discard(token)
+        self.negotiated = response.http_version == "HTTP/2"
         if response.status_code == 200:
             self.last_response = time.monotonic()
         return response
@@ -182,14 +260,22 @@ class Background(httpx.AsyncBaseTransport):
         async def maintain():
             while True:
                 age = time.monotonic() - self.last_response if self.last_response is not None else float("inf")
-                if age < 2:
+                # Peers supporting H2 have an 18s keepalive. Leave bandwidth
+                # for status on slow links. Check for new demand within 1s.
+                slow_h2 = self.negotiated and self.costly()
+                if (self.spare_needed() and not self.slots[WARM].locked() and
+                        (self.primary or self.idle())):
+                    await asyncio.sleep(await probe(False))
+                elif slow_h2 and (self.primary or age < 6):
+                    await asyncio.sleep(1)
+                elif age < 2:
                     await asyncio.sleep(2 - age)
                 elif self.secondary and (self.slots[WARM].locked() or self.primary and age < 5):
                     # A pending control read is already keeping this path active.
                     await asyncio.sleep(.25)
                 else:
                     # One bounded, read-only probe. No speculative operations.
-                    delay = await probe(age >= 3)
+                    delay = await probe(age >= (12 if slow_h2 else 3))
                     await asyncio.sleep(delay)
 
         worker = asyncio.create_task(maintain())
@@ -232,6 +318,7 @@ class Background(httpx.AsyncBaseTransport):
             # bytes when the first status arrives. Share that connection for
             # one initial signed read instead of paying another full dial.
             if (lane == RECOVERY and self.secondary and self.primary and not self.secondary.idle()
+                    and not self.costly() and not self.standby.idle()
                     and (self.primary == 2 or not self.bootstrap and not self.opening)):
                 # A survey may still be reading on the only warm connection.
                 # Yield briefly within this background read's existing budget.
@@ -242,28 +329,28 @@ class Background(httpx.AsyncBaseTransport):
                     pass
                 if self.retired or not valid():
                     raise httpx.RequestError("Peer route changed")
-            side = self.independent(lane)
-            if side:
+            transport = await self.select(lane, metrics, bootstrap, valid)
+            if transport is not self:
                 metrics["independent"] += 1
-            else:
-                self.primary += 1
-                self.free.clear()
-            if bootstrap and not side:
+            if transport is self.standby:
+                metrics["standby"] += 1
+            transport.primary += 1
+            transport.free.clear()
+            if bootstrap and transport is self:
                 self.bootstrap = True
             self.active += 1
             try:
                 hooks = {"request": [self.timings[lane].attach]} if lane else {}
-                transport = self.secondary if side else self
                 async with httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False, event_hooks=hooks,
                                              follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
                     yield client
             finally:
-                if bootstrap and not side:
+                if bootstrap and transport is self:
                     self.bootstrap = False
-                if not side:
-                    self.primary -= 1
-                    if not self.primary:
-                        self.free.set()
+                transport.primary -= 1
+                if not transport.primary:
+                    transport.free.set()
+                self.notify()
                 self.active -= 1
                 if self.retired and not self.active:
                     await self.close_pools()
@@ -279,9 +366,12 @@ class Background(httpx.AsyncBaseTransport):
         finally:
             if self.secondary:
                 await self.secondary.retire()
+            if self.standby:
+                await self.standby.retire()
 
     async def retire(self):
         self.retired = True
+        self.notify()
         if not self.active:
             await self.close_pools()
 
@@ -296,6 +386,44 @@ class Renewal:
     def __init__(self):
         self.pending = None
         self.warmup = None
+        self.alarm = None
+
+    def disarm(self):
+        if self.alarm is not None:
+            self.alarm.cancel()
+            self.alarm = None
+
+    def watch_gap(self, deadline, gap, retire_in, replace):
+        """Keep draining a silent socket only while one new signed GET opens.
+
+        The normal loss callback runs at the original deadline. A recovered
+        stream has to return a *new* sample to reset this timer. Never let a
+        completed replacement interrupt a later subscription or refresh age.
+        """
+        self.disarm()
+        loop = asyncio.get_running_loop()
+
+        def handoff(task):
+            if (self.alarm is alarm and self.pending is task and not deadline.expired()
+                    and not task.cancelled() and task.exception() is None):
+                # Wake a silent reader. The existing timeout handler transfers
+                # the response to the ordinary nonce and permission checks.
+                deadline.reschedule(loop.time())
+
+        def missing():
+            if self.alarm is not alarm or deadline.expired():
+                return
+            try:
+                if replace() and self.pending is not None:
+                    self.pending.add_done_callback(handoff)
+                    return
+            except (OSError, KeyError, ValueError, TypeError):
+                # A vanished pairing or signing failure must not buy time.
+                pass
+            deadline.reschedule(loop.time())
+
+        deadline.reschedule(loop.time() + min(gap + 12, retire_in))
+        alarm = self.alarm = loop.call_later(gap, missing)
 
     def verified(self):
         if self.warmup:
@@ -328,16 +456,21 @@ class Renewal:
     async def stream(self, client, url, headers):
         if self.pending is None:
             async with client.stream("GET", url, headers=headers) as response:
-                yield response, headers
+                try:
+                    yield response, headers
+                finally:
+                    self.disarm()
         else:
             pending, self.pending = self.pending, None
             response, signed = await pending
             try:
                 yield response, signed
             finally:
+                self.disarm()
                 await response.aclose()
 
     async def close(self):
+        self.disarm()
         if self.warmup:
             await self.warmup.close()
             self.warmup = None

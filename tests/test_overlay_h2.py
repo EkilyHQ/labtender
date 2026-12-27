@@ -142,6 +142,99 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pool.http2)
         self.assertTrue(all(b"cookie" not in r[2] for r in self.requests))
 
+    async def warm_slow_path(self):
+        # Use a real ALPN handshake and vary the classification threshold
+        # instead of depending on the scheduling speed of this host.
+        with patch.object(mesh_http, "SLOW_DIAL", 0):
+            self.assertEqual((await self.request(mesh_http.WARM)).http_version, "HTTP/2")
+        self.assertTrue(self.pool.costly())
+
+    async def test_two_stalled_surveys_can_share_two_slow_connections_with_two_new_foreground_reads(self):
+        await self.warm_slow_path()
+        # No third TCP connection is allowed. Both background requests must
+        # stay blocked until the two foreground replies have been consumed.
+        async def warm(_cold):
+            await self.request(mesh_http.WARM)
+            return 1
+
+        async def no_dial(*args, **kwargs):
+            self.fail("dial on a warm two-voter path")
+
+        slow = [asyncio.create_task(self.request(mesh_http.SURVEY, **{"x-hold": "yes"})) for _ in range(2)]
+        try:
+            async with self.pool.keep_warm(warm), asyncio.timeout(5):
+                while self.held < 2:
+                    await asyncio.sleep(.01)
+                sockets = {r[1] for r in self.requests}
+                self.assertEqual(len(sockets), 2)
+                with patch.object(httpcore.AnyIOBackend, "connect_tcp", no_dial):
+                    replies = await asyncio.gather(*(self.request(**{"x-fresh": str(i)}) for i in range(2)))
+                    self.assertTrue(all(r.content == b"ok" and r.http_version == "HTTP/2" for r in replies))
+                self.assertFalse(any(t.done() for t in slow))
+                fresh = [r for r in self.requests if b"x-fresh" in r[2]]
+                self.assertEqual({r[1] for r in fresh}, sockets)
+                self.assertEqual(sorted(r[2][b"x-fresh"] for r in fresh), [b"0", b"1"])
+                self.assertFalse(any(b"x-hold" in h or b"cookie" in h for _, _, h in fresh))
+        finally:
+            self.release.set()
+            await asyncio.gather(*slow)
+        self.assertEqual(self.pool.report()[mesh_http.SURVEY]["standby"], 1)
+        self.assertFalse(self.pool.active or self.pool.primary or self.pool.standby.primary)
+
+    async def test_slow_handshake_waiters_are_cancel_safe_and_recheck_their_route(self):
+        await self.warm_slow_path()
+        held = asyncio.create_task(self.request(mesh_http.SURVEY, **{"x-hold": "yes"}))
+        await asyncio.wait_for(self.started.wait(), 1)
+        valid = True
+
+        async def pending():
+            async with self.pool.borrow(3, lambda: valid, mesh_http.RECOVERY) as client:
+                await client.post(self.url + studio_store.RPC, content=b"pending")
+
+        reads = [asyncio.create_task(pending()) for _ in range(2)]
+        try:
+            await asyncio.sleep(.02)
+            self.assertEqual(self.pool.report()[mesh_http.RECOVERY]["reuseWaits"], 2)
+            reads[0].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await reads[0]
+            valid = False
+            self.release.set()
+            with self.assertRaises(httpx.RequestError):
+                await asyncio.wait_for(reads[1], 1)
+            self.assertEqual(len(self.requests), 2)
+        finally:
+            self.release.set()
+            await asyncio.gather(held, *reads, return_exceptions=True)
+        self.assertEqual((await self.request(mesh_http.RECOVERY)).content, b"ok")
+        self.assertEqual(len(self.requests), 3)
+
+    async def test_retirement_wakes_blocked_read_before_old_handshake_or_reply(self):
+        await self.warm_slow_path()
+        held = asyncio.create_task(self.request(mesh_http.SURVEY, **{"x-hold": "yes"}))
+        await asyncio.wait_for(self.started.wait(), 1)
+        pending = asyncio.create_task(self.request(mesh_http.RECOVERY))
+        try:
+            await asyncio.sleep(.02)
+            self.assertFalse(pending.done())
+            await self.pool.retire()
+            with self.assertRaises(httpx.RequestError):
+                await asyncio.wait_for(pending, 1)
+            self.assertFalse(held.done())
+            self.assertEqual(len(self.requests), 2)
+        finally:
+            self.release.set()
+            await asyncio.gather(held, pending, return_exceptions=True)
+
+    async def test_slow_legacy_peer_does_not_enable_h2_standby(self):
+        self.ctx.set_alpn_protocols([])
+        with patch.object(mesh_http, "SLOW_DIAL", 0):
+            self.assertEqual((await self.request(mesh_http.WARM)).http_version, "HTTP/1.1")
+        self.assertFalse(self.pool.costly())
+        self.assertFalse(self.pool.spare_needed())
+        self.assertEqual((await self.request(mesh_http.SURVEY)).http_version, "HTTP/1.1")
+        self.assertEqual(len({r[1] for r in self.requests}), 1)
+
     async def test_http1_idle_spare_survives_a_lost_main_connection_without_redial(self):
         self.ctx.set_alpn_protocols([])
         held = asyncio.create_task(self.request(mesh_http.WARM, **{"x-hold": "yes", "connection": "close"}))

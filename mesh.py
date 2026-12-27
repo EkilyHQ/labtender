@@ -453,10 +453,14 @@ def transport_loss(error):
     if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException,
                               httpx.RemoteProtocolError, OSError)):
         return False
-    # TLS verification errors can be wrapped by both httpcore and httpx.
+    # Cancelling a pending TLS read can leave SSLWantReadError behind the
+    # CancelledError in a timeout's context. That is a request for more I/O,
+    # not a TLS failure. Never skip a verification error further down.
+    timed_out = isinstance(error, (TimeoutError, httpx.TimeoutException))
     seen = set()
     while error is not None and id(error) not in seen:
-        if isinstance(error, ssl.SSLError):
+        if (isinstance(error, ssl.SSLError)
+                and not (timed_out and isinstance(error, (ssl.SSLWantReadError, ssl.SSLWantWriteError)))):
             return False
         seen.add(id(error))
         error = error.__cause__ or error.__context__
@@ -2251,6 +2255,22 @@ class Mesh:
                 timeout = 4
             async with asyncio.timeout(timeout) as deadline, session as client:
                 opening = renewal or mesh_http.Renewal()
+
+                def replace_silent():
+                    if (self.links.get(pk) is not link or self.visible.get(pk) is not peer or self.here != here
+                            or self.reachable.get(pk) != seen or not self.connected(pk)
+                            or self.tail_machine(pk) or self.rpc_relay(pk)):
+                        return False
+                    # Mark the old sample interrupted on schedule. Keep only
+                    # the transport, never a control credential or fresh time.
+                    if pk in self.quality:
+                        self.quality[pk]["interrupted"] = True
+                    self.feed.timing.mark("loss", link["node"], error="silence")
+                    self.feed.notify()
+                    if opening.pending is None:
+                        opening.start(client, url, status_headers())
+                    return True
+
                 async with opening.stream(client, url, headers) as (res, headers):
                     if self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here:
                         return
@@ -2294,7 +2314,8 @@ class Mesh:
                                     return True
                                 # Renewal retains its own nonce and response.
                                 # Keep consuming this verified stream during dial.
-                                renewal.start(client, url, status_headers())
+                                if renewal.pending is None:
+                                    renewal.start(client, url, status_headers())
                                 renew_at = time.monotonic() + 40
                             current = self.reachable.get(pk)
                             if current is not None and current != seen:
@@ -2302,7 +2323,10 @@ class Mesh:
                                 gap = cadence.observe(seen) if cadence else (16 if peer.overlay else 8)
                                 if cadence and peer.overlay:
                                     gap = max(gap, 8)
-                                deadline.reschedule(asyncio.get_running_loop().time() + gap)
+                                if peer.overlay and renewal:
+                                    renewal.watch_gap(deadline, gap, retire_at - time.monotonic(), replace_silent)
+                                else:
+                                    deadline.reschedule(asyncio.get_running_loop().time() + gap)
                         # A clean EOF during renewal need not pay for a third dial.
                         if renewal and renewal.pending is not None:
                             return True
@@ -2333,7 +2357,8 @@ class Mesh:
                 return
             # Do this before seeking an alternative. Other failed peers in
             # the same poll must not fall back to this stale advertisement.
-            self.feed.timing.mark("loss", link["node"], error=type(exc).__name__)
+            if not (renewal and renewal.pending is not None and self.quality.get(pk, {}).get("interrupted")):
+                self.feed.timing.mark("loss", link["node"], error=type(exc).__name__)
             if (self.reachable.get(pk) == seen and pk in self.quality
                     and not self.quality[pk].get("interrupted")):
                 self.quality[pk]["interrupted"] = True

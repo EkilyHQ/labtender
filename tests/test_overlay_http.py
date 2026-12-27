@@ -1,6 +1,7 @@
 """Real loopback TLS reuse plus deterministic overlay session lifecycle checks."""
 import asyncio
 import json
+import ssl
 from contextlib import AsyncExitStack
 from dataclasses import replace
 import unittest
@@ -16,6 +17,86 @@ from studio_catalog import row_id
 
 
 class OverlayHTTP(unittest.IsolatedAsyncioTestCase):
+    def test_timeout_during_tls_read_is_loss_but_never_ignore_a_tls_error(self):
+        timeout, cancelled = TimeoutError(), asyncio.CancelledError()
+        timeout.__cause__ = cancelled
+        for signal in (ssl.SSLWantReadError(), ssl.SSLWantWriteError()):
+            cancelled.__context__ = signal
+            self.assertTrue(mesh.transport_loss(timeout))
+            self.assertFalse(mesh.transport_loss(signal))
+            signal.__context__ = ssl.SSLCertVerificationError()
+            self.assertFalse(mesh.transport_loss(timeout))
+        cancelled.__context__ = ssl.SSLError()
+        self.assertFalse(mesh.transport_loss(timeout))
+
+    async def test_silent_status_hands_denial_to_normal_verifier_with_its_nonce(self):
+        renewal = mesh_http.Renewal()
+        self.addAsyncCleanup(renewal.close)
+        url = "https://example.invalid/"
+        sent = []
+
+        async def handler(request):
+            sent.append(request.headers["x-lab-stamp"])
+            return httpx.Response(403, stream=httpx.ByteStream(b"denied"))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            def replace_silent():
+                renewal.start(http, url, {"x-lab-stamp": "new"})
+                return True
+
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(1) as deadline:
+                    renewal.watch_gap(deadline, .01, 40, replace_silent)
+                    await asyncio.sleep(.5)
+            self.assertTrue(renewal.ready)
+            async with renewal.stream(http, url, {}) as (response, signed):
+                self.assertEqual((response.status_code, signed["x-lab-stamp"]), (403, "new"))
+            self.assertTrue(response.is_closed)
+            self.assertEqual(sent, ["new"])
+            self.assertIsNone(renewal.pending)
+            self.assertIsNone(renewal.alarm)
+
+    async def test_new_samples_and_route_retirement_cancel_old_alarm_and_handoff(self):
+        renewal = mesh_http.Renewal()
+        self.addAsyncCleanup(renewal.close)
+        ready, allow = asyncio.Event(), asyncio.Event()
+        ignored = Mock(return_value=False)
+
+        async def late_reply():
+            ready.set()
+            await allow.wait()
+            return httpx.Response(200), {}
+
+        def replace_silent():
+            renewal.pending = asyncio.create_task(late_reply())
+            return True
+
+        async with asyncio.timeout(1) as deadline:
+            renewal.watch_gap(deadline, .02, 30, ignored)
+            renewal.watch_gap(deadline, .001, 30, replace_silent)
+            await asyncio.wait_for(ready.wait(), .5)
+            # A fresh frame arrived on the original just ahead of the reply.
+            renewal.watch_gap(deadline, .05, 30, ignored)
+            allow.set()
+            await renewal.pending
+            await asyncio.sleep(.01)
+            await renewal.close()
+            await asyncio.sleep(.07)
+            ignored.assert_not_called()
+            self.assertFalse(deadline.expired())
+            self.assertIsNone(renewal.alarm)
+
+    async def test_pairing_change_does_not_extend_silent_stream(self):
+        renewal = mesh_http.Renewal()
+        self.addAsyncCleanup(renewal.close)
+        for gone in (Mock(return_value=False), Mock(side_effect=KeyError("gone"))):
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(1) as deadline:
+                    renewal.watch_gap(deadline, .01, 30, gone)
+                    await asyncio.sleep(.5)
+            gone.assert_called_once()
+            self.assertIsNone(renewal.pending)
+
     async def test_pinned_socket_reused_but_no_cookie_or_header_reuse(self):
         server_context, der = lan_mesh.credentials()
         requests, writers = [], []

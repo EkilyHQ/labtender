@@ -56,6 +56,7 @@ async def drill(args):
                 await left.probe_overlay(pk)
                 assert left.visible[pk].overlay
             samples, dials, accepted, bootstraps = [], [], [], []
+            interrupted = []
             start = time.monotonic()
             original = httpcore.AnyIOBackend.connect_tcp
             direct = asyncio.open_connection
@@ -103,6 +104,8 @@ async def drill(args):
                         assert request.method == "GET"
                         if ident == 1 and ((args.drop and i == 5) or (args.handoff and i == 18)):
                             return
+                        if ident == 1 and args.silence and i == 4:
+                            await asyncio.sleep(args.silence)
                         now = time.time()
                         data = dict(timestamp=now, devices=[dict(id="test", name="A1", online=True,
                                     errors=[], panels=[], stream=ident, **fixture.b.local)])
@@ -156,6 +159,12 @@ async def drill(args):
                         previous = seen
                     if seen and seen < start:
                         assert not left.connected(pk)
+                    if seen and seen > start and left.quality[pk].get("interrupted"):
+                        interrupted.append(round(time.monotonic()-seen, 3))
+                        for dashboard in (False, True):
+                            devices = left.devices(dashboard=dashboard)
+                            assert devices and all(not row.get("online") and not row.get("canReprint")
+                                                   and not row.get("jobId") for row in devices)
                     await asyncio.sleep(.1)
                 monitor.cancel()
                 with suppress(asyncio.CancelledError):
@@ -165,7 +174,8 @@ async def drill(args):
                 await asyncio.sleep(.15)
             result = dict(elapsed=round(time.monotonic()-start,3), delay=args.dial, seconds=args.seconds,
                           bootstraps=bootstraps, drop=args.drop, handoff=args.handoff, fail_renewal=args.fail_renewal, connections=dials,
-                          accepted=accepted, frames=samples, fresh=len(samples), signed=len(stamps),
+                          accepted=accepted, frames=samples, fresh=len(samples), signed=len(stamps), silence=args.silence,
+                          staleChecks=len(interrupted), firstStale=interrupted[0] if interrupted else None,
                           biggestGap=round(max((b[0]-a[0] for a,b in zip(samples, samples[1:])), default=0), 3))
             print(json.dumps(result), flush=True)
             if args.check:
@@ -175,11 +185,15 @@ async def drill(args):
                     assert len(dials) == len(stamps) == 1
                 else:
                     assert samples and samples[0][0] < args.dial+2
-                if args.drop or args.seconds > 43 + args.dial:
+                if args.drop or args.silence or args.seconds > 43 + args.dial:
                     assert len({s[1] for s in samples}) >= 2
                 if args.fail_renewal:
                     assert len(dials) >= 3 and len(stamps) == len(dials)
-                if args.handoff:
+                if args.silence:
+                    assert len(dials) == 2 and len(stamps) == 2
+                    assert interrupted and 7.9 <= interrupted[0] < 8.5
+                    assert result["biggestGap"] < min(args.silence + 2, 8 + args.dial) + 1
+                elif args.handoff:
                     assert len(dials) == len(stamps) == 2 and result["biggestGap"] < 8
                 elif args.drop:
                     assert len(dials) >= 2
@@ -203,5 +217,7 @@ if __name__ == "__main__":
     parser.add_argument("--drop", action="store_true")
     parser.add_argument("--handoff", action="store_true", help="close the original during the 9s renewal dial")
     parser.add_argument("--fail-renewal", action="store_true")
+    parser.add_argument("--silence", type=float, default=0,
+                        help="extra seconds with no frames, starting after the fourth frame")
     parser.add_argument("--check", action="store_true")
     asyncio.run(drill(parser.parse_args()))
