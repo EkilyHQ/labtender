@@ -191,7 +191,7 @@ class Journal:
             self.on_commit(decision["value"])
         return result
 
-    def page(self, position, *, limit=64):
+    def page(self, position, *, limit=64, batch_bytes=None):
         start, head = position
         require(type(start) is int and 0 <= start <= self.state.slot)
         rows, total = [], 0
@@ -200,7 +200,9 @@ class Journal:
             if num == start + 1:
                 require(row["votes"][0]["parent"] == head)
             total += len(sm.canonical(row))
-            if total > MAX_COMMAND + 40000:
+            # A single certified decision is atomic. Keep the usual hard
+            # limit, but let slow readers persist large decisions one by one.
+            if total > MAX_COMMAND + 40000 or (rows and batch_bytes and total > batch_bytes):
                 break
             rows.append(row)
         return dict(rows=rows, position=self.position())

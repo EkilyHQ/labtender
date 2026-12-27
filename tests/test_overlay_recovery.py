@@ -493,6 +493,7 @@ class Majority(Lab):
         a.last_majority = 0
         a.progress.clear()
         sent = []
+        routes = []
         send = self.a.file_request
         waiting = asyncio.Event()
         release = asyncio.Event()
@@ -500,6 +501,7 @@ class Majority(Lab):
         async def block(*args, **kw):
             method = json.loads(kw["body"])["purpose"]
             sent.append((method, kw.get("control")))
+            routes.append(args[0])
             if method == "offer":
                 waiting.set()
                 await release.wait()
@@ -521,8 +523,12 @@ class Majority(Lab):
                 self.assertNotIn(mesh_http.INTERACTIVE, {k for _, k in sent})
                 seen = len(sent)
                 a.recovery.changed.set()
-                await asyncio.sleep(.35)
-                self.assertEqual(len(sent), seen)
+                # At 0.8 s a still-blocked read may take its one relay path.
+                # Force that race instead of depending on the runner's load.
+                await asyncio.sleep(.85)
+                self.assertEqual(sent[seen:], [("offer", mesh_http.SURVEY)] * (len(sent) - seen))
+                self.assertTrue(all(isinstance(r, mesh.studio.Route) for r in routes[seen:]))
+                self.assertLessEqual(sent.count(("offer", mesh_http.SURVEY)), 4)
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)

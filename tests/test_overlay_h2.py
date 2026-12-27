@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import ssl
+import time
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
@@ -108,6 +109,42 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertFalse(self.pool.primary or self.pool.bootstrap or self.pool.opening)
 
+    async def test_unfinished_first_dial_does_not_multiply_short_recovery_attempts(self):
+        open_tcp = httpcore.AnyIOBackend.connect_tcp
+        started = asyncio.Event()
+        attempts = []
+
+        async def stalled(backend, *args, **kw):
+            attempts.append(1)
+            if not started.is_set():
+                started.set()
+                await self.release.wait()
+            return await open_tcp(backend, *args, **kw)
+
+        with patch.object(httpcore.AnyIOBackend, "connect_tcp", stalled):
+            warm = asyncio.create_task(self.request(mesh_http.WARM))
+            await asyncio.wait_for(started.wait(), 1)
+            reads = [asyncio.create_task(self.request(mesh_http.RECOVERY, **{"x-fresh": str(i)}))
+                     for i in range(2)]
+            try:
+                async with asyncio.timeout(2):
+                    while self.pool.report()[mesh_http.RECOVERY]["reuseWaits"] < 2:
+                        await asyncio.sleep(.01)
+                self.assertEqual(len(attempts), 1)
+                self.assertFalse(self.requests)
+                reads[0].cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await reads[0]
+                self.assertEqual((await asyncio.wait_for(self.request(), 1)).content, b"ok")
+                self.assertEqual((await asyncio.wait_for(reads[1], 1)).content, b"ok")
+                self.assertFalse(warm.done())
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual([r[2].get(b"x-fresh") for r in self.requests], [None, b"1"])
+            finally:
+                self.release.set()
+                await asyncio.gather(warm, *reads, return_exceptions=True)
+        self.assertFalse(self.pool.opening or self.pool.active)
+
     async def test_stalled_negotiation_cannot_claim_foreground_slot_or_duplicate_a_vote(self):
         open_tcp = httpcore.AnyIOBackend.connect_tcp
         held = asyncio.Event()
@@ -180,6 +217,24 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*slow)
         self.assertEqual(self.pool.report()[mesh_http.SURVEY]["standby"], 1)
         self.assertFalse(self.pool.active or self.pool.primary or self.pool.standby.primary)
+
+    async def test_log_page_reuses_idle_standby_while_the_main_survey_is_stalled(self):
+        await self.warm_slow_path()
+        slow = asyncio.create_task(self.request(mesh_http.SURVEY, **{"x-hold": "yes"}))
+        try:
+            await asyncio.wait_for(self.started.wait(), 2)
+            self.pool.demand_until = time.monotonic() + 10
+            self.assertEqual((await self.request(mesh_http.WARM)).http_version, "HTTP/2")
+            other = self.requests[-1][1]
+            self.assertNotEqual(other, self.requests[0][1])
+            with patch.object(httpcore.AnyIOBackend, "connect_tcp", side_effect=AssertionError("extra dial")):
+                self.assertEqual((await self.request(mesh_http.MAINTENANCE)).content, b"ok")
+                self.assertEqual(self.requests[-1][1], other)
+            self.assertFalse(slow.done())
+            self.assertEqual(self.pool.report()[mesh_http.MAINTENANCE]["standby"], 1)
+        finally:
+            self.release.set()
+            await slow
 
     async def test_slow_handshake_waiters_are_cancel_safe_and_recheck_their_route(self):
         await self.warm_slow_path()

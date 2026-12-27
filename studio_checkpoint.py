@@ -77,23 +77,61 @@ class Checkpoints:
         return dict(prefix=digest, candidate=bool(digest and c.me in c.state.voters
                     and time.monotonic() < self.eligible_until and not self.foreground))
 
-    def expand(self, ballot):
+    @staticmethod
+    def known(batch):
+        # A writer's last signed event commits to its entire chain back to
+        # this request's certified position. An unrelated local write should
+        # not force another writer's events back onto a slow link.
+        heads = {d["by"]: d for d in batch}
+        return {who: [doc["seq"], sm.digest(doc)] for who, doc in heads.items()}
+
+    def expand(self, ballot, *, requested=None):
         """A hash hit saves a transfer, never a signature or quorum check."""
         cmd = ballot["value"]
         if cmd["kind"] != "pin" or "pageRef" not in cmd["data"]:
             return ballot
-        batch, _, digest = self.preview()
-        require(batch and cmd["data"] == dict(pageRef=digest))
+        # Only page reads can name the immutable batch held by this request.
+        # Live accepts and commits always check the current, complete prefix.
+        batch, _, digest = requested if requested is not None else self.preview()
+        data = cmd["data"]
+        require(batch and data["pageRef"] == digest)
+        if requested is not None and "tail" in data:
+            authors, tail = data["authors"], data["tail"]
+            require(set(data) == {"pageRef", "authors", "tail"} and isinstance(authors, list)
+                    and 0 < len(authors) <= len(batch) and isinstance(tail, list))
+            keep = set(authors)
+            require(len(keep) == len(authors) and keep <= {doc["by"] for doc in batch})
+            prefix = [doc for doc in batch if doc["by"] in keep]
+            require(len(prefix) + len(tail) <= events.PAGE_COUNT and tail == sorted(tail, key=events.order))
+            batch = sorted(prefix + tail, key=events.order)
+        else:
+            require(set(data) == {"pageRef"})
         self.stats["expanded"] += 1
         return dict(ballot, value=dict(cmd, data=dict(pages=batch)))
 
     @staticmethod
-    def reference(ballot, digest):
+    def reference(ballot, digest, known=None):
         """Use only the exact prefix a peer reported in this exchange."""
         cmd = ballot["value"]
-        if digest and cmd["kind"] == "pin" and sm.digest(cmd["data"]["pages"]) == digest:
-            return dict(ballot, value=dict(cmd, data=dict(pageRef=digest)))
-        return ballot
+        if not isinstance(digest, str) or len(digest) != 64 or cmd["kind"] != "pin":
+            return ballot
+        pages = cmd["data"]["pages"]
+        if sm.digest(pages) == digest:
+            data = dict(pageRef=digest)
+        elif isinstance(known, dict) and 0 < len(known) <= events.PAGE_COUNT:
+            found = {}
+            for doc in pages:
+                head = known.get(doc["by"])
+                if (isinstance(head, list) and len(head) == 2 and type(head[0]) is int
+                        and head[0] == doc["seq"] and head[1] == sm.digest(doc)):
+                    found[doc["by"]] = doc["seq"]
+            if not found or pages != sorted(pages, key=events.order):
+                return ballot
+            tail = [d for d in pages if d["seq"] > found.get(d["by"], 0)]
+            data = dict(pageRef=digest, authors=sorted(found), tail=tail)
+        else:
+            return ballot
+        return dict(ballot, value=dict(cmd, data=data))
 
     def idle(self):
         c = self.c

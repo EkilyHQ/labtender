@@ -53,6 +53,7 @@ class Center:
         self.vote_paths = {}
         self.maintenance = asyncio.Lock()
         self.running = {}
+        self.log_sources = {}
         self.deferred = set()
         self.channels = asyncio.Semaphore(8)
         self.last_majority = 0
@@ -106,6 +107,7 @@ class Center:
         self.checkpoints = Checkpoints(self)
         self.preferred_rpc.clear()
         self.slow_rpc.clear()
+        self.log_sources.clear()
         self.vote_paths.clear()
         if self.discovery:
             self.discovery.clear()
@@ -273,9 +275,8 @@ class Center:
     async def overlay_probe(self, pk, peer, link, cold):
         """Warm one first hop without granting a single vote.
 
-        The background request can afford a slow TLS handshake. Discard its
-        contents, even on success. Only subsequent fresh surveys and normal
-        quorum barriers use the socket. An authenticated relay need not hold
+        A higher position can start a separate certified log read. No reply
+        counts towards a survey, a quorum barrier or a vote. A relay need not hold
         a seat. Address a real voter through that exact hop without hedging.
         """
         def valid():
@@ -297,6 +298,7 @@ class Center:
             else:
                 return 2
         remote = self.room.links[target]
+        index, generation = self.journal.state, self.room.network_generation
         start = time.monotonic()
         try:
             packet, nonce = channel.packet(who, "probe", {})
@@ -304,8 +306,10 @@ class Center:
                 raw = await self.room.file_request(route, store.RPC, store.LIMIT, body=packet, control=mesh_http.WARM)
             if (channel is self.channel and valid() and self.peer(who) == target and who in self.state.voters
                     and self.room.links.get(target) is remote and self.room.replica_target(target) == route):
-                channel.open(who, raw, reply=nonce, purpose="probe")
+                reply = channel.open(who, raw, reply=nonce, purpose="probe")[1]
                 self.record_read("warm", who, start, True)
+                if self.room.network_generation == generation and self.journal.state is index:
+                    self.probe_gap(who, reply)
                 self.recovery.changed.set()
                 if cold:
                     self.wake.set()
@@ -348,6 +352,8 @@ class Center:
                 raise
             if channel is self.channel and self.peer(who) == pk and self.room.workspace.log is self.log:
                 result = channel.open(who, raw, reply=nonce, purpose=purpose)[1]
+                if purpose in ("page", "data-page") and value.get("pageEncoding") == "zlib":
+                    result = store.unpack_page(result)
                 if (route == pk and purpose in ("prepare", "accept") and isinstance(result, dict)
                         and result.get("proof", {}).get("voter") == who and self.room.trusted(pk)
                         and self.room.links.get(pk) is link and self.room.here == here and self.room.visible.get(pk) == peer):
@@ -436,13 +442,15 @@ class Center:
                         frontier=self.journal.events.frontier() if admitted and self.state.streams else {},
                         checkpoint=self.checkpoints.hint() if admitted and self.state.streams else None,
                         index=self.journal.events.digest() if admitted else None,
-                        catalogFormat=2, placement=self.placement.local() if admitted else None)
+                        catalogFormat=2, pageEncoding="zlib", placement=self.placement.local() if admitted else None)
         require(self.ready() and self.state.authorized(who))
         if method == "page":
-            result = self.journal.page(body["position"])
+            compact = body.get("pageEncoding") == "zlib"
+            result = self.journal.page(body["position"], batch_bytes=64 * 1024 if compact else None)
             if result["rows"] and body.get("prefix"):
-                result["rows"][0] = self.checkpoints.reference(result["rows"][0], body["prefix"])
-            return result
+                result["rows"][0] = self.checkpoints.reference(result["rows"][0], body["prefix"],
+                                                               body.get("known"))
+            return store.pack_page(result) if compact else result
         if method in ("prepare", "accept", "commit"):
             if method == "prepare":
                 self.checkpoints.defer()
@@ -461,6 +469,9 @@ class Center:
         if method in ("data-page", "data-push"):
             require(self.state.streams)
             if method == "data-page":
+                if isinstance(body, dict) and body.get("pageEncoding") == "zlib":
+                    require(set(body) == {"frontier", "pageEncoding"})
+                    return store.pack_page(dict(pages=self.journal.events.missing(body["frontier"])))
                 return dict(pages=self.journal.events.missing(body))
             require(all(page["by"] == who for page in body["pages"]))
             self.journal.events.ingest(body["pages"])
@@ -539,6 +550,9 @@ class Center:
                      and res["epoch"] == state.epoch)
             if recovery and self.channel is channel:
                 self.record_read("recovery", peer, start, match)
+                if (not match and network == self.room.network_generation and self.journal.state is index
+                        and self.room.links.get(pk) is link):
+                    self.probe_gap(peer, res)
             if match and self.room.links.get(pk) is link:
                 replies[peer] = pk, link
                 return peer
@@ -749,11 +763,17 @@ class Center:
             position = journal.position()
             request = dict(position=position)
             overlay = self.room.overlay_read(self.peer(who))
+            requested = None
             if overlay and self.ready() and self.state.streams:
-                request["prefix"] = self.checkpoints.preview()[2]
+                requested = self.checkpoints.preview()
+                request.update(prefix=requested[2], known=self.checkpoints.known(requested[0]),
+                               pageEncoding="zlib")
             rounds += 1
+            start = time.monotonic()
             result = await self.call(who, "page", request,
                                      timeout=mesh_http.PAGE_DEADLINE if background and overlay else 12)
+            if overlay and self.channel is channel:
+                self.record_read("log", who, start, result is not None)
             if (not isinstance(result, dict) or not isinstance(result.get("rows"), list)
                     or not result["rows"] or not valid_position(result.get("position"))
                     or journal is not self.journal or channel is not self.channel or self.room.paused):
@@ -761,21 +781,45 @@ class Center:
             if journal.position() != position:
                 continue
             for decision in result["rows"]:
-                journal.learn(self.checkpoints.expand(decision))
+                journal.learn(self.checkpoints.expand(decision, requested=requested))
+                requested = None
                 if self.journal is not journal:
                     return
             target = result["position"]
             await asyncio.sleep(0)
 
-    async def repair_log(self, channel, ahead):
-        """Pull a bounded batch without stalling the next membership survey."""
-        for who, position in ahead:
+    def probe_gap(self, who, reply):
+        if (isinstance(reply, dict) and valid_position(reply.get("position"))
+                and reply["position"][0] > self.journal.state.slot and self.room.overlay_read(self.peer(who))):
+            self.start_log_repair(self.channel, [(who, reply["position"])])
+
+    def start_log_repair(self, channel, ahead):
+        # One authenticated higher position justifies a read, never a vote.
+        # Give it a head start while a slower sibling is still being surveyed.
+        pending = self.running.get("LogRepair")
+        if channel is not self.channel or self.room.paused or not self.clean():
+            return
+        if not pending or pending.done():
+            self.log_sources = {}
+            self.running["LogRepair"] = asyncio.create_task(self.service_tick(
+                "LogRepair", channel, self.repair_log, channel, self.log_sources))
+        self.log_sources.update(ahead)
+
+    async def repair_log(self, channel, sources):
+        """Try each reported source once, including late replies to a slow survey."""
+        tried = set()
+        while untried := [key for key in sources if key not in tried]:
             if channel is not self.channel or self.room.paused or not self.clean():
                 return
+            who = max(untried, key=lambda key: sources[key][0])
+            tried.add(who)
             before = self.journal.position()
             with contextlib.suppress(*sm.INVALID):
-                await self.catch_up(who, position, background=True)
-            if self.channel is not channel or self.journal.position() != before:
+                await self.catch_up(who, sources[who], background=True)
+            if self.channel is not channel:
+                return
+            if self.journal.position() != before:
+                self.recovery.notify()
                 return
 
     def check_offer(self, who, result):
@@ -855,6 +899,7 @@ class Center:
             return
         channel = self.channel
         surveys, frontiers, indexes, hints = {}, {}, {}, {}
+        compressed = set()
         observation = Survey(self)
         fresh = {self.me}
         rollout = {}
@@ -891,10 +936,15 @@ class Center:
                 fmt = result.get("catalogFormat")
                 self.catalog_formats[who] = 2 if type(fmt) is int and fmt == 2 else 1
                 frontiers[who] = result.get("frontier", {})
+                if result.get("pageEncoding") == "zlib":
+                    compressed.add(who)
                 indexes[who] = result.get("index")
                 position = result.get("position")
                 if not valid_position(position):
                     return
+                if (background and overlay and self.journal.state is observation.index
+                        and observation.network == self.room.network_generation and position[0] > self.state.slot):
+                    self.start_log_repair(channel, [(who, position)])
                 # Observe the first matching quorum while slow peers, repairs
                 # and placement checks continue. No early promotion or write.
                 if (position[0] > observation.position[0] or result.get("rollout") is None or who in rollout
@@ -925,13 +975,14 @@ class Center:
         replies = await asyncio.gather(*(hello(w) for w in peers))
         if self.channel is not channel:
             return
+        if background and self.journal.state is not observation.index:
+            # A completed repair woke the next survey. Discard decisions based
+            # on the old position, including placement and checkpoint hints.
+            return
         heads = {k: p for response in replies if response for k, p in [response] if p}
         ahead = sorted(((k, p) for k, p in heads.items() if p[0] > self.state.slot), key=lambda t: -t[1][0])
         if background and self.clean() and any(self.room.overlay_read(self.peer(k)) for k, _ in ahead):
-            pending = self.running.get("LogRepair")
-            if not pending or pending.done():
-                self.running["LogRepair"] = asyncio.create_task(self.service_tick(
-                    "LogRepair", channel, self.repair_log, channel, ahead))
+            self.start_log_repair(channel, ahead)
             # Do not sponsor a change or infer a majority from these stale heads.
             return
         for who, position in ahead:
@@ -1009,11 +1060,11 @@ class Center:
                 return
             if background and any(self.room.overlay_read(self.peer(w)) for w in frontiers):
                 self.running["DataRepair"] = asyncio.create_task(self.service_tick(
-                    "DataRepair", channel, self.repair_data, channel, frontiers))
+                    "DataRepair", channel, self.repair_data, channel, frontiers, compressed))
             else:
-                await self.repair_data(channel, frontiers)
+                await self.repair_data(channel, frontiers, compressed)
 
-    async def repair_data(self, channel, frontiers):
+    async def repair_data(self, channel, frontiers, compressed=()):
         """Ask any authorized replica, not only the producer, for missing data."""
         for who, frontier in frontiers.items():
             if self.channel is not channel or self.room.paused or not self.clean():
@@ -1026,7 +1077,10 @@ class Center:
                     break
                 overlay = self.room.overlay_read(self.peer(who))
                 start = time.monotonic()
-                answer = await self.call(who, "data-page", local, timeout=mesh_http.PAGE_DEADLINE if overlay else 3)
+                # An old peer interprets the entire request as its frontier.
+                # Only use the envelope after a verified offer in this round.
+                request = dict(frontier=local, pageEncoding="zlib") if overlay and who in compressed else local
+                answer = await self.call(who, "data-page", request, timeout=mesh_http.PAGE_DEADLINE if overlay else 3)
                 if overlay and self.channel is channel:
                     self.record_read("catchup", who, start, answer is not None)
                 if (not isinstance(answer, dict) or not answer.get("pages")

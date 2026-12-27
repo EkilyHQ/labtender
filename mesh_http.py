@@ -199,27 +199,39 @@ class Background(httpx.AsyncBaseTransport):
             return self.secondary if self.independent(lane) else self
         if lane == WARM and self.spare_needed() and (self.primary or self.idle()):
             return self.standby
-        if lane in (RECOVERY, SURVEY, INTERACTIVE) and self.costly():
-            # A fresh TLS connection can take longer than the entire probe
-            # budget. One long-lived warmup can pay that cost. Short-lived
-            # background reads only borrow the next available verified path.
+        costly = self.costly()
+        if lane == MAINTENANCE and costly:
+            # A log page may follow the warm probe that revealed the gap.
+            # Use an idle socket, never queue behind another background read.
+            if available := self.reuse(lane):
+                return available
+
+        def cold_probe():
+            return lane == RECOVERY and self.opening and self.slots[WARM].locked() and not self.bootstrap
+
+        def pending():
+            return (self.primary or self.standby.primary) if costly else cold_probe()
+
+        # The first control dial may outlast several entire recovery probes.
+        # Share only the socket wait. A cold path must not block a survey or
+        # foreground request, or activate standby without a negotiated H2 path.
+        if cold_probe() or (costly and lane in (RECOVERY, SURVEY, INTERACTIVE)):
             available = self.reuse(lane)
-            if available is not self:
+            if costly and available is not self:
                 self.demand_until = time.monotonic() + STANDBY_WINDOW
             if available:
                 return available
-            if lane != INTERACTIVE and (self.primary or self.standby.primary):
+            if lane != INTERACTIVE and pending():
                 start = time.monotonic()
                 metrics["reuseWaits"] += 1
                 try:
                     async with asyncio.timeout(3 if lane == RECOVERY else 8):
-                        while not available and (self.primary or self.standby.primary):
+                        while pending():
                             await self.changed.wait()
                             if self.retired or not valid():
                                 raise httpx.RequestError("Peer route changed")
-                            available = self.reuse(lane)
-                        if available:
-                            return available
+                            if available := self.reuse(lane):
+                                return available
                 finally:
                     metrics["maxReuseWaitMs"] = max(metrics["maxReuseWaitMs"],
                                                     round(1000 * (time.monotonic() - start)))

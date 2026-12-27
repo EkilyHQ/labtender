@@ -12,6 +12,7 @@ import os
 import secrets
 import sqlite3
 import time
+import zlib
 import tempfile
 import threading
 import functools
@@ -36,6 +37,33 @@ def encode(raw):
 
 def decode(value):
     return base64.b64decode(value, validate=True)
+
+
+def pack_page(page):
+    """Compress an opted-in read reply before encryption, never a ballot."""
+    raw = sm.canonical(page)
+    sm.require(len(raw) <= MAX_MESSAGE)
+    if len(raw) >= 4096:
+        compressed = encode(zlib.compress(raw, 1))
+        if len(compressed) + 32 < len(raw):
+            return {"zlib": compressed}
+    return page
+
+
+def unpack_page(page):
+    """Only after the sealed response, sender, request nonce and purpose match."""
+    if not isinstance(page, dict) or "zlib" not in page:
+        return page
+    sm.require(set(page) == {"zlib"} and isinstance(page["zlib"], str) and len(page["zlib"]) <= MAX_MESSAGE)
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(decode(page["zlib"]), MAX_MESSAGE + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid compressed page") from exc
+    sm.require(len(raw) <= MAX_MESSAGE and decoder.eof and not decoder.unused_data)
+    result = json.loads(raw)
+    sm.require(isinstance(result, dict) and "zlib" not in result)
+    return result
 
 
 def seal(key, aad, raw):

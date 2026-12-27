@@ -2,18 +2,258 @@
 import asyncio
 from copy import deepcopy
 import time
+import zlib
 from unittest.mock import patch
 
 import mesh_http
 import studio_checkpoint as checkpoint
+import studio_members as sm
+import studio_store as store
 import test_membership as membership
 from studio_event_fixture import make_events
-from studio_consensus import Journal
+from studio_consensus import Journal, Unavailable
 from studio_plans import Conflict
 from test_studio_center import Lab
 
 
 class CheckpointTests(Lab):
+    async def partial(self, n=61):
+        a, b, c = await self.start()
+        _, rows = make_events(a, 67, pad=850)
+        b.journal.events.ingest(rows, witness=a.me)
+        if n:
+            c.journal.events.ingest(rows[:n], witness=a.me)
+        original = a.call
+
+        async def without_c(who, *args, **kwargs):
+            if who != c.me:
+                return await original(who, *args, **kwargs)
+
+        with patch.object(a, "call", without_c):
+            await a.checkpoint()
+        self.assertEqual(a.journal.position(), b.journal.position())
+        self.assertEqual(c.state.slot + 1, a.state.slot)
+        return a, b, c, rows
+
+    async def test_partial_prefix_sends_only_missing_events_while_local_head_changes(self):
+        a, b, c, rows = await self.partial()
+        initial = c.journal.position()
+        payloads = []
+        original = a.receive
+
+        async def capture(who, method, body):
+            result = await original(who, method, body)
+            if method == "page":
+                self.assertEqual(body["known"], {a.me: [61, sm.digest(rows[60])]})
+                self.assertEqual(set(result), {"zlib"})
+                decoded = store.unpack_page(result)
+                self.assertEqual(decoded["rows"][0]["value"]["data"],
+                                 dict(pageRef=sm.digest(rows[:61]), authors=[a.me], tail=rows[61:]))
+                self.assertLess(len(sm.canonical(result)), len(sm.canonical(a.journal.page(initial))) // 10)
+                payloads.append(result)
+                # A data page reached disk while we waited for log repair.
+                c.journal.events.ingest(rows[61:62], witness=a.me)
+            return result
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(a, "receive", capture):
+            await c.catch_up(a.me, a.journal.position(), background=True)
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(c.journal.events.sorted, [])
+        self.check_replay((a, b, c))
+
+    async def test_foreign_prefix_or_old_request_gets_full_decision_and_bad_tail_cannot_commit(self):
+        a, b, c, rows = await self.partial()
+        pos = c.journal.position()
+        preview = c.checkpoints.preview()
+        for extra in ({}, {"prefix": preview[2]}, {"prefix": sm.digest([]), "known": {}},
+                      {"prefix": preview[2], "known": {a.me: [61, sm.digest(rows[0])]}},
+                      {"prefix": preview[2], "known": {a.me: [True, sm.digest(rows[0])]}}):
+            full = await a.receive(c.me, "page", dict(position=pos, **extra))
+            self.assertEqual(full, a.journal.page(pos))
+        result = await a.receive(c.me, "page", dict(position=pos, prefix=preview[2],
+                                                    known=c.checkpoints.known(preview[0])))
+        compact = result["rows"][0]
+        with self.assertRaises(Conflict):
+            c.checkpoints.expand(compact)  # accept/commit cannot borrow a partial prefix
+        for bad in [[], rows[-1:], rows, "invalid", rows[61:][::-1]]:
+            damaged = deepcopy(compact)
+            damaged["value"]["data"]["tail"] = bad
+            with self.assertRaises(sm.INVALID):
+                c.journal.learn(c.checkpoints.expand(damaged, requested=preview))
+            self.assertEqual(c.journal.position(), pos)
+            self.assertEqual(c.journal.events.sorted, rows[:61])
+        self.assertFalse(c.journal.pending())
+
+    async def test_one_higher_offer_repairs_while_a_sibling_remains_stalled(self):
+        a, b, c, _ = await self.partial()
+        waiting, release = asyncio.Event(), asyncio.Event()
+        original = c.call
+        reads = []
+
+        async def hold(who, method, value, **kw):
+            if who == b.me and method == "offer":
+                waiting.set()
+                await release.wait()
+            if method == "page":
+                reads.append(who)
+            return await original(who, method, value, **kw)
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(c, "call", hold):
+            run = asyncio.create_task(c.sync(background=True))
+            try:
+                async with asyncio.timeout(2):
+                    await waiting.wait()
+                    while c.journal.position() != a.journal.position():
+                        await asyncio.sleep(.01)
+                    self.assertFalse(run.done())
+            finally:
+                release.set()
+                await run
+        self.assertEqual(reads, [a.me])
+        self.check_replay((a, b, c))
+
+    async def test_empty_local_tail_accepts_compressed_full_page_and_old_sender(self):
+        a, b, c, _ = await self.partial(0)
+        request = dict(position=c.journal.position(), pageEncoding="zlib")
+        result = await a.receive(c.me, "page", request)
+        self.assertEqual(set(result), {"zlib"})
+        expected = a.journal.page(c.journal.position())
+        self.assertEqual(store.unpack_page(result), expected)
+        original = a.receive
+
+        async def legacy(who, method, body):
+            if method == "page":
+                return expected
+            return await original(who, method, body)
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(a, "receive", legacy):
+            await c.catch_up(a.me, a.journal.position())
+        self.check_replay((a, b, c))
+
+    async def test_reboot_between_two_large_checkpoints_requests_only_the_second(self):
+        a, b, c, _ = await self.partial()
+        start, first = c.journal.position(), a.journal.position()
+        _, rows = make_events(a, 66, key=2, pad=915)
+        b.journal.events.ingest(rows, witness=a.me)
+        source = a.call
+
+        async def skip(who, *args, **kwargs):
+            if who != c.me:
+                return await source(who, *args, **kwargs)
+
+        with patch.object(a, "call", skip):
+            await a.checkpoint()
+        self.assertEqual(len(a.journal.page(start)["rows"]), 2)
+        latest = a.journal.position()
+        self.assertEqual(latest[0], first[0] + 1)
+        requested = []
+        original = c.call
+
+        async def drop_second(who, method, body, **kwargs):
+            requested.append(body["position"])
+            if body["position"] == first:
+                return
+            return await original(who, method, body, **kwargs)
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(c, "call", drop_second):
+            await c.catch_up(a.me, latest, background=True)
+        self.assertEqual(requested, [start, first])
+        self.assertEqual(c.journal.position(), first)
+        c.disconnect()
+        c = membership.reboot(self, "c").center
+        self.assertEqual(c.journal.position(), first)
+        await self.poll("abc")
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(c, "call", wraps=c.call) as read:
+            await c.catch_up(b.me, latest, background=True)
+            read.assert_awaited_once()
+            self.assertEqual(read.await_args.args[2]["position"], first)
+        self.check_replay((a, b, c))
+
+    async def test_authenticated_warm_gap_repairs_without_granting_a_vote(self):
+        a, b, c, _ = await self.partial()
+        pk = c.peer(a.me)
+        c.last_majority = 0
+        with patch.object(c.room, "overlay_read", return_value=True):
+            await c.overlay_probe(pk, c.room.visible[pk], c.room.links[pk], True)
+            await asyncio.wait_for(c.running["LogRepair"], 2)
+        self.assertFalse(c.can_edit() or c.last_majority)
+        self.check_replay((a, b, c))
+        await c.barrier()
+        self.assertTrue(c.can_edit())
+
+    async def test_recovery_probe_cannot_vote_for_a_later_position_but_can_start_a_page_read(self):
+        a, b, c, _ = await self.partial()
+        c.last_majority = 0
+        with patch.object(c.room, "overlay_read", return_value=True):
+            with self.assertRaises(Unavailable):
+                await c._verify_majority(recovery=True)
+            await asyncio.wait_for(c.running["LogRepair"], 2)
+        self.assertFalse(c.can_edit() or c.last_majority)
+        self.check_replay((a, b, c))
+
+    async def test_failed_first_source_does_not_discard_second_live_source(self):
+        a, b, c, _ = await self.partial()
+        started, release = asyncio.Event(), asyncio.Event()
+        reads = []
+        original = c.call
+
+        async def fail_first(who, method, *args, **kwargs):
+            if method == "page":
+                reads.append(who)
+                if who == a.me:
+                    started.set()
+                    await release.wait()
+                    return
+            return await original(who, method, *args, **kwargs)
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(c, "call", fail_first):
+            c.start_log_repair(c.channel, [(a.me, a.journal.position())])
+            await asyncio.wait_for(started.wait(), 2)
+            pending = c.running["LogRepair"]
+            c.start_log_repair(c.channel, [(a.me, a.journal.position()), (b.me, b.journal.position())])
+            self.assertIs(pending, c.running["LogRepair"])
+            release.set()
+            await asyncio.wait_for(pending, 2)
+        self.assertEqual(reads, [a.me, b.me])
+        self.check_replay((a, b, c))
+
+    async def test_data_page_encoding_is_negotiated_again_for_every_survey(self):
+        a, b, c = await self.start()
+        old = a.receive
+        requests = []
+        support = True
+
+        async def observe(who, method, body):
+            result = await old(who, method, body)
+            if method == "offer" and not support:
+                result.pop("pageEncoding", None)
+            if method == "data-page":
+                requests.append((body, "zlib" in result))
+            return result
+
+        with patch.object(c.room, "overlay_read", return_value=True), patch.object(a, "receive", observe):
+            for key, support in enumerate((True, False, True), 1):
+                before = c.journal.events.frontier()
+                _, rows = make_events(a, 12, key=key, pad=850)
+                await c.sync()
+                self.assertEqual(len(requests), key)
+                expected = dict(frontier=before, pageEncoding="zlib") if support else before
+                self.assertEqual(requests[-1], (expected, support))
+                self.assertEqual(c.journal.events.digest(), a.journal.events.digest())
+                b.journal.events.ingest(rows, witness=a.me)
+        self.check_replay((a, b, c))
+
+    def test_compressed_replies_are_bounded_and_single_frame(self):
+        self.assertEqual(store.pack_page({"pages": []}), {"pages": []})
+        raw = zlib.compress(b'{"pages":[]}')
+        for value in (raw[:-1], raw + raw, raw + b"x", zlib.compress(b"{}" + b" " * store.MAX_MESSAGE),
+                      zlib.compress(b"[]"), zlib.compress(b'{"zlib":""}'), b"invalid"):
+            with self.assertRaises(ValueError):
+                store.unpack_page({"zlib": store.encode(value)})
+        for value in ({"zlib": 0}, {"zlib": "!"}, {"zlib": store.encode(raw), "rows": []}):
+            with self.assertRaises(ValueError):
+                store.unpack_page(value)
+
     def clock(self):
         clock = self.enterContext(patch.object(checkpoint, "time"))
         clock.monotonic.return_value = time.monotonic() + checkpoint.STARTUP + 1
