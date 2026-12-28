@@ -1,6 +1,7 @@
 """An edit hint belongs to one signed round. It is never a voting credential."""
 import asyncio
 import time
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
 import studio_recovery
@@ -38,6 +39,68 @@ class Readiness(Lab):
             self.assertTrue((await browser.get(path)).json()["quorumObserved"])
             with patch.object(a, "ready", return_value=False):
                 self.assertEqual((await browser.get(path)).json(), {"ready": False})
+
+    async def test_sealed_position_in_first_status_can_only_refresh_an_advisory_hint(self):
+        a, b, _ = await self.start()
+        a.last_majority = 0
+        link = self.a.links["b"]
+        stamp = "fresh-overview-challenge"
+        position = a.journal.position()
+        survey = a.opening_survey("b")
+        self.assertIsNotNone(survey)
+        sealed = b.overview_reply("a", stamp)
+        self.assertTrue(sealed and len(sealed) <= 2048)
+        for bad in ("", "not base64!", "X" * 2049, sealed[2:]):
+            a.observe_opening(survey, "b", link, stamp, bad)
+            self.assertFalse(a.can_edit())
+        a.observe_opening(survey, "b", link, "different", sealed)
+        self.assertFalse(a.can_edit())
+        a.observe_opening(survey, "b", link, stamp, sealed)
+        self.assertTrue(a.can_edit())
+        self.assertIsNone(a.opening_survey("b"))
+        self.assertEqual(a.journal.position(), position)
+        with patch.object(a, "call", AsyncMock(return_value=None)) as probe:
+            with self.assertRaises(Unavailable):
+                await a.barrier()
+            self.assertTrue(probe.await_count)
+        self.assertFalse(a.can_edit())
+        a.observe_opening(a.opening_survey("b"), "b", link, stamp, sealed)
+        self.assertFalse(a.can_edit())
+
+    async def test_position_cannot_outlive_the_opening_route_or_override_a_more_recent_failure(self):
+        a, b, _ = await self.start()
+        a.last_majority = 0
+        link = self.a.links["b"]
+        for reason in ("denied", "link", "network", "cut", "failed", "pending", "changed", "late"):
+            with self.subTest(reason=reason):
+                survey = a.opening_survey("b")
+                sealed = b.overview_reply("a", reason)
+                self.assertIsNotNone(survey)
+                self.assertIsNotNone(sealed)
+                with ExitStack() as stack:
+                    if reason == "denied":
+                        stack.enter_context(patch.dict(link, snapshotDenied=True))
+                    elif reason == "link":
+                        stack.enter_context(patch.dict(self.a.links, b=link.copy()))
+                    elif reason == "network":
+                        self.a.network_generation += 1
+                    elif reason == "cut":
+                        stack.enter_context(patch.object(self.a, "connected", return_value=False))
+                    elif reason == "failed":
+                        a.recovery.failed(b.me, time.monotonic())
+                    elif reason == "pending":
+                        stack.enter_context(patch.object(a.journal, "pending", return_value=True))
+                    elif reason == "changed":
+                        stack.enter_context(patch.object(a.journal, "position", return_value=[0, "0"*64]))
+                    elif reason == "late":
+                        survey[0].started -= 16
+                    a.observe_opening(survey, "b", link, reason, sealed)
+                    self.assertFalse(a.can_edit())
+                self.assertFalse(a.can_edit())
+        with patch.object(b.journal, "pending", return_value=True):
+            self.assertIsNone(b.overview_reply("a", "pending"))
+        with patch.dict(self.b.links["a"], snapshotDenied=True):
+            self.assertIsNone(b.overview_reply("a", "denied"))
 
     async def test_new_connection_cannot_replace_a_failed_signer_or_revive_an_old_round(self):
         a, b, c = await self.start()

@@ -34,10 +34,12 @@ parser.add_argument("--rounds", type=int, default=1)
 parser.add_argument("--seed", type=int, default=241227)
 parser.add_argument("--check", action="store_true")
 parser.add_argument("--cold-only", action="store_true")
+parser.add_argument("--status-stream", action="store_true", help="Use a continuous authenticated delta feed")
 parser.add_argument("--stall-read", action="store_true", help="Hold a voter response past the foreground deadline")
 parser.add_argument("--watch-switch", action="store_true", help="Include the real app network polling interval")
 args = parser.parse_args()
-sys.path[:0] = [str(args.source.resolve()), str(args.source.resolve() / "tests")]
+# Always use the same fixtures across different source trees and signed bundles.
+sys.path[:0] = [str(args.source.resolve()), str(Path(__file__).resolve().parent)]
 import lan_mesh
 import mesh
 from studio_consensus import Unavailable
@@ -150,6 +152,7 @@ class Drill(Lab):
 
     async def serve(self, key):
         host = self.hosts[key]
+        host.status_stream = args.status_stream
         room = host.room
         room.update(host.host, {})
         service = room.direct = lan_mesh.Direct(room, {}, host.inbound)

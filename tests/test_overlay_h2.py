@@ -99,11 +99,12 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(preheat())
         try:
             await asyncio.wait_for(self.started.wait(), 1)
-            result = await asyncio.wait_for(self.request(mesh_http.SURVEY), 1)
-            self.assertEqual((result.http_version, result.content), ("HTTP/2", b"ok"))
-            self.assertFalse(task.done())
-            self.assertEqual(len(self.requests), 2)
-            self.assertEqual(self.requests[0][1], self.requests[1][1])
+            for lane in (mesh_http.INTERACTIVE, mesh_http.SURVEY):
+                result = await asyncio.wait_for(self.request(lane), 1)
+                self.assertEqual((result.http_version, result.content), ("HTTP/2", b"ok"))
+                self.assertFalse(task.done())
+                self.assertEqual(self.requests[0][1], self.requests[-1][1])
+            self.assertEqual(len(self.requests), 3)
         finally:
             self.release.set()
             await task
@@ -495,6 +496,50 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pool.active or self.pool.primary or self.pool.standby.primary)
         self.assertFalse(self.pool.slots[mesh_http.HEDGE].locked())
         self.assertEqual(self.pool.report()[mesh_http.HEDGE]["queued"], 0)
+
+    async def test_unblocked_standby_can_rescue_a_slow_probe_without_waiting_for_another_round(self):
+        await self.warm_slow_path()
+        self.pool.demand_until = time.monotonic() + 10
+        await self.request(mesh_http.WARM)
+        self.pool.latency.extend([.45] * 8)
+        probe = self.pool.probe()
+        original = asyncio.get_running_loop().create_future()
+        async with self.pool.borrow(3, lambda: True, mesh_http.INTERACTIVE, probe=probe):
+            self.assertIs(probe.first, self.pool)
+            async with self.pool.borrow(3, lambda: True, mesh_http.SURVEY):
+                self.assertTrue(self.pool.standby.primary)
+                self.assertIsNone(probe.spare())
+                waiting = asyncio.create_task(probe.wait_spare(original, .5))
+                await asyncio.sleep(.02)
+                self.assertFalse(waiting.done())
+                self.assertFalse(self.pool.slots[mesh_http.HEDGE].locked())
+            self.assertTrue(await waiting)
+            self.assertIs(probe.spare(), self.pool.standby)
+            self.assertFalse(original.done())
+        original.cancel()
+
+    async def test_busy_standby_cannot_delay_first_reply_or_own_a_request_after_cancellation(self):
+        await self.warm_slow_path()
+        self.pool.demand_until = time.monotonic() + 10
+        await self.request(mesh_http.WARM)
+        self.pool.latency.extend([.45] * 8)
+        probe = self.pool.probe()
+        original = asyncio.get_running_loop().create_future()
+        async with self.pool.borrow(3, lambda: True, mesh_http.INTERACTIVE, probe=probe):
+            async with self.pool.borrow(3, lambda: True, mesh_http.SURVEY):
+                self.assertFalse(await probe.wait_spare(original, .01))
+                waiting = asyncio.create_task(probe.wait_spare(original, 2))
+                await asyncio.sleep(.02)
+                waiting.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiting
+                self.assertFalse(original.done())
+                waiting = asyncio.create_task(probe.wait_spare(original, 2))
+                await asyncio.sleep(.02)
+                original.set_result(None)
+                self.assertFalse(await asyncio.wait_for(waiting, .25))
+            self.assertFalse(self.pool.report()[mesh_http.HEDGE]["requests"])
+        self.assertFalse(self.pool.active or self.pool.primary or self.pool.standby.primary)
 
     async def test_response_and_changed_route_prevent_speculation(self):
         await self.request(mesh_http.WARM)

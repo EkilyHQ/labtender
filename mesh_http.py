@@ -82,6 +82,27 @@ class Probe:
         # A response, even a refusal or malformed one, is never a stall.
         self.responded = True
 
+    async def wait_spare(self, first, budget):
+        """Race the original reply against a busy sibling becoming idle."""
+        if self.spare():
+            return True
+        pool = self.pool
+        other = pool.standby if self.first is pool else pool
+        if (not self.first or self.responded or pool.retired or first.done()
+                or not other or not other.primary or not other.negotiated
+                or time.monotonic() < pool.next_hedge):
+            return False
+        # No slot, dial, or packet is held by the waiter. A slow survey on
+        # the second socket must never delay the original response.
+        idle = asyncio.create_task(other.free.wait())
+        try:
+            await asyncio.wait((first, idle), timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not idle.done():
+                idle.cancel()
+                await asyncio.gather(idle, return_exceptions=True)
+        return not first.done() and bool(self.spare())
+
     def spare(self):
         pool = self.pool
         if self.responded or not self.first or pool.retired or time.monotonic() < pool.next_hedge:
@@ -309,6 +330,12 @@ class Background(httpx.AsyncBaseTransport):
                     self.negotiated = False
                 if name == "connection.start_tls.complete" and time.monotonic() - started >= SLOW_DIAL:
                     self.slow_until = time.monotonic() + SLOW_WINDOW
+                if name == "http2.send_request_headers.complete" and self.bootstrap and token in self.opening:
+                    # The pinned public warmup has already sent H2 headers.
+                    # A foreground read need not pay a second TCP/TLS dial
+                    # just because this first stream still awaits a reply.
+                    self.opening.discard(token)
+                    self.negotiated = True
                 await previous(name, info)
 
             request.extensions["trace"] = mark

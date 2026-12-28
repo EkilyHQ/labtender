@@ -5,6 +5,7 @@ import json
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
@@ -49,6 +50,19 @@ class Host:
         @self.dashboard.get(mesh.OVERVIEW)
         async def overview(request: Request):
             assert mesh.TUNNEL in request.scope
+            if getattr(self, "status_stream", False) and request.headers.get("accept") == mesh.FEED:
+                async def frames():
+                    encoder = mesh.StatusEncoder(True, relay=True)
+                    while request.scope[mesh.TUNNEL]():
+                        clock = dict(session=self.local["nodeId"][:16], number=time.monotonic_ns(), age=0.)
+                        packet = dict(overview_data(request), timestamp=time.time(), sampleClock=clock)
+                        chunk = zlib.compress(encoder.encode(packet), 1)
+                        yield len(chunk).to_bytes(4, "big") + chunk
+                        await asyncio.sleep(1)
+                return StreamingResponse(frames(), media_type=mesh.FEED, headers={"x-lab-delta": "1"})
+            return overview_data(request)
+
+        def overview_data(request):
             return {"devices": [] if getattr(self, 'empty', False) else [dict(id="test", name="A1", online=True, errors=[], panels=[],
                                      printQueue=self.db.print_queues(["test"]).get("test"), **self.local, **self.extra)],
                     **({} if getattr(self, 'legacy', False) or request.scope.get('labtender.shortcut') else self.room.advertisement(request.scope)),

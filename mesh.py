@@ -1660,6 +1660,14 @@ class Mesh:
                             "REPLY", path, "", "", req.headers["x-lab-stamp"], req.headers["x-lab-tag"])
                 message = dict(message, headers=[*message.get("headers", []),
                                                 (b"x-lab-reply", tag.encode())])
+                if (final and not route and inner.get(OVERLAY) and path == OVERVIEW and req.method == "GET"
+                        and scope["query_string"] == studio.QUERY.encode() and message["status"] == 200
+                        and req.headers.get("x-lab-position") == "1" and req.headers.get("accept") == FEED
+                        and self.center and link.get("group")):
+                    # Only the paired, authenticated endpoint can issue this
+                    # optional sealed response. It is never forwarded.
+                    if sealed := self.center.overview_reply(peer.id, req.headers["x-lab-stamp"]):
+                        message["headers"].append((b"x-lab-position", sealed.encode("ascii")))
             await send(message)
 
         if not final:
@@ -2281,6 +2289,19 @@ class Mesh:
                 return signed
 
             headers = None if renewal and renewal.pending is not None else status_headers()
+            opening_survey = None
+            if headers and peer.overlay and poll_client and self.center and link.get("group"):
+                opening_survey = self.center.opening_survey(pk)
+                if opening_survey:
+                    headers["x-lab-position"] = "1"
+            def observe_opening():
+                nonlocal opening_survey
+                if opening_survey:
+                    if self.reachable.get(pk) != seen and self.center:
+                        self.center.observe_opening(opening_survey, pk, link, headers["x-lab-stamp"],
+                                                    res.headers.get("x-lab-position"))
+                    opening_survey = None
+
             url = self.url(peer, OVERVIEW) + "?" + studio.QUERY
             session = contextlib.nullcontext(poll_client) if poll_client else self.client(peer, peer.connect_timeout)
             # A recent local route can fail fast. A relayed TCP handshake
@@ -2351,6 +2372,7 @@ class Mesh:
                                 return True
                             if not await self.accept_status(pk, peer, here, link, frame, schedule, stream=True):
                                 return
+                            observe_opening()
                             if renewal:
                                 renewal.verified()
                             if time.monotonic() >= renew_at:
@@ -2383,8 +2405,10 @@ class Mesh:
                     if res.headers.get("content-type") == COMPACT:
                         buf = expand_overview(buf)
             ok = await self.accept_status(pk, peer, here, link, buf, schedule, preflight=preflight)
-            if ok and renewal:
-                renewal.verified()
+            if ok:
+                observe_opening()
+                if renewal:
+                    renewal.verified()
             return ok
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
             # A restarted listener has a new public leaf. Retire only the

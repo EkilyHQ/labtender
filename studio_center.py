@@ -274,6 +274,53 @@ class Center:
                 (value if phase == "accept" else value["decision"]).get("ballot") == ballot):
             return path
 
+    def overview_voter(self, pk):
+        """Only an authorized pair that could prove a majority on its own."""
+        if (not self.clean() or self.room.paused or self.journal.pending()
+                or self.me not in self.state.voters or self.room.links.get(pk, {}).get("snapshotDenied")):
+            return
+        for who in self.state.voters:
+            if (who != self.me and self.peer(who) == pk and self.state.authorized(who)
+                    and majority(self.state.voters, {self.me, who})):
+                return who
+
+    def opening_survey(self, pk):
+        # The overview stamp supplies a fresh challenge. Do not combine
+        # responses from unrelated feeds, or treat a cached frame as a vote.
+        try:
+            if not self.recovery.confirmed() and (who := self.overview_voter(pk)):
+                return Survey(self), who
+        except ERRORS:
+            pass
+
+    def overview_reply(self, pk, stamp):
+        try:
+            if who := self.overview_voter(pk):
+                value = dict(position=self.journal.position(), epoch=self.state.epoch)
+                raw, _ = self.channel.packet(who, "overview-position", value, reply=stamp)
+                return store.encode(raw)
+        except ERRORS:
+            pass
+
+    def observe_opening(self, survey, pk, link, stamp, encoded):
+        # This hint can shorten the first displayed recovery by one RTT.
+        # Every operation still runs its normal barrier and consensus checks.
+        if not encoded or len(encoded) > 2048:
+            return
+        observation, who = survey
+        try:
+            if (observation.channel is not self.channel or observation.index is not self.journal.state
+                    or observation.network != self.room.network_generation or not self.room.connected(pk)
+                    or self.room.links.get(pk) is not link or self.overview_voter(pk) != who
+                    or self.journal.position() != observation.position):
+                return
+            _, value, _ = self.channel.open(who, store.decode(encoded), reply=stamp, purpose="overview-position")
+            if (isinstance(value, dict) and type(value.get("epoch")) is int and value["epoch"] == self.state.epoch
+                    and valid_position(value.get("position")) and value["position"] == observation.position):
+                observation.observe(who, value["position"], link)
+        except ERRORS:
+            pass
+
     async def overlay_probe(self, pk, peer, link, cold):
         """Warm one first hop without granting a single vote.
 
@@ -380,6 +427,11 @@ class Center:
                     self.slow_rpc.pop(pk, None)
                 return result
 
+        def current():
+            return (self.channel is channel and self.peer(who) == pk and self.room.replica_target(pk) == target
+                    and generation == self.room.network_generation and self.room.links.get(pk) is pairing
+                    and not (probe and probe.responded))
+
         running = []
         try:
             async with asyncio.timeout(timeout):
@@ -397,9 +449,7 @@ class Center:
                 done, _ = await asyncio.wait(running, timeout=min(probe.delay if probe else .8, timeout / 3))
                 if done and not isinstance(first.exception(), mesh.RpcInterrupted):
                     return first.result()
-                if (self.channel is not channel or self.peer(who) != pk or self.room.replica_target(pk) != target
-                        or generation != self.room.network_generation or self.room.links.get(pk) is not pairing
-                        or probe and probe.responded):
+                if not current():
                     return await first
                 if prefer_relay:
                     self.preferred_rpc.pop(who, None)
@@ -414,7 +464,8 @@ class Center:
                 # hedge a write, a ballot or a refusal. One outer deadline.
                 if route:
                     running.append(asyncio.create_task(request(route)))
-                elif probe and not done and probe.spare():
+                elif (probe and not done and await probe.wait_spare(first, min(.8, timeout / 4))
+                      and current() and not first.done()):
                     running.append(asyncio.create_task(request(primary, backup=True)))
                 else:
                     return await first
