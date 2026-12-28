@@ -15,6 +15,7 @@ class Observation:
     epoch: int
     voters: frozenset
     witnesses: dict
+    cadences: dict
 
 
 class Survey:
@@ -74,7 +75,8 @@ class Recovery:
     def reset(self):
         self.proof = None
         self.failed_at = {}
-        self.resume = {}
+        self.lost_hop = None
+        self.lost_at = 0
 
     def first_hop(self, pk):
         room = self.center.room
@@ -98,10 +100,12 @@ class Recovery:
                 links[who] = (c.room.links[pk], hop)
         if not majority(voters, set(links) | {c.me}):
             return False
-        self.proof = Observation(started, c.channel, c.room.network_generation, c.state.epoch, voters, links)
+        clocks = {hop: c.room.overlay_cadences[hop] for _, hop in links.values()
+                  if hop in c.room.overlay_cadences}
+        self.proof = Observation(started, c.channel, c.room.network_generation, c.state.epoch, voters, links, clocks)
         c.last_majority = started
-        for _, hop in links.values():
-            self.resume.pop(hop, None)
+        # Stop extra reconnect work even if a different voter restored quorum.
+        self.lost_hop = None
         return True
 
     def confirmed(self, age=15):
@@ -109,13 +113,20 @@ class Recovery:
         if not self.proof or not c.last_majority:
             return False
         proof = self.proof
+        now = time.monotonic()
         if (proof.started != c.last_majority or proof.channel is not c.channel
                 or proof.generation != c.room.network_generation or proof.epoch != c.state.epoch
-                or proof.voters != set(c.state.voters) or time.monotonic() - proof.started >= age):
+                or proof.voters != set(c.state.voters) or now - proof.started >= age):
             return False
+
+        def timely(hop):
+            clock = proof.cadences.get(hop)
+            return clock is None or (clock is c.room.overlay_cadences.get(hop)
+                                     and clock.covers(proof.started, now))
+
         live = {who for who, (link, hop) in proof.witnesses.items()
                 if self.failed_at.get(who, 0) < proof.started and (pk := c.peer(who))
-                and c.room.links.get(pk) is link and self.first_hop(pk) == hop}
+                and c.room.links.get(pk) is link and self.first_hop(pk) == hop and timely(hop)}
         return majority(proof.voters, live | {c.me})
 
     def failed(self, who, started):
@@ -133,7 +144,8 @@ class Recovery:
             # between polls on a legacy peer. Wake just this first hop once.
             if self.proof and who in self.proof.witnesses:
                 _, hop = self.proof.witnesses[who]
-                self.resume[hop] = time.monotonic() + 15
+                self.lost_hop = hop
+                self.lost_at = time.monotonic()
                 if entry := c.room.background.get(hop):
                     entry[3].lost.set()
             self.changed.set()
@@ -161,8 +173,9 @@ class Recovery:
         if affected:
             self.changed.set()
 
-    def returning(self, pk):
-        return time.monotonic() < self.resume.get(pk, 0)
+    def returning(self, pk=None, *, window=15):
+        return (self.lost_hop is not None and (pk is None or self.lost_hop == pk)
+                and time.monotonic() - self.lost_at < window)
 
     def urgent(self, pk):
         """Scheduling only. Don't touch the vault from the network loop."""
@@ -251,7 +264,7 @@ class Recovery:
                 if self.needed():
                     # Briefly coalesce simultaneous route notifications and
                     # let a fast local offer finish before probing.
-                    await asyncio.sleep(0 if any(t > time.monotonic() for t in self.resume.values()) else .035)
+                    await asyncio.sleep(0 if self.returning() else .035)
                     if self.needed():
                         await self.verify()
                 failures = 0

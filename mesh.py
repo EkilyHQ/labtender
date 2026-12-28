@@ -497,6 +497,7 @@ class Mesh:
         self.quality = {}
         self.feed = mesh_feed.Feed()
         self.background = {}
+        self.overlay_cadences = {}
         self.openings = {}
         self.live_readings = None
         self.passive = studio_telemetry.Relay(self)
@@ -2202,6 +2203,8 @@ class Mesh:
                 control = (warmup.pool if warmup else
                            mesh_http.control_pool(peer.direct))
                 self.background[pk] = (peer, link, pool, control)
+                self.overlay_cadences[pk] = cadence
+                stack.callback(self.overlay_cadences.pop, pk, None)
                 stack.push_async_callback(pool.retire)
                 if not warmup:
                     stack.push_async_callback(control.retire)
@@ -2227,6 +2230,8 @@ class Mesh:
                 attempt = time.monotonic()
                 ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence, renewal=renewal)
                 if renewal and not ok:
+                    # Time spent offline is not a sample of a healthy feed.
+                    cadence.previous = None
                     await renewal.close()
                 last = self.quality.get(pk, {}).get("seen")
                 advanced = last is not None and last != prior
@@ -2248,7 +2253,8 @@ class Mesh:
                     urgent = (not ok and peer.overlay and self.center and not link.get("snapshotDenied")
                               and self.center.recovery.urgent(pk))
                     await asyncio.sleep(2 if ok else mesh_feed.retry_delay(
-                        failures, last, urgent=urgent, elapsed=time.monotonic() - attempt))
+                        failures, last, urgent=urgent, elapsed=time.monotonic() - attempt,
+                        lost_quorum=urgent and self.center.recovery.returning(pk, window=60)))
 
     def deny_snapshot(self, pk, link):
         # A peer may have unpaired us before a signed roster update reaches
@@ -2388,6 +2394,8 @@ class Mesh:
                                 seen = current
                                 gap = cadence.observe(seen) if cadence else (16 if peer.overlay else 8)
                                 if cadence and peer.overlay:
+                                    # The display can expire earlier. Avoid
+                                    # tearing down a usable slow transport.
                                     gap = max(gap, 8)
                                 if peer.overlay and renewal:
                                     renewal.watch_gap(deadline, gap, retire_at - time.monotonic(), replace_silent)

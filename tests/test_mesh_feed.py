@@ -65,6 +65,24 @@ class Encoding(unittest.TestCase):
         self.assertNotIn("clock", mesh.studio.forwarded_sample(dict(sample, clock={"session":"bad"})))
         self.assertEqual(mesh.studio.forwarded_sample(sample)["clock"], sample["clock"])
 
+    def test_a_late_status_cannot_resurrect_an_expired_observation(self):
+        cadence = mesh_feed.Cadence()
+        # Legacy single-response peers do not advance a stream clock.
+        self.assertTrue(cadence.covers(1, 9))
+        for t in (2, 4, 6):
+            gap = cadence.observe(t)
+        self.assertTrue(cadence.covers(1, 6 + gap - .01))
+        self.assertFalse(cadence.covers(1, 6 + gap))
+        # A separate signed response can still support a newer round.
+        self.assertTrue(cadence.covers(9, 6 + gap))
+        cadence.previous = None
+        cadence.observe(11)
+        self.assertFalse(cadence.covers(1, 11))
+        self.assertTrue(cadence.covers(9, 11))
+        cadence.observe(13)
+        self.assertFalse(cadence.covers(1, 13))
+        self.assertFalse(cadence.covers(9, 20))
+
     def test_detector_uses_interarrival_and_bounded_backoff(self):
         cadence = mesh_feed.Cadence()
         normal = cadence.observe(2)
@@ -78,6 +96,11 @@ class Encoding(unittest.TestCase):
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=24, urgent=True, elapsed=1.4), .2)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=25, urgent=True, elapsed=1.4), 1.5)
             self.assertEqual(mesh_feed.retry_delay(5, None, now=25, urgent=True), 16)
+            required = dict(urgent=True, lost_quorum=True)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, **required), .85)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, elapsed=2, **required), .2)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=70, **required), 1.5)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, lost_quorum=True), 1.5)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=200), 16)
 
     def test_received_fields_cannot_grant_a_display_role(self):

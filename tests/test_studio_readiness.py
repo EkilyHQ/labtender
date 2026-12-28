@@ -127,6 +127,32 @@ class Readiness(Lab):
         a.room.network_generation += 1
         self.assertFalse(a.can_edit())
 
+    async def test_silent_overlay_only_expires_the_matching_first_hop(self):
+        from mesh_feed import Cadence
+        a, b, c = await self.start()
+        key = a.peer(b.me)
+        clock = a.room.overlay_cadences[key] = Cadence()
+        now = time.monotonic()
+        gap = clock.observe(now)
+        self.assertTrue(a.recovery.confirm(now, {a.me, b.me}))
+        self.assertTrue(a.can_edit())
+        with patch("studio_recovery.time.monotonic", return_value=now + gap + .02):
+            self.assertFalse(a.can_edit())
+            self.assertTrue(a.recovery.needed())
+            clock.observe(now + gap + .01)
+            self.assertFalse(a.can_edit())
+        # The same stale path cannot veto two current voters, and a
+        # replacement monitor cannot inherit the previous one's activity.
+        newer = now + gap + .03
+        with patch("studio_recovery.time.monotonic", return_value=newer):
+            self.assertTrue(a.recovery.confirm(newer, {a.me, b.me, c.me}))
+            a.room.overlay_cadences[key] = Cadence()
+            self.assertTrue(a.can_edit())
+            a.recovery.interrupted(a.peer(c.me))
+            self.assertFalse(a.can_edit())
+            self.assertTrue(a.recovery.confirm(newer + .01, {a.me, b.me}))
+            self.assertTrue(a.can_edit())
+
     async def test_losing_one_of_three_matching_witnesses_does_not_flicker(self):
         a, b, c = await self.start()
         survey = studio_recovery.Survey(a)
@@ -141,6 +167,26 @@ class Readiness(Lab):
         self.assertTrue(a.recovery.returning(a.peer(b.me)))
         await a.barrier()
         self.assertTrue(a.can_edit())
+
+    async def test_quick_retries_end_on_a_different_quorum_and_cannot_be_extended_by_failure(self):
+        a, b, c = await self.start()
+        recovery = a.recovery
+        pk = a.peer(b.me)
+        self.assertTrue(recovery.confirm(time.monotonic(), {a.me, b.me}))
+        recovery.interrupted(pk)
+        self.assertTrue(recovery.returning(pk))
+        self.assertFalse(recovery.returning(a.peer(c.me), window=60))
+        # Age just the outage. Voter C is still sending fresh heartbeats.
+        recovery.lost_at -= 35
+        recovery.interrupted(pk)
+        self.assertFalse(recovery.returning(pk))
+        self.assertTrue(recovery.returning(pk, window=60))
+        self.assertTrue(recovery.confirm(time.monotonic(), {a.me, c.me}))
+        self.assertFalse(recovery.returning(pk, window=60))
+        recovery.interrupted(a.peer(c.me))
+        self.assertTrue(recovery.returning(a.peer(c.me), window=60))
+        recovery.lost_at -= 61
+        self.assertFalse(recovery.returning(a.peer(c.me), window=60))
 
     async def test_nonvoter_must_replace_a_lost_witness_in_a_new_round(self):
         peers = await self.start("abcd")

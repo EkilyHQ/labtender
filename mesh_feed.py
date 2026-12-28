@@ -1,7 +1,7 @@
 """Coalesced live view notifications and a bounded failure detector for status GETs.
 
 A notification has no contents or authority. Consumers re-read current authorized
-views, never a backlog. The detector only schedules another authenticated read.
+views, never a backlog. A gap can withhold a hint, never authorize a write.
 """
 import asyncio
 from collections import deque, OrderedDict
@@ -121,9 +121,26 @@ class Cadence:
     """
     def __init__(self):
         self.intervals = deque([PERIOD], maxlen=64)
-        self.previous = None
+        self.previous = self.latest = None
+        self.valid_after = -math.inf
+        self.window = 0
+
+    def covers(self, started, now):
+        """Withhold an old hint only if both the feed and its witness fell silent.
+
+        A separately signed reply may come in while the feed is slow. A
+        single-response peer has no stream cadence to apply to its replies.
+        The caller always enforces the original majority age limit as well.
+        """
+        return (self.latest is None or
+                started > self.valid_after and now - max(self.latest, started) < self.window)
 
     def observe(self, seen):
+        if self.latest is not None and seen - self.latest >= self.window:
+            # No clock sampling is necessary during a gap. A late frame
+            # must never revive a round that expired inside that gap.
+            self.valid_after = max(self.valid_after, seen - self.window)
+        self.latest = seen
         if self.previous is not None:
             gap = seen - self.previous
             if 0 < gap < FRESH:
@@ -131,19 +148,23 @@ class Cadence:
         self.previous = seen
         mean = sum(self.intervals) / len(self.intervals)
         deviation = math.sqrt(sum((x - mean)**2 for x in self.intervals) / len(self.intervals))
-        return min(6.5, max(3.5, mean + TAIL * max(.45, deviation)))
+        self.window = min(6.5, max(3.5, mean + TAIL * max(.45, deviation)))
+        return self.window
 
 
-def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0):
+def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0, lost_quorum=False):
     # Recent peers should recover quickly, but don't poll a sleeping machine
     # at this rate forever. Equal jitter avoids reconnecting the whole studio
     # at once after an access point restarts.
     now = time.monotonic() if now is None else now
-    if urgent and last is not None and now - last < 15:
+    if urgent and last is not None and now - last < (60 if lost_quorum else 15):
         # A recently active voting path gets a brief, bounded fast retry.
         # Include time already spent dialing in the backoff. A slow,
         # unsuccessful handshake itself spaces retries by at least 1s.
-        limit = max(.2, min(1., .16 * 2**min(failures, 3)) - elapsed)
+        # Only the hop whose loss actually cost the last majority receives
+        # the longer fast window. Never accelerate every missing member.
+        cap = .85 if lost_quorum else 1.
+        limit = max(.2, min(cap, .16 * 2**min(failures, 3)) - elapsed)
         return random.uniform(limit/2, limit)
     recent = last is not None and now - last < 180
     limit = min(1.5 if recent else 16, .5 * 2**min(failures, 5))
