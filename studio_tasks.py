@@ -654,6 +654,7 @@ class Tasks:
         if window:
             history = [h for h in history if h["status"] not in ("queued", "confirmed", "claimed", "uncertain")]
         return dict(revision=state.slot, devices=devices, scope=sm.digest([state.group, c.me]),
+                    readinessKey=c.readiness_key(),
                     readOnly=not c.can_edit(), localWrites=bool(state.streams and c.clean()), changed=state.updated,
                     jobCount=len(history), workCount=len(work), backgroundCount=background_count,
                     jobs=history[:window or None],

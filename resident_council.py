@@ -171,7 +171,7 @@ def target(r):
         return center.state.voters
 
 
-def follow(r, cfg):
+def handover(r, cfg):
     """A granted candidate requests the normal drain, never a new grant.
 
     Wait for the same signed, caught-up configuration at the proposer and
@@ -184,7 +184,7 @@ def follow(r, cfg):
     if not new or new == cfg["voters"] or plan(r, cfg):
         return
     c = r.board.room.center
-    if not c.can_edit() or c.journal.pending() or not c.placement.settled():
+    if c.journal.pending() or not c.placement.settled():
         return
     parent, old = election(r, r.rows["telegram"]["data"])
     base = suffix(parent) + "request/"
@@ -204,7 +204,24 @@ def follow(r, cfg):
     # Let another granted candidate propose the committed successor.
     candidates = sorted(k for k in ready & cfg["priority"].keys() if base+k not in r.rows)
     if candidates and r.me == candidates[0] and old == cfg["voters"]:
-        r.put(base+r.me, dict(version=cfg["version"], voters=new))
+        return base+r.me, dict(version=cfg["version"], voters=new)
+
+
+async def follow(r, cfg):
+    request = handover(r, cfg)
+    if not request:
+        return
+    center = r.board.room.center
+    if not center.can_edit():
+        # A newly admitted voter may have received the certified decision
+        # before the first survey of the new electorate. Probe once, then
+        # recheck every grant, joint pulse, candidate and revision guard.
+        await center.recovery.check_electorate()
+        if (not r.ready() or r.board.room.center is not center
+                or resolve(r, r.get("telegram")) != cfg or handover(r, cfg) != request):
+            return
+    if center.can_edit():
+        r.put(*request)
 
 
 def participants(r, cfg):

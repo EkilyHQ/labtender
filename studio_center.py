@@ -128,6 +128,7 @@ class Center:
         self.capabilities.clear()
         self.progress.clear()
         self.last_majority = self.last_full = 0
+        self.recovery.reset()
 
     def refresh(self):
         """Called immediately after a verified membership or identity change."""
@@ -180,6 +181,7 @@ class Center:
             self.placement.reset()
             self.vote_paths.clear()
             self.last_majority = 0
+            self.recovery.reset()
             self.progress.clear()
             self.offers = {k: c for k, c in self.offers.items() if k in log.active}
             self.catalog_formats.clear()
@@ -318,6 +320,8 @@ class Center:
             pass
         if channel is self.channel:
             self.record_read("warm", who, start, False)
+            if valid() and generation == self.room.network_generation and self.room.links.get(target) is remote:
+                self.recovery.failed(who, start)
         return 5
 
     def record_read(self, phase, who, start, received):
@@ -335,13 +339,22 @@ class Center:
         if not target and not continuation:
             return
 
-        async def request(route):
+        generation = self.room.network_generation
+        pairing = self.room.links.get(pk)
+        probe = (self.room.probe_plan(target) if purpose == "probe"
+                 and traffic in (None, mesh_http.RECOVERY) and target else None)
+
+        async def request(route, *, backup=False):
             packet, nonce = channel.packet(who, purpose, value)
             link, here, peer = self.room.links.get(pk), self.room.here, self.room.visible.get(pk)
             options = dict(continuation=continuation) if continuation and route == pk else {}
             if purpose in ("offer", "probe", "page", "prepare", "accept", "commit"):
                 options["control"] = traffic or {"offer": mesh_http.SURVEY, "page": mesh_http.MAINTENANCE}.get(
                     purpose, mesh_http.INTERACTIVE)
+                if probe:
+                    options["probe"] = probe
+                    if backup:
+                        options["control"] = mesh_http.HEDGE
             elif purpose == "data-page" and self.room.overlay_read(pk):
                 options["repair"] = True
             try:
@@ -373,30 +386,42 @@ class Center:
                 preferred, until = self.preferred_rpc.get(who, (None, 0))
                 prefer_relay = (preferred and until > time.monotonic() and purpose not in ("offer", "probe")
                                 and self.room.rpc_relay(pk) == preferred)
-                if purpose not in READS or not self.room.connected(pk):
+                direct = self.room.connected(pk)
+                if purpose not in READS or not direct and not probe:
                     return await request(preferred if prefer_relay else target or pk)
                 # A streaming overview may be healthy while a new connection
                 # to that member stalls. Keep the passive subscription alive.
-                first = asyncio.create_task(request(preferred if prefer_relay else pk))
+                primary = preferred if prefer_relay else target
+                first = asyncio.create_task(request(primary))
                 running.append(first)
-                done, _ = await asyncio.wait(running, timeout=min(0.8, timeout / 3))
+                done, _ = await asyncio.wait(running, timeout=min(probe.delay if probe else .8, timeout / 3))
                 if done and not isinstance(first.exception(), mesh.RpcInterrupted):
                     return first.result()
-                if self.channel is not channel or self.peer(who) != pk or not self.room.connected(pk):
+                if (self.channel is not channel or self.peer(who) != pk or self.room.replica_target(pk) != target
+                        or generation != self.room.network_generation or self.room.links.get(pk) is not pairing
+                        or probe and probe.responded):
                     return await first
                 if prefer_relay:
                     self.preferred_rpc.pop(who, None)
                     route = pk
-                else:
+                elif direct:
                     self.slow_rpc[pk] = time.monotonic() + 15
                     route = self.room.rpc_relay(pk)
-                if not route:
+                else:
+                    route = None
+                # Prefer a different verified route. Otherwise race a new
+                # signed probe on an independent HTTP/2 connection. Never
+                # hedge a write, a ballot or a refusal. One outer deadline.
+                if route:
+                    running.append(asyncio.create_task(request(route)))
+                elif probe and not done and probe.spare():
+                    running.append(asyncio.create_task(request(primary, backup=True)))
+                else:
                     return await first
-                running.append(asyncio.create_task(request(route)))
                 for completed in asyncio.as_completed(running):
                     try:
                         result = await completed
-                    except mesh.RpcInterrupted:
+                    except (mesh.RpcInterrupted, mesh_http.NoSpare):
                         continue
                     else:
                         if result is not None:
@@ -459,7 +484,13 @@ class Center:
                     body = self.checkpoints.expand(body)
                 else:
                     body = dict(body, decision=self.checkpoints.expand(body["decision"]))
-            return self.journal.receive(who, method, body)
+            epoch = self.journal.state.epoch
+            result = self.journal.receive(who, method, body)
+            if self.journal.state.epoch != epoch:
+                # A certificate changes membership. It is not a current
+                # reply to a read from this host.
+                self.recovery.notify()
+            return result
         if method == "probe":
             require(self.me in self.state.voters and not self.journal.pending())
             return dict(position=self.journal.position(), epoch=self.state.epoch)
@@ -493,15 +524,14 @@ class Center:
         voters = set(self.state.voters)
         if majority(voters, {self.me}):
             return True
-        if not self.last_majority or time.monotonic() - self.last_majority >= 15:
-            return False
-        return self.recovery.reachable()
+        return self.recovery.confirmed()
 
     @foreground
     async def barrier(self):
         """Fresh majority read. No reusable authorization on a cached route."""
         require(self.clean(), INVALID)
         channel, journal, before = self.channel, self.journal, self.journal.state
+        started = time.monotonic()
         try:
             async with asyncio.timeout(3):
                 try:
@@ -522,6 +552,8 @@ class Center:
                         raise
                     return await self._verify_majority()
         except TimeoutError:
+            if self.channel is channel and self.journal is journal and journal.state is before:
+                self.recovery.timeout(started)
             raise Unavailable(NO_QUORUM) from None
 
     async def _verify_majority(self, *, recovery=False):
@@ -534,11 +566,17 @@ class Center:
         # state whenever there are events awaiting a checkpoint.
         index = journal.state
         replies = {}
+        waiting = set()
 
         async def verify(peer):
             pk = self.peer(peer)
             if recovery and (not pk or not self.room.replica_target(pk)):
-                pk = await self.recovery.wait_for_voter(peer, channel, index, network)
+                task = asyncio.current_task()
+                waiting.add(task)
+                try:
+                    pk = await self.recovery.wait_for_voter(peer, channel, index, network)
+                finally:
+                    waiting.discard(task)
             if not pk:
                 return
             link = self.room.links[pk]
@@ -548,6 +586,9 @@ class Center:
             match = (isinstance(res, dict) and valid_position(res.get("position"))
                      and res["position"] == position and type(res.get("epoch")) is int
                      and res["epoch"] == state.epoch)
+            if (not match and channel is self.channel and network == self.room.network_generation
+                    and self.journal.state is index and self.room.links.get(pk) is link):
+                self.recovery.failed(peer, start)
             if recovery and self.channel is channel:
                 self.record_read("recovery", peer, start, match)
                 if (not match and network == self.room.network_generation and self.journal.state is index
@@ -559,12 +600,24 @@ class Center:
 
         voters = set(state.voters)
         verified = set() if self.journal.pending() else {self.me} & voters
-        tasks = [asyncio.create_task(verify(k)) for k in voters - verified]
+        # Give direct voters priority when several paths share one gateway.
+        # All tasks still start together and a missing sibling cannot block.
+        def indirect(who):
+            pk = self.peer(who)
+            return not (pk and self.room.connected(pk))
+
+        tasks = [asyncio.create_task(verify(k)) for k in sorted(voters - verified, key=indirect)]
         try:
-            for done in asyncio.as_completed(tasks):
-                if peer := await done:
-                    verified.add(peer)
-                if majority(voters, verified):
+            remaining = set(tasks)
+            while remaining:
+                done, remaining = await asyncio.wait(remaining, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if peer := task.result():
+                        verified.add(peer)
+                # An arriving voter may race a slow live sibling. Once all
+                # real requests finish there is nothing left to race. Free
+                # this round now so the next arrival gets a fresh probe.
+                if majority(voters, verified) or remaining <= waiting:
                     break
         finally:
             for t in tasks:
@@ -579,7 +632,7 @@ class Center:
                        or recovery and not self.room.replica_target(pk)
                        for who, (pk, link) in replies.items() if who in verified)):
             raise Unavailable(NO_QUORUM)
-        self.last_majority = max(self.last_majority, started)
+        self.recovery.confirm(started, verified)
         return self.state
 
     async def broadcast(self, message):
@@ -650,9 +703,23 @@ class Center:
                     "暂时无法安全核对已移出主机的旧队列，请稍后重试")
             data = dict(recovery=raw)
         require(self.journal is journal, INVALID)
-        result = await journal.propose(self.call, self.broadcast, kind, data, op=op)
+        # Returning an existing operation's outcome is not fresh evidence.
+        # A new proposal may update the hint only using its actual voters.
+        sent, generation = time.monotonic(), self.room.network_generation
+
+        async def announce(message):
+            if (self.journal is journal and generation == self.room.network_generation
+                    and self.ready() and not self.room.paused):
+                self.recovery.confirm(sent, {vote["voter"] for vote in message["decision"]["votes"]})
+            await self.broadcast(message)
+
+        try:
+            result = await journal.propose(self.call, announce, kind, data, op=op)
+        except Unavailable:
+            if self.journal is journal and generation == self.room.network_generation:
+                self.recovery.timeout(sent)
+            raise
         require(self.journal is journal and self.ready(), INVALID)
-        self.last_majority = time.monotonic()
         return result
 
     def council(self, excluded=None):
@@ -914,6 +981,9 @@ class Center:
             result = await self.call(who, "offer", self.consent, timeout=8 if overlay else 3)
             if overlay and self.channel is channel:
                 self.record_read("survey", who, start, result is not None)
+            if (result is None and self.channel is channel and self.room.network_generation == observation.network
+                    and self.journal.state is observation.index and self.room.links.get(pk) is link):
+                self.recovery.failed(who, start)
             if (result is None or self.channel is not channel or self.peer(who) != pk
                     or self.room.links.get(pk) is not link):
                 return
@@ -1159,6 +1229,16 @@ class Center:
             self.running.clear()
             self.disconnect()
 
+    def readiness_key(self):
+        """Tab continuity only. A changed enrollment must discard open edits."""
+        return sm.digest(["readiness", self.state.group, self.me, self.log.version, self.state.epoch, self.consent])
+
+    def readiness(self):
+        if not self.ready():
+            return dict(ready=False)
+        return dict(ready=True, readinessKey=self.readiness_key(), revision=self.state.slot,
+                    quorumObserved=self.can_edit(), localWrites=bool(self.state.streams and self.clean()))
+
     def diagnostics(self):
         out = self.sharing()
         out["deferred"] = sorted(self.deferred)
@@ -1176,12 +1256,10 @@ class Center:
             return out
         state = self.state
         voters = set(state.voters)
-        out.update(revision=state.slot, epoch=state.epoch, majority=len(voters)//2+1,
-                   localWrites=bool(state.streams and self.clean()),
+        out.update(self.readiness(), epoch=state.epoch, majority=len(voters)//2+1,
                    placement=self.placement.status(),
                    version=self.log.version, domainRevision=state.domain_revision,
                    local=self.log.active[self.me]["node"],
-                   quorumObserved=self.can_edit(),
                    members=[dict(**sm.summary(card), voter=who in voters, authorized=state.authorized(who),
                                  domain=state.domains.get(who, ""),
                                  caughtUp=who == self.me or who in self.placement.current,
@@ -1202,6 +1280,12 @@ class Center:
         @admin.post(store.RPC)
         async def exchange(request: Request):
             return await self.exchange(request)
+
+        @admin.get("/manage/studio/readiness")
+        async def readiness(request: Request):
+            self.local(request)
+            # No member survey, replica scan, or write authorization.
+            return self.readiness()
 
         @admin.get("/manage/studio/health")
         async def health(request: Request):

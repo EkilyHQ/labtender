@@ -346,7 +346,8 @@ class Bridge:
 
     async def heartbeat(self):
         cfg = self.config()
-        council.follow(self.r, cfg)
+        await council.follow(self.r, cfg)
+        cfg = self.config()
         if pending := council.plan(self.r, cfg):
             council.advance(self.r, cfg, pending)
             return

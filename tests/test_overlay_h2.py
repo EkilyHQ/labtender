@@ -451,3 +451,106 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
             self.release.set()
             slow.cancel()
             await asyncio.gather(slow, return_exceptions=True)
+
+    async def test_delayed_probe_uses_other_tls_socket_once_and_never_queues(self):
+        self.assertIsNone(self.pool.probe())
+        await self.warm_slow_path()
+        self.pool.latency.clear()
+        self.pool.latency.extend([.02, .03, .04, 3.2])
+        self.assertIsNone(self.pool.probe())
+        self.pool.latency.extend([.20] * 10)
+        probe = self.pool.probe()
+        self.assertAlmostEqual(probe.delay, .34)
+        self.assertIsNone(probe.spare())  # don't start a known slow dial
+        await self.request(mesh_http.WARM)
+        self.pool.demand_until = time.monotonic() + 10
+        await self.request(mesh_http.WARM)
+        self.assertTrue(self.pool.standby.idle())
+
+        async def delayed():
+            async with self.pool.borrow(3, lambda: True, mesh_http.INTERACTIVE, probe=probe) as client:
+                await client.post(self.url + studio_store.RPC, content=b"held", headers={"x-hold": "yes"})
+
+        task = asyncio.create_task(delayed())
+        try:
+            await asyncio.wait_for(self.started.wait(), 1)
+            first = self.requests[-1]
+            self.assertIsNot(probe.spare(), probe.first)
+            async with self.pool.borrow(3, lambda: True, mesh_http.HEDGE, probe=probe) as client:
+                with self.assertRaises(mesh_http.NoSpare):
+                    async with self.pool.borrow(3, lambda: True, mesh_http.HEDGE, probe=probe):
+                        self.fail("queued a second backup")
+                res = await client.post(self.url + studio_store.RPC, content=b"fresh", headers={"x-fresh":"yes"})
+                self.assertEqual(res.content, b"ok")
+                self.assertEqual(res.http_version, "HTTP/2")
+            self.assertIsNone(probe.spare())  # cooldown
+            self.assertNotEqual(first[1], self.requests[-1][1])
+            self.assertNotIn(b"x-hold", self.requests[-1][2])
+            self.assertNotIn(b"cookie", self.requests[-1][2])
+            self.assertFalse(task.done())
+        finally:
+            task.cancel()
+            self.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(self.pool.active or self.pool.primary or self.pool.standby.primary)
+        self.assertFalse(self.pool.slots[mesh_http.HEDGE].locked())
+        self.assertEqual(self.pool.report()[mesh_http.HEDGE]["queued"], 0)
+
+    async def test_response_and_changed_route_prevent_speculation(self):
+        await self.request(mesh_http.WARM)
+        self.pool.latency.extend([.45] * 8)
+        probe = self.pool.probe()
+        self.assertIsNotNone(probe)
+        async with self.pool.borrow(3, lambda: True, mesh_http.RECOVERY, probe=probe) as client:
+            async with client.stream("POST", self.url + studio_store.RPC, content=b"fresh") as response:
+                self.assertTrue(probe.responded)
+                self.assertIsNone(probe.spare())
+                self.assertEqual(await response.aread(), b"ok")
+        self.assertFalse(self.pool.recovery_streams)
+        with self.assertRaises(mesh_http.NoSpare):
+            async with self.pool.borrow(3, lambda: True, mesh_http.HEDGE, probe=probe):
+                self.fail("second request after headers")
+        with self.assertRaises(httpx.RequestError):
+            async with self.pool.borrow(3, lambda: False, mesh_http.HEDGE, probe=probe):
+                self.fail("invalid route")
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.pool.active)
+        self.assertFalse(self.pool.slots[mesh_http.HEDGE].locked())
+
+    async def test_cancel_during_pool_shutdown_still_closes_all_detached_sockets(self):
+        # httpcore removes its entire closing list before awaiting the first
+        # close. A second route change can cancel the retire task at that point.
+        pool = self.pool.secondary
+        async with pool.borrow(3, lambda: True) as session:
+            calls = [asyncio.create_task(session.post(self.url + studio_store.RPC,
+                     headers={"x-hold": "yes"}, content=b"read")) for _ in range(2)]
+            try:
+                async with asyncio.timeout(2):
+                    while self.held != 2:
+                        await asyncio.sleep(.01)
+            finally:
+                self.release.set()
+                await asyncio.gather(*calls)
+        conns = list(pool.pool._pool.connections)
+        self.assertEqual(len(conns), 2)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        first_close = conns[0].aclose
+
+        async def closing():
+            await first_close()
+            entered.set()
+            await proceed.wait()
+
+        try:
+            with patch.object(conns[0], "aclose", closing):
+                owner = asyncio.create_task(pool.retire())
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    owner.cancel()
+                finally:
+                    proceed.set()
+                    await asyncio.gather(owner, return_exceptions=True)
+                self.assertTrue(owner.cancelled())
+                self.assertTrue(all(c.is_closed() for c in conns))
+        finally:
+            await asyncio.gather(*(c.aclose() for c in conns))

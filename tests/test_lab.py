@@ -47,7 +47,7 @@ class DashboardTransport(unittest.IsolatedAsyncioTestCase):
               patch.object(app, "local_addresses", return_value=after),
               patch.object(asyncio, "sleep", pause), self.assertRaises(asyncio.CancelledError)):
             await app.watch_network()
-        self.assertEqual(waits, [2, 2])
+        self.assertEqual(waits, [.5, .5])
         room.uplink_changed.assert_called_once_with()
         self.assertEqual(room.update.call_count, 2)
 
@@ -65,6 +65,26 @@ class DashboardTransport(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(json.loads((await anext(stream))[6:])["sampleAge"], 8)
             await stream.aclose()
             self.assertNotIn("sampleAge", state)
+
+    async def test_paired_interface_sampling_does_not_accelerate_tail_queries(self):
+        room = Mock(links={"a": {}})
+        waits = []
+        addresses = {"192.168.1.20": "en0"}
+
+        async def pause(seconds):
+            if len(waits) == 20:
+                raise asyncio.CancelledError
+            waits.append(seconds)
+
+        status = Mock(return_value=(addresses, {}, "Running", None, {}))
+        with (patch.multiple(app, local={}, peers={}, tail_state=None, tail_destination=None, tail_until=0,
+                             room=room, network=status),
+              patch.object(app, "local_addresses", return_value=addresses),
+              patch.object(asyncio, "sleep", pause), self.assertRaises(asyncio.CancelledError)):
+            await app.watch_network()
+        self.assertEqual(waits, [.5] * 20)
+        self.assertEqual(status.call_count, 2)
+        room.uplink_changed.assert_not_called()
 
     async def test_interface_probe_failure_revokes_remote_access_then_recovers(self):
         here = SimpleNamespace(ip="100.90.1.2")

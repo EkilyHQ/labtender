@@ -460,9 +460,12 @@ async def watch_network():
         if not room.tls_enabled or not room.outbound_overlay:
             await asyncio.sleep(10)
             continue
-        for tick in range(5):
-            await asyncio.sleep(2)
-            if tick == 4:
+        # Only enumerate local interfaces on this faster path. The status
+        # command and its inbound authorization lifetime are unchanged.
+        ticks = 20 if room.links else 5
+        for tick in range(ticks):
+            await asyncio.sleep(10 / ticks)
+            if tick == ticks - 1:
                 break
             try:
                 observed = uplinks(await asyncio.to_thread(local_addresses))
@@ -744,7 +747,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Labtender",
-    version="0.31.52",
+    version="0.31.53",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,

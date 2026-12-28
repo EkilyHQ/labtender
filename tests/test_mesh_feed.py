@@ -74,6 +74,10 @@ class Encoding(unittest.TestCase):
         self.assertLess(cadence.observe(15), mesh_feed.FRESH)
         with patch("mesh_feed.random.uniform", side_effect=lambda _low, high: high):
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=150), 1.5)
+            self.assertEqual(mesh_feed.retry_delay(1, 10, now=11, urgent=True), .32)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=24, urgent=True, elapsed=1.4), .2)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=25, urgent=True, elapsed=1.4), 1.5)
+            self.assertEqual(mesh_feed.retry_delay(5, None, now=25, urgent=True), 16)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=200), 16)
 
     def test_received_fields_cannot_grant_a_display_role(self):

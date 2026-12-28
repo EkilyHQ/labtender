@@ -991,13 +991,27 @@ class Mesh:
                                  follow_redirects=False, headers={"Accept-Encoding": "identity"},
                                  event_hooks={"request": [mesh_http.guard_handshake]} if peer.direct else {})
 
-    def background_client(self, peer, timeout, valid, method, path, control=None):
+    def probe_plan(self, target):
+        """A hedge is possible only on the exact first hop's control pool."""
+        pk = self.studio.gateway(target) if isinstance(target, studio.Route) else target
+        entry = self.background.get(pk)
+        if (entry and entry[0] is self.visible.get(pk) and entry[1] is self.links.get(pk)
+                and self.connected(pk)):
+            return entry[3].probe()
+
+    def background_client(self, peer, timeout, valid, method, path, control=None, probe=None):
         # Never queue a device command, a file upload, or a live feed behind
         # housekeeping. Only the monitor owning this exact route may lend it.
         entry = self.background.get(peer.id)
+        if control == mesh_http.HEDGE and (not probe or not entry or probe.pool is not entry[3]
+                or entry[0] is not peer or entry[1] is not self.links.get(peer.id)
+                or method != "POST" or path != studio_store.RPC):
+            raise mesh_http.NoSpare
         if (entry and entry[0] is peer and entry[1] is self.links.get(peer.id)
                 and (method == "GET" or path in (studio_store.RPC, studio_chat.SYNC))):
             if control and path == studio_store.RPC:
+                if probe is not None:
+                    return entry[3].borrow(timeout, valid, control, probe=probe)
                 return entry[3].borrow(timeout, valid, control)
             return entry[2].borrow(timeout, valid)
         return self.client(peer, timeout)
@@ -1764,7 +1778,7 @@ class Mesh:
         return route
 
     async def file_request(self, pk, path, limit, *, body=None, filename="", query="",
-                           compact=False, previous=None, continuation=None, control=None, repair=False):
+                           compact=False, previous=None, continuation=None, control=None, repair=False, probe=None):
         """Bounded signed reads, file staging and peer leases. No printer commands or redirects."""
         method = "GET" if body is None else "POST"
         work = member_rpc(method, path)
@@ -1840,7 +1854,7 @@ class Mesh:
             if peer.overlay and repair and path == studio_store.RPC:
                 dial = mesh_http.OVERLAY_DIAL
             session = self.background_client(peer, httpx.Timeout(timeout, connect=dial),
-                                             may_send, method, path, control)
+                                             may_send, method, path, control, probe)
             async with asyncio.timeout(timeout), session as client:
                 async with client.stream(method, url, headers=headers, content=body) as res:
                     if not valid() or not self.verified_reply(pk, headers, wire, res):
@@ -2025,8 +2039,8 @@ class Mesh:
         if (self.trusted(pk) and self.links.get(pk) is link and self.here == here
                 and self.visible.get(pk) == peer):
             now = time.monotonic()
-            notify = bool(rows or self.snapshots.get(pk) or not self.connected(pk)
-                          or self.quality.get(pk, {}).get("interrupted"))
+            interrupted = self.quality.get(pk, {}).get("interrupted")
+            notify = bool(rows or self.snapshots.get(pk) or not self.connected(pk) or interrupted)
             clock = None
             if "timestamp" in payload:
                 stamp = payload["timestamp"]
@@ -2072,6 +2086,14 @@ class Mesh:
                     # A verified peer became usable, so a majority may be
                     # available again. No permission is inferred from the poll.
                     self.center.reconnected()
+            elif interrupted and self.center and self.center.channel:
+                # A signed status stream has resumed inside the connection
+                # grace period. Wake a new round; the stream supplies no vote.
+                self.center.recovery.notify()
+                # A successful recovery already wakes the full survey.
+                # Avoid racing three offers against the first two probes.
+                if not self.center.recovery.urgent(pk):
+                    self.center.wake.set()
             self.reachable[pk] = now
             if peer.direct and peer.direct.source is None and pk in self.routes:
                 self.routes[pk] = (peer, time.monotonic() + 60)
@@ -2186,9 +2208,15 @@ class Mesh:
                 prior = self.quality.get(pk, {}).get("seen")
                 # A retained, pinned route can outlive both sockets. Overlap
                 # the next two handshakes without renewing any peer deadline.
-                if (renewal and failures and self.quality.get(pk, {}).get("interrupted")
+                if renewal:
+                    control.lost.clear()
+                interrupted = self.quality.get(pk, {}).get("interrupted")
+                recovering = not interrupted and self.center and self.center.recovery.returning(pk)
+                if (renewal and (not renewal.warmup or renewal.warmup.worker.done())
+                        and (recovering or interrupted)
                         and not link.get("snapshotDenied") and peer.direct.pin and self.can_warm_control(link)):
                     renewal.warmup = mesh_overlay.Warmup(mesh_overlay.Dial(self, pk), peer.direct, control)
+                attempt = time.monotonic()
                 ok = await self.pull(pk, poll_client=client, schedule=schedule, cadence=cadence, renewal=renewal)
                 if renewal and not ok:
                     await renewal.close()
@@ -2196,11 +2224,23 @@ class Mesh:
                 advanced = last is not None and last != prior
                 failures = 0 if ok or advanced else min(5, failures + 1)
                 # A planned stream renewal needs no extra collector cycle.
+                if ok and recovering and advanced:
+                    self.center.recovery.notify()
                 if ok and cadence.previous is not None:
                     cadence.previous = None
                     await asyncio.sleep(.1)
+                elif ok and renewal:
+                    # A fresh loss on another socket may precede this
+                    # overview's next poll. Don't interrupt an active feed.
+                    try:
+                        await asyncio.wait_for(control.lost.wait(), 2)
+                    except TimeoutError:
+                        pass
                 else:
-                    await asyncio.sleep(2 if ok else mesh_feed.retry_delay(failures, last))
+                    urgent = (not ok and peer.overlay and self.center and not link.get("snapshotDenied")
+                              and self.center.recovery.urgent(pk))
+                    await asyncio.sleep(2 if ok else mesh_feed.retry_delay(
+                        failures, last, urgent=urgent, elapsed=time.monotonic() - attempt))
 
     def deny_snapshot(self, pk, link):
         # A peer may have unpaired us before a signed roster update reaches
@@ -2265,6 +2305,8 @@ class Mesh:
                     # the transport, never a control credential or fresh time.
                     if pk in self.quality:
                         self.quality[pk]["interrupted"] = True
+                    if self.center:
+                        self.center.recovery.interrupted(pk)
                     self.feed.timing.mark("loss", link["node"], error="silence")
                     self.feed.notify()
                     if opening.pending is None:
@@ -2277,6 +2319,8 @@ class Mesh:
                     if (res.status_code != 200 or res.headers.get("content-encoding")
                             or not self.verified_reply(pk, headers, OVERVIEW, res)):
                         if self.links.get(pk) is link and self.visible.get(pk) == peer:
+                            if self.center:
+                                self.center.recovery.interrupted(pk)
                             self.reachable.pop(pk, None)
                             self.studio.learned.pop(pk, None)
                             self.feed.timing.mark("loss", link["node"], error="reply")
@@ -2362,6 +2406,8 @@ class Mesh:
             if (self.reachable.get(pk) == seen and pk in self.quality
                     and not self.quality[pk].get("interrupted")):
                 self.quality[pk]["interrupted"] = True
+                if self.center:
+                    self.center.recovery.interrupted(pk)
                 self.feed.notify()
             if renewal and renewal.pending is not None:
                 # A lost primary must not cancel the new, independent dial.

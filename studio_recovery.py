@@ -1,8 +1,20 @@
 """Fast, advisory quorum visibility. Never substitute an observation for a ballot."""
 import asyncio
+import random
 import time
+from dataclasses import dataclass
 
 from studio_plans import majority
+
+
+@dataclass(frozen=True)
+class Observation:
+    started: float
+    channel: object
+    generation: int
+    epoch: int
+    voters: frozenset
+    witnesses: dict
 
 
 class Survey:
@@ -31,7 +43,7 @@ class Survey:
             if self.recorded and center.last_majority == self.recorded:
                 center.last_majority = 0
             return
-        if (self.recorded or self.ahead or who not in self.voters or position != self.position
+        if (self.ahead or who not in self.voters or position != self.position
                 or time.monotonic() - self.started >= 15 or not center.clean() or center.journal.pending()):
             return
         self.matches[who] = link
@@ -39,8 +51,10 @@ class Survey:
                 and center.room.links.get(pk) is original and center.room.replica_target(pk)}
         # A late sibling cannot grant another 15 seconds to an early reply,
         # nor can this round replace or later revoke a newer verification.
-        if self.started > center.last_majority and majority(self.voters, live | {center.me}):
-            self.recorded = center.last_majority = self.started
+        if ((self.started > center.last_majority or self.recorded == center.last_majority == self.started)
+                and majority(self.voters, live | {center.me})
+                and center.recovery.confirm(self.started, live)):
+            self.recorded = self.started
 
 
 class Recovery:
@@ -54,6 +68,106 @@ class Recovery:
         self.center, self.errors = center, errors
         self.changed = asyncio.Event()
         self.arrived = asyncio.Event()
+        self.checking = None
+        self.reset()
+
+    def reset(self):
+        self.proof = None
+        self.failed_at = {}
+        self.resume = {}
+
+    def first_hop(self, pk):
+        room = self.center.room
+        target = room.replica_target(pk)
+        return target if not target or target == pk else room.studio.gateway(target)
+
+    def confirm(self, started, responders):
+        """Publish a display hint from exactly one round, with its original age.
+
+        Keep the actual witnesses (including their pairing identity). A new
+        socket to another voter cannot stand in for one of these replies.
+        """
+        c = self.center
+        if started < c.last_majority or time.monotonic() - started >= 15:
+            return False
+        voters = frozenset(c.state.voters)
+        links = {}
+        for who in voters.intersection(responders) - {c.me}:
+            pk = c.peer(who)
+            if pk and self.failed_at.get(who, 0) < started and (hop := self.first_hop(pk)):
+                links[who] = (c.room.links[pk], hop)
+        if not majority(voters, set(links) | {c.me}):
+            return False
+        self.proof = Observation(started, c.channel, c.room.network_generation, c.state.epoch, voters, links)
+        c.last_majority = started
+        for _, hop in links.values():
+            self.resume.pop(hop, None)
+        return True
+
+    def confirmed(self, age=15):
+        c = self.center
+        if not self.proof or not c.last_majority:
+            return False
+        proof = self.proof
+        if (proof.started != c.last_majority or proof.channel is not c.channel
+                or proof.generation != c.room.network_generation or proof.epoch != c.state.epoch
+                or proof.voters != set(c.state.voters) or time.monotonic() - proof.started >= age):
+            return False
+        live = {who for who, (link, hop) in proof.witnesses.items()
+                if self.failed_at.get(who, 0) < proof.started and (pk := c.peer(who))
+                and c.room.links.get(pk) is link and self.first_hop(pk) == hop}
+        return majority(proof.voters, live | {c.me})
+
+    def failed(self, who, started):
+        """Only newer negative evidence fences a witness. Never grant a vote."""
+        c = self.center
+        if (not c.channel or c.problem or c.room.workspace.log is not c.log
+                or who not in c.journal.state.voters or started < c.last_majority):
+            return
+        # Fence replies already in flight at the instant the failure was
+        # seen, including other responses from that same unfinished survey.
+        was_confirmed = self.confirmed()
+        self.failed_at[who] = time.monotonic()
+        if was_confirmed and not self.confirmed():
+            # The control socket can fail before a long-lived overview, or
+            # between polls on a legacy peer. Wake just this first hop once.
+            if self.proof and who in self.proof.witnesses:
+                _, hop = self.proof.witnesses[who]
+                self.resume[hop] = time.monotonic() + 15
+                if entry := c.room.background.get(hop):
+                    entry[3].lost.set()
+            self.changed.set()
+
+    def timeout(self, started):
+        if self.proof and started >= self.proof.started:
+            for who in self.proof.witnesses:
+                self.failed(who, started)
+
+    def interrupted(self, pk):
+        """A broken first hop also invalidates indirect witnesses using it."""
+        c = self.center
+        if not c.channel or c.problem or c.room.workspace.log is not c.log:
+            return
+        now = time.monotonic()
+        # The directory may already have withdrawn this very path.
+        witnesses = self.proof.witnesses if self.proof else {}
+        affected = False
+        for who in set(c.journal.state.voters) - {c.me}:
+            peer = c.peer(who)
+            if ((who in witnesses and witnesses[who][1] == pk)
+                    or peer and (peer == pk or self.first_hop(peer) == pk)):
+                self.failed(who, now)
+                affected = True
+        if affected:
+            self.changed.set()
+
+    def returning(self, pk):
+        return time.monotonic() < self.resume.get(pk, 0)
+
+    def urgent(self, pk):
+        """Scheduling only. Don't touch the vault from the network loop."""
+        return (pk in self.voter_hosts() or
+                bool(self.proof and any(hop == pk for _, hop in self.proof.witnesses.values())))
 
     def notify(self):
         self.changed.set()
@@ -94,31 +208,59 @@ class Recovery:
     def needed(self):
         center = self.center
         if (not center.clean() or center.room.paused or center.journal.pending()
-                or center.last_majority and time.monotonic() - center.last_majority < 9):
+                or self.confirmed(age=9)):
             return False
         voters = set(center.state.voters)
         if majority(voters, {center.me}):
             return False
         return self.reachable()
 
+    async def verify(self):
+        """At most one background round. A waiter never cancels its owner."""
+        if self.checking:
+            await self.checking.wait()
+            return
+        self.checking = asyncio.Event()
+        try:
+            # An arriving voter may race a stalled sibling. Each gets at
+            # most one original three-second request budget in this round.
+            async with asyncio.timeout(6):
+                await self.center._verify_majority(recovery=True)
+            self.center.wake.set()
+        finally:
+            self.checking.set()
+            self.checking = None
+
+    async def check_electorate(self):
+        """A new electorate cannot inherit the old hint. Give only a short
+        local head start to an eligible service handover. Slow paths continue
+        on the normal recovery worker, independently of service heartbeats.
+        """
+        try:
+            if self.needed():
+                async with asyncio.timeout(.3):
+                    await self.verify()
+        except self.errors:
+            self.changed.set()
+
     async def run(self):
-        center = self.center
+        failures = 0
         while True:
             self.changed.clear()
             try:
                 if self.needed():
-                    await asyncio.sleep(.3)
+                    # Briefly coalesce simultaneous route notifications and
+                    # let a fast local offer finish before probing.
+                    await asyncio.sleep(0 if any(t > time.monotonic() for t in self.resume.values()) else .035)
                     if self.needed():
-                        # Neither acquire an interactive slot nor run any of
-                        # the prepare/accept/commit or recovery write paths.
-                        # A missing voter may join during the first probe. It
-                        # still gets at most one three-second fresh request.
-                        async with asyncio.timeout(6):
-                            await center._verify_majority(recovery=True)
-                        center.wake.set()
+                        await self.verify()
+                failures = 0
             except self.errors:
-                pass
+                # Short, jittered retries only while the address book still
+                # contains enough paths. Don't spin on sleeping voters.
+                failures = min(failures + 1, 4)
+            delay = min(2., .3 * 2**(failures - 1)) if failures else 2.
             try:
-                await asyncio.wait_for(self.changed.wait(), 2)
+                await asyncio.wait_for(self.changed.wait(), random.uniform(.7 * delay, delay) if failures else delay)
             except TimeoutError:
                 pass

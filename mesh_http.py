@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 import math
+from statistics import median
 import time
 from contextlib import asynccontextmanager
 
@@ -19,7 +20,8 @@ PAGE_DEADLINE = 40
 # even while a slow prewarm, two surveys and a repair are all in flight.
 WARM, SURVEY, INTERACTIVE, MAINTENANCE = "warm", "survey", "interactive", "maintenance"
 RECOVERY = "recovery"
-CONTROL_LIMITS = {WARM: 1, SURVEY: 2, INTERACTIVE: 2, MAINTENANCE: 1, RECOVERY: 2}
+HEDGE = "hedge"
+CONTROL_LIMITS = {WARM: 1, SURVEY: 2, INTERACTIVE: 2, MAINTENANCE: 1, RECOVERY: 2, HEDGE: 1}
 # Adapt for a few survey rounds when a dial alone used at least a third
 # of a short probe deadline. Never change the signed request's deadline.
 SLOW_DIAL = 1
@@ -64,12 +66,40 @@ async def guard_handshake(request):
     request.extensions["trace"] = trace
 
 
+class NoSpare(Exception):
+    """A speculative read lost its route or slot. Leave the original alone."""
+
+
+class Probe:
+    """One authenticated read. Never carry a packet or reply between attempts."""
+
+    def __init__(self, pool, delay):
+        self.pool, self.delay = pool, delay
+        self.first = None
+        self.responded = False
+
+    async def headers(self, _response):
+        # A response, even a refusal or malformed one, is never a stall.
+        self.responded = True
+
+    def spare(self):
+        pool = self.pool
+        if self.responded or not self.first or pool.retired or time.monotonic() < pool.next_hedge:
+            return
+        other = pool.standby if self.first is pool else pool
+        if other and not other.primary and not other.opening:
+            # Don't start a known multi-second dial within a 3s read budget.
+            if other.idle() or max(pool.slow_until, pool.standby.slow_until) <= time.monotonic():
+                return other
+
+
 class Timings:
     """One route, one traffic class. Never keep trace arguments or URLs."""
     phases = {"connection.connect_tcp": "tcp", "connection.start_tls": "tls",
               "http11.receive_response_headers": "headers", "http2.receive_response_headers": "headers"}
 
-    def __init__(self):
+    def __init__(self, latency=None):
+        self.latency = latency
         self.samples = {stage: deque(maxlen=128) for stage in ("wait", *self.phases.values())}
         self.failures = dict.fromkeys(self.phases.values(), 0)
         self.http2 = 0
@@ -88,6 +118,8 @@ class Timings:
                 self.samples[phase].append(time.monotonic() - starts.pop(phase))
                 if name == "http2.receive_response_headers.complete":
                     self.http2 += 1
+                    if self.latency is not None:
+                        self.latency.append(self.samples[phase][-1])
                 if event == "failed":
                     self.failures[phase] += 1
 
@@ -118,7 +150,10 @@ class Background(httpx.AsyncBaseTransport):
         self.slow_until = 0
         self.demand_until = 0
         self.changed = asyncio.Event()
+        self.lost = asyncio.Event()
+        self.closing = None
         self.primary = 0
+        self.recovery_streams = 0
         self.free = asyncio.Event()
         self.free.set()
         self.bootstrap = False
@@ -134,7 +169,12 @@ class Background(httpx.AsyncBaseTransport):
         self.counts = {key: dict(limit=limit, requests=0, queued=0, cancelled=0, maxWaitMs=0, independent=0,
                                  standby=0, reuseWaits=0, maxReuseWaitMs=0)
                        for key, limit in limits.items()}
-        self.timings = {key: Timings() for key in limits if key}
+        # Recent HTTP/2 header waits are a route-local latency estimate.
+        # Do not feed speculations, maintenance payloads or failures back in.
+        self.latency = deque(maxlen=16)
+        self.next_hedge = 0
+        self.timings = {key: Timings(self.latency if key in (WARM, SURVEY, INTERACTIVE, RECOVERY) else None)
+                        for key in limits if key}
         self.active = 0
         self.last_response = None
         self.fallback = fallback
@@ -154,6 +194,17 @@ class Background(httpx.AsyncBaseTransport):
                        for conn in getattr(core, "connections", ()))
         except (AttributeError, OSError, ValueError):
             return False
+
+    def probe(self):
+        # Delayed hedging, limited to one additional probe per first hop.
+        # Fast paths, unnegotiated transports and legacy hosts stay single.
+        if (not self.standby or self.retired or not self.latency
+                or not (self.negotiated or self.standby.negotiated)):
+            return
+        typical = median(self.latency)
+        if typical < .09:
+            return
+        return Probe(self, min(.85, max(.25, 1.5 * typical + .04)))
 
     def independent(self, lane):
         if not self.secondary:
@@ -182,14 +233,18 @@ class Background(httpx.AsyncBaseTransport):
                 and hasattr(getattr(self.pool, "_pool", None), "connections"))
 
     def reuse(self, lane):
-        # At most one background reader per H2 socket. One stream remains
-        # available for an immediate foreground probe on *each* connection.
+        # Prefer independent sockets. Never put two surveys together, so
+        # each still leaves a stream available for an interactive probe.
         for pool in (self, self.standby):
             if not pool.primary and pool.idle():
                 return pool
-        if lane == INTERACTIVE:
+        if lane in (INTERACTIVE, RECOVERY):
             for pool in (self, self.standby):
-                if pool.primary == 1 and pool.negotiated and not pool.opening:
+                # A nonvoter may need two signed replies through the same
+                # slow first hop. Pair only with a sibling recovery probe,
+                # never a survey, page, preheat or foreground request.
+                if (pool.primary == 1 and pool.negotiated and not pool.opening
+                        and (lane == INTERACTIVE or pool.recovery_streams == 1)):
                     return pool
         if self.secondary.idle():
             return self.secondary
@@ -298,12 +353,14 @@ class Background(httpx.AsyncBaseTransport):
             await asyncio.gather(worker, return_exceptions=True)
 
     @asynccontextmanager
-    async def borrow(self, timeout, valid, lane=None, *, bootstrap=False):
+    async def borrow(self, timeout, valid, lane=None, *, bootstrap=False, probe=None):
         # Reserve capacity per class, but share *idle* authenticated TLS
         # sockets. A separate cold pool would lose the benefit of prewarming.
         slots, metrics = self.slots[lane], self.counts[lane]
         metrics["requests"] += 1
         waiting = slots.locked()
+        if probe and lane == HEDGE and waiting:
+            raise NoSpare
         start = time.monotonic()
         if waiting:
             metrics["queued"] += 1
@@ -341,18 +398,30 @@ class Background(httpx.AsyncBaseTransport):
                     pass
                 if self.retired or not valid():
                     raise httpx.RequestError("Peer route changed")
-            transport = await self.select(lane, metrics, bootstrap, valid)
+            if probe and lane == HEDGE:
+                if probe.pool is not self or not (transport := probe.spare()):
+                    raise NoSpare
+                self.next_hedge = time.monotonic() + min(1., 2 * probe.delay)
+                self.demand_until = time.monotonic() + STANDBY_WINDOW
+            else:
+                transport = await self.select(lane, metrics, bootstrap, valid)
+                if probe and probe.pool is self:
+                    probe.first = transport
             if transport is not self:
                 metrics["independent"] += 1
             if transport is self.standby:
                 metrics["standby"] += 1
             transport.primary += 1
+            if lane == RECOVERY:
+                transport.recovery_streams += 1
             transport.free.clear()
             if bootstrap and transport is self:
                 self.bootstrap = True
             self.active += 1
             try:
                 hooks = {"request": [self.timings[lane].attach]} if lane else {}
+                if probe and probe.pool is self and lane in (INTERACTIVE, RECOVERY):
+                    hooks["response"] = [probe.headers]
                 async with httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False, event_hooks=hooks,
                                              follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
                     yield client
@@ -360,6 +429,8 @@ class Background(httpx.AsyncBaseTransport):
                 if bootstrap and transport is self:
                     self.bootstrap = False
                 transport.primary -= 1
+                if lane == RECOVERY:
+                    transport.recovery_streams -= 1
                 if not transport.primary:
                     transport.free.set()
                 self.notify()
@@ -372,14 +443,33 @@ class Background(httpx.AsyncBaseTransport):
     def report(self):
         return {k: dict(self.counts[k], http2=t.http2, phases=t.report()) for k, t in self.timings.items()}
 
-    async def close_pools(self):
+    async def _drain(self):
         try:
             await self.pool.aclose()
         finally:
-            if self.secondary:
-                await self.secondary.retire()
-            if self.standby:
-                await self.standby.retire()
+            try:
+                if self.secondary:
+                    await self.secondary.retire()
+            finally:
+                if self.standby:
+                    await self.standby.retire()
+
+    async def close_pools(self):
+        # httpcore detaches the whole inventory before its first await.
+        # Retrying a cancelled close cannot recover those detached sockets.
+        # Let one drain finish even through a second route cancellation,
+        # then deliver cancellation to the caller. No detached workers.
+        if self.closing is None:
+            self.closing = asyncio.create_task(self._drain())
+        cancelled = None
+        while not self.closing.done():
+            try:
+                await asyncio.shield(self.closing)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        self.closing.result()
+        if cancelled is not None:
+            raise cancelled
 
     async def retire(self):
         self.retired = True

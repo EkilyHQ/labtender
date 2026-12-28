@@ -1027,3 +1027,162 @@ for (const width of [1440, 390]) {
     },
   );
 }
+
+for (const mobile of [false, true]) {
+  const screen = mobile ? "phone" : "desktop";
+  test("studio readiness • queue and drafts " + screen, async ({page}) => {
+    await page.setViewportSize(mobile ? {width:390,height:844} : {width:1360,height:900});
+    const s = {...state(), localWrites:true, readinessKey:group};
+    let checks = 0;
+    await page.route("**/manage/studio/readiness", r => {
+      expect(r.request().method()).toBe("GET");
+      checks++;
+      return r.fulfill({json:{ready:true, readinessKey:group, revision:s.revision,
+        localWrites:true, quorumObserved:!s.readOnly}});
+    });
+    const panel = await tasks(page, s, false, mobile);
+    const remove = panel.getByRole("button", {name:"移除 相机热靴保护盖"});
+    await expect(remove).toBeEnabled();
+    if (!prior) await expect.poll(() => checks).toBeGreaterThan(0);
+    const down = Date.now();
+    s.readOnly = true;
+    if (capture) await page.waitForTimeout(1250);
+    await shot(page, "loss-" + screen);
+    await expect(remove).toBeDisabled({timeout:prior ? 6500 : 1700});
+    const detected = Date.now()-down;
+    if (!prior) await expect(panel.getByRole("status")).toContainText("队列暂时只读");
+    await panel.getByText("计算与草稿").click();
+    await expect(panel.getByText("取消计算")).toBeEnabled();
+    await expect(panel.getByText("继续切片")).toBeEnabled();
+    await expect(panel).not.toContainText("只读");
+    await shot(page, "local-" + screen);
+    await panel.locator('[aria-pressed="false"]').filter({hasText:"队列"}).first().click();
+    const up = Date.now();
+    s.readOnly = false;
+    s.revision++;
+    if (capture) await page.waitForTimeout(1850);
+    await shot(page, "back-" + screen);
+    await expect(remove).toBeEnabled({timeout:prior ? 6500 : 2100});
+    const recovered = Date.now()-up;
+    console.log(JSON.stringify({screen,detected,recovered,checks}));
+    await expect(panel).not.toContainText("只读");
+    expect(s.posts).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+}
+
+test("studio readiness • missing local response, delayed board and revoked access", async ({page}) => {
+  test.skip(!!prior);
+  const s = {...state(), localWrites:true, readinessKey:group};
+  let failure = 0;
+  let count = 0;
+  await page.route("**/manage/studio/readiness", r => {
+    count++;
+    return failure ? r.fulfill({status:failure}) : r.fulfill({json:{
+      ready:true, readinessKey:group, revision:s.revision, localWrites:true, quorumObserved:!s.readOnly,
+    }});
+  });
+  const panel = await tasks(page, s);
+  await panel.getByRole("button", {name:"移除 相机热靴保护盖"}).click();
+  const confirm = page.getByRole("dialog").getByText("确认移除");
+  await expect(confirm).toBeEnabled();
+  await expect.poll(() => count).toBeGreaterThan(0);
+  failure = 502;
+  await expect(confirm).toBeDisabled({timeout:1800});
+  failure = 0;
+  s.readOnly = true;
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText("等待其他主机");
+  s.revision++;
+  s.readOnly = false;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => {release=resolve});
+  let requested = false;
+  await page.route(/\/manage\/studio\/tasks\?/, async r => {
+    requested = true;
+    await held;
+    return r.fallback();
+  });
+  try {
+    await expect.poll(() => requested).toBe(true);
+    await expect(confirm).toBeDisabled();
+    failure = 403;
+    await expect(panel).toContainText("访问权限已失效", {timeout:2000});
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(panel).not.toContainText("相机热靴保护盖");
+  expect(s.posts).toEqual([]);
+});
+
+test("studio readiness • a changed identity closes a pending edit", async ({page}) => {
+  test.skip(!!prior);
+  const s = {...state(),localWrites:true,readinessKey:group};
+  await page.route("**/manage/studio/readiness", r => r.fulfill({json:{
+    ready:true, readinessKey:s.readinessKey, revision:s.revision, localWrites:true, quorumObserved:true,
+  }}));
+  const panel = await tasks(page, s);
+  await panel.getByRole("button",{name:"移除 相机热靴保护盖"}).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  s.readinessKey = version;
+  s.scope = version;
+  s.devices = [];
+  s.revision = 1;
+  await expect(page.getByRole("dialog")).toHaveCount(0,{timeout:2000});
+  await expect(panel).toContainText("还没有可用的打印机");
+  expect(s.posts).toEqual([]);
+});
+
+test("studio readiness • permission settings and local verification", async ({page}) => {
+  await page.setViewportSize({width:1360,height:920});
+  const {map} = await studioFixture(page, {automatic:true});
+  const members = fixture.map((member, i) => ({
+    ...member, domain:["家","工作室","办公室"][i], voter:true, authorized:true,
+    revision:116, caughtUp:true,
+  }));
+  const health = {
+    enabled:true, ready:true, local:mac, localWrites:true, version, epoch:3, revision:116,
+    readinessKey:group, quorumObserved:true, domainRevision:1, majority:2, members,
+    placement:{automatic:true,distinct:3,correlated:[],pending:false}, profiles:[], unresolved:0,
+    replicas:{listed:42,present:42,checked:42,complete:116,recovered:42,protected:42,
+      verifiedAt:now-90,verifiedRevision:116},
+  };
+  const requests: string[] = [];
+  let manifests=0;
+  await page.route("**/manage/studio/**", r => {
+    const path = new URL(r.request().url()).pathname.split("/").pop();
+    if (r.request().method() !== "GET") requests.push(path ?? "");
+    if (path === "replicas") manifests++;
+    return r.fulfill({json: path === "health" || path === "readiness" ? health : []});
+  });
+  await map.getByRole("button",{name:/运行状况/}).click();
+  const area = page.locator(".protection").first();
+  const edit = area.getByText("划分故障域");
+  await expect(edit).toBeEnabled();
+  await area.evaluate(e => e.scrollIntoView({block:"start"}));
+  health.quorumObserved = false;
+  if (capture) await page.waitForTimeout(1250);
+  await shot(page,"protection");
+  if (prior) return;
+  await expect(edit).toBeDisabled({timeout:1600});
+  await expect(area.getByRole("status")).toContainText("仍可核验本机副本");
+  await expect(area.getByText("独立核验本机")).toBeEnabled();
+  expect(manifests).toBe(1);
+  health.quorumObserved = true;
+  await expect(edit).toBeEnabled({timeout:2200});
+  await edit.click();
+  const domain = area.getByLabel("Mac的故障域");
+  await domain.fill("临时工作间");
+  health.quorumObserved = false;
+  await expect(area.getByText("保存故障域")).toBeDisabled({timeout:1600});
+  await expect(domain).toHaveValue("临时工作间");
+  health.revision++;
+  health.quorumObserved = true;
+  await expect(area.getByText("保存故障域")).toBeEnabled({timeout:2200});
+  await expect(domain).toHaveValue("临时工作间");
+  health.readinessKey = version;
+  health.epoch++;
+  await expect(domain).toHaveCount(0,{timeout:2000});
+  await expect(edit).toBeEnabled();
+  expect(requests).toEqual([]);
+});

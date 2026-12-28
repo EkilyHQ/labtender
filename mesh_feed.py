@@ -134,11 +134,17 @@ class Cadence:
         return min(6.5, max(3.5, mean + TAIL * max(.45, deviation)))
 
 
-def retry_delay(failures, last, *, now=None):
+def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0):
     # Recent peers should recover quickly, but don't poll a sleeping machine
     # at this rate forever. Equal jitter avoids reconnecting the whole studio
     # at once after an access point restarts.
     now = time.monotonic() if now is None else now
+    if urgent and last is not None and now - last < 15:
+        # A recently active voting path gets a brief, bounded fast retry.
+        # Include time already spent dialing in the backoff. A slow,
+        # unsuccessful handshake itself spaces retries by at least 1s.
+        limit = max(.2, min(1., .16 * 2**min(failures, 3)) - elapsed)
+        return random.uniform(limit/2, limit)
     recent = last is not None and now - last < 180
     limit = min(1.5 if recent else 16, .5 * 2**min(failures, 5))
     return random.uniform(limit/2, limit)

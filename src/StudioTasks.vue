@@ -18,6 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { manager, ManagementDenied } from "./studioRequest";
+import { useStudioReadiness } from "./studioReadiness";
 import { operationId, queueReceipt } from "./printQueue";
 import { type Device, type QueueItem, status, freshness } from "./devices";
 import type { TaskTarget } from "./taskDetails";
@@ -73,6 +74,7 @@ type Board = {
   enabled: boolean;
   revision: number;
   scope?: string;
+  readinessKey?: string;
   readOnly?: boolean;
   localWrites?: boolean;
   changed?: number;
@@ -239,11 +241,21 @@ const busy = ref(false),
   error = ref(""),
   received = ref(0),
   failed = ref(false);
-const offline = computed(
-  () => props.offline || failed.value || !!board.value?.readOnly,
+const { waiting, unavailable, localPaused } = useStudioReadiness(
+  () => board.value,
+  () => !!board.value?.readOnly,
+  refresh,
+  (reason) => {
+    if (lostAccess(reason)) return;
+    discard();
+    void refresh();
+  },
 );
+const disconnected = computed(() => props.offline || failed.value || unavailable.value);
+const needsQuorum = computed(() => waiting.value || !!board.value?.readOnly);
+const offline = computed(() => disconnected.value || needsQuorum.value);
 const workUnavailable = computed(
-  () => props.offline || failed.value || (!!board.value?.readOnly && !board.value.localWrites),
+  () => disconnected.value || (needsQuorum.value && (!board.value?.localWrites || localPaused.value)),
 );
 const pending = ref<{ plan: Plan; item?: Item; batch?: boolean; reviews?: ReviewedPlan[] }>();
 const dialog = ref<HTMLDialogElement>();
@@ -293,13 +305,15 @@ async function refresh() {
     const result = await manager<Board>(path, controller.signal);
     if (generation !== stamp || busy.value || controller.signal.aborted) return;
     denied.value = false;
-    if (!result.enabled || (board.value && board.value.scope !== result.scope))
-      discard();
+    if (!result.enabled || (board.value && (
+      board.value.scope !== result.scope || board.value.readinessKey !== result.readinessKey
+    ))) discard();
     if (!board.value?.enabled || result.revision >= board.value.revision)
       board.value = result;
     received.value = Date.now() / 1000;
     failed.value = false;
   } catch (e) {
+    if (generation !== stamp || controller.signal.aborted) return;
     lostAccess(e);
     failed.value = true;
   } finally {
@@ -328,14 +342,14 @@ onBeforeUnmount(() => {
 });
 async function act(body: object, path = endpoint) {
   if (busy.value || (path === endpoint ? offline.value : workUnavailable.value)) return;
-  generation++;
+  const stamp = ++generation;
   busy.value = true;
   error.value = "";
   try {
     await manager(path, controller.signal, body);
-    dialog.value?.close();
+    if (stamp === generation) dialog.value?.close();
   } catch (e) {
-    if (lostAccess(e)) return;
+    if (stamp !== generation || lostAccess(e)) return;
     const info = body as { op?: string; physical?: string; revision?: number };
     if (
       info.op &&
@@ -349,8 +363,8 @@ async function act(body: object, path = endpoint) {
         controller.signal,
       ))
     ) {
-      dialog.value?.close();
-    } else error.value = String((e as Error).message);
+      if (stamp === generation) dialog.value?.close();
+    } else if (stamp === generation) error.value = String((e as Error).message);
   } finally {
     busy.value = false;
     await refresh();
@@ -382,7 +396,8 @@ function remove(plan: Plan, item: Item) {
   dialog.value?.showModal();
 }
 async function review(plan: Plan, batch = false) {
-  if (busy.value) return;
+  if (busy.value || disconnected.value) return;
+  const stamp = ++generation;
   busy.value = true;
   error.value = "";
   accepted.value = false;
@@ -394,6 +409,7 @@ async function review(plan: Plan, batch = false) {
           endpoint, controller.signal, { action: "preview-all" })).plans
       : [{ name: plan.name, kind: plan.kind,
            ...await manager<Review>(endpoint, controller.signal, {action: "preview", physical: plan.physical}) }];
+    if (generation !== stamp || controller.signal.aborted) return;
     const reviews = rows.map(row => ({
       ...row,
       order: row.sources.flatMap(s => s.items.map(i => ({
@@ -402,9 +418,10 @@ async function review(plan: Plan, batch = false) {
     }));
     pending.value = { plan, batch, reviews };
   } catch (e) {
-    if (!lostAccess(e)) error.value = (e as Error).message;
+    if (stamp === generation && !lostAccess(e)) error.value = (e as Error).message;
   } finally {
     busy.value = false;
+    if (generation !== stamp && !denied.value) void refresh();
   }
 }
 function swap(order: Ordered[], index: number, delta: number) {
@@ -454,7 +471,10 @@ function confirm() {
     </div>
     <p v-if="error && !pending" role="alert">{{ error }}</p>
     <p v-if="board && (mode === 'queue' ? offline : workUnavailable)" role="status">
-      {{ updatedAt(board.changed || received) }} · 只读
+      <template v-if="mode === 'queue' && board.readinessKey && !disconnected">
+        正在等待其他主机确认，队列暂时只读。
+      </template>
+      <template v-else>{{ updatedAt(board.changed || received) }} · 只读</template>
     </p>
     <Card v-if="!board" class="blank" as="section" size="panel">
       <template v-if="denied">访问权限已失效，请重新授权。</template>
@@ -472,7 +492,7 @@ function confirm() {
           <b>统一管理原队列</b>
           <p>一次核对 {{ remaining.length }} 台设备的排队顺序和发送记录。</p>
         </div>
-        <Button variant="outline" :disabled="props.offline || failed || busy"
+        <Button variant="outline" :disabled="disconnected || busy"
           @click="review(remaining[0], true)">核对全部</Button>
       </div>
       <Card v-if="!plans.length" class="blank" as="section" size="panel">
@@ -541,7 +561,7 @@ function confirm() {
           }}</span>
           <Button
             variant="outline"
-            :disabled="props.offline || failed || busy || !!plan.pending"
+            :disabled="disconnected || busy || !!plan.pending"
             @click="review(plan)"
             >{{ plan.kind === "photo" ? "核对连接" : "核对队列" }}</Button
           >
@@ -850,6 +870,9 @@ function confirm() {
         </template>
         <p v-if="busy" role="status">正在核对，请稍候…</p>
         <p v-if="error" role="alert">{{ error }}</p>
+        <p v-else-if="board?.readinessKey && offline" role="status">
+          {{ disconnected ? "连接中断，暂时无法确认。" : "正在等待其他主机确认，队列暂时只读。" }}
+        </p>
         <footer>
           <Button variant="outline" :disabled="busy" @click="dialog?.close()"
             >取消</Button

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { updatedAt } from "./studioHealth";
 import { manager, ManagementDenied } from "./studioRequest";
+import { useStudioReadiness } from "./studioReadiness";
 
 type Member = {
   node: string;
@@ -41,6 +42,8 @@ type Health = {
   revision: number;
   domainRevision: number;
   majority: number;
+  readinessKey?: string;
+  quorumObserved?: boolean;
   localWrites?: boolean;
   placement?: {
     automatic: boolean;
@@ -81,9 +84,26 @@ const passcode = ref<HTMLInputElement>();
 const message = ref("");
 const busy = ref(false);
 const disconnected = ref(false);
-const disabled = computed(
-  () => props.stale || disconnected.value || busy.value,
+// An open form preserves the original profile and domain revisions
+// for its submit guards. Track checked membership separately from them.
+const checkedRevision = ref(0);
+const { waiting, unavailable } = useStudioReadiness(
+  () => health.value && {
+    readinessKey: health.value.readinessKey,
+    revision: checkedRevision.value,
+  },
+  () => health.value?.quorumObserved === false,
+  refresh,
+  (reason) => {
+    discard();
+    disconnected.value = true;
+    if (!reason) void refresh();
+  },
 );
+const staleView = computed(() => props.stale || disconnected.value || unavailable.value);
+const canAudit = computed(() => !staleView.value && !busy.value && !active.value);
+const needsQuorum = computed(() => waiting.value || health.value?.quorumObserved === false);
+const disabled = computed(() => staleView.value || busy.value || needsQuorum.value);
 const members = computed(
   () => health.value?.members.filter((m) => m.authorized) || [],
 );
@@ -100,23 +120,32 @@ const base = "/manage/studio/";
 const controller = new AbortController();
 let timer: number;
 let reading = false;
+let generation = 0;
+let again = false;
 function discard() {
+  generation++;
   setup.value = "";
   if (passcode.value) passcode.value.value = "";
   active.value = "";
   current.value = undefined;
   rows.value = [];
   health.value = undefined;
+  checkedRevision.value = 0;
   domains.value = {};
   voters.value = [];
   message.value = "";
 }
 async function refresh() {
-  if (reading || busy.value || controller.signal.aborted) return;
+  if (busy.value || controller.signal.aborted) return;
+  if (reading) {
+    again = true;
+    return;
+  }
+  const stamp = generation;
   reading = true;
   try {
     const next = await manager<Health>(base + "health", controller.signal);
-    if (busy.value) return;
+    if (stamp !== generation || busy.value || controller.signal.aborted) return;
     if (!next.ready) {
       discard();
       if (next.enabled && next.continuity?.stage === "initializing") {
@@ -129,26 +158,36 @@ async function refresh() {
     if (
       active.value &&
       health.value?.version === next.version &&
-      health.value?.epoch === next.epoch
+      health.value?.epoch === next.epoch &&
+      health.value?.readinessKey === next.readinessKey
     ) {
+      health.value.quorumObserved = next.quorumObserved;
+      checkedRevision.value = next.revision;
       disconnected.value = false;
       return;
     }
     if (active.value) discard();
+    const readingAt = generation;
     const index = await manager<Manifest[]>(
       base + "replicas",
       controller.signal,
     );
-    if (active.value || busy.value) return;
+    if (readingAt !== generation || active.value || busy.value || controller.signal.aborted) return;
     setup.value = "";
+    checkedRevision.value = next.revision;
     health.value = next;
     rows.value = index;
     disconnected.value = false;
   } catch (error) {
+    if (stamp !== generation || controller.signal.aborted) return;
     if (error instanceof ManagementDenied) discard();
     disconnected.value = true;
   } finally {
     reading = false;
+    if (again) {
+      again = false;
+      void refresh();
+    }
   }
 }
 onMounted(() => {
@@ -170,7 +209,8 @@ function edit(mode: typeof active.value, profile?: Profile) {
 }
 async function apply(verify = false) {
   const state = health.value;
-  if (!state || disabled.value) return;
+  if (!state || (verify ? !canAudit.value : disabled.value)) return;
+  const stamp = ++generation;
   const scope = { epoch: state.epoch, version: state.version };
   busy.value = true;
   message.value = "";
@@ -203,8 +243,9 @@ async function apply(verify = false) {
         nodes: voters.value,
       });
     }
-    edit("");
+    if (stamp === generation) edit("");
   } catch (error) {
+    if (stamp !== generation) return;
     if (error instanceof ManagementDenied) discard();
     else message.value = (error as Error).message;
   } finally {
@@ -226,13 +267,16 @@ const typeLabels = { device: "设备", index: "记录", file: "原件" };
       <Button
         size="sm"
         variant="outline"
-        :disabled="disabled || !!active"
+        :disabled="!canAudit"
         @click="apply(true)"
       >
         <LoaderCircle v-if="busy && !active" class="animate-spin" />独立核验本机
       </Button>
     </div>
-    <p class="note" v-if="disconnected || stale">上次核验结果，当前只读</p>
+    <p class="note" v-if="staleView" role="status">上次核验结果，当前只读</p>
+    <p class="notice" v-else-if="needsQuorum" role="status">
+      正在等待其他主机确认，暂时无法调整队列和共享权限。<template v-if="!active">仍可核验本机副本。</template>
+    </p>
     <p v-if="health.continuity?.stage === 'single-voter'" class="note">
       目前只有一台投票主机。请让另外两台受信主机完成共享，避免原机离线后无法调整队列。
     </p>
