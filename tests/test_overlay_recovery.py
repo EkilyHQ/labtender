@@ -124,6 +124,15 @@ class Certificates(unittest.IsolatedAsyncioTestCase):
         self.expect_aborted_handshake()
         release = asyncio.Event()
         original = mesh_overlay.certificate
+        probe_direct = self.left.probe_direct
+        expired = asyncio.Event()
+
+        async def observe(*args, **kwargs):
+            try:
+                return await probe_direct(*args, **kwargs)
+            except mesh_overlay.PreconnectExpired:
+                expired.set()
+                raise
 
         async def held(ip):
             leaf = await original(ip)
@@ -132,10 +141,12 @@ class Certificates(unittest.IsolatedAsyncioTestCase):
 
         with (patch.object(mesh_overlay, "certificate", side_effect=held) as discovery,
               patch.object(self.right, "direct_hello", wraps=self.right.direct_hello) as hello,
-              patch.object(self.left, "probe_direct", wraps=self.left.probe_direct) as probe):
+              patch.object(self.left, "probe_direct", wraps=observe) as probe):
             worker = asyncio.create_task(self.left.probe_overlay(self.pk))
             try:
-                await asyncio.sleep(2.25)
+                # Start-up load can delay TCP long enough that sleeping from
+                # task creation never exercises the real 2s preconnect limit.
+                await asyncio.wait_for(expired.wait(), 6)
                 hello.assert_not_called()
                 self.assertFalse(worker.done())
                 release.set()

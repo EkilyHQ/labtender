@@ -6,6 +6,7 @@ from statistics import median
 import time
 from contextlib import asynccontextmanager
 
+import anyio
 import httpx
 
 # Includes TCP, pinned TLS and the first HTTP response. Data age is separate.
@@ -200,6 +201,7 @@ class Background(httpx.AsyncBaseTransport):
         self.last_response = None
         self.fallback = fallback
         self.opening = set()
+        self.assigning = asyncio.Lock()
         self.retired = False
 
     @property
@@ -320,11 +322,27 @@ class Background(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request):
         await guard_handshake(request)
         token = object()
+        assigning = False
+
+        def assigned():
+            nonlocal assigning
+            if assigning:
+                assigning = False
+                self.assigning.release()
+
         if self.multiplex:
+            # httpcore 1.0.9 can assign two requests to one connecting H2
+            # slot. If the dial fails, the pool drops it but the waiter can
+            # redial on the detached object. Serialize only assignment, up
+            # to the first send. Never hold this across a response or use
+            # it for the independent HTTP/1.1 fallback.
+            valid = request.extensions.pop("labtender.route_valid", None)
             previous = request.extensions["trace"]
-            started = time.monotonic()
 
             async def mark(name, info):
+                if name in ("http2.send_connection_init.started", "http2.send_request_headers.started",
+                            "http11.send_request_headers.started"):
+                    assigned()
                 if name == "connection.connect_tcp.started":
                     self.opening.add(token)
                     self.negotiated = False
@@ -340,8 +358,20 @@ class Background(httpx.AsyncBaseTransport):
 
             request.extensions["trace"] = mark
         try:
+            if self.multiplex:
+                await self.assigning.acquire()
+                assigning = True
+                if self.retired or (valid is not None and not valid()):
+                    raise httpx.RequestError("Peer route changed")
+                started = time.monotonic()
             response = await self.pool.handle_async_request(request)
+        except anyio.EndOfStream as exc:
+            # A peer can close while TLS is writing H2 headers. httpcore
+            # maps EOF during reads and handshakes but not during a write.
+            # Use the existing transport-loss path. Never retry the body.
+            raise httpx.NetworkError("Peer stream ended", request=request) from exc
         finally:
+            assigned()
             self.opening.discard(token)
         self.negotiated = response.http_version == "HTTP/2"
         if response.status_code == 200:
@@ -446,7 +476,13 @@ class Background(httpx.AsyncBaseTransport):
                 self.bootstrap = True
             self.active += 1
             try:
-                hooks = {"request": [self.timings[lane].attach]} if lane else {}
+                async def prepare(request):
+                    if lane:
+                        await self.timings[lane].attach(request)
+                    if transport.multiplex:
+                        request.extensions["labtender.route_valid"] = lambda: not self.retired and valid()
+
+                hooks = {"request": [prepare]}
                 if probe and probe.pool is self and lane in (INTERACTIVE, RECOVERY):
                     hooks["response"] = [probe.headers]
                 async with httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False, event_hooks=hooks,

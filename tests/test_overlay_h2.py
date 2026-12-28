@@ -7,6 +7,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+import anyio
+from anyio.streams.tls import TLSStream
 import httpcore
 import httpx
 from starlette.responses import Response
@@ -109,6 +111,103 @@ class ControlStreams(unittest.IsolatedAsyncioTestCase):
             self.release.set()
             await task
         self.assertFalse(self.pool.primary or self.pool.bootstrap or self.pool.opening)
+
+    async def test_recovered_survey_keeps_its_socket_after_a_shared_bootstrap_fails(self):
+        # The first request loses its dial after a sibling has selected the
+        # same pool. A successful reconnect must belong to the pool and be
+        # reused. No third dial and no orphaned second connection.
+        original = httpcore.AnyIOBackend.connect_tcp
+        started, release = asyncio.Event(), asyncio.Event()
+        attempts = []
+
+        async def fail_first(backend, *args, **kw):
+            attempts.append(1)
+            if len(attempts) == 1:
+                started.set()
+                await release.wait()
+                raise httpcore.ConnectError("network changed")
+            return await original(backend, *args, **kw)
+
+        async def warm():
+            async with self.pool.borrow(3, lambda: True, mesh_http.WARM, bootstrap=True) as session:
+                await session.get(self.url + "/hello")
+
+        with patch.object(httpcore.AnyIOBackend, "connect_tcp", fail_first):
+            boot = asyncio.create_task(warm())
+            await asyncio.wait_for(started.wait(), 1)
+            survey = asyncio.create_task(self.request(mesh_http.SURVEY, **{"x-seq": "one"}))
+            try:
+                async with asyncio.timeout(2):
+                    while self.pool.primary != 2:
+                        await asyncio.sleep(0)
+                self.assertFalse(survey.done())
+                release.set()
+                with self.assertRaises(httpx.ConnectError):
+                    await boot
+                self.assertEqual((await survey).http_version, "HTTP/2")
+                self.assertEqual((await self.request(**{"x-seq": "two"})).content, b"ok")
+            finally:
+                release.set()
+                await asyncio.gather(boot, survey, return_exceptions=True)
+        self.assertEqual([h[b"x-seq"] for _, _, h in self.requests], [b"one", b"two"])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.requests[0][1], self.requests[1][1])
+        self.assertFalse(self.pool.active or self.pool.opening)
+
+    async def test_eof_during_h2_send_is_a_transport_loss_and_never_replays_a_body(self):
+        await self.request(mesh_http.WARM)
+        with patch.object(TLSStream, "send", side_effect=anyio.EndOfStream):
+            with self.assertRaises(httpx.NetworkError):
+                await self.request(**{"x-once": "a"})
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.pool.active or self.pool.opening)
+        self.assertEqual((await self.request(**{"x-once": "b"})).content, b"ok")
+        self.assertEqual([h.get(b"x-once") for _, _, h in self.requests], [None, b"b"])
+
+    async def test_cancelled_waiter_then_changed_pairing_behind_bootstrap_never_sends(self):
+        original = httpcore.AnyIOBackend.connect_tcp
+        started, release = asyncio.Event(), asyncio.Event()
+        valid = True
+
+        async def held(backend, *args, **kw):
+            started.set()
+            await release.wait()
+            return await original(backend, *args, **kw)
+
+        async def send(bootstrap):
+            lane = mesh_http.WARM if bootstrap else mesh_http.SURVEY
+            async with self.pool.borrow(3, lambda: bootstrap or valid, lane, bootstrap=bootstrap) as client:
+                return await client.get(self.url + "/hello", headers={"x-boot": str(int(bootstrap))})
+
+        with patch.object(httpcore.AnyIOBackend, "connect_tcp", held):
+            boot = asyncio.create_task(send(True))
+            await asyncio.wait_for(started.wait(), 1)
+            first = asyncio.create_task(send(False))
+            try:
+                async with asyncio.timeout(2):
+                    while self.pool.primary != 2:
+                        await asyncio.sleep(0)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                second = asyncio.create_task(send(False))
+                try:
+                    async with asyncio.timeout(2):
+                        while self.pool.primary != 2:
+                            await asyncio.sleep(0)
+                    valid = False
+                    release.set()
+                    with self.assertRaises(httpx.RequestError):
+                        await second
+                    self.assertEqual((await boot).content, b"ok")
+                finally:
+                    release.set()
+                    await asyncio.gather(second, return_exceptions=True)
+            finally:
+                release.set()
+                await asyncio.gather(boot, first, return_exceptions=True)
+        self.assertEqual([h[b"x-boot"] for _, _, h in self.requests], [b"1"])
+        self.assertFalse(self.pool.active or self.pool.opening)
 
     async def test_unfinished_first_dial_does_not_multiply_short_recovery_attempts(self):
         open_tcp = httpcore.AnyIOBackend.connect_tcp
