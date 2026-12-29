@@ -160,6 +160,7 @@ class Store:
         sm.require(sm.studio.SEAL.fullmatch(group))
         self.mutex = threading.RLock()
         self.unsafe = False
+        self.readonly = readonly
         self.group = group
         self.owner = sm.raw(sm.signer(private)).hex()
         self.salt = sm.derive(private.private_bytes_raw(), DATA + bytes.fromhex(group))
@@ -279,9 +280,12 @@ class Store:
             self.keys[scope] = sm.derive(self.salt, DATA + scope.encode())
         return self.keys[scope]
 
+    def seal_record(self, scope, ident, value):
+        return seal(self.key(scope), ident.encode(), sm.canonical(value))
+
     @synchronized
     def put(self, scope, ident, value):
-        blob = seal(self.key(scope), ident.encode(), sm.canonical(value))
+        blob = self.seal_record(scope, ident, value)
         self.db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?)", (scope, ident, blob))
 
     @synchronized
@@ -289,10 +293,28 @@ class Store:
         row = self.db.execute("SELECT value FROM records WHERE scope=? AND ident=?", (scope, ident)).fetchone()
         return json.loads(unseal(self.key(scope), ident.encode(), row[0])) if row else default
 
-    def items(self, scope):
+    @contextlib.contextmanager
+    def reading(self):
+        """Pin one SQLite snapshot across prefix validation, replay and event checks."""
+        with self.mutex:
+            sm.require(self.db and not self.unsafe)
+            if self.db.in_transaction:
+                yield
+                return
+            self.db.execute("BEGIN")
+            try:
+                yield
+            finally:
+                self.db.rollback()
+
+    def items(self, scope, *, after=None):
         with self.mutex:
             sm.require(self.db)
-            for ident, blob in self.db.execute("SELECT ident,value FROM records WHERE scope=? ORDER BY ident", (scope,)):
+            sql, args = "SELECT ident,value FROM records WHERE scope=?", (scope,)
+            if after is not None:
+                sql += " AND ident>?"
+                args += (after,)
+            for ident, blob in self.db.execute(sql + " ORDER BY ident", args):
                 yield ident, json.loads(unseal(self.key(scope), ident.encode(), blob))
 
     @synchronized

@@ -203,6 +203,9 @@ def build(output, cache, offline, signing):
                 )
             )
         )
+        # The signed app uses -B and cannot populate its own bytecode cache.
+        subprocess.run([app / mac_node.PYTHON, "-I", "-B", HERE / "precompile.py",
+                        app / mac_node.ENTRY], check=True)
         # Sign every native extension and runtime library before sealing Resources.
         binaries = [f for f in native_files(app) if f != app / mac_node.BINARY]
         for index, path in enumerate(binaries, 1):

@@ -237,7 +237,9 @@ def prepare(release, wheelhouse):
         subprocess.run([python, "-I", "-m", "pip", "check"], check=True)
         # No live data, MQTT, IPP or UDP during preflight.
         with tempfile.TemporaryDirectory() as scratch:
-            subprocess.run([python, "-B", "-c", "import serve; assert serve.demo"],
+            # Let the target interpreter prepare its ordinary import cache
+            # while the previous version is still serving requests.
+            subprocess.run([python, "-s", "-c", "import serve; assert serve.demo"],
                            cwd=target, env={"HOME": scratch, "LABTENDER_DEMO": "1"}, check=True)
     except BaseException:
         shutil.rmtree(target)

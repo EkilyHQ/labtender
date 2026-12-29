@@ -49,23 +49,41 @@ def valid_position(value):
 class Journal:
     """All acceptor operations are synchronous, transactional, and never await."""
 
-    def __init__(self, vault, secret, log, on_commit=None):
+    def __init__(self, vault, secret, log, on_commit=None, *, resume=False):
         self.vault, self.secret, self.log = vault, secret, log
         self.me = sm.raw(secret).hex()
         self.on_commit = on_commit
         self.state = Index(log)
-        sm.require(vault.group == log.group and self.me == vault.owner
-                   and self.me in log.active and not vault.get("system", "revoked"))
-        for ident, decision in vault.items("log"):
-            sm.require(ident == slot_key(self.state.slot + 1))
-            self.state, _ = self.validate(decision)
-        sm.require(self.position() == vault.get("system", "position", [0, log.group]))
-        self.high = vault.get("system", "ballot", 0)
+        self.restored = 0
+        opened = time.monotonic()
+        # Independent recovery audits always verify every original signature.
+        if resume and not vault.readonly:
+            import studio_resume
+            studio_resume.open_journal(self)
+        else:
+            self._authorize()
+            self._replay()
+        self.replay = dict(reused=self.restored, verified=self.state.slot - self.restored,
+                           elapsedMs=round((time.monotonic() - opened) * 1000))
         self.lock = asyncio.Lock()
         self.advanced = asyncio.Event()
         # If the last writer died after collecting accepts, any member can
         # finish its decision. Never reconstruct the writer’s send capability.
         self.accepted_at = 0.0
+
+    def _authorize(self):
+        vault, log = self.vault, self.log
+        sm.require(vault.group == log.group and self.me == vault.owner
+                   and self.me in log.active and not vault.get("system", "revoked"))
+
+    def _replay(self):
+        vault, log = self.vault, self.log
+        cut = slot_key(self.state.slot) if self.restored else None
+        for ident, decision in vault.items("log", after=cut):
+            sm.require(ident == slot_key(self.state.slot + 1))
+            self.state, _ = self.validate(decision)
+        sm.require(self.position() == vault.get("system", "position", [0, log.group]))
+        self.high = vault.get("system", "ballot", 0)
         self.events = Streams(self)
 
     def pending(self):

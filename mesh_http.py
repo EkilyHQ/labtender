@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 import math
+import ssl
 from statistics import median
 import time
 from contextlib import asynccontextmanager
@@ -11,6 +12,9 @@ import httpx
 
 # Includes TCP, pinned TLS and the first HTTP response. Data age is separate.
 OVERLAY_DIAL = 24
+# Space fresh attempts on a recently interrupted, pinned route. Keep one
+# long dial for actual slow relays, plus at most one spare before any GET.
+RECONNECT_INTERVALS = (2.5, 2.5, 2.5, 2.5, 3., 3., 3., 3.)
 # A synthetic read can wait through TCP setup, TLS and an additional RTT.
 # Ordinary control calls still have their own, shorter outer deadlines.
 PROBE_DEADLINE = 40
@@ -65,6 +69,132 @@ async def guard_handshake(request):
                 raise
 
     request.extensions["trace"] = trace
+
+
+def transport_loss(error):
+    """Only an interrupted connection may trigger another read path."""
+    if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException,
+                              httpx.RemoteProtocolError, OSError)):
+        return False
+    # Cancelling a pending TLS read can leave SSLWantReadError behind the
+    # CancelledError in a timeout's context. That is a request for more I/O,
+    # not a TLS failure. Never skip a verification error further down.
+    timed_out = isinstance(error, (TimeoutError, httpx.TimeoutException))
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if (isinstance(error, ssl.SSLError)
+                and not (timed_out and isinstance(error, (ssl.SSLWantReadError, ssl.SSLWantWriteError)))):
+            return False
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return True
+
+
+def certificate_changed(error):
+    """HTTPX and httpcore may both wrap OpenSSL's verification error."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
+async def reconnect_get(client, url, headers, valid):
+    """Race only TCP + pinned TLS, never HTTP. Caller owns the single response.
+
+    Both legs use the HTTPX status pool and the same immutable signed request.
+    httpcore awaits its trace before sending headers. Claim the request there,
+    without yielding. No retry of an HTTP refusal, body timeout or write. If
+    the transport supplies no dial trace there is only the ordinary request.
+    """
+    claimed = asyncio.get_running_loop().create_future()
+    connecting = False
+
+    async def gate(name, info):
+        nonlocal connecting
+        if name == "connection.connect_tcp.started":
+            connecting = True
+        if name in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
+            if claimed.done() or not valid():
+                raise httpx.RequestError("Superseded overlay connection")
+            claimed.set_result(asyncio.current_task())
+
+    def start():
+        request = client.build_request("GET", url, headers=headers, extensions={"trace": gate})
+        return asyncio.create_task(client.send(request, stream=True))
+
+    return await race_handshake(start, valid, claimed=claimed, connecting=lambda: connecting)
+
+
+async def race_handshake(start, valid, *, claimed=None, connecting=None):
+    """Keep the original timeout and one replaceable pre-HTTP socket at most.
+
+    A public certificate fetch carries no request. For a pinned GET, the
+    first leg to claim headers always owns the response, even a refusal.
+    """
+    if claimed is None:
+        claimed = asyncio.get_running_loop().create_future()
+    active = [start()]
+    try:
+        for interval in (*RECONNECT_INTERVALS, None):
+            done, _ = await asyncio.wait([claimed, *active], timeout=interval,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if claimed.done() or active[0] in done:
+                winner = claimed.result() if claimed.done() else active[0]
+                break
+            if done:
+                # A spare that failed before sending anything must not
+                # evict the slow original. Never ignore TLS verification.
+                error = active[1].exception()
+                if transport_loss(error):
+                    winner = active[0]
+                else:
+                    winner = active[1]
+                break
+            if connecting and not connecting():
+                winner = active[0]
+                break
+            if not valid():
+                raise OSError("Overlay changed")
+            if len(active) == 2:
+                spare = active[-1]
+                spare.cancel()
+                await asyncio.gather(spare, return_exceptions=True)
+                active.pop()
+                if claimed.done() or active[0].done():
+                    winner = active[0]
+                    break
+            active.append(start())
+        # Retire losing handshakes before handing response ownership across.
+        for task in active:
+            if task is not winner:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        response = await winner
+        active.clear()
+        return response
+    finally:
+        if active:
+            for task in active:
+                task.cancel()
+            for result in await asyncio.gather(*active, return_exceptions=True):
+                if isinstance(result, httpx.Response):
+                    await result.aclose()
+
+
+@asynccontextmanager
+async def stream_get(client, url, headers, valid=None):
+    if valid is None:
+        async with client.stream("GET", url, headers=headers) as response:
+            yield response
+    else:
+        response = await reconnect_get(client, url, headers, valid)
+        try:
+            yield response
+        finally:
+            await response.aclose()
 
 
 class NoSpare(Exception):
@@ -594,14 +724,17 @@ class Renewal:
         if self.warmup:
             self.warmup.ready.set()
 
-    async def _open(self, client, url, headers):
+    async def _open(self, client, url, headers, valid=None):
         async with asyncio.timeout(OVERLAY_DIAL):
-            response = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+            if valid is not None:
+                response = await reconnect_get(client, url, headers, valid)
+            else:
+                response = await client.send(client.build_request("GET", url, headers=headers), stream=True)
             return response, headers
 
-    def start(self, client, url, headers):
+    def start(self, client, url, headers, *, valid=None):
         if self.pending is None:
-            self.pending = asyncio.create_task(self._open(client, url, headers))
+            self.pending = asyncio.create_task(self._open(client, url, headers, valid))
 
     @property
     def ready(self):
@@ -618,9 +751,9 @@ class Renewal:
         return False
 
     @asynccontextmanager
-    async def stream(self, client, url, headers):
+    async def stream(self, client, url, headers, *, valid=None):
         if self.pending is None:
-            async with client.stream("GET", url, headers=headers) as response:
+            async with stream_get(client, url, headers, valid) as response:
                 try:
                     yield response, headers
                 finally:

@@ -123,6 +123,21 @@
 
 跨网与局域网发现各有 6 个并发名额，调度优先已提交的投票成员。失败按配对分别退避，首次 0.5 到 1 秒，指数增加并带抖动，最多 16 秒。已启用出站跨网连接时，每 2 秒检查一次非隧道 IPv4 接口地址。发现变化后立即作废旧跨网连接和在途建连，唤醒路由刷新。地址提示不能放宽入站授权，稳定时仍每 10 秒查询系统网络状态。地址集合未变且系统没有报告变化的短暂切换，依赖连接报错或超时重试。
 
+#### 离线重启和重连
+
+路由租期与重试调度分开。配对还在但路由已过期时，沿用最后通过验证的采样时间来安排下一次拨号。失去多数派的关键路径在前 60 秒保持快速重试，之后逐段放慢，在 10 分钟后恢复普通退避。离线冷启动没有旧采样，启动后最多 180 秒优先寻找当前投票成员，成功确认多数派就结束启动加速。调度时间不参与权限、读数有效期或计票。快速失败连续出现时给链路留出静默间隔。慢拨号本身占用一部分退避时间。这一做法参考了 [gRPC 连接退避](https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md)。
+
+旧套接字可能在网络恢复后仍无响应。近期中断或启动中的投票路径为证书发现、固定证书的公开挑战和状态读取保留原握手，同时最多准备一条替补连接。首轮等待 2.5 秒，总预算仍受原超时约束。证书发现只读公开证书。HTTPX 的握手跟踪在发送请求头之前选定唯一发送方，并复核当前配对和路径。明确拒绝、已发送的请求、写操作及投票均不经该机制重发。连接成功后仍须重新验证签名和多数派。
+
+本地运行以下演练可复现地址不变的断网。测试使用回环 TLS、临时工作室和 [Toxiproxy](https://github.com/Shopify/toxiproxy)，不改系统网络。每次恢复分别计时到状态可用和独立校验通过。后者必须收到当前投票成员对这一次请求的有效回复。
+
+```sh
+for mode in closed loss stuck orphan black extended boot boot-stuck boot-bare
+do
+  LABTENDER_DRILL_OUTAGE="$mode" python -B tests/overlay_outage_drill.py --toxiproxy "$TOXIPROXY" --rounds 0 --cold-only --status-stream --dial .3 --latency 120 --jitter 20 --rate 24 --check
+done
+```
+
 #### 多数派恢复
 
 跨网状态流每 40 秒左右发起一次新的签名读取，等待应答头期间继续消费原有状态流。新请求失败时仍然限制旧连接寿命。每条跨网路径使用有上限的 [HTTPX 连接池](https://www.python-httpx.org/advanced/resource-limits/)。预热占一个并发名额，定时调查、后台多数派复核、前台校验各留两个，日志修复与后台检查点共用一个。主要控制连接和同路径的分流连接空闲时最多保留 14 秒，普通后台读取连接保留 3 秒，跨网服务端空闲保持 18 秒，局域网服务端保持 4 秒，旧端可提前关闭。普通后台数据读取另有两个名额。设备操作、文件上传与实时状态流有各自的连接。排队后重新检查路径和授权。重新建连不延长设备读数、控制凭证或路径有效期。
@@ -163,6 +178,14 @@ python -B tests/overlay_link_drill.py --dial 9 --seconds 62 --handoff --check
 python -B tests/overlay_membership_drill.py --dial 18 --seconds 67 --page-delay 11 --check
 python -B tests/overlay_membership_drill.py --isolation --check
 ```
+
+### 冷启动与升级准备
+
+普通启动可以复用本机上次验证过的那部分日志。索引仅保存在当前安装的加密数据库内，包含版本、成员版本、位置、日志密文摘要和压缩的已提交状态。每次启动在同一个 [SQLite 读取快照](https://www.sqlite.org/isolation.html)中检查所属安装、授权、回退保护、前缀连续性和全部原始密文。之后逐条验证新决定，重新读取未完成投票和事件，校验最终位置和事件头。不会从索引恢复在线状态、近期多数派确认或设备操作权限。索引不存在、损坏、版本变化或前缀不匹配时回到完整重放。原始记录损坏仍会阻止启用。撤权会同时清除本地索引。独立恢复审计始终执行完整验证。
+
+没有可用索引时，第一次启动会付出完整重放成本。正常启动新验证至少 64 条决定后才更新索引。滚动升级时，可在旧服务还在运行、已对新包完成校验后，使用新包自身的解释器执行一次 `-I -B deploy/prepare_resume.py`。macOS 使用新包中的 `Contents/Resources/runtime/bin/python3.13` 和 `Contents/Resources/host/deploy/prepare_resume.py`。Linux 使用新版本目录的 `venv/bin/python`。在本机账户下运行，切勿把索引复制到其他安装。该步骤完整验证本机日志，只在数据库安全标记、投票状态、位置和同意记录未变化时写入一条加密缓存。输出的 `prepared` 为零说明这轮没有发布索引。此操作和切换服务相互独立。
+
+仅本机诊断接口 `/manage/studio/health?timing=1` 中的 `journalOpen` 报告上一次启动复用的决定数、新验证数和日志打开耗时。该值不包括进程启动、载入其他模块、打开页面和等待多数派。Mac 签名前用 CPython 为预检加载的模块生成[按源码哈希校验的字节码](https://docs.python.org/3.13/library/py_compile.html)，同时保留源码。
 
 ### 后台增量检查点
 

@@ -32,6 +32,7 @@ import host_plugins
 import lan_mesh
 import mesh_feed
 import mesh_http
+from mesh_http import transport_loss
 import mesh_overlay
 import view_cache
 import studio_queue_view
@@ -448,25 +449,6 @@ class RpcInterrupted(HTTPException):
     """An interrupted workspace exchange, distinct from a peer's HTTP response."""
 
 
-def transport_loss(error):
-    """Only an interrupted connection may trigger another read path."""
-    if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException,
-                              httpx.RemoteProtocolError, OSError)):
-        return False
-    # Cancelling a pending TLS read can leave SSLWantReadError behind the
-    # CancelledError in a timeout's context. That is a request for more I/O,
-    # not a TLS failure. Never skip a verification error further down.
-    timed_out = isinstance(error, (TimeoutError, httpx.TimeoutException))
-    seen = set()
-    while error is not None and id(error) not in seen:
-        if (isinstance(error, ssl.SSLError)
-                and not (timed_out and isinstance(error, (ssl.SSLWantReadError, ssl.SSLWantWriteError)))):
-            return False
-        seen.add(id(error))
-        error = error.__cause__ or error.__context__
-    return True
-
-
 class Mesh:
     def __init__(self, path, identity, persist, transport=None):
         self.path, self.identity, self.persist = path, identity, persist
@@ -622,6 +604,32 @@ class Mesh:
         self.overlay_failures.pop(pk, None)
         return 0, 0
 
+    def retry_interval(self, pk, failures, elapsed):
+        # A cached address is a dial hint only. Forgetting a machine at
+        # route expiry must not also forget when it was last authenticated.
+        link = self.links.get(pk)
+        if not link or link.get("snapshotDenied"):
+            return mesh_feed.retry_delay(failures, None)
+        last = self.quality.get(pk, {}).get("seen")
+        urgent = self.center and self.center.recovery.urgent(pk)
+        # A string of immediate refusals needs a quiet interval of its own.
+        # Keep real, slower setup work inside the backoff budget.
+        if failures >= 4 and elapsed < .5:
+            elapsed = 0
+        return mesh_feed.retry_delay(failures, last, urgent=urgent, elapsed=elapsed,
+                                     starting=last is None and urgent and self.center.recovery.starting(pk),
+                                     lost_quorum=urgent and self.center.recovery.returning(pk, window=600))
+
+    def returning_overlay(self, pk):
+        last = self.quality.get(pk, {}).get("seen")
+        if not self.center:
+            return False
+        recovery = self.center.recovery
+        if last is None:
+            return recovery.starting(pk)
+        age = time.monotonic() - last
+        return age < 600 and recovery.urgent(pk) and (age < 180 or recovery.returning(pk, window=600))
+
     async def probe_overlay(self, pk, handoff=False):
         ip = self.overlay_target(pk)
         if (not ip or not self.available or not self.tls_enabled or not self.direct.alive
@@ -645,7 +653,7 @@ class Mesh:
             if pk not in self.visible and attempt.current():
                 failures = min(5, self.overlay_retry(pk)[0] + 1)
                 # Quick initial recovery, then equal jitter for sleeping hosts.
-                delay = mesh_feed.retry_delay(failures, None)
+                delay = self.retry_interval(pk, failures, elapsed)
                 self.overlay_failures[pk] = attempt, failures, time.monotonic() + delay
             else:
                 self.overlay_failures.pop(pk, None)
@@ -661,7 +669,8 @@ class Mesh:
 
     async def offer_connection(self, pk, route, link, *, dial=None):
         """Hand only the pinned /hello socket to its matching status monitor."""
-        pool = mesh_http.Background(route.context)
+        # One live feed, plus one replacement with room for its spare handshake.
+        pool = mesh_http.Background(route.context, capacity=3)
         claimed = asyncio.Event()
         local = self.here
         warmup = mesh_overlay.Warmup(dial, route) if dial and self.can_warm_control(link) else None
@@ -826,7 +835,13 @@ class Mesh:
                 budget = mesh_http.OVERLAY_DIAL if route.source is None else 3
                 async with asyncio.timeout(budget), httpx.AsyncClient(
                         transport=transport, trust_env=False, timeout=budget, event_hooks=hooks) as client:
-                    async with client.stream("GET", route.url("/hello"), headers=headers) as res:
+                    reconnect = None
+                    if (dial and route.pin and not dial.link.get("snapshotDenied")
+                            and self.transport is None and self.returning_overlay(dial.pk)):
+                        def reconnect():
+                            return (dial.current() and not self.paused and dial.pk not in self.visible
+                                    and not dial.link.get("snapshotDenied"))
+                    async with mesh_http.stream_get(client, route.url("/hello"), headers, reconnect) as res:
                         if dial and (not dial.current() or dial.pk in self.visible):
                             return
                         if dial and not route.pin:
@@ -887,7 +902,7 @@ class Mesh:
                     self.found[pk] = dict(machine=machine, key=route.key, node=other,
                                           accepts=accepts, at=time.monotonic())
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, RecursionError) as exc:
-                if dial and mesh_overlay.certificate_changed(exc):
+                if dial and mesh_http.certificate_changed(exc):
                     raise ssl.SSLCertVerificationError() from exc
                 return
 
@@ -2250,11 +2265,12 @@ class Mesh:
                     except TimeoutError:
                         pass
                 else:
-                    urgent = (not ok and peer.overlay and self.center and not link.get("snapshotDenied")
-                              and self.center.recovery.urgent(pk))
-                    await asyncio.sleep(2 if ok else mesh_feed.retry_delay(
-                        failures, last, urgent=urgent, elapsed=time.monotonic() - attempt,
-                        lost_quorum=urgent and self.center.recovery.returning(pk, window=60)))
+                    if ok:
+                        await asyncio.sleep(2)
+                    elif peer.overlay:
+                        await asyncio.sleep(self.retry_interval(pk, failures, time.monotonic() - attempt))
+                    else:
+                        await asyncio.sleep(mesh_feed.retry_delay(failures, last))
 
     def deny_snapshot(self, pk, link):
         # A peer may have unpaired us before a signed roster update reaches
@@ -2322,6 +2338,18 @@ class Mesh:
                 timeout = 4
             async with asyncio.timeout(timeout) as deadline, session as client:
                 opening = renewal or mesh_http.Renewal()
+                generation = self.network_generation
+
+                def current_route():
+                    return (self.network_generation == generation and self.links.get(pk) is link
+                            and self.visible.get(pk) is peer and self.here == here and self.trusted(pk)
+                            and not link.get("snapshotDenied") and self.overlay_target(pk) == peer.ip)
+
+                def reconnect():
+                    if (renewal and peer.overlay and peer.direct.pin and self.transport is None
+                            and self.quality.get(pk, {}).get("interrupted")
+                            and not link.get("snapshotDenied") and self.returning_overlay(pk)):
+                        return current_route
 
                 def replace_silent():
                     if (self.links.get(pk) is not link or self.visible.get(pk) is not peer or self.here != here
@@ -2337,10 +2365,10 @@ class Mesh:
                     self.feed.timing.mark("loss", link["node"], error="silence")
                     self.feed.notify()
                     if opening.pending is None:
-                        opening.start(client, url, status_headers())
+                        opening.start(client, url, status_headers(), valid=reconnect())
                     return True
 
-                async with opening.stream(client, url, headers) as (res, headers):
+                async with opening.stream(client, url, headers, valid=reconnect()) as (res, headers):
                     if self.links.get(pk) is not link or self.visible.get(pk) != peer or self.here != here:
                         return
                     if (res.status_code != 200 or res.headers.get("content-encoding")
@@ -2421,7 +2449,7 @@ class Mesh:
         except (httpx.HTTPError, TimeoutError, OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
             # A restarted listener has a new public leaf. Retire only the
             # exact failed route, never a concurrent renewal or a newer poll.
-            if (peer.overlay and self.direct and mesh_overlay.certificate_changed(exc)
+            if (peer.overlay and self.direct and mesh_http.certificate_changed(exc)
                     and self.links.get(pk) is link and self.visible.get(pk) is peer
                     and self.here == here and self.reachable.get(pk) == seen):
                 self.routes.pop(pk, None)

@@ -9,6 +9,7 @@ import hashlib
 import json
 import secrets
 import ssl
+import time
 from dataclasses import replace
 
 import httpx
@@ -25,17 +26,6 @@ MAX_DER = 2048
 
 class PreconnectExpired(Exception):
     """The candidate TCP socket waited too long for a public leaf."""
-
-
-def certificate_changed(error):
-    """HTTPX and httpcore may both wrap OpenSSL's verification error."""
-    seen = set()
-    while error is not None and id(error) not in seen:
-        if isinstance(error, ssl.SSLCertVerificationError):
-            return True
-        seen.add(id(error))
-        error = error.__cause__ or error.__context__
-    return False
 
 
 async def certificate(ip):
@@ -136,6 +126,16 @@ class Dial:
 
         request.extensions["trace"] = trace
 
+    async def discover(self):
+        if self.link.get("snapshotDenied") or not self.room.returning_overlay(self.pk):
+            return await certificate(self.ip)
+
+        def valid():
+            return (self.current() and not self.room.paused and self.pk not in self.room.visible
+                    and not self.link.get("snapshotDenied"))
+
+        return await mesh_http.race_handshake(lambda: asyncio.create_task(certificate(self.ip)), valid)
+
     async def connect(self, handoff):
         async def verify(route):
             if not self.current() or self.pk in self.room.visible:
@@ -156,7 +156,7 @@ class Dial:
                     return
         self.opening = lan_mesh.Route(None, self.ip, self.link["node"], self.link["key"],
                                       "", lan_mesh.empty_trust_store(), lan_mesh.empty_trust_store())
-        self.fetch = asyncio.create_task(certificate(self.ip))
+        self.fetch = asyncio.create_task(self.discover())
         try:
             try:
                 await verify(self.opening)
@@ -209,8 +209,13 @@ class Warmup:
 
     async def prepare(self):
         # A fast path needs no speculative work. One bounded slot, no retry.
-        await asyncio.sleep(.25)
         dial = self.dial
+        # Don't double every refused TCP attempt on a disconnected link.
+        # A slow relay still gets an overlapping control handshake.
+        last = dial.room.quality.get(dial.pk, {})
+        slow = self.pool.slow_until > time.monotonic()
+        repeated = last.get("interrupted") or self.owns_pool and dial.room.overlay_retry(dial.pk)[0] >= 2
+        await asyncio.sleep(.40 if repeated and not slow else .25)
         if self.ready.is_set() or not dial.current():
             return
         if not self.owns_pool and self.pool.primary and not self.pool.opening:

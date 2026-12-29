@@ -171,7 +171,7 @@ class Center:
             else:
                 vault = store.Store(self.home, key, log.group)
                 try:
-                    self.journal = Journal(vault, channel.signer, log, self.committed)
+                    self.journal = Journal(vault, channel.signer, log, self.committed, resume=True)
                 except BaseException:
                     vault.close()
                     raise
@@ -1346,6 +1346,7 @@ class Center:
                     and not request.scope.get("labtender.remote") and self.ready() and not self.room.paused):
                 nodes = {self.log.active[who]["node"] for who in self.state.active(self.log)}
                 result["timing"] = self.room.feed.timing.report(nodes)
+                result["journalOpen"] = self.journal.replay
                 result["checkpoint"] = self.checkpoints.diagnostics()
                 result["controlPools"] = {
                     self.log.active[who]["node"]: entry[3].report() for who in self.state.active(self.log)

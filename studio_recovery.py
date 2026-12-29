@@ -74,6 +74,7 @@ class Recovery:
 
     def reset(self):
         self.proof = None
+        self.started = time.monotonic()
         self.failed_at = {}
         self.lost_hop = None
         self.lost_at = 0
@@ -181,6 +182,12 @@ class Recovery:
         """Scheduling only. Don't touch the vault from the network loop."""
         return (pk in self.voter_hosts() or
                 bool(self.proof and any(hop == pk for _, hop in self.proof.witnesses.values())))
+
+    def starting(self, pk):
+        # An offline restart has no old sample or lost_hop. Bound the
+        # accelerated search to the current electorate and first survey.
+        return (self.proof is None and time.monotonic() - self.started < 180
+                and pk in self.voter_hosts())
 
     def notify(self):
         self.changed.set()

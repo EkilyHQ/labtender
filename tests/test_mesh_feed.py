@@ -100,6 +100,11 @@ class Encoding(unittest.TestCase):
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, **required), .85)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, elapsed=2, **required), .2)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=70, **required), 1.5)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=116, **required), 2.5)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=209, **required), 3)
+            self.assertEqual(mesh_feed.retry_delay(5, None, starting=True, urgent=True), 2.5)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=209, elapsed=5, **required), .5)
+            self.assertEqual(mesh_feed.retry_delay(5, 10, now=610, **required), 16)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=46, lost_quorum=True), 1.5)
             self.assertEqual(mesh_feed.retry_delay(5, 10, now=200), 16)
 
