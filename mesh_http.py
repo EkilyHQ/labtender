@@ -143,29 +143,36 @@ async def race_handshake(start, valid, *, claimed=None, connecting=None, in_tls=
     extended = False
     try:
         for interval in (*RECONNECT_INTERVALS, None):
+            started = time.monotonic()
             done, _ = await asyncio.wait([claimed, *active], timeout=interval,
                                          return_when=asyncio.FIRST_COMPLETED)
             if claimed.done():
                 winner = claimed.result()
                 break
-            if active[0] in done:
-                # A dead socket can finally close while its replacement is
-                # dialing. Let that existing attempt finish only on transport
-                # loss before headers. A TLS rejection terminates the attempt.
-                winner = active[0]
-                if (len(active) == 2 and not winner.cancelled()
-                        and transport_loss(winner.exception()) and valid()):
-                    winner = active[1]
-                break
             if done:
-                # A spare that failed before sending anything must not
-                # evict the slow original. Never ignore TLS verification.
-                error = active[1].exception()
-                if transport_loss(error):
+                # A pre-header socket may close just as the other starts.
+                # Keep the survivor on the original schedule: otherwise two
+                # stale TLS connections can consume the entire dial budget.
+                finished = next(task for task in active if task in done)
+                if (len(active) == 1 or finished.cancelled() or
+                        not transport_loss(finished.exception()) or not valid()):
+                    winner = finished
+                    break
+                if finished is active[1] and in_tls is not None and active[0] not in in_tls:
+                    # A refused spare must not evict a slow primary TCP dial.
                     winner = active[0]
-                else:
-                    winner = active[1]
-                break
+                    break
+                active.remove(finished)
+                extended = False
+                if interval is None:
+                    winner = active[0]
+                    break
+                remaining = max(0., started + interval - time.monotonic())
+                done, _ = await asyncio.wait([claimed, active[0]], timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if done:
+                    winner = active[0]
+                    break
             if connecting and not connecting():
                 winner = active[0]
                 break

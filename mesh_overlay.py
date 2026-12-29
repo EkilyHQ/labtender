@@ -182,6 +182,7 @@ class Warmup:
     """
 
     TLS_WAITS = (3., 4.5)
+    HANDOFF_GRACE = .75
 
     def __init__(self, dial, route, pool=None):
         self.dial, self.route = dial, route
@@ -190,6 +191,20 @@ class Warmup:
         self.owns_pool = pool is None
         self.pool = pool or mesh_http.control_pool(route)
         self.worker = asyncio.create_task(self.prepare())
+
+    def confirmed(self):
+        """Release the public hello gate after verifying this exact route."""
+        self.ready.set()
+        # The status socket may have won on a replacement path while the
+        # final speculative dial is still talking to the old network. Don't
+        # let that unfinished TLS negotiation keep the HTTP/2 assignment
+        # lock through the next survey. Never interrupt TCP or a sent read.
+        if self.handshake:
+            deadline, _ = self.handshake
+            if deadline.when() is not None and not deadline.expired():
+                stop = asyncio.get_running_loop().time() + self.HANDOFF_GRACE
+                if stop < deadline.when():
+                    deadline.reschedule(stop)
 
     async def before_send(self, request):
         trace = request.extensions["trace"]
@@ -253,7 +268,7 @@ class Warmup:
         dial = self.dial
         recover = (self.owns_pool and self.route.pin and not dial.link.get("snapshotDenied")
                    and dial.room.returning_overlay(dial.pk))
-        for limit in (*self.TLS_WAITS, None) if recover else (None,):
+        for limit in (*self.TLS_WAITS, mesh_http.OVERLAY_DIAL) if recover else (None,):
             deadline = asyncio.timeout(None)
             try:
                 async with deadline:

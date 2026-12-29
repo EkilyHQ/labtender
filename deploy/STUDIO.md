@@ -127,12 +127,12 @@
 
 路由租期与重试调度分开。配对还在但路由已过期时，沿用最后通过验证的采样时间来安排下一次拨号。失去多数派的关键路径在前 60 秒保持快速重试，之后逐段放慢，10 分钟后结束这段加速。离线冷启动没有旧采样，启动后最多 180 秒优先寻找当前投票成员，成功确认多数派就结束启动加速。如果网络恢复时地址完全不变且仍缺少多数派确认，就继续低频尝试上次形成多数派时的第一跳。尚未得到过多数派确认时，按当前投票名单尝试。原本就没有回应的其他成员保持普通退避。三人投票组内，本机有表决权时长期隔离的重试等待上限是 4 秒，较大的投票组按远端投票成员数放宽，最长 16 秒。多数派已恢复时，长期不在线的成员照常退避。调度时间不参与权限、读数有效期或计票。快速失败连续出现时给链路留出静默间隔。慢拨号本身占用一部分退避时间。这一做法参考了 [gRPC 连接退避](https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md)。
 
-旧套接字可能在网络恢复后仍无响应。重连中的投票路径为证书发现、固定证书的公开挑战和状态读取保留原握手，同时最多准备一条替补连接。首轮等待 2.5 秒，替补握手的等待逐渐放宽到 5 秒，整体仍受原超时约束。证书发现只读公开证书。HTTPX 底层的 [httpcore 跟踪事件](https://www.encode.io/httpcore/extensions/)在发送请求头之前选定唯一发送方，并复核当前配对和路径。控制连接的预热仍只占一个名额。对于曾卡在 TLS 的预热操作，最多替换两次尚未发出任何请求的握手，保留慢速 TCP 建连。明确拒绝、已发送的请求、写操作及投票均不经该机制重发。连接成功后仍须重新验证签名和多数派。
+旧套接字可能在网络恢复后仍无响应。重连中的投票路径为证书发现、固定证书的公开挑战和状态读取保留原握手，同时最多准备一条替补连接。首轮等待 2.5 秒，替补握手的等待逐渐放宽到 5 秒，整体仍受原超时约束。旧连接和替补连接同时卡在 TLS 时，任一连接提前断开，另一条仍按原计划等待和轮换。证书发现只读公开证书。HTTPX 底层的 [httpcore 跟踪事件](https://www.encode.io/httpcore/extensions/)在发送请求头之前选定唯一发送方，并复核当前配对和路径。控制连接的预热仍只占一个名额。对于曾卡在 TLS 的预热操作，最多替换两次尚未发出任何请求的握手，保留慢速 TCP 建连。新路径已通过公开挑战而原来的预热仍停在 TLS 时，最多再等 0.75 秒就释放该名额。明确拒绝、已发送的请求、写操作及投票均不经该机制重发。连接成功后仍须重新验证签名和多数派。
 
 本地运行以下演练可复现地址不变的断网。测试使用回环 TLS、临时工作室和 [Toxiproxy](https://github.com/Shopify/toxiproxy)，不改系统网络。每次恢复分别计时到状态可用和独立校验通过。后者必须收到当前投票成员对这一次请求的有效回复。
 
 ```sh
-for mode in closed loss stuck orphan black extended boot boot-stuck boot-bare long-boot long-return
+for mode in closed loss stuck orphan black extended boot boot-stuck boot-bare boot-reset long-boot long-return
 do
   LABTENDER_DRILL_OUTAGE="$mode" python -B tests/overlay_outage_drill.py --toxiproxy "$TOXIPROXY" --rounds 0 --cold-only --status-stream --dial .3 --latency 120 --jitter 20 --rate 24 --check
 done

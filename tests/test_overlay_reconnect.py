@@ -162,6 +162,51 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.sent)
             self.assertFalse(self.open)
 
+    async def test_a_stale_primary_closing_does_not_strand_a_second_stale_socket(self):
+        started = asyncio.Event()
+
+        async def stale(leg):
+            if leg == 1:
+                await started.wait()
+                raise ConnectionResetError
+            if leg == 2:
+                started.set()
+                await asyncio.Future()
+
+        self.handshake = stale
+        self.assertEqual(await self.get(), (200, b"3"))
+        self.assertEqual(self.sent, [3])
+        self.assertFalse(self.open)
+
+    async def test_public_leaf_discovery_keeps_rotating_after_the_first_reset(self):
+        first = asyncio.Event()
+        pending = set()
+        attempts = 0
+
+        async def discover(n):
+            pending.add(n)
+            try:
+                self.assertLessEqual(len(pending), 2)
+                if n == 1:
+                    await first.wait()
+                    raise ConnectionResetError
+                if n == 2:
+                    first.set()
+                    await asyncio.Future()
+                return b"leaf"
+            finally:
+                pending.remove(n)
+
+        def start():
+            nonlocal attempts
+            attempts += 1
+            return asyncio.create_task(discover(attempts))
+
+        async with asyncio.timeout(1):
+            self.assertEqual(await mesh_http.race_handshake(start, lambda: True), b"leaf")
+        self.assertFalse(pending)
+        self.assertEqual(attempts, 3)
+
     async def test_simultaneous_connections_can_send_only_once(self):
         arrived = asyncio.Event()
         async def tie(leg):
@@ -193,6 +238,36 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.get(), (200, b"1"))
         self.assertEqual(self.started, 2)
         self.assertEqual(self.sent, [1])
+
+    async def test_stale_tls_can_recover_after_a_refused_replacement(self):
+        self.tls_stalled = True
+
+        async def changing(leg):
+            if leg == 1:
+                await asyncio.Future()
+            if leg == 2:
+                raise ConnectionRefusedError
+
+        self.handshake = changing
+        self.assertEqual(await self.get(), (200, b"3"))
+        self.assertEqual(self.sent, [3])
+        self.assertFalse(self.open)
+
+    async def test_refusal_during_stale_tls_cannot_loop_or_bypass_a_new_denial(self):
+        self.tls_stalled = True
+
+        async def changing(leg):
+            if leg == 1:
+                await asyncio.Future()
+            if leg < 4:
+                raise ConnectionResetError
+            raise ssl.SSLCertVerificationError()
+
+        self.handshake = changing
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            await self.get()
+        self.assertEqual(self.started, 4)
+        self.assertFalse(self.sent or self.open)
 
     async def test_certificate_error_and_route_change_both_fail_closed(self):
         async def reject(leg):
@@ -291,6 +366,44 @@ class ControlWarmup(unittest.IsolatedAsyncioTestCase):
         await self.run_hello(prepare)
         self.assertEqual((self.calls, self.sends), (3, 1))
         self.assertIsNone(self.warm.handshake)
+
+    async def test_verified_replacement_releases_even_the_final_stuck_tls_dial(self):
+        self.warm.HANDOFF_GRACE = .02
+
+        async def stuck(n, trace):
+            await trace("connection.start_tls.started", {})
+            if n == 3:
+                self.warm.confirmed()
+            await asyncio.Future()
+
+        await self.run_hello(stuck)
+        self.assertEqual((self.calls, self.sends), (3, 0))
+        self.assertIsNone(self.warm.handshake)
+
+    async def test_verified_replacement_does_not_cancel_tcp_or_a_sent_request(self):
+        self.warm.HANDOFF_GRACE = .01
+
+        async def slow(n, trace):
+            self.warm.confirmed()
+            await asyncio.sleep(.05)
+            await trace("connection.start_tls.started", {})
+            self.warm.confirmed()
+
+        await self.run_hello(slow)
+        self.assertEqual((self.calls, self.sends), (1, 1))
+        self.assertIsNone(self.warm.handshake)
+
+    async def test_handoff_never_extends_an_earlier_timeout_or_retries(self):
+        async def stuck(n, trace):
+            await trace("connection.start_tls.started", {})
+            deadline, _ = self.warm.handshake
+            stop = deadline.when()
+            self.warm.confirmed()
+            self.assertEqual(deadline.when(), stop)
+            await asyncio.Future()
+
+        await self.run_hello(stuck)
+        self.assertEqual((self.calls, self.sends), (1, 0))
 
     async def test_slow_tcp_slow_refusal_and_tls_rejection_are_not_replayed(self):
         async def slow(n, trace):

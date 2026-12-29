@@ -58,7 +58,8 @@ class Outage(drill.Drill):
         profiles = {"closed": (1, 2.5, 4, 8, 12, 34), "stuck": (2, 5, 11, 32),
                     "extended": (75, 195), "loss": (12, 32), "orphan": (6, 25, 49, 63),
                     "black": (12, 44, 70), "boot": (9, 24, 68), "boot-stuck": (6, 23, 49),
-                    "boot-bare": (3, 14, 34), "long-boot": (210,), "long-return": (623,)}
+                    "boot-bare": (3, 14, 34), "boot-reset": (4, 7, 11),
+                    "long-boot": (210,), "long-return": (623,)}
         self.assertIn(mode, profiles)
         for hold in profiles[mode]:
             await asyncio.sleep(.8)
@@ -75,7 +76,7 @@ class Outage(drill.Drill):
                     self.a.links["b"].pop("overlayTLS", None)
                     self.a.persist(self.a.path, self.a.state)
             self.use_old_link = mode in ("stuck", "orphan", "black", "boot-stuck", "boot-bare",
-                                         "long-boot", "long-return")
+                                         "boot-reset", "long-boot", "long-return")
             start = time.monotonic()
             if mode in ("loss", "black"):
                 for flow in ("upstream", "downstream"):
@@ -87,6 +88,11 @@ class Outage(drill.Drill):
                 self.assertFalse(self.a.quality)
             hidden = None
             while time.monotonic() - start < hold:
+                # The original socket stays in TLS. Before the link comes
+                # back, the next network actively refuses new TCP sockets.
+                if mode == "boot-reset" and time.monotonic() - start >= 1.5:
+                    self.assertTrue(self.blocked.is_set())
+                    self.use_old_link = False
                 if not self.client.can_edit():
                     if hidden is None:
                         hidden = round(time.monotonic() - start, 3)
@@ -96,6 +102,8 @@ class Outage(drill.Drill):
             self.assertIsNotNone(hidden)
             if self.use_old_link:
                 self.assertTrue(self.blocked.is_set())
+            if drill.args.check and mode == "boot-reset":
+                self.assertGreater(self.counts["b-tls"], 0)
             rows = self.a.devices(dashboard=True)
             self.assertEqual(expected, {row["id"] for row in rows})
             if boot or hold >= 32:

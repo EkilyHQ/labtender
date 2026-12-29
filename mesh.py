@@ -687,7 +687,7 @@ class Mesh:
                 return
             self.openings[pk] = Opening(peer, link, local, pool, claimed, warmup)
             if warmup:
-                warmup.ready.set()
+                warmup.confirmed()
             try:
                 self.wake.set()
                 with contextlib.suppress(TimeoutError):
