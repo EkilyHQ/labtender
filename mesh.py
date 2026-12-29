@@ -616,19 +616,22 @@ class Mesh:
         # Keep real, slower setup work inside the backoff budget.
         if failures >= 4 and elapsed < .5:
             elapsed = 0
+        recovery = self.center.recovery if urgent else None
         return mesh_feed.retry_delay(failures, last, urgent=urgent, elapsed=elapsed,
-                                     starting=last is None and urgent and self.center.recovery.starting(pk),
-                                     lost_quorum=urgent and self.center.recovery.returning(pk, window=600))
+                                     starting=last is None and recovery and recovery.starting(pk),
+                                     lost_quorum=recovery and recovery.returning(pk, window=600),
+                                     search_budget=recovery and recovery.search_budget(pk))
 
     def returning_overlay(self, pk):
         last = self.quality.get(pk, {}).get("seen")
         if not self.center:
             return False
         recovery = self.center.recovery
-        if last is None:
-            return recovery.starting(pk)
-        age = time.monotonic() - last
-        return age < 600 and recovery.urgent(pk) and (age < 180 or recovery.returning(pk, window=600))
+        if last is not None and recovery.urgent(pk):
+            age = time.monotonic() - last
+            if age < 180 or age < 600 and recovery.returning(pk, window=600):
+                return True
+        return recovery.search_budget(pk) is not None
 
     async def probe_overlay(self, pk, handoff=False):
         ip = self.overlay_target(pk)

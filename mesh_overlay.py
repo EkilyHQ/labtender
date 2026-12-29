@@ -181,8 +181,11 @@ class Warmup:
     causes no introduction and can neither establish a route nor supply a vote.
     """
 
+    TLS_WAITS = (3., 4.5)
+
     def __init__(self, dial, route, pool=None):
         self.dial, self.route = dial, route
+        self.handshake = None
         self.ready = asyncio.Event()
         self.owns_pool = pool is None
         self.pool = pool or mesh_http.control_pool(route)
@@ -194,6 +197,13 @@ class Warmup:
         async def gate(name, info):
             if name == "connection.start_tls.started" and not self.route.pin:
                 await asyncio.wait_for(self.dial.pinned.wait(), 2)
+            if self.handshake:
+                deadline, limit = self.handshake
+                if name == "connection.start_tls.started":
+                    deadline.reschedule(asyncio.get_running_loop().time() + limit)
+                if name == "connection.start_tls.complete" or name.endswith(".send_request_headers.started"):
+                    self.handshake = None
+                    deadline.reschedule(None)
             if name in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
                 await asyncio.wait_for(self.ready.wait(), 10)
                 dial = self.dial
@@ -208,7 +218,7 @@ class Warmup:
         request.extensions["trace"] = gate
 
     async def prepare(self):
-        # A fast path needs no speculative work. One bounded slot, no retry.
+        # A fast path needs no speculative work. Use only one bounded slot.
         dial = self.dial
         # Don't double every refused TCP attempt on a disconnected link.
         # A slow relay still gets an overlapping control handshake.
@@ -231,16 +241,39 @@ class Warmup:
                                            or self.pool.secondary and self.pool.secondary.idle()):
                     return
                 client.event_hooks["request"].append(self.before_send)
-                async with client.stream("GET", self.route.url("/hello"), headers=headers) as res:
-                    if res.status_code != 200 or res.headers.get("content-encoding"):
-                        return
-                    size = 0
-                    async for chunk in res.aiter_raw():
-                        size += len(chunk)
-                        if size > 16384:
-                            return
+                await self.hello(client, headers)
         except (httpx.HTTPError, OSError):
             pass
+
+    async def hello(self, client, headers):
+        # A replacement status socket can leave the original control pool
+        # stranded in TLS. Retire only that speculative handshake, not a slow
+        # TCP dial, an assigned HTTP/2 stream, or any sent request. This slot
+        # is private until the route is proven. The outer budget never moves.
+        dial = self.dial
+        recover = (self.owns_pool and self.route.pin and not dial.link.get("snapshotDenied")
+                   and dial.room.returning_overlay(dial.pk))
+        for limit in (*self.TLS_WAITS, None) if recover else (None,):
+            deadline = asyncio.timeout(None)
+            try:
+                async with deadline:
+                    self.handshake = (deadline, limit) if limit else None
+                    async with client.stream("GET", self.route.url("/hello"), headers=headers) as res:
+                        if res.status_code != 200 or res.headers.get("content-encoding"):
+                            return
+                        size = 0
+                        async for chunk in res.aiter_raw():
+                            size += len(chunk)
+                            if size > 16384:
+                                return
+                        return
+            except TimeoutError:
+                if (not deadline.expired() or not self.handshake or self.ready.is_set()
+                        or not dial.current() or dial.link.get("snapshotDenied")
+                        or not dial.room.can_warm_control(dial.link)):
+                    return
+            finally:
+                self.handshake = None
 
     async def close(self):
         self.worker.cancel()

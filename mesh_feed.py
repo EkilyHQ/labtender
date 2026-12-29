@@ -152,7 +152,8 @@ class Cadence:
         return self.window
 
 
-def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0, lost_quorum=False, starting=False):
+def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0, lost_quorum=False, starting=False,
+                search_budget=None):
     # Recent peers should recover quickly, but don't poll a sleeping machine
     # at this rate forever. Equal jitter avoids reconnecting the whole studio
     # at once after an access point restarts.
@@ -169,12 +170,13 @@ def retry_delay(failures, last, *, now=None, urgent=False, elapsed=0, lost_quoru
     recent = last is not None and now - last < 180
     # The route's TLS lease ends at 60 s. It is independent of the
     # last authenticated *sample*. Keep just the decisive hop responsive
-    # after a longer outage, then converge to the sleeping-host budget.
+    # after a longer outage. An isolated node still needs occasional
+    # attempts even when it has been offline since before startup.
     returning = urgent and lost_quorum and last is not None and now - last < 600
-    cap = 1.5 if recent else 3. if returning else 16
+    cap = 1.5 if recent else 3. if returning else search_budget or 16
     if starting or (returning and failures >= 4 and 90 <= now - last < 180):
         cap = 2.5
     limit = min(cap, .5 * 2**min(failures, 5))
-    if (returning or starting) and elapsed:
+    if (returning or starting or search_budget is not None and not recent) and elapsed:
         limit = max(.5, limit - elapsed)
     return random.uniform(limit/2, limit)

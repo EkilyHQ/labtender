@@ -189,6 +189,34 @@ class Recovery:
         return (self.proof is None and time.monotonic() - self.started < 180
                 and pk in self.voter_hosts())
 
+    def search_budget(self, pk):
+        """Upper bound on retry spacing while isolated, never a route or vote.
+
+        A quiet network may return without *any* address or CLI change. Keep
+        a low-rate dial on the voter paths we need, even after the initial
+        burst. Scale down per peer for bigger councils. This check runs in
+        the transport loop and only reads in-memory scheduling hints.
+        """
+        c = self.center
+        if not c.channel or c.problem or c.room.workspace.log is not c.log or c.room.paused:
+            return None
+        state = c.journal.state
+        if majority(state.voters, {c.me}):
+            return None
+        proof = self.proof
+        if proof and proof.channel is c.channel and proof.epoch == state.epoch:
+            if (self.lost_hop is None and proof.generation == c.room.network_generation
+                    and proof.started == c.last_majority and time.monotonic() - proof.started < 15):
+                return None
+            # A partition is not a reason to poll a voter that was already
+            # asleep. Keep the last working first hops on the shorter timer.
+            if pk != self.lost_hop and not any(hop == pk for _, hop in proof.witnesses.values()):
+                return None
+        hosts = self.voter_hosts()
+        if pk not in hosts and pk != self.lost_hop:
+            return None
+        return min(16., max(4., len(hosts) * 1.5))
+
     def notify(self):
         self.changed.set()
         # Wake every waiter for this transition. A later arrival must be a

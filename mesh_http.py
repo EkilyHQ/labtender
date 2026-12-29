@@ -12,9 +12,9 @@ import httpx
 
 # Includes TCP, pinned TLS and the first HTTP response. Data age is separate.
 OVERLAY_DIAL = 24
-# Space fresh attempts on a recently interrupted, pinned route. Keep one
-# long dial for actual slow relays, plus at most one spare before any GET.
-RECONNECT_INTERVALS = (2.5, 2.5, 2.5, 2.5, 3., 3., 3., 3.)
+# Keep one long dial for slow relays, plus at most one spare before any
+# GET. Gradually leave enough time for a slow *replacement* to finish too.
+RECONNECT_INTERVALS = (2.5, 2.5, 3., 4., 4., 5.)
 # A synthetic read can wait through TCP setup, TLS and an additional RTT.
 # Ordinary control calls still have their own, shorter outer deadlines.
 PROBE_DEADLINE = 40
@@ -111,11 +111,14 @@ async def reconnect_get(client, url, headers, valid):
     """
     claimed = asyncio.get_running_loop().create_future()
     connecting = False
+    in_tls = set()
 
     async def gate(name, info):
         nonlocal connecting
         if name == "connection.connect_tcp.started":
             connecting = True
+        if name == "connection.start_tls.started":
+            in_tls.add(asyncio.current_task())
         if name in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
             if claimed.done() or not valid():
                 raise httpx.RequestError("Superseded overlay connection")
@@ -125,10 +128,10 @@ async def reconnect_get(client, url, headers, valid):
         request = client.build_request("GET", url, headers=headers, extensions={"trace": gate})
         return asyncio.create_task(client.send(request, stream=True))
 
-    return await race_handshake(start, valid, claimed=claimed, connecting=lambda: connecting)
+    return await race_handshake(start, valid, claimed=claimed, connecting=lambda: connecting, in_tls=in_tls)
 
 
-async def race_handshake(start, valid, *, claimed=None, connecting=None):
+async def race_handshake(start, valid, *, claimed=None, connecting=None, in_tls=None):
     """Keep the original timeout and one replaceable pre-HTTP socket at most.
 
     A public certificate fetch carries no request. For a pinned GET, the
@@ -137,12 +140,22 @@ async def race_handshake(start, valid, *, claimed=None, connecting=None):
     if claimed is None:
         claimed = asyncio.get_running_loop().create_future()
     active = [start()]
+    extended = False
     try:
         for interval in (*RECONNECT_INTERVALS, None):
             done, _ = await asyncio.wait([claimed, *active], timeout=interval,
                                          return_when=asyncio.FIRST_COMPLETED)
-            if claimed.done() or active[0] in done:
-                winner = claimed.result() if claimed.done() else active[0]
+            if claimed.done():
+                winner = claimed.result()
+                break
+            if active[0] in done:
+                # A dead socket can finally close while its replacement is
+                # dialing. Let that existing attempt finish only on transport
+                # loss before headers. A TLS rejection terminates the attempt.
+                winner = active[0]
+                if (len(active) == 2 and not winner.cancelled()
+                        and transport_loss(winner.exception()) and valid()):
+                    winner = active[1]
                 break
             if done:
                 # A spare that failed before sending anything must not
@@ -160,6 +173,13 @@ async def race_handshake(start, valid, *, claimed=None, connecting=None):
                 raise OSError("Overlay changed")
             if len(active) == 2:
                 spare = active[-1]
+                # A former network may accept TCP but leave TLS hanging.
+                # Don't repeatedly cancel a genuinely slower new TCP route
+                # at exactly the stagger interval. One extra interval only.
+                if in_tls and active[0] in in_tls and spare not in in_tls and not extended:
+                    extended = True
+                    continue
+                extended = False
                 spare.cancel()
                 await asyncio.gather(spare, return_exceptions=True)
                 active.pop()

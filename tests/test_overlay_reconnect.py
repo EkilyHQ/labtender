@@ -2,15 +2,64 @@
 import asyncio
 import ssl
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import httpx
 import mesh_http
+import mesh_overlay
 from test_studio_center import Lab
 
 
 class Scheduling(Lab):
+    async def test_isolation_search_outlives_fast_start_but_stops_at_quorum(self):
+        centers = await self.start("abcd")
+        a = next(c for c in centers if c.me in c.state.voters)
+        room, recovery = a.room, a.recovery
+        recovery.reset()
+        recovery.started -= 1200
+        room.quality.clear()
+        voter = next(iter(recovery.voter_hosts()))
+        other, = set(room.links) - recovery.voter_hosts()
+        self.assertFalse(recovery.starting(voter))
+        self.assertFalse(a.can_edit())
+        with patch("mesh_feed.random.uniform", side_effect=lambda lo, hi: hi):
+            self.assertEqual(room.retry_interval(voter, 5, 0), 4)
+            self.assertTrue(room.returning_overlay(voter))
+            self.assertEqual(room.retry_interval(other, 5, 0), 16)
+            self.assertFalse(room.returning_overlay(other))
+            room.quality[voter] = dict(seen=time.monotonic() - 1200)
+            self.assertEqual(room.retry_interval(voter, 5, 2), 2)
+            self.assertTrue(room.returning_overlay(voter))
+            room.state["paused"] = True
+            self.assertIsNone(recovery.search_budget(voter))
+            room.state.pop("paused")
+            await a.barrier()
+            self.assertTrue(recovery.confirmed())
+            who = next(k for k in a.state.voters if k != a.me and a.peer(k) == voter)
+            self.assertTrue(recovery.confirm(time.monotonic(), {who}))
+            self.assertEqual(room.retry_interval(voter, 5, 0), 16)
+            self.assertFalse(room.returning_overlay(voter))
+            room.network_generation += 1
+            self.assertFalse(recovery.confirmed())
+            self.assertEqual(room.retry_interval(voter, 5, 0), 4)
+            sleeping, = recovery.voter_hosts() - {voter}
+            self.assertEqual(room.retry_interval(sleeping, 5, 0), 16)
+            self.assertFalse(recovery.confirmed())
+
+    async def test_search_scales_with_council_and_stays_off_without_a_channel(self):
+        a, *_ = await self.start()
+        r = a.recovery
+        r.reset()
+        with patch.object(r, "voter_hosts", return_value=set("bcdefg")):
+            self.assertEqual(r.search_budget("b"), 9)
+            self.assertIsNone(r.search_budget("h"))
+        with patch.object(r, "voter_hosts", return_value=set("bcdefghijklm")):
+            self.assertEqual(r.search_budget("b"), 16)
+        a.disconnect()
+        self.assertIsNone(r.search_budget("b"))
+
     async def test_no_recent_sample_can_speed_discovery_but_never_supply_authority(self):
         centers = await self.start("abcd")
         a = next(c for c in centers if c.me in c.state.voters)
@@ -55,6 +104,8 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertLessEqual(len(self.open), 2)
             await trace("connection.connect_tcp.started", {})
+            if leg == 1 and getattr(self, "tls_stalled", False):
+                await trace("connection.start_tls.started", {})
             await self.handshake(leg)
             await trace("http11.send_request_headers.started", {})
             self.sent.append(leg)
@@ -78,6 +129,38 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.get(), (200, b"3"))
         self.assertEqual(self.sent, [3])
         self.assertFalse(self.open)
+
+    async def test_a_genuinely_slow_new_tcp_path_outlives_a_stalled_tls_interval(self):
+        self.tls_stalled = True
+        async def slow(leg):
+            if leg == 1:
+                await asyncio.Future()
+            await asyncio.sleep(.043)
+        self.handshake = slow
+        self.assertEqual(await self.get(), (200, b"2"))
+        self.assertEqual(self.sent, [2])
+        self.assertFalse(self.open)
+
+    async def test_original_can_close_during_a_replacement_but_tls_failure_is_final(self):
+        for error in (ConnectionResetError, ssl.SSLCertVerificationError):
+            self.started = 0
+            self.sent.clear()
+            started = asyncio.Event()
+            async def lost(leg):
+                if leg == 1:
+                    await started.wait()
+                    raise error()
+                started.set()
+                await asyncio.sleep(.01)
+            self.handshake = lost
+            if error == ConnectionResetError:
+                self.assertEqual(await self.get(), (200, b"2"))
+                self.assertEqual(self.sent, [2])
+            else:
+                with self.assertRaises(error):
+                    await self.get()
+                self.assertFalse(self.sent)
+            self.assertFalse(self.open)
 
     async def test_simultaneous_connections_can_send_only_once(self):
         arrived = asyncio.Event()
@@ -151,3 +234,86 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
             self.client = client
             self.assertEqual(await self.get(), (200, b""))
         self.assertEqual(self.sent, [1])
+
+
+class ControlWarmup(unittest.IsolatedAsyncioTestCase):
+    """Drive actual HTTPX hooks without a TLS server or a production route."""
+
+    async def asyncSetUp(self):
+        self.route = SimpleNamespace(pin="verified", url=lambda path: "https://test.invalid" + path)
+        room = SimpleNamespace(
+            visible={"b": SimpleNamespace(direct=self.route)}, trusted=lambda pk: True,
+            returning_overlay=lambda pk: True, can_warm_control=lambda link: True,
+        )
+        dial = SimpleNamespace(room=room, pk="b", link={}, current=lambda: True)
+        with (patch.object(mesh_http, "control_pool"),
+              patch.object(mesh_overlay.Warmup, "prepare", new=self.idle)):
+            self.warm = mesh_overlay.Warmup(dial, self.route)
+            await self.warm.worker
+        self.warm.TLS_WAITS = (.02, .03)
+        self.calls = self.sends = 0
+
+    async def idle(self):
+        pass
+
+    async def run_hello(self, prepare):
+        async def trace(name, info):
+            pass
+
+        async def hook(request):
+            request.extensions["trace"] = trace
+            await self.warm.before_send(request)
+
+        async def serve(request):
+            self.calls += 1
+            notify = request.extensions["trace"]
+            await notify("connection.connect_tcp.started", {})
+            await prepare(self.calls, notify)
+            await notify("connection.start_tls.complete", {})
+            self.warm.ready.set()
+            await notify("http2.send_request_headers.started", {})
+            self.sends += 1
+            await asyncio.sleep(.05)
+            return httpx.Response(403)
+
+        async with (asyncio.timeout(1), httpx.AsyncClient(transport=httpx.MockTransport(serve),
+                                                         event_hooks={"request": [hook]}) as client):
+            await self.warm.hello(client, {})
+
+    async def test_only_a_stuck_pre_http_handshake_can_be_replaced(self):
+        async def prepare(n, trace):
+            if n == 3:
+                await asyncio.sleep(.05)
+            await trace("connection.start_tls.started", {})
+            if n <= 2:
+                await asyncio.Future()
+
+        await self.run_hello(prepare)
+        self.assertEqual((self.calls, self.sends), (3, 1))
+        self.assertIsNone(self.warm.handshake)
+
+    async def test_slow_tcp_slow_refusal_and_tls_rejection_are_not_replayed(self):
+        async def slow(n, trace):
+            await asyncio.sleep(.05)
+            await trace("connection.start_tls.started", {})
+
+        await self.run_hello(slow)
+        self.assertEqual((self.calls, self.sends), (1, 1))
+
+        async def denied(n, trace):
+            await trace("connection.start_tls.started", {})
+            raise ssl.SSLCertVerificationError()
+
+        self.warm.ready.clear()
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            await self.run_hello(denied)
+        self.assertEqual((self.calls, self.sends), (2, 1))
+
+    async def test_authorization_change_suppresses_even_a_second_handshake(self):
+        async def revoke(n, trace):
+            await trace("connection.start_tls.started", {})
+            self.warm.dial.link["snapshotDenied"] = True
+            await asyncio.Future()
+
+        await self.run_hello(revoke)
+        self.assertEqual((self.calls, self.sends), (1, 0))

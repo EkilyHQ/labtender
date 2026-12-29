@@ -54,19 +54,19 @@ class Outage(drill.Drill):
     async def measure(self, phase, limit=120):
         await super().measure(phase, limit)
         mode = os.getenv("LABTENDER_DRILL_OUTAGE", "closed")
-        self.assertIn(mode, ("closed", "stuck", "extended", "loss", "orphan", "black",
-                             "boot", "boot-stuck", "boot-bare"))
-        durations = {"closed": (1, 2.5, 4, 8, 12, 34), "stuck": (2, 5, 11, 32),
-                     "extended": (75, 195), "loss": (12, 32), "orphan": (6, 25, 49, 63),
-                     "black": (12, 44, 70), "boot": (9, 24, 68), "boot-stuck": (6, 23, 49),
-                     "boot-bare": (3, 14, 34)}[mode]
-        for hold in durations:
+        # Test real elapsed time beyond each accelerated search interval.
+        profiles = {"closed": (1, 2.5, 4, 8, 12, 34), "stuck": (2, 5, 11, 32),
+                    "extended": (75, 195), "loss": (12, 32), "orphan": (6, 25, 49, 63),
+                    "black": (12, 44, 70), "boot": (9, 24, 68), "boot-stuck": (6, 23, 49),
+                    "boot-bare": (3, 14, 34), "long-boot": (210,), "long-return": (623,)}
+        self.assertIn(mode, profiles)
+        for hold in profiles[mode]:
             await asyncio.sleep(.8)
             await self.client.barrier()
             self.assertTrue(self.client.can_edit())
             self.counts.clear()
             self.blocked.clear()
-            boot = mode.startswith("boot")
+            boot = mode.startswith("boot") or mode == "long-boot"
             expected = {row["id"] for row in self.a.devices(dashboard=True)}
             self.assertTrue(expected)
             if boot:
@@ -74,7 +74,8 @@ class Outage(drill.Drill):
                 if mode == "boot-bare":
                     self.a.links["b"].pop("overlayTLS", None)
                     self.a.persist(self.a.path, self.a.state)
-            self.use_old_link = mode in ("stuck", "orphan", "black", "boot-stuck", "boot-bare")
+            self.use_old_link = mode in ("stuck", "orphan", "black", "boot-stuck", "boot-bare",
+                                         "long-boot", "long-return")
             start = time.monotonic()
             if mode in ("loss", "black"):
                 for flow in ("upstream", "downstream"):
